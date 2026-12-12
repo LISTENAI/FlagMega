@@ -61,7 +61,10 @@ def describe_function_runtime_binding(
     argument_by_physical: dict[str, str] = {}
     arguments: list[dict[str, object]] = []
     value_bindings: list[dict[str, object]] = []
-    used_names: set[str] = {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}
+    # Final names come from one package-wide allocation, because the C++
+    # backend keys argument types by name across every function.
+    argument_names, pool_names = _package_argument_names(plan)
+    final_names = argument_names[name]
 
     def add_external(
         value: str,
@@ -91,10 +94,7 @@ def describe_function_runtime_binding(
                 })
                 continue
             suffix = buffer.field or (str(index) if len(buffer_ids) > 1 else "")
-            argument = _unique_argument_name(
-                "_".join(part for part in (value, suffix) if part),
-                used_names,
-            )
+            argument = final_names[(role, value, index)]
             argument_by_physical[buffer.physical_id] = argument
             arguments.append({
                 "name":
@@ -175,7 +175,7 @@ def describe_function_runtime_binding(
         if storage != "rdata" and physical_scope_count != 1 and name == module.entry:
             scope_nbytes = block_scope_stride(module, space.sharing_scope, scope_nbytes)
         scope_count = physical_scope_count if name == module.entry else 1
-        pool_name = _unique_argument_name(storage, used_names)
+        pool_name = pool_names[storage]
         pool = {
             "name": pool_name,
             "storage": storage,
@@ -401,19 +401,148 @@ def _scalar_immediate(module: IRModule, plan, buffer_id: str) -> str:
     )
 
 
-def _unique_argument_name(value: str, used: set[str]) -> str:
+# Names every generated function body or module already binds. Runtime
+# arguments become the parameters of the entry and call functions, so an
+# argument spelled like one of these would rebind or shadow it: the mesh
+# coordinates the shared prologue assigns in every Triton and C++ function,
+# the modules Triton sources import, and the C++ templates' ftt_ locals.
+# Argument names are lowercase, so uppercase module constants cannot collide,
+# and leading underscores are stripped, so _flagmega_ locals cannot either.
+# tests/codegen/triton/test_reserved_argument_names.py checks this set
+# against the prologue and import templates.
+_GENERATED_CODE_NAMES = frozenset({
+    "shard_x", "shard_y", "shard_index", "block_index",
+    "triton", "tl", "tle", "gpu", "sme", "libdevice",
+    # Helpers the IQ4/Q8 kernel templates import into the generated module.
+    "accumulate_prefetched_group", "batch_partial_store", "batch_typed_reduce", "column_layout", "packets",
+    "packets_cached_tables", "q8_quantize_lanes", "router_row_k256", "transport_t3", "typed_reduce",
+    "vector_group",
+})
+# The same names are parameters of generated C++ functions, where a C++
+# keyword or alternative token is not a valid parameter name.
+_CPP_KEYWORDS = frozenset({
+    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch",
+    "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept", "const", "consteval", "constexpr",
+    "constinit", "const_cast", "continue", "co_await", "co_return", "co_yield", "decltype", "default", "delete",
+    "do", "double", "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false", "float", "for",
+    "friend", "goto", "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+    "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast",
+    "requires", "return", "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct",
+    "switch", "template", "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename",
+    "union", "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
+})
+_RESERVED_ARGUMENT_NAMES = _GENERATED_CODE_NAMES | _CPP_KEYWORDS
+_RESERVED_ARGUMENT_PATTERN = re.compile(r"shard_coord[0-9]+|ftt_[a-z0-9_]*")
+
+
+def _reserved_argument_name(value: str) -> bool:
+    return value in _RESERVED_ARGUMENT_NAMES or _RESERVED_ARGUMENT_PATTERN.fullmatch(value) is not None
+
+
+def _argument_stem(value: str) -> str:
     stem = re.sub(r"[^a-zA-Z0-9_]+", "_", value).strip("_").lower()
-    if not stem:
-        stem = "argument"
-    if stem[0].isdigit() or keyword.iskeyword(stem):
-        stem = f"argument_{stem}"
-    result = stem
-    ordinal = 1
-    while result in used:
-        result = f"{stem}_{ordinal}"
-        ordinal += 1
-    used.add(result)
-    return result
+    return stem or "argument"
+
+
+def _moved_stem(stem: str, generated: frozenset[str] = frozenset()) -> str | None:
+    """The spelling a name must move to when generated code binds or forbids it."""
+    if stem[0].isdigit() or keyword.iskeyword(stem) or _reserved_argument_name(stem) or stem in generated:
+        return f"argument_{stem}"
+    return None
+
+
+def _external_argument_candidates(
+    plan, function_name: str
+) -> list[tuple[tuple[str, str, int], str, tuple[str, str]]]:
+    """Each buffer of a function that gets its own runtime argument, with the spelling it asks for.
+
+    The third element is the buffer's element type and storage, which is what
+    decides the C++ parameter type: two arguments may share a name only if it
+    matches.
+
+    Pool storage has no argument of its own and a buffer aliasing an earlier
+    one shares that one's argument, so neither appears here.
+    """
+    function_plan = plan.function_map[function_name]
+    seen_physical: set[str] = set()
+    candidates: list[tuple[tuple[str, str, int], str, tuple[str, str]]] = []
+    for role, entries in (("parameter", function_plan.parameters), ("result", function_plan.outputs)):
+        for value, buffer_ids in entries:
+            for index, buffer_id in enumerate(buffer_ids):
+                buffer = plan.buffer_map[buffer_id]
+                if _is_runtime_pool_storage(plan, buffer.storage) or buffer.physical_id in seen_physical:
+                    continue
+                seen_physical.add(buffer.physical_id)
+                suffix = buffer.field or (str(index) if len(buffer_ids) > 1 else "")
+                candidates.append((
+                    (role, value, index),
+                    _argument_stem("_".join(p for p in (value, suffix) if p)),
+                    (str(buffer.dtype.value), str(buffer.storage)),
+                ))
+    return candidates
+
+
+def _package_argument_names(
+    plan,
+) -> tuple[dict[str, dict[tuple[str, str, int], str]], dict[str, str]]:
+    """Assign every function's runtime-argument and pool names in one pass.
+
+    The C++ backend keeps one parameter type per argument name across the whole
+    package, so a name an argument is moved to -- by the reserved-name prefix or
+    by a collision suffix -- has to be unique package-wide, not just within its
+    own function. A name that needs no move keeps its spelling, and several
+    functions may share it. Names that move are assigned afterwards, so they
+    can only land on a name nothing else uses.
+
+    A runtime pool is an argument too, and its type (a byte pointer) differs
+    from an external's, so each pool storage gets one package-wide name. That
+    name is the storage's own: kernel templates, the paged-attention mesh
+    validator and the IQ4 call-graph entry read the pool as `workspace` or
+    `rdata` literally. An external spelled like a pool storage therefore moves
+    out of its way, as `tl` does, rather than pushing the pool to a suffix.
+    """
+    taken = {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}
+    pool_stems = frozenset(
+        _argument_stem(storage) for storage in plan.memory_space_map if _is_runtime_pool_storage(plan, storage))
+    names: dict[str, dict[tuple[str, str, int], str]] = {}
+    pending: list[tuple[str, tuple[str, str, int], str]] = []
+    # What each kept spelling stands for. Functions share a spelling only when
+    # it stands for the same element type and storage; a name that differs only
+    # in case (`x` and `X`) lowercases to the same spelling at another type.
+    owner: dict[str, tuple[str, str]] = {}
+    for function_name in plan.function_map:
+        kept = names[function_name] = {}
+        used: set[str] = set()
+        for key, stem, signature in _external_argument_candidates(plan, function_name):
+            if (_moved_stem(stem, pool_stems) is None and stem not in used
+                    and stem not in {"device_dptr", *DEVICE_CONTEXT_ARGUMENTS}
+                    and owner.setdefault(stem, signature) == signature):
+                kept[key] = stem
+                used.add(stem)
+                taken.add(stem)
+            else:
+                pending.append((function_name, key, stem))
+    for function_name, key, stem in pending:
+        base = _moved_stem(stem, pool_stems) or stem
+        result, ordinal = base, 1
+        while result in taken:
+            result = f"{base}_{ordinal}"
+            ordinal += 1
+        taken.add(result)
+        names[function_name][key] = result
+    pools: dict[str, str] = {}
+    for storage in sorted(plan.memory_space_map):
+        if not _is_runtime_pool_storage(plan, storage):
+            continue
+        base = _argument_stem(storage)
+        base = _moved_stem(base) or base
+        result, ordinal = base, 1
+        while result in taken:
+            result = f"{base}_{ordinal}"
+            ordinal += 1
+        taken.add(result)
+        pools[storage] = result
+    return names, pools
 
 
 __all__ = [
