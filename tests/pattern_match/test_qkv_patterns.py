@@ -3,7 +3,7 @@
 
 from flagmega import ir as fm
 from flagmega import pattern_match as pm
-from flagmega.ir.ops.nn.qkv_parallel_linear import QKVParallelLinear
+from flagmega.ir.ops.nn.matmul.qkv_parallel_linear import QKVParallelLinear
 from flagmega.rules.ftt.packing import FttPackingPolicy
 from flagmega.targets import NvidiaSm90Target
 

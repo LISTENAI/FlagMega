@@ -6,7 +6,7 @@
 
 // Iluvatar BI-V150 (COREX, ivcore11) machine constants and element types.
 //
-// Mirrors NTT's `arch/<name>/arch_types.h` role: this is the only place that
+// Target architecture types for Iluvatar (`arch/<name>/arch_types.h`). This header
 // states machine shape, so kernels and the generic layers stay arch-neutral.
 //
 // The numbers here are the ones the FlagMega target descriptor already

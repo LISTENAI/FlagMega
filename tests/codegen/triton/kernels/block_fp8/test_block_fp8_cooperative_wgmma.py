@@ -13,7 +13,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.nvidia.block_fp8 import block_fp8_cooperative_implementations
+from flagmega.targets.nvidia.ops.quantized.block_fp8 import block_fp8_cooperative_implementations
 from tests.devices import is_nvidia_sm90
 
 IDENTITY = "tir.block_fp8.cooperative_wgmma"
@@ -258,7 +258,7 @@ def test_projection_candidate_keeps_its_numerical_contract(quantization, block_k
 
 @pytest.fixture(scope="module", params=("cbb", "bcb"))
 def projection_raw(request):
-    from flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagmega.codegen.triton.abi.call_abi import describe_kernel_call_abis
 
     placement = (fm.Placement((4, 8, 16), "cyx", "cbb") if request.param == "cbb" else fm.Placement(
         (8, 4, 16), "ycx", "bcb"))

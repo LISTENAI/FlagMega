@@ -76,6 +76,13 @@ def test_pipeline_capacity_round_trips_and_old_ir_defaults_to_unspecified():
     assert fm.tir_from_data(legacy).capacity is None
 
 
+def test_read_only_transfer_channel_can_name_a_source_field():
+    channel = fm.T.transfer_pipeline_channel("keys", (1,), (0,), source_field_path=("kv_caches",))
+    assert fm.tir_from_data(channel.to_data()) == channel
+    with pytest.raises(IRSchemaError, match="field path requires one read-only source"):
+        fm.T.transfer_pipeline_channel("keys", (1, 2), (0,), source_field_path=("kv_caches",))
+
+
 def test_microkernel_pipeline_requires_complete_workspace_ownership():
     descriptors = (
         fm.T.shared_workspace_descriptor("rhs_stage", fm.tensor_type("bfloat16", (2, 64)), 16),

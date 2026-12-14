@@ -20,7 +20,7 @@ def _render(spec):
 
 def test_amd_issues_value_between_the_score_and_the_softmax():
     assert TritonTemplateRegistry().resolve(_AMD) == (
-        "kernels/paged_attention_partial/platforms/amd/decode_t32.py.jinja")
+        "kernels/attention/paged_attention_partial/platforms/amd/decode_t32.py.jinja")
     amd, generic = _render(_AMD), _render(_GENERIC)
     compile(amd, "amd_decode_t32.py", "exec")
     assert amd.index("score = tl.sum(") < amd.index("value_value = tl.load(") < amd.index("probability = tl.where(")

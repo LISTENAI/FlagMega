@@ -11,8 +11,8 @@ from flagmega import ir as fm
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
 from flagmega.compiler import Compiler
 from flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 
 from tests.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference, stage_module
 from tests.codegen.triton.kernels.sparse_experts.test_sharded_block_scales import _module
@@ -177,7 +177,7 @@ def test_quantization_group_can_span_multiple_compute_tiles(tmp_path, monkeypatc
 def test_complete_bf16_amax_domain_matches_actual_gpu_instructions(tmp_path, groups):
     require_sm90()
     source = "import triton\nimport triton.language as tl\n" + TritonTemplateRegistry().render(
-        "kernels/_ue8m0_quantization.py.jinja", {}) + '''
+        "kernels/_shared/_ue8m0_quantization.py.jinja", {}) + '''
 @triton.jit
 def quantize(X, Q, S, ROWS: tl.constexpr, GROUPS: tl.constexpr):
     row = tl.program_id(0) * GROUPS + tl.arange(0, GROUPS)

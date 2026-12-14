@@ -16,7 +16,7 @@ from collections import Counter
 from collections import OrderedDict
 from threading import Lock
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from flagmega.errors import (
     ArtifactError,
@@ -24,9 +24,12 @@ from flagmega.errors import (
     NumpyMaterializationUnsupported,
 )
 from flagmega.evaluator.recipe_scope import recipe_output_scope
-from flagmega.importer.checkpoint import Checkpoint, TensorByteRange
 from flagmega.ir import DType, DistributedType, IRModule, TensorType, TupleType, VectorType, verify_module
 from flagmega.ir.ops.core import get_definition
+
+
+if TYPE_CHECKING:
+    from flagmega.importer.checkpoint import Checkpoint, TensorByteRange
 
 
 class NumpyStorageReader:
@@ -93,6 +96,8 @@ class NumpyMaterializationContext:
         byte_range_of = getattr(self.checkpoint, "tensor_byte_range", None)
         byte_range = None if byte_range_of is None else byte_range_of(key)
         if byte_range is not None:
+            from flagmega.importer.checkpoint import TensorByteRange
+
             if not isinstance(byte_range, TensorByteRange):
                 raise ArtifactError(
                     f"Checkpoint tensor_byte_range({key!r}) returned "

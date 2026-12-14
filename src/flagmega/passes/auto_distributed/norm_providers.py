@@ -3,7 +3,6 @@
 """nncase-shaped distribution candidates for explicit normalization dataflow."""
 
 from __future__ import annotations
-from flagmega.ir.backend import backend_for
 
 from dataclasses import replace
 from itertools import combinations
@@ -19,15 +18,10 @@ from flagmega.ir import (
     SBP,
 )
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.nn.gated_norm_apply import GatedNormApply
-from flagmega.ir.ops.nn.norm_apply import NormApply
-from flagmega.ir.ops.nn.norm_stats import NormStats
-from flagmega.ir.ops.ftt.add_norm_stats import AddNormStats as _ftt_AddNormStats, can_materialize_sum_partial as _ftt_can_materialize_sum_partial
-from flagmega.ir.ops.ntt.add_norm_stats import AddNormStats as _ntt_AddNormStats, can_materialize_sum_partial as _ntt_can_materialize_sum_partial
-from flagmega.ir.ops.ftt.add_norm_stats import (
-    AddNormStats,
-    can_materialize_sum_partial,
-)
+from flagmega.ir.ops.nn.norm.gated_norm_apply import GatedNormApply
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
+from flagmega.ir.ops.ftt.add_norm_stats import AddNormStats, can_materialize_sum_partial
 from flagmega.passes.auto_distributed.candidates import (
     DistributedCandidate,
     DistributedCandidateContext,
@@ -283,7 +277,7 @@ class BindNormStatsCandidateProvider(DistributedCandidateProviderBase):
 class AddNormStatsCandidateProvider(DistributedCandidateProviderBase):
     """Search partial materialization and both normalization outputs together."""
 
-    op_names = frozenset({"ftt.add_norm_stats", 'ntt.add_norm_stats'})
+    op_names = frozenset({"ftt.add_norm_stats"})
     allows_partial_inputs = True
     is_exhaustive = True
 
@@ -291,8 +285,6 @@ class AddNormStatsCandidateProvider(DistributedCandidateProviderBase):
         self,
         context: DistributedCandidateContext,
     ) -> tuple[DistributedCandidate, ...]:
-        AddNormStats = _ntt_AddNormStats if backend_for(context.module, context.source_call) == "ntt" else _ftt_AddNormStats
-        can_materialize_sum_partial = _ntt_can_materialize_sum_partial if backend_for(context.module, context.source_call) == "ntt" else _ftt_can_materialize_sum_partial
         node = context.source_call
         if len(context.available_input_types) != 2 or not isinstance(node.type, TupleType):
             return ()

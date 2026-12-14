@@ -58,7 +58,7 @@ def test_normal_split_glu_exports_real_two_dimensional_grid_and_independent_opti
 
 def test_independent_mesh_program_does_not_inherit_unused_parent_barrier_groups():
     from flagmega.passes.tir.split_k_dense_glu import split_k_dense_glu_policy
-    from flagmega.codegen.triton.kernel_programs import describe_kernel_programs
+    from flagmega.codegen.triton.programs.kernel_programs import describe_kernel_programs
     compiler = Compiler()
     compiler.target = NvidiaSm90Target()
     compiler.target.distribution_policy = split_k_dense_glu_policy(compiler.target)
@@ -217,7 +217,7 @@ def test_dynamic_boundary_storage_is_chip_shared():
 
 
 def test_dynamic_request_cannot_merge_another_call():
-    from flagmega.codegen.triton.kernel_programs import target_kernel_programs
+    from flagmega.codegen.triton.programs.kernel_programs import target_kernel_programs
     from flagmega.errors import IRVerificationError
     module = compile_graph(second_dynamic=True)
     programs = [dict(p) for p in module.metadata['kernel_program_partition']]
@@ -259,7 +259,7 @@ def test_cannot_forge_a_different_task_count_with_the_same_public_pointers():
 
 def test_program_register_control_requires_backend_capability():
     from types import SimpleNamespace
-    from flagmega.codegen.triton.kernel_programs import target_kernel_programs
+    from flagmega.codegen.triton.programs.kernel_programs import target_kernel_programs
     from flagmega.errors import IRVerificationError
     module = compile_graph(dynamic_maxnreg=64)
     unsupported = SimpleNamespace(warp_size=32, max_threads_per_block=1024, supported_program_compile_options=())

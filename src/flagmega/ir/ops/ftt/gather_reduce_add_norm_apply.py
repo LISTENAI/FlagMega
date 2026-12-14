@@ -21,7 +21,7 @@ from flagmega.ir.ops.core import (
     tensor_elements,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn._norm import (
+from flagmega.ir.ops.nn.norm._norm import (
     norm_apply_value,
     norm_stats_value,
     normalize_axis,
@@ -29,7 +29,7 @@ from flagmega.ir.ops.nn._norm import (
     stats_tensor_type,
     unpack_default_vector,
 )
-from flagmega.ir.ops.nn.norm_apply import NormApply
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
 from flagmega.ir.ops.ftt.add_norm_stats import (
     can_materialize_sum_partial, )
 from flagmega.ir.type_pattern import is_tensor

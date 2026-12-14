@@ -9,9 +9,9 @@ import pytest
 from flagmega import ir as fm
 from flagmega.errors import CodegenError
 from flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
-from flagmega.codegen.triton.call_abi import plain_package_value
-from flagmega.codegen.triton.vectorized_add_norm_stats_renderer import vectorized_add_norm_stats_call
-from flagmega.passes.tir.materialize_kernel_definitions import _kernel_definition
+from flagmega.codegen.triton.abi.call_abi import plain_package_value
+from flagmega.codegen.triton.renderers.norm.vectorized_add_norm_stats_renderer import vectorized_add_norm_stats_call
+from flagmega.passes.tir.kernel_definitions import _kernel_definition
 
 from tests.codegen.triton.kernels.vectorized_add_norm_stats.test_local16_contract import abi, parameter, ORDER
 

@@ -80,7 +80,7 @@ def test_mma_renders_a_power_of_two_arange_for_non_power_of_two_m():
         "variant": "mma",
     }
     source = TritonTemplateRegistry().render(
-        "kernels/dense_matmul/mma.py.jinja",
+        "kernels/matmul/dense_matmul/mma.py.jinja",
         {
             "render_calls": (call, ),
             "distributed_entry": True,

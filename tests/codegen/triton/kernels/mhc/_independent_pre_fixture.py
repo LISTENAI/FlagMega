@@ -4,7 +4,7 @@ from dataclasses import replace
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.nvidia.mhc import (
+from flagmega.targets.nvidia.ops.residual.mhc import (
     mhc_cooperative_stream_fma_implementations,
     mhc_cooperative_contiguous_tf32_implementations,
 )

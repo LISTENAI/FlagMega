@@ -94,7 +94,7 @@ def _target(module, call, readonly):
 
 def _publication(module, plan, function, region, stage, handoff):
     from .bufferize.synchronization import transfer_source_dependencies
-    from .lower_transfer_pipeline_regions import _publication_barrier_indices
+    from .transfer_pipeline_regions import _publication_barrier_indices
 
     order = tuple(x.operation if isinstance(x, PipelineStage) else x
                   for x in region.consume_body.fields)
@@ -136,7 +136,7 @@ def verify_pipeline_readiness(module):
         return
     plan = BufferPlan.from_data(module.metadata["buffer_plan"])
     readonly = _readonly_buffers(module, plan)
-    from .lower_transfer_pipeline_regions import _repeated_execution_functions
+    from .transfer_pipeline_regions import _repeated_execution_functions
     repeated = _repeated_execution_functions(module)
     checked = set()
     for function, stage in contracts:

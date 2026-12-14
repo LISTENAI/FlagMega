@@ -21,9 +21,9 @@ from flagmega.importer.numerics.partitioned_projection import (
 )
 from flagmega.ir import DType, TupleType, tensor_type, verify_module
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore
-from flagmega.ir.ops.nn._paged_attention_state import paged_attention_state_config_from_type
-from flagmega.ir.ops.nn.sparse_experts import SparseExperts
+from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import GatedDeltaNetRecurrentCore
+from flagmega.ir.ops.nn.attention._paged_attention_state import paged_attention_state_config_from_type
+from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
 from flagmega.rules.neutral._utility import make_node
 from flagmega.passes.rewriter import DataflowPass
 

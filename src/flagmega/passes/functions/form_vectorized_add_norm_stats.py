@@ -1,14 +1,11 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """Explicit late formation of packed residual/local-statistics pairs."""
-from flagmega.ir.backend import backend_for
 from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir import Node, PURE, verify_module
 from flagmega.ir.op_fusion import has_ops
-from flagmega.ir.ops.ftt.vectorized_add_norm_stats import VectorizedAddNormStats as _ftt_VectorizedAddNormStats, LOCAL16_ORDER as _ftt_LOCAL16_ORDER
-from flagmega.ir.ops.ntt.vectorized_add_norm_stats import VectorizedAddNormStats as _ntt_VectorizedAddNormStats, LOCAL16_ORDER as _ntt_LOCAL16_ORDER
 from flagmega.ir.ops.ftt.vectorized_add_norm_stats import VectorizedAddNormStats, LOCAL16_ORDER
 
 
@@ -18,8 +15,6 @@ def form_vectorized_add_norm_stats(module, *, pairs):
     Selection is explicit: this helper does not alter default formation or
     turn an ordered complete-vector NormStats into an owner-local reduction.
     """
-    LOCAL16_ORDER = _ntt_LOCAL16_ORDER if backend_for(module) == "ntt" else _ftt_LOCAL16_ORDER
-    VectorizedAddNormStats = _ntt_VectorizedAddNormStats if backend_for(module) == "ntt" else _ftt_VectorizedAddNormStats
     verify_module(module)
     nodes = module.node_map
     changes, prefixes, occupied = {}, {}, set(nodes)

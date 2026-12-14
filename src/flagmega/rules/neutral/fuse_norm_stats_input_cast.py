@@ -2,13 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """NormStats owns exact BF16 widening before FP32 square/reduction."""
 
-from flagmega.ir.backend import backend_for
 from math import prod
 from flagmega.ir import DType, VectorType, TensorLayout
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.nn._norm import normalize_axis, scalar_dtype
-from flagmega.ir.ops.ftt.vectorized_cast import cast_vector_axes as _ftt_cast_vector_axes
-from flagmega.ir.ops.ntt.vectorized_cast import cast_vector_axes as _ntt_cast_vector_axes
+from flagmega.ir.ops.nn.norm._norm import normalize_axis, scalar_dtype
 from flagmega.ir.ops.ftt.vectorized_cast import cast_vector_axes
 from flagmega.rules import RewriteResult, RewriteRule
 from flagmega.rules.neutral._utility import make_node
@@ -16,7 +13,6 @@ from flagmega.rules.neutral._utility import make_node
 
 def fuse_norm_stats_input_cast_rule():
     def rewrite(node, module):
-        cast_vector_axes = _ntt_cast_vector_axes if backend_for(module) == "ntt" else _ftt_cast_vector_axes
         if node.attrs.get("compute_profile", "default") != "default":
             return None
         original = module.node_map[node.inputs[0]]
@@ -30,7 +26,7 @@ def fuse_norm_stats_input_cast_rule():
                     or a.layout != TensorLayout() or b.layout != TensorLayout()):
                 return None
             converted = before
-        if converted.op not in {"tensors.cast", "ftt.vectorized_cast", 'ntt.vectorized_cast'}:
+        if converted.op not in {"tensors.cast", "ftt.vectorized_cast"}:
             return None
         value = module.node_map[converted.inputs[0]]
         source, target, observed = map(lambda n: tensor_of(n.type), (value, converted, original))
@@ -39,7 +35,7 @@ def fuse_norm_stats_input_cast_rule():
                 or source.layout != TensorLayout() or target.layout != TensorLayout()
                 or source.rank != observed.rank or source.rank == 0):
             return None
-        if converted.op in {'ntt.vectorized_cast', 'ftt.vectorized_cast'}:
+        if converted.op == 'ftt.vectorized_cast':
             ia, oa = cast_vector_axes(source.dtype.lanes, target.dtype.lanes,
                                      converted.attrs["vectorize_axes"], source.rank)
             if any(axis != source.rank - 1 for axis in (*ia, *oa)):

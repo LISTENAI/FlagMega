@@ -1,0 +1,12 @@
+# flagmega-kernel: gdn_convolution/sm120_conv_l2
+from flagmega.codegen.triton.renderers.recurrent.gdn_sm120_kernels import _conv
+
+{% for call in render_calls if call.variant == "sm120_conv_l2" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _conv({{ call.state }}, {{ call.qkv }}, {{ call.weight }}, {{ call.result }},
+          tl.program_id(0), {{ num_warps }}, 1, {{ call.round_products }},
+          {{ call.round_before_activation }}, {{ call.current_first }},
+          False, False, 0.0, False)
+
+{% endfor %}

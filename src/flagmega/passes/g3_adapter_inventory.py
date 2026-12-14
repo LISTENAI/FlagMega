@@ -10,7 +10,7 @@ from flagmega.passes.functions.graph import function_nodes
 
 
 ADAPTERS = {"Pack": ("tensors.pack",), "Slice": ("tensors.slice",),
-            "Cast": ("tensors.cast", "ntt.vectorized_cast", 'ftt.vectorized_cast'),
+            "Cast": ("tensors.cast", 'ftt.vectorized_cast'),
             "Concat": ("tensors.concat",), "Unpack": ("tensors.unpack",)}
 
 
@@ -53,7 +53,7 @@ def g3_adapter_inventory(module, *, checkpoint):
         if bodies:
             # Reuse the owning emitter's capability proof. A Fusion object is
             # not an exemption for unsupported expressions or hidden copies.
-            from flagmega.codegen.triton.fusion import can_fuse
+            from flagmega.ir.fusion_contracts import can_fuse
             if not can_fuse(node, module):
                 raise IRVerificationError("G3: unsupported PreOps/PostOps owner.",
                                           stage=module.stage, node_id=node.id)
@@ -71,7 +71,7 @@ def g3_adapter_inventory(module, *, checkpoint):
             "offline_counts": {name: sum(row["family"] == name and row["offline_recipe"] is not None
                                          for row in rows) for name in ADAPTERS},
             "scalar_casts": sum(row["op"] == "tensors.cast" and row["offline_recipe"] is None for row in rows),
-            "numeric_vector_casts": sum(row["op"] in {'ntt.vectorized_cast', 'ftt.vectorized_cast'} and row["offline_recipe"] is None
+            "numeric_vector_casts": sum(row["op"] == 'ftt.vectorized_cast' and row["offline_recipe"] is None
                                         for row in rows),
             "adapters": rows, "supported_fusions": fused}
 

@@ -61,7 +61,7 @@ def render_attention(**overrides):
         **overrides,
     }
     source = TritonTemplateRegistry().render(
-        "kernels/paged_attention_partial/platforms/nvidia/sm90/mma_tma_smem_pipeline.py.jinja", {
+        "kernels/attention/paged_attention_partial/platforms/nvidia/sm90/mma_tma_smem_pipeline.py.jinja", {
             **_mesh_context({"hierarchy": (2, 4), "hierarchy_levels": "bb", "name": "yx"}), "distributed_entry": True,
             "render_calls": (call, )
         })

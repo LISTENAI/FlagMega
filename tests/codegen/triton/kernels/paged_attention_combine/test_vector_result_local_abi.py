@@ -142,7 +142,7 @@ def test_plain_and_gated_templates_do_not_duplicate_each_others_functions():
     assert "32" in calls[1]["gate_offset"]
     registry = TritonTemplateRegistry()
     source = "\n".join(
-        registry.environment.get_template(f"kernels/{family}/decode.py.jinja").render(
+        registry.environment.get_template(f"kernels/attention/{family}/decode.py.jinja").render(
             render_calls=calls, distributed_entry=False, mesh_hierarchy=(2, 1), mesh_x=1, mesh_y=2)
         for family in ("paged_attention_combine", "paged_attention_gated_combine"))
     assert source.count("def plain_combine(") == 1
@@ -161,7 +161,7 @@ def test_rendered_vector_result_loop_covers_scalar_head_dimension():
         "internal_grid_barriers": 0,
     }
     source = TritonTemplateRegistry().render(
-        "kernels/paged_attention_combine/decode.py.jinja",
+        "kernels/attention/paged_attention_combine/decode.py.jinja",
         {
             "render_calls": (call, ),
             "distributed_entry": True,
@@ -188,7 +188,7 @@ def test_local_shard_wrapper_keeps_op_boundary_without_entry_synchronization():
         "internal_grid_barriers": 0,
     }
     source = TritonTemplateRegistry().render(
-        "kernels/paged_attention_combine/decode.py.jinja",
+        "kernels/attention/paged_attention_combine/decode.py.jinja",
         {
             "render_calls": (call, ),
             "distributed_entry": True,
@@ -300,7 +300,7 @@ def test_combine_resharded_heads_reads_source_owner_and_local_head(tmp_path, cyc
     call.update(family=family, variant="decode", symbol="run",
                 signature="max_state, sum_state, acc_state, result" + (", gate" if gated else ""))
     body = TritonTemplateRegistry().render(
-        f"kernels/{family}/decode.py.jinja", {
+        f"kernels/attention/{family}/decode.py.jinja", {
             "render_calls": [call], "distributed_entry": True, "mesh_hierarchy": mesh, "mesh_axis_names":
             ("block_y", "block_x")
         })
@@ -398,7 +398,7 @@ def test_combine_dim_sharded_states_merge_on_gpu(tmp_path, gated):
     call.update(family=family, variant="decode", symbol="run",
                 signature="max_state, sum_state, acc_state, result" + (", gate" if gated else ""))
     body = TritonTemplateRegistry().render(
-        f"kernels/{family}/decode.py.jinja", {
+        f"kernels/attention/{family}/decode.py.jinja", {
             "render_calls": [call], "distributed_entry": True, "mesh_hierarchy": mesh, "mesh_axis_names":
             ("block_y", "block_x")
         })

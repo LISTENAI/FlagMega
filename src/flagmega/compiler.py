@@ -8,6 +8,7 @@ import time
 from copy import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Callable
 
 from flagmega.diagnostics import DiagnosticSession, DumpFlags, StageReport
 from flagmega.errors import ReviewRequired, StageError
@@ -24,6 +25,7 @@ from flagmega.stages import get_stage, stage_names
 from flagmega.targets import get_target
 from flagmega.passes.auto_distributed.proposal_analysis import PROPOSAL_ANALYSIS
 from flagmega.passes.shape_bucket import (
+    bind_shape_buckets,
     module_dimension_symbols,
     shape_bucket_declaration,
     shape_bucket_segments,
@@ -44,7 +46,19 @@ class Compiler:
             raise StageError("Dump flags require CompileOptions.work_dir (CLI: --work-dir).")
         # Registry entries are shared, while the selected policies and codegen
         # options belong to one compiler invocation.
-        self.target = copy(get_target(self.options.target, self.options.target_backend))
+        self.target = copy(get_target(self.options.target))
+        if self.options.topology is not None:
+            from flagmega.targets.topology import detect_device_topology_for_target, resolve_device_topology
+
+            configure = getattr(self.target, "with_topology", None)
+            if configure is None:
+                raise StageError(
+                    f"Target {self.target.name!r} does not support explicit device topologies."
+                )
+            topology = self.options.topology
+            profile = (detect_device_topology_for_target(self.target) if topology == "auto"
+                       else resolve_device_topology(topology))
+            self.target = configure(profile)
         if self.options.placement is not None:
             configure = getattr(self.target, "with_placement", None)
             if configure is None:
@@ -82,6 +96,10 @@ class Compiler:
                 stage=module.stage,
             )
 
+    def _target_for_module(self, module: IRModule):
+        configure = getattr(self.target, "for_module", None)
+        return self.target if configure is None else configure(module)
+
     def run_stage(
         self,
         module: IRModule,
@@ -92,6 +110,7 @@ class Compiler:
     ) -> CompileResult:
         verify_module(module)
         self._verify_bufferize_level(module)
+        target = self._target_for_module(module)
         if plan is not None:
             module = apply_plan(module, plan)
             verify_module(module)
@@ -106,7 +125,7 @@ class Compiler:
         pass_manager.add(
             FunctionalPass(
                 stage.name,
-                lambda value: stage.run(value, self.target, require_adapter_free=self.options.require_adapter_free)))
+                lambda value: stage.run(value, target, require_adapter_free=self.options.require_adapter_free)))
         pass_result = pass_manager.run(module)
         result = pass_result.module
         checkpoint = None
@@ -152,10 +171,18 @@ class Compiler:
         selected = {**dict(module.metadata["shape_bucket"]), "segment": index}
         return replace(module, metadata={**dict(module.metadata), "shape_bucket": selected})
 
-    def compile(self, module: IRModule, *, stop_after: str | None = None) -> CompileResult:
+    def compile(
+        self, module: IRModule, *, stop_after: str | None = None,
+        on_boundary: Callable[[IRModule], None] | None = None,
+    ) -> CompileResult:
         verify_module(module)
         self._verify_bufferize_level(module)
+        target = self._target_for_module(module)
         module = self._select_shape_bucket_segment(module)
+        if module.stage == "packed" and self.options.shape_bucket_segment is not None:
+            # This entry point has already passed the early specialization
+            # stage. Bind the requested bucket before using the packed types.
+            module = verify_module(bind_shape_buckets(module))
         if stop_after is not None:
             # An agent's misspelled boundary must not run the remaining
             # pipeline and freeze decisions it intended to edit.
@@ -172,6 +199,8 @@ class Compiler:
         )
         reports: list[StageReport] = []
         current = module
+        if on_boundary is not None:
+            on_boundary(current)
         # A trusted checkpoint may already be at the requested boundary.
         # Checking only after scheduling another pass consumes later stages
         # (including decisions/freeze) before an agent can edit the proposal.
@@ -184,7 +213,7 @@ class Compiler:
                 break
             if current.stage not in group.active_stages:
                 continue
-            members = expand_pipeline_passes(group, self.target)
+            members = expand_pipeline_passes(group, target)
             # The static import path keeps its exact pass inventory: a module
             # that neither declares a bucket nor carries a symbolic dimension
             # has nothing to bind, so the specialization pass is not even
@@ -213,7 +242,7 @@ class Compiler:
                     FunctionalPass(
                         member.name,
                         lambda value, selected_stage=stage: selected_stage.run(
-                            value, self.target, require_adapter_free=self.options.require_adapter_free),
+                            value, target, require_adapter_free=self.options.require_adapter_free),
                         # Only the proposal annotation pass preserves this graph.
                         # An intervening agent pass invalidates it by default;
                         # another compile/resume owns a fresh AnalysisManager.
@@ -229,7 +258,7 @@ class Compiler:
                     break
             source = current
             started = time.perf_counter()
-            pass_result = pass_manager.run(current)
+            pass_result = pass_manager.run(current, after_pass=on_boundary)
             current = pass_result.module
             if not stopped and review_stage is None and current.stage != group.output_stage:
                 raise StageError(

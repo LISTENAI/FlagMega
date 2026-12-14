@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.form_qkv_rope_with_cache import form_qkv_rope_with_cache
+from flagmega.passes.graph.attention.form_qkv_rope_with_cache import form_qkv_rope_with_cache
 from test_form_qkv_rope_with_cache import QKVRoPERegion
 
 

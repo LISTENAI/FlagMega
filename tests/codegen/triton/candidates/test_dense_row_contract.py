@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.candidates.dense_matmul import _supports_local_rows
+from flagmega.codegen.triton.candidates.matmul.dense_matmul import _supports_local_rows
 from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
 

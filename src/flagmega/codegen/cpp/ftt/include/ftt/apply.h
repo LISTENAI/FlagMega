@@ -6,7 +6,7 @@
 
 // Loop skeletons.
 //
-// NTT's `apply.h` walks an arbitrary-rank shape with a callable, handling
+// FTT's `apply.h` walks an arbitrary-rank shape with a callable, handling
 // tiling and dynamic extents.  FlagMega's kernels are generated per-rank with
 // static extents, so FTT keeps the two forms the generated code needs:
 // a rank-generic static walk, and a lane-strided walk for the data-parallel

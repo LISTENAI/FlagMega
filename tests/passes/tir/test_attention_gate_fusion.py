@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.fusion import fusion_rules
+from flagmega.codegen.triton.layout.fusion import fusion_rules
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops

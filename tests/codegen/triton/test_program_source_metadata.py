@@ -58,7 +58,7 @@ def test_scoped_source_metadata_remains_exactly_verified(tmp_path, corruption):
 
 def test_v1_full_metadata_keeps_jit_identity_and_runtime_verification(tmp_path, monkeypatch):
     from flagmega.codegen.triton import renderer
-    from flagmega.codegen.triton.program_sources import LEGACY_PROGRAM_SOURCE_LAYOUT
+    from flagmega.codegen.triton.programs.program_sources import LEGACY_PROGRAM_SOURCE_LAYOUT
 
     module = compile_pair("tir.dense_matmul.packed_k_major_mma")
     scoped = load(write_artifact(module, tmp_path / "scoped", target="nvidia-sm90", emit_executable=True))

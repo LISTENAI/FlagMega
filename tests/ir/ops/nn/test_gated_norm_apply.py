@@ -21,7 +21,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.gated_norm_apply import GatedNormApply
+from flagmega.ir.ops.nn.norm.gated_norm_apply import GatedNormApply
 
 B = fm.SBP.broadcast()
 MESH = fm.Placement((2, 2), "yx", "bb")

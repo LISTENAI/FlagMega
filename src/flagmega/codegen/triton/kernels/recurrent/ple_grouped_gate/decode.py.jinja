@@ -1,0 +1,36 @@
+# flagmega-kernel: ple_grouped_gate/decode
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro grouped_gate(call) %}
+    d = tl.arange(0, {{ call.tile }})
+    active = d < {{ call.width }}
+    offset = group * {{ call.width }} + d
+    key = tl.load({{ call.key }} + offset, mask=active, other=0.)
+    query = tl.load({{ call.query }} + offset, mask=active, other=0.)
+    key_scale_group = group{% if call.key_scale_broadcast %} % {{ call.groups }}{% endif %}
+
+    query_scale_group = group{% if call.query_scale_broadcast %} % {{ call.groups }}{% endif %}
+
+    key_scale = tl.load({{ call.key_scale }} + key_scale_group * {{ call.width }} + d, mask=active, other=0.)
+    query_scale = tl.load({{ call.query_scale }} + query_scale_group * {{ call.width }} + d, mask=active, other=0.)
+    key_norm = tl.rsqrt(tl.sum(key * key, 0) / {{ call.width }} + {{ call.key_epsilon }})
+    query_norm = tl.rsqrt(tl.sum(query * query, 0) / {{ call.width }} + {{ call.query_epsilon }})
+    dot = tl.sum(((key * key_norm) * key_scale) * ((query * query_norm) * query_scale), 0) * {{ call.dot_scale }}
+    sign = tl.where(dot > 0., 1., tl.where(dot < 0., -1., 0.))
+    root = sign * tl.sqrt(tl.maximum(tl.abs(dot), 1e-6))
+    tl.store({{ call.result }} + group, 1. / (1. + libdevice.exp(-root)))
+{%- endmacro %}
+{% for call in render_calls %}
+{% if call.family == "ple_grouped_gate" and call.variant == "decode" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.independent %}
+    group = tl.program_id(0)
+{{ grouped_gate(call) }}
+{% else %}
+    if {{ call.writer_active }}:
+        for group in tl.range(0, {{ call.tasks }}):
+{{ grouped_gate(call) | indent(8, true) }}
+{% endif %}
+{% endif %}
+{% endfor %}

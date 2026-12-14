@@ -10,7 +10,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.partitioned_block_scaled_linear import PartitionedBlockScaledLinear as Op
+from flagmega.ir.ops.nn.quantized.partitioned_block_scaled_linear import PartitionedBlockScaledLinear as Op
 
 
 class Graph(fm.Module):

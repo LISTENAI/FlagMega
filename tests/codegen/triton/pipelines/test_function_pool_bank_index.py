@@ -5,7 +5,7 @@ import importlib.util
 
 import pytest
 
-from flagmega.codegen.triton.function_pool_abi import function_pool_aliases
+from flagmega.codegen.triton.abi.function_pool_abi import function_pool_aliases
 
 
 def _kernel(tmp_path, constant, stride=1 << 32):

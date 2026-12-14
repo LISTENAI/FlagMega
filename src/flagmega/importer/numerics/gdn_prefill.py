@@ -5,7 +5,7 @@
 from math import gcd
 
 from flagmega.ir import DType, tensor_type
-from flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore as Recurrent
+from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import GatedDeltaNetRecurrentCore as Recurrent
 
 
 def emit_gdn_prefill(source, inputs, emit):

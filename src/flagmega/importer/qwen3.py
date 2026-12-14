@@ -21,7 +21,7 @@ from flagmega.ir import (
     tensor_type,
     verify_module,
 )
-from flagmega.ir.ops.nn._paged_attention_state import (
+from flagmega.ir.ops.nn.attention._paged_attention_state import (
     PagedAttentionStateConfig,
     paged_attention_state_config_from_type,
 )

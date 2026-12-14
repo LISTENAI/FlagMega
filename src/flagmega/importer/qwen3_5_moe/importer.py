@@ -10,8 +10,8 @@ from flagmega.importer.checkpoint import DirectoryCheckpoint
 from flagmega.importer.source import attach_import_source_locations
 from flagmega.ir import DType, F, Module, TupleType, effect, tensor_type, verify_module
 from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
+from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
 from flagmega.importer.qwen3_5_moe.config import Qwen35MoeConfig
 from flagmega.importer.qwen3_5_moe.decoder import build_full_attention, build_linear_attention, build_moe, linear, rms_norm
 

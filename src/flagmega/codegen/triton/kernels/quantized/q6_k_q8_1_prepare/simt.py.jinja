@@ -1,0 +1,19 @@
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_quantize as _flagmega_prepare_q8_1_quantize
+
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "q6_k_q8_1_prepare" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    layout: tl.constexpr = tle.gpu.BlockEncoding([1, 1], [1, 32], [4, 1], [1, 0])
+    group_layout: tl.constexpr = tle.gpu.SlicedEncoding(1, layout)
+    lane_layout: tl.constexpr = tle.gpu.SlicedEncoding(0, layout)
+    group = 4 * _flagmega_task_index.to(tl.int32) + tle.gpu.set_layout(tl.arange(0, 4), group_layout)
+    lane = tle.gpu.set_layout(tl.arange(0, 32), lane_layout)
+    offset = group[:, None] * 32 + lane[None, :]
+    value = tl.load({{ call.value }} + offset)
+    codes, scales = _flagmega_prepare_q8_1_quantize(tl.reshape(value, (128,)), 128, False)
+    tl.store({{ call.result }} + offset, codes.to(tl.int8).to(tl.uint8))
+    scale_ptr = ({{ call.result }} + {{ call.k }}).to(tl.pointer_type(tl.float32))
+    tl.store(scale_ptr + group, scales)
+{% endfor %}

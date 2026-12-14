@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 from flagmega.ir import DType, IRModule, Node, TensorType, VectorType
-from flagmega.ir.ops.nn._norm import normalize_axis
-from flagmega.ir.ops.nn.norm_apply import NormApply
+from flagmega.ir.ops.nn.norm._norm import normalize_axis
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
 from flagmega.rules import RewriteResult
 from flagmega.rules.ftt.vectorize.base import VectorizeCandidate
 from flagmega.rules.ftt.vectorize.utility import (
@@ -28,6 +28,8 @@ class VectorizeNormApply:
         self.lane_bytes = lane_bytes
 
     def candidates(self, node: Node, module: IRModule) -> tuple[VectorizeCandidate, ...]:
+        if node.attrs.get("compute_profile", "default") != "default":
+            return ()
         if node.op != "nn.norm_apply" or not node.effect.is_pure:
             return ()
         value = module.node_map[node.inputs[0]].type
@@ -35,9 +37,9 @@ class VectorizeNormApply:
         bias = module.node_map[node.inputs[3]].type
         if (not isinstance(value, TensorType) or not isinstance(scale, TensorType) or not isinstance(bias, TensorType)
                 or value.rank == 0 or isinstance(value.dtype, VectorType) or not isinstance(value.dtype, DType)
-                or value.dtype not in {DType.BFLOAT16, DType.FLOAT32}
-                or scale.dtype not in {DType.BFLOAT16, DType.FLOAT32}
-                or bias.dtype not in {DType.BFLOAT16, DType.FLOAT32}):
+                or value.dtype not in {DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32}
+                or scale.dtype not in {DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32}
+                or bias.dtype not in {DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32}):
             return ()
         axis = normalize_axis(int(node.attrs["axis"]), value.rank)
         vector_axis = value.rank - 1

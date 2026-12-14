@@ -47,7 +47,7 @@ def test_normal_dynamic_projection_has_complete_row_task_coverage(tmp_path, kind
 
 
 def test_complete_task_recipe_does_not_require_an_elementwise_vector_schedule():
-    from flagmega.codegen.triton.execution_programs import selected_task_recipe
+    from flagmega.codegen.triton.programs.execution_programs import selected_task_recipe
     from flagmega.ir.execution_mesh import KernelProgramKind
     recipe = TaskLaunchRecipe(4096, 8, KernelProgramKind.ORDINARY)
     node = fm.Node('projection', 'tir.call', (), fm.tensor_type('bfloat16', (1, 4096)),

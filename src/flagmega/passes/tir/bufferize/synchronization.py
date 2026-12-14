@@ -39,7 +39,7 @@ from flagmega.ir.tir.kernel_dispatch import kernel_dispatch_for_call
 from flagmega.passes.tir.bufferize.graph import callee_first_functions, function_nodes
 from flagmega.passes.tir.bufferize.barrier_coverage import BarrierCoverage
 from flagmega.passes.tir.bufferize.call_accesses import CallAccessResolver, physical_identity
-from flagmega.passes.tir.plan_function_memory import _consumer_preserves_exclusive_blocks
+from flagmega.passes.tir.function_memory import _consumer_preserves_exclusive_blocks
 
 
 @dataclass(frozen=True)

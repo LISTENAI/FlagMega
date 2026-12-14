@@ -138,7 +138,7 @@ def _row_strided_plan(row_stride_bytes):
 
 
 def test_non_loop_call_passes_the_bank_row_as_a_tl_value():
-    from flagmega.codegen.triton.function_pool_abi import function_pool_actuals
+    from flagmega.codegen.triton.abi.function_pool_abi import function_pool_actuals
     caller = {"function": "caller", "pools": []}
     (row, ) = function_pool_actuals(caller, None, _row_strided_plan(128), {}, has_tables=False)
     # The callee folds this into ``(row).to(tl.int64) * stride``; a bare Python
@@ -150,7 +150,7 @@ def test_non_loop_call_passes_the_bank_row_as_a_tl_value():
 
 
 def test_loop_call_and_unstrided_plan_keep_their_row_actuals():
-    from flagmega.codegen.triton.function_pool_abi import function_pool_actuals
+    from flagmega.codegen.triton.abi.function_pool_abi import function_pool_actuals
     caller = {"function": "caller", "pools": []}
     assert function_pool_actuals(caller, None, _row_strided_plan(128), {}, has_tables=False,
                                  row_index="layer") == ["layer"]

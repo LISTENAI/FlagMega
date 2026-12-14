@@ -10,8 +10,8 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
-from flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.runtime import load
 from flagmega.targets import NvidiaSm90Target
 from tests.devices import is_nvidia_sm90

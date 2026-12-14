@@ -42,7 +42,7 @@ prerequisites, what you will have at the end, and where to go next.
 
 - [Agent guide](agents/README.md) — the CLI contract, integration levels, and guardrails.
 - [Prompt library](agents/prompts.md) — copy-paste goals for compile, optimize, debug, and review.
-- [Developer skill](agents/skill.md) — the eight-role `flagmega-developer` workflow.
+- [Developer skill](agents/skill.md) — the `flagmega-developer` optimization workflow on `flagmega opt`.
 
 ### Reference
 

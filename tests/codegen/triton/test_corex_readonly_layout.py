@@ -42,7 +42,7 @@ def _record(module):
 
 
 def _selection_case(*, typed=False, owners=16, **geometry):
-    from flagmega.codegen.triton.call_abi import describe_local_buffer_abi
+    from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
     n, k = 128, 512
     shape = (k // 16, n * owners // 8) + (() if typed else (2, 64))
     module = _module(shape, owners, typed=typed, **geometry)
@@ -60,7 +60,7 @@ def _selection_case(*, typed=False, owners=16, **geometry):
 
 
 def _glu_selection_case(*, typed=False, owners=16, external_up=False):
-    from flagmega.codegen.triton.call_abi import describe_local_buffer_abi
+    from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
     n, k = 384, 2048
     shape = (k // 16, n * owners // 8) + (() if typed else (2, 64))
     dtype = fm.VectorType(fm.DType.BFLOAT16, (8, 2, 8)) if typed else "bfloat16"
@@ -102,7 +102,7 @@ def _glu_selection_case(*, typed=False, owners=16, external_up=False):
 @pytest.mark.parametrize("typed", (False, True))
 @pytest.mark.parametrize("owners", (2, 16))
 def test_glu_owner_contiguous_k_walk_proves_both_weight_ranges(typed, owners):
-    from flagmega.codegen.triton.corex_readonly_layout import select_readonly_layouts
+    from flagmega.codegen.triton.layout.corex_readonly_layout import select_readonly_layouts
     module, call = _glu_selection_case(typed=typed, owners=owners)
     contract = select_readonly_layouts(module, [call])
     assert len(contract["buffers"]) == 2
@@ -120,7 +120,7 @@ def test_glu_owner_contiguous_k_walk_proves_both_weight_ranges(typed, owners):
 @pytest.mark.parametrize("change", ("storage", "coordinates", "owners", "k_split"))
 def test_glu_pair_keeps_canonical_addresses_if_either_weight_is_unproved(role, change):
     import copy
-    from flagmega.codegen.triton.corex_readonly_layout import select_readonly_layouts
+    from flagmega.codegen.triton.layout.corex_readonly_layout import select_readonly_layouts
     module, call = _glu_selection_case()
     abi = next(a for a in call["inputs"] if a["formal"] == role)["buffers"][0]["abi"]
     if change == "storage":
@@ -138,7 +138,7 @@ def test_glu_pair_keeps_canonical_addresses_if_either_weight_is_unproved(role, c
 
 def test_open_glu_weight_does_not_change_its_closed_partner():
     import copy
-    from flagmega.codegen.triton.corex_readonly_layout import select_readonly_layouts
+    from flagmega.codegen.triton.layout.corex_readonly_layout import select_readonly_layouts
     module, call = _glu_selection_case(external_up=True)
     before = copy.deepcopy(call)
     assert select_readonly_layouts(module, [call])["buffers"] == []
@@ -148,7 +148,7 @@ def test_open_glu_weight_does_not_change_its_closed_partner():
 @pytest.mark.parametrize("role", ("gate_weight", "up_weight"))
 def test_glu_canonical_reader_is_rejected_before_either_address_changes(role):
     import copy
-    from flagmega.codegen.triton.corex_readonly_layout import select_readonly_layouts
+    from flagmega.codegen.triton.layout.corex_readonly_layout import select_readonly_layouts
     from flagmega.errors import CodegenError
     module, call = _glu_selection_case()
     argument = next(a for a in call["inputs"] if a["formal"] == role)
@@ -162,7 +162,7 @@ def test_glu_canonical_reader_is_rejected_before_either_address_changes(role):
 @pytest.mark.parametrize("typed", (False, True))
 @pytest.mark.parametrize("owners", (2, 16))
 def test_owner_contiguous_k_walk_uses_exact_packed_range(typed, owners):
-    from flagmega.codegen.triton.corex_readonly_layout import select_readonly_layouts
+    from flagmega.codegen.triton.layout.corex_readonly_layout import select_readonly_layouts
     module, call = _selection_case(typed=typed, owners=owners)
     contract = select_readonly_layouts(module, [call])
     assert len(contract["buffers"]) == 1
@@ -177,7 +177,7 @@ def test_owner_contiguous_k_walk_uses_exact_packed_range(typed, owners):
 
 @pytest.mark.parametrize("change", ("storage", "coordinates", "dtype", "owners", "stride", "k_split", "sme"))
 def test_unproven_geometry_never_changes_the_weight_pool(change):
-    from flagmega.codegen.triton.corex_readonly_layout import select_readonly_layouts
+    from flagmega.codegen.triton.layout.corex_readonly_layout import select_readonly_layouts
     module, call = _selection_case()
     abi = call["inputs"][0]["buffers"][0]["abi"]
     if change == "storage":
@@ -201,7 +201,7 @@ def test_unproven_geometry_never_changes_the_weight_pool(change):
 
 
 def test_all_canonical_consumers_are_proved_before_rewriting_addresses():
-    from flagmega.codegen.triton.corex_readonly_layout import select_readonly_layouts
+    from flagmega.codegen.triton.layout.corex_readonly_layout import select_readonly_layouts
     from flagmega.errors import CodegenError
     module, call = _selection_case()
     reader = {"family": "elementwise", "inputs": [{"formal": "source", "buffers": call["inputs"][0]["buffers"]}]}
@@ -213,7 +213,7 @@ def test_all_canonical_consumers_are_proved_before_rewriting_addresses():
 
 @pytest.mark.parametrize("geometry", ("cyclic", "subset", "permuted", "external"))
 def test_noncanonical_owner_maps_and_open_weight_roots_are_not_selected(geometry):
-    from flagmega.codegen.triton.corex_readonly_layout import select_readonly_layouts
+    from flagmega.codegen.triton.layout.corex_readonly_layout import select_readonly_layouts
     mesh = fm.Placement((4, 4), "yx", "bb")
     options = {"placement": mesh}
     if geometry == "cyclic":

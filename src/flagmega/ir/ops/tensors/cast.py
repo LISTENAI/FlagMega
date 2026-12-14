@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tensor element type conversion."""
 
+from dataclasses import replace
 from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.model import DistributedType, IRType, Node, tensor_type
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
+from flagmega.ir.ops.core import OpCost, OpCostFactors, OpDefinition, _local_cost_type, tensor_elements, attribute_parameter, input_parameter, op_definition, tensor_nbytes
 from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import data_type, data_type_from_data, data_type_to_data
 
@@ -42,6 +43,33 @@ class Cast(OpDefinition):
         return DistributedType(
             output, value.axis_policies, value.placement,
             partial=value.partial, exclusive=value.exclusive,
+        )
+
+    @classmethod
+    def infer_distributed_input_types(cls, output_type, input_types, attrs):
+        if not isinstance(output_type, DistributedType):
+            return ()
+        return ((replace(output_type, tensor=tensor_of(input_types[0])),),)
+
+    @classmethod
+    def distributed_input_type_tuples(cls, choices, attrs):
+        return ((value,) for value in choices[0])
+
+    @classmethod
+    def distributed_output_type_candidates(cls, choices, return_type, attrs):
+        return tuple(replace(value, tensor=tensor_of(return_type))
+                     for value in choices[0] if isinstance(value, DistributedType))
+
+    @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        source = _local_cost_type(inputs[0].type)
+        result = _local_cost_type(return_type)
+        operations, read, written = tensor_elements(result), tensor_nbytes(source), tensor_nbytes(result)
+        if None in (operations, read, written):
+            return None
+        return OpCostFactors(
+            elementwise_operations=operations, chip_global_memory_load_bytes=read,
+            chip_global_memory_store_bytes=written,
         )
 
     @classmethod

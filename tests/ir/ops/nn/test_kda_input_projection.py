@@ -7,7 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.kda_input_projection import KdaInputProjection
+from flagmega.ir.ops.nn.recurrent.kda_input_projection import KdaInputProjection
 
 
 def graph(*, lanes=((), ) * 6, input_lanes=(), k=512, heads=8, width=16, rank_f=64, rank_g=128, placement=None,

@@ -1,0 +1,95 @@
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_quantize as _flagmega_iq4_quantize
+from flagmega.codegen.triton.renderers.quantized.iq4_q8_kernels import packets_cached_tables as _flagmega_iq4_packets
+from flagmega.codegen.triton.renderers.moe.routed_kernels import dp4a as _flagmega_iq4_dp4a
+
+
+@triton.jit
+def _flagmega_iq4_load_word(weight, word, active, ALIGNED: tl.constexpr):
+    if ALIGNED:
+        return tl.load(weight.to(tl.pointer_type(tl.uint32)) + word, active, 0)
+    ptr = weight + word * 4
+    return (tl.load(ptr, active, 0).to(tl.uint32)
+            | (tl.load(ptr + 1, active, 0).to(tl.uint32) << 8)
+            | (tl.load(ptr + 2, active, 0).to(tl.uint32) << 16)
+            | (tl.load(ptr + 3, active, 0).to(tl.uint32) << 24))
+
+
+@triton.jit
+def _flagmega_iq4_xs_dp4a_tile(
+    source, weight, destination, gate, output_row, N: tl.constexpr,
+    K: tl.constexpr, TILE_N: tl.constexpr, ALIGNED: tl.constexpr, WITH_GATES: tl.constexpr,
+):
+    """Each CTA owns whole output rows and shares their Q8_1 activation codes."""
+    tl.static_assert(K > 0 and K <= 4096 and K % 256 == 0)
+    tl.static_assert(TILE_N == 1 or TILE_N == 2 or TILE_N == 4)
+    BLOCKS: tl.constexpr = triton.next_power_of_2(K // 256)
+    GROUPS: tl.constexpr = BLOCKS * 8
+    QUANT_GROUPS: tl.constexpr = min(GROUPS, 16)
+    quant_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 1], [1, 32], [4, 1], [1, 0])
+    dot_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 1], [1, 32], [4, 1], [1, 0])
+    # The packet decoder uses (4, 32). Each lane owns one K32 group,
+    # which permits reusing all eight activation words across the row loop.
+    smem_codes = tle.gpu.alloc((BLOCKS * 64,), tl.uint32, nv_mma_shared_layout=False)
+    smem_scales = tle.gpu.alloc((GROUPS,), tl.float32, nv_mma_shared_layout=False)
+    packed = tle.gpu.local_ptr(smem_codes, (0,))
+    code_bytes = packed.to(tl.pointer_type(tl.uint8, 3))
+    scales = tle.gpu.local_ptr(smem_scales, (0,))
+    group = tle.gpu.set_layout(tl.arange(0, QUANT_GROUPS), tle.gpu.SlicedEncoding(1, quant_layout))
+    lane = tle.gpu.set_layout(tl.arange(0, 32), tle.gpu.SlicedEncoding(0, quant_layout))
+    for start in tl.range(0, GROUPS, QUANT_GROUPS, loop_unroll_factor=1):
+        idx = (start + group[:, None]) * 32 + lane[None, :]
+        value = tl.load(source + idx, idx < K, 0)
+        codes, scale = _flagmega_iq4_quantize(value, QUANT_GROUPS * 32, True)
+        tl.store(code_bytes + idx, codes.to(tl.int32).to(tl.uint8))
+        tl.store(scales + start + group, scale)
+    tl.debug_barrier()
+
+    group_idx = tle.gpu.set_layout(tl.reshape(tl.arange(0, 128), (4, 32)), dot_layout)
+    active = group_idx < K // 32
+    code_ptr = packed + group_idx * 8
+    x0 = tl.load(code_ptr, active, 0)
+    x1 = tl.load(code_ptr + 1, active, 0)
+    x2 = tl.load(code_ptr + 2, active, 0)
+    x3 = tl.load(code_ptr + 3, active, 0)
+    x4 = tl.load(code_ptr + 4, active, 0)
+    x5 = tl.load(code_ptr + 5, active, 0)
+    x6 = tl.load(code_ptr + 6, active, 0)
+    x7 = tl.load(code_ptr + 7, active, 0)
+    act_scale = tl.load(scales + group_idx, active, 0)
+    if WITH_GATES:
+        g0 = tl.load(gate)
+        g1 = tl.load(gate + 1)
+        g2 = tl.load(gate + 2)
+        g3 = tl.load(gate + 3)
+    group_in_block = group_idx % 8
+    for row in tl.range(0, TILE_N, loop_unroll_factor=1):
+        base = ((output_row + row) * (K // 256) + group_idx // 8) * 34
+        h0 = _flagmega_iq4_load_word(weight, base, active, ALIGNED)
+        h1 = _flagmega_iq4_load_word(weight, base + 1, active, ALIGNED)
+        delta = h0.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        lo = (h1 >> (4 * group_in_block)) & 15
+        hi = (h0 >> (16 + 2 * group_in_block)) & 3
+        scale = (lo | (hi << 4)).to(tl.float32) - 32.0
+        payload = base + 2 + group_in_block * 4
+        q0, q4 = _flagmega_iq4_packets(_flagmega_iq4_load_word(weight, payload, active, ALIGNED))
+        q1, q5 = _flagmega_iq4_packets(_flagmega_iq4_load_word(weight, payload + 1, active, ALIGNED))
+        q2, q6 = _flagmega_iq4_packets(_flagmega_iq4_load_word(weight, payload + 2, active, ALIGNED))
+        q3, q7 = _flagmega_iq4_packets(_flagmega_iq4_load_word(weight, payload + 3, active, ALIGNED))
+        dot = _flagmega_iq4_dp4a(q0, x0, tl.full((4, 32), 0, tl.int32))
+        dot = _flagmega_iq4_dp4a(q1, x1, dot)
+        dot = _flagmega_iq4_dp4a(q2, x2, dot)
+        dot = _flagmega_iq4_dp4a(q3, x3, dot)
+        dot = _flagmega_iq4_dp4a(q4, x4, dot)
+        dot = _flagmega_iq4_dp4a(q5, x5, dot)
+        dot = _flagmega_iq4_dp4a(q6, x6, dot)
+        dot = _flagmega_iq4_dp4a(q7, x7, dot)
+        partial = (delta * scale) * (dot.to(tl.float32) * act_scale)
+        result = tl.sum(tl.sum(partial, 1), 0)
+        dest = destination + output_row + row
+        if WITH_GATES:
+            tl.store(dest, result * g0)
+            tl.store(dest + N, result * g1)
+            tl.store(dest + 2 * N, result * g2)
+            tl.store(dest + 3 * N, result * g3)
+        else:
+            tl.store(dest, result)

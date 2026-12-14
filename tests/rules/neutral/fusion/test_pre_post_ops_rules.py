@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.fusion import fusion_rules
+from flagmega.codegen.triton.layout.fusion import fusion_rules
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.passes.rewriter import DataflowPass
 from flagmega.ir.op_fusion import has_ops
@@ -55,7 +55,7 @@ def test_shared_producer_is_not_duplicated():
 
 
 def test_unsupported_base_and_partial_values_stay_explicit():
-    from flagmega.codegen.triton.fusion import can_fuse
+    from flagmega.codegen.triton.layout.fusion import can_fuse
     from dataclasses import replace
     source = graph()
 

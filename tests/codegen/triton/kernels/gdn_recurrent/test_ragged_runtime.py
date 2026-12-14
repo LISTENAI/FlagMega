@@ -8,7 +8,7 @@ from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.runtime import load
 from flagmega.runtime.module import GeneratedTirCallGraphModule
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from tests.devices import executable_target
 

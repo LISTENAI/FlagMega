@@ -1,0 +1,9 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+from flagmega.codegen.triton.renderers.quantized.iq4_q8_glu_wpr import iq4_q8_glu_wpr_m as _iq4_q8_glu_wpr_m
+{% for call in render_calls %}
+{% if call.family == "iq4_q8_glu" and call.variant == "iq4_q8_glu_wpr_m_v1" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _iq4_q8_glu_wpr_m({{ call.pointers | join(', ') }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ value }}{% endfor %})
+{% endif %}
+{% endfor %}

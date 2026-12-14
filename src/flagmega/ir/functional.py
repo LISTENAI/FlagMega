@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
+from flagmega.ir.dim_expr import Dimension
 from flagmega.ir.model import PURE, DType, Effect, IRType, Node
 from flagmega.ir.ops.builtin.call import Call as BuiltinCall
 from flagmega.ir.ops.builtin.const_asset import ConstAsset
@@ -40,64 +41,81 @@ from flagmega.ir.ops.math.silu import Silu
 from flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
 from flagmega.ir.ops.math.vectorized_matmul import VectorizedMatMul
 from flagmega.ir.ops.math.vectorized_unary import VectorizedUnary
-from flagmega.ir.ops.nn.bind_norm_stats import BindNormStats
-from flagmega.ir.ops.nn.delta_rule_block_update import DeltaRuleBlockUpdate
-from flagmega.ir.ops.nn.delta_rule_chunk_transfer import DeltaRuleChunkTransfer, DeltaRuleChunkFixup, DeltaRuleChunkedBlockUpdate
-from flagmega.ir.ops.nn.delta_rule_coefficients import DeltaRuleCoefficients
-from flagmega.ir.ops.nn.delta_rule_gates import DeltaRuleGates
-from flagmega.ir.ops.nn.delta_rule_log_prefix import DeltaRuleLogPrefix
-from flagmega.ir.ops.nn.dense_matmul_glu import DenseMatMulGlu
-from flagmega.ir.ops.nn.dsa_indexer import DsaIndexer
-from flagmega.ir.ops.nn.dsa_paged_attention import DsaPagedAttention
-from flagmega.ir.ops.nn.embedding import Embedding
-from flagmega.ir.ops.nn.interleaved_projection import InterleavedProjection
-from flagmega.ir.ops.nn.gated_delta_net import GatedDeltaNet
-from flagmega.ir.ops.nn.gdn_convolution import GatedDeltaNetConvolution
-from flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore
-from flagmega.ir.ops.nn.gdn_state_slice import GatedDeltaNetStateSlice
-from flagmega.ir.ops.nn.greedy_sample import GreedySample
-from flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
-from flagmega.ir.ops.nn.kda_gated_recurrent_core import KdaGatedRecurrentCore
-from flagmega.ir.ops.nn.kda_gated_step import KdaGatedStep
-from flagmega.ir.ops.nn.kda_input_projection import KdaInputProjection
-from flagmega.ir.ops.nn.partitioned_linear import PartitionedLinear
-from flagmega.ir.ops.nn.partitioned_block_scaled_linear import PartitionedBlockScaledLinear
-from flagmega.ir.ops.nn.l2_normalization import L2Normalization
-from flagmega.ir.ops.nn.layer_norm import LayerNorm
-from flagmega.ir.ops.nn.matmul_glu import MatMulGlu
-from flagmega.ir.ops.nn.gated_norm_apply import GatedNormApply
-from flagmega.ir.ops.nn.norm_apply import NormApply
-from flagmega.ir.ops.nn.norm_stats import NormStats
-from flagmega.ir.ops.nn.packed_dense_matmul_glu import PackedDenseMatMulGlu
-from flagmega.ir.ops.nn.packed_matmul_glu import PackedMatMulGlu
-from flagmega.ir.ops.nn.packed_qwen3_paged_attention import PackedQwen3PagedAttention
-from flagmega.ir.ops.nn.paged_attention import PagedAttention
-from flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
-from flagmega.ir.ops.nn.qkv_parallel_linear import QKVParallelLinear
-from flagmega.ir.ops.nn.qkv_rope_with_cache import QKVRoPEWithCache
-from flagmega.ir.ops.nn.qwen3_paged_attention import Qwen3PagedAttention
-from flagmega.ir.ops.nn.requantize_block_scaled_fp8 import RequantizeBlockScaledFP8
-from flagmega.ir.ops.nn.rms_norm import RMSNorm
-from flagmega.ir.ops.nn.rope import RoPE
-from flagmega.ir.ops.nn.rotary_embedding import RotaryEmbedding
-from flagmega.ir.ops.nn.rotary_cache_table import RotaryCacheTable
-from flagmega.ir.ops.nn.softmax import Softmax
-from flagmega.ir.ops.nn import routed_experts
-from flagmega.ir.ops.nn.fp32_router_logits import Fp32RouterLogits
-from flagmega.ir.ops.nn.sparse_experts import SparseExperts
-from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine, SparseExpertsWeightedSum
-from flagmega.ir.ops.nn.sparse_experts_dispatch import SparseExpertsDispatch
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from flagmega.ir.ops.nn.mhc_post import MhcPost
-from flagmega.ir.ops.nn.mhc_pre import MhcPre
-from flagmega.ir.ops.nn.mla_projection import MlaProjection
-from flagmega.ir.ops.nn.staged_routing import StagedRouting
-from flagmega.ir.ops.nn.update_paged_attention_kv_cache import (
+from flagmega.ir.ops.nn.norm.add_rms_norm_q8_prepare import AddRMSNormQ8Prepare
+from flagmega.ir.ops.nn.norm.bind_norm_stats import BindNormStats
+from flagmega.ir.ops.nn.recurrent.delta_rule_block_update import DeltaRuleBlockUpdate
+from flagmega.ir.ops.nn.recurrent.delta_rule_chunk_transfer import DeltaRuleChunkTransfer, DeltaRuleChunkFixup, DeltaRuleChunkedBlockUpdate
+from flagmega.ir.ops.nn.recurrent.delta_rule_coefficients import DeltaRuleCoefficients
+from flagmega.ir.ops.nn.recurrent.delta_rule_gates import DeltaRuleGates
+from flagmega.ir.ops.nn.recurrent.delta_rule_log_prefix import DeltaRuleLogPrefix
+from flagmega.ir.ops.nn.matmul.dense_matmul_glu import DenseMatMulGlu
+from flagmega.ir.ops.nn.moe.routed_bank_gate_up import RoutedBankGateUp
+from flagmega.ir.ops.nn.moe.routed_bank_down import RoutedBankDown
+from flagmega.ir.ops.nn.recurrent.ple import PleGate, PleGatedNorm, PleGroupedGate, PleShortConv
+from flagmega.ir.ops.nn.attention.qsa_indexer import QsaIndexer
+from flagmega.ir.ops.nn.residual.qwen4_hc_pre import Qwen4HcPre
+from flagmega.ir.ops.nn.attention.dsa_indexer import DsaIndexer
+from flagmega.ir.ops.nn.attention.dsa_paged_attention import DsaPagedAttention
+from flagmega.ir.ops.nn.attention.dsa_paged_attention_gated import DsaPagedAttentionGated
+from flagmega.ir.ops.nn.embedding.token_embedding import Embedding
+from flagmega.ir.ops.nn.matmul.interleaved_projection import InterleavedProjection
+from flagmega.ir.ops.nn.recurrent.gated_delta_net import GatedDeltaNet
+from flagmega.ir.ops.nn.attention.gqa_decode_attn import GqaDecodeAttention
+from flagmega.ir.ops.nn.recurrent.gdn_convolution import GatedDeltaNetConvolution
+from flagmega.ir.ops.nn.recurrent.gdn_fused_q8 import GdnFusedQ8
+from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import GatedDeltaNetRecurrentCore
+from flagmega.ir.ops.nn.recurrent.gdn_state_slice import GatedDeltaNetStateSlice
+from flagmega.ir.ops.nn.sampling.greedy_sample import GreedySample
+from flagmega.ir.ops.nn.recurrent.kda import KdaConvolution, KdaRecurrentCore
+from flagmega.ir.ops.nn.recurrent.kda_gated_recurrent_core import KdaGatedRecurrentCore
+from flagmega.ir.ops.nn.recurrent.kda_gated_step import KdaGatedStep
+from flagmega.ir.ops.nn.recurrent.kda_input_projection import KdaInputProjection
+from flagmega.ir.ops.nn.matmul.partitioned_linear import PartitionedLinear
+from flagmega.ir.ops.nn.quantized.partitioned_block_scaled_linear import PartitionedBlockScaledLinear
+from flagmega.ir.ops.nn.norm.l2_normalization import L2Normalization
+from flagmega.ir.ops.nn.norm.layer_norm import LayerNorm
+from flagmega.ir.ops.nn.quantized.matmul_glu import MatMulGlu
+from flagmega.ir.ops.nn.norm.gated_norm_apply import GatedNormApply
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
+from flagmega.ir.ops.nn.norm.dual_rms_norm_q8_prepare import DualRMSNormQ8Prepare
+from flagmega.ir.ops.nn.norm.norm_apply_q8_prepare import NormApplyQ8Prepare
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
+from flagmega.ir.ops.nn.matmul.packed_dense_matmul_glu import PackedDenseMatMulGlu
+from flagmega.ir.ops.nn.quantized.packed_matmul_glu import PackedMatMulGlu
+from flagmega.ir.ops.nn.attention.packed_qwen3_paged_attention import PackedQwen3PagedAttention
+from flagmega.ir.ops.nn.attention.paged_attention import PagedAttention
+from flagmega.ir.ops.nn.moe.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
+from flagmega.ir.ops.nn.matmul.qkv_parallel_linear import QKVParallelLinear
+from flagmega.ir.ops.nn.attention.qkv_rope_with_cache import QKVRoPEWithCache
+from flagmega.ir.ops.nn.attention.qwen3_paged_attention import Qwen3PagedAttention
+from flagmega.ir.ops.nn.quantized.requantize_block_scaled_fp8 import RequantizeBlockScaledFP8
+from flagmega.ir.ops.nn.norm.rms_norm import RMSNorm
+from flagmega.ir.ops.nn.attention.rms_norm_rope import RMSNormRoPE
+from flagmega.ir.ops.nn.attention.rope import RoPE
+from flagmega.ir.ops.nn.attention.rotary_embedding import RotaryEmbedding
+from flagmega.ir.ops.nn.attention.rotary_cache_table import RotaryCacheTable
+from flagmega.ir.ops.nn.elementwise.softmax import Softmax
+from flagmega.ir.ops.nn.moe import routed_experts
+from flagmega.ir.ops.nn.moe.fp32_router_logits import Fp32RouterLogits
+from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
+from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine, SparseExpertsWeightedSum
+from flagmega.ir.ops.nn.moe.sparse_experts_dispatch import SparseExpertsDispatch
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.quantized.gated_block_scaled_matmul import GatedBlockScaledMatMul
+from flagmega.ir.ops.nn.residual.hyper_inject import HyperInject
+from flagmega.ir.ops.nn.residual.hc_pre import HcPreCollapse, HcPreDownGate, HcPreNorm
+from flagmega.ir.ops.nn.residual.gated_residual_inject import GatedResidualInject
+from flagmega.ir.ops.nn.quantized.swiglu_block_scaled_matmul import SwigluBlockScaledMatMul
+from flagmega.ir.ops.nn.residual.mhc_post import MhcPost
+from flagmega.ir.ops.nn.residual.mhc_pre import MhcPre
+from flagmega.ir.ops.nn.attention.mla_projection import MlaProjection
+from flagmega.ir.ops.nn.moe.staged_routing import StagedRouting
+from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache import (
     UpdatePagedAttentionKVCache,
 )
-from flagmega.ir.ops.nn.update_paged_attention_kv_cache_pair import UpdatePagedAttentionKVCachePair
-from flagmega.ir.ops.nn.vectorized_rms_norm import VectorizedRMSNorm
+from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache_pair import UpdatePagedAttentionKVCachePair
+from flagmega.ir.ops.nn.norm.vectorized_rms_norm import VectorizedRMSNorm
 from flagmega.ir.ops.tensors.bitcast import Bitcast
 from flagmega.ir.ops.tensors.broadcast_to import BroadcastTo
 from flagmega.ir.ops.tensors.cast import Cast
@@ -121,6 +139,14 @@ from flagmega.ir.ops.shapes.dim_as_tensor import DimAsTensor
 from flagmega.ir.ops.tir.parameter_bank import BankGet, ParameterBank
 from flagmega.ir.ops.tir.ref_slice import RefSlice
 from flagmega.ir.ops.tir.scalar_const import ScalarConst
+from flagmega.ir.ops.math.q8_1_prepare import Q8_1Prepare
+from flagmega.ir.ops.math.iq4_xs_q8_1_matmul import IQ4XSQ8_1MatMul
+from flagmega.ir.ops.nn.quantized.iq4_xs_q8_1_glu import IQ4XSQ8_1Glu
+from flagmega.ir.ops.nn.quantized.iq4_xs_q8_1_interleaved_projection import IQ4XSQ8_1InterleavedProjection
+from flagmega.ir.ops.builtin.parameter_bank import ParameterBank as BuiltinParameterBank
+from flagmega.ir.ops.builtin.parameter_bank import BankGet as BuiltinBankGet
+from flagmega.ir.ops.control.for_loop import ForLoop
+from flagmega.ir.ops.math.q6_k_q8_1_prepare import Q6KQ8_1Prepare
 from flagmega.ir.types import DataType
 
 Metadata = Mapping[str, Any] | None
@@ -138,13 +164,18 @@ def _op_function(definition):
 
 class _math:
     @staticmethod
+    @_op_function(Q6KQ8_1Prepare)
+    def q6_k_q8_1_prepare(value, *, k, name=None, metadata=None):
+        return Q6KQ8_1Prepare.construct(value, k=k, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(Q8_1Prepare)
     def q8_1_prepare(value, **kwargs):
-        from flagmega.ir.ops.math.q8_1_prepare import Q8_1Prepare
         return Q8_1Prepare.construct(value, **kwargs)
 
     @staticmethod
+    @_op_function(IQ4XSQ8_1MatMul)
     def iq4_xs_q8_1_matmul(q8, weight, weight_scale, **kwargs):
-        from flagmega.ir.ops.math.iq4_xs_q8_1_matmul import IQ4XSQ8_1MatMul
         return IQ4XSQ8_1MatMul.construct(q8, weight, weight_scale, **kwargs)
 
 
@@ -218,6 +249,7 @@ class _math:
         transpose_b: bool = False,
         output_data_type: DType | str | None = None,
         reduction_order: str = "relaxed",
+        round_product: bool = False,
         name: str | None = None,
         metadata: Metadata = None,
     ) -> Node:
@@ -230,6 +262,7 @@ class _math:
             transpose_b=transpose_b,
             output_data_type=output_data_type,
             reduction_order=reduction_order,
+            round_product=round_product,
             name=name,
             metadata=metadata,
         )
@@ -404,15 +437,63 @@ class _math:
 
 
 class _nn:
+    @_op_function(HcPreNorm)
+    def hc_pre_norm(streams: Node, residual: Node | None, norm_weight: Node, **kwargs) -> Node:
+        return HcPreNorm.construct(streams, _builtin.none() if residual is None else residual, norm_weight, **kwargs)
+
+    @_op_function(HcPreDownGate)
+    def hc_pre_down_gate(down: Node, **kwargs) -> Node:
+        return HcPreDownGate.construct(down, **kwargs)
+
+    @_op_function(HcPreCollapse)
+    def hc_pre_collapse(norm_x: Node, up: Node, **kwargs) -> Node:
+        return HcPreCollapse.construct(norm_x, up, **kwargs)
+
+    @_op_function(GatedBlockScaledMatMul)
+    def gated_block_scaled_matmul(value: Node, weight: Node, weight_scale: Node, gate: Node, **kwargs) -> Node:
+        return GatedBlockScaledMatMul.construct(value, weight, weight_scale, gate, **kwargs)
+
+    @_op_function(SwigluBlockScaledMatMul)
+    def swiglu_block_scaled_matmul(activation, gate_weight, gate_scale, up_weight, up_scale, **kwargs):
+        return SwigluBlockScaledMatMul.construct(activation, gate_weight, gate_scale, up_weight, up_scale, **kwargs)
+
+    @_op_function(GatedResidualInject)
+    def gated_residual_inject(streams, activation, gate_weight, shared_down, routed_out, inject_gate, **kwargs):
+        return GatedResidualInject.construct(streams, activation, gate_weight, shared_down, routed_out, inject_gate,
+                                             **kwargs)
+
+    @_op_function(HyperInject)
+    def hyper_inject(streams: Node, value: Node, injection: Node, **kwargs) -> Node:
+        return HyperInject.construct(streams, value, injection, **kwargs)
+
     @staticmethod
+    @_op_function(IQ4XSQ8_1Glu)
     def iq4_xs_q8_1_glu(q8, gate_weight, gate_weight_scale, up_weight, up_weight_scale, **kwargs):
-        from flagmega.ir.ops.nn.iq4_xs_q8_1_glu import IQ4XSQ8_1Glu
         return IQ4XSQ8_1Glu.construct(q8, gate_weight, gate_weight_scale, up_weight, up_weight_scale, **kwargs)
 
     @staticmethod
+    @_op_function(IQ4XSQ8_1InterleavedProjection)
     def iq4_xs_q8_1_interleaved_projection(q8, weight, weight_scale, **kwargs):
-        from flagmega.ir.ops.nn.iq4_xs_q8_1_interleaved_projection import IQ4XSQ8_1InterleavedProjection
         return IQ4XSQ8_1InterleavedProjection.construct(q8, weight, weight_scale, **kwargs)
+
+    @staticmethod
+    @_op_function(GdnFusedQ8)
+    def gdn_fused_q8(state, qkv, conv_weight, z, projection_input, b_weight, a_weight,
+                     a_log, dt_bias, norm_weight, state_out=None, **kwargs):
+        return GdnFusedQ8.construct(state, qkv, conv_weight, z, projection_input, b_weight,
+                                    a_weight, a_log, dt_bias, norm_weight,
+                                    *((state_out,) if state_out is not None else ()), **kwargs)
+
+    @staticmethod
+    @_op_function(GqaDecodeAttention)
+    def gqa_decode_attn(query: Node, gate: Node, key: Node, value: Node,
+                        query_weight: Node, key_weight: Node, cosine: Node, sine: Node,
+                        state: Node, layer_id: Node, advance_sequence: Node,
+                        *, epsilon: float = 1e-6, scale: float | None = None, name: str | None = None, metadata: Metadata = None) -> Node:
+        return GqaDecodeAttention.construct(
+            query, gate, key, value, query_weight, key_weight, cosine, sine,
+            state, layer_id, advance_sequence, epsilon=epsilon, scale=scale, name=name, metadata=metadata,
+        )
 
 
     @staticmethod
@@ -667,17 +748,27 @@ class _nn:
 
     @staticmethod
     @_op_function(routed_experts.RoutedExpertsGather)
-    def routed_experts_gather(cold_mapped_base, layer_desc, expert_offsets, ids, *, layer_id, name=None, metadata=None):
+    def routed_experts_gather(
+        cold_mapped_base, layer_desc, expert_offsets, ids, *, layer_id,
+        stage_slot_bytes=routed_experts.STAGE_SLOT_BYTES, hidden_dim=None, intermediate_dim=None,
+        gate_weight_encoding=None, down_weight_encoding=None, name=None, metadata=None,
+    ):
         return routed_experts.RoutedExpertsGather.construct(
             cold_mapped_base, layer_desc, expert_offsets, ids,
-            layer_id=layer_id, name=name, metadata=metadata)
+            layer_id=layer_id, stage_slot_bytes=stage_slot_bytes, hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim, gate_weight_encoding=gate_weight_encoding,
+            down_weight_encoding=down_weight_encoding, name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(routed_experts.RoutedExpertsGateUp)
-    def routed_experts_gate_up(resident_base, stage_base, layer_desc, expert_offsets, ids, packets, iq3s_grid, *, layer_id, gate_weight_encoding, up_weight_encoding, name=None, metadata=None):
+    def routed_experts_gate_up(
+        resident_base, stage_base, layer_desc, expert_offsets, ids, packets, iq3s_grid, *,
+        layer_id, gate_weight_encoding, up_weight_encoding, intermediate_dim=512, name=None, metadata=None,
+    ):
         return routed_experts.RoutedExpertsGateUp.construct(
             resident_base, stage_base, layer_desc, expert_offsets, ids, packets, iq3s_grid,
-            layer_id=layer_id, gate_weight_encoding=gate_weight_encoding, up_weight_encoding=up_weight_encoding, name=name, metadata=metadata)
+            layer_id=layer_id, gate_weight_encoding=gate_weight_encoding, up_weight_encoding=up_weight_encoding,
+            intermediate_dim=intermediate_dim, name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(routed_experts.RoutedExpertsSwiGLUQ8)
@@ -688,10 +779,14 @@ class _nn:
 
     @staticmethod
     @_op_function(routed_experts.RoutedExpertsDown)
-    def routed_experts_down(resident_base, stage_base, layer_desc, expert_offsets, ids, packets, *, layer_id, down_weight_encoding, name=None, metadata=None):
+    def routed_experts_down(
+        resident_base, stage_base, layer_desc, expert_offsets, ids, packets, *,
+        layer_id, down_weight_encoding, hidden_dim=2048, name=None, metadata=None,
+    ):
         return routed_experts.RoutedExpertsDown.construct(
             resident_base, stage_base, layer_desc, expert_offsets, ids, packets,
-            layer_id=layer_id, down_weight_encoding=down_weight_encoding, name=name, metadata=metadata)
+            layer_id=layer_id, down_weight_encoding=down_weight_encoding, hidden_dim=hidden_dim,
+            name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(routed_experts.RoutedExpertsCombine)
@@ -967,6 +1062,21 @@ class _nn:
         )
 
     @staticmethod
+    @_op_function(AddRMSNormQ8Prepare)
+    def add_rms_norm_q8_prepare(source: Node, addend: Node, scale: Node, **kwargs) -> Node:
+        return AddRMSNormQ8Prepare.construct(source, addend, scale, **kwargs)
+
+    @staticmethod
+    @_op_function(DualRMSNormQ8Prepare)
+    def dual_rms_norm_q8_prepare(left: Node, left_scale: Node, right: Node, right_scale: Node, **kwargs) -> Node:
+        return DualRMSNormQ8Prepare.construct(left, left_scale, right, right_scale, **kwargs)
+
+    @staticmethod
+    @_op_function(NormApplyQ8Prepare)
+    def norm_apply_q8_prepare(value: Node, stats: Node, scale: Node, **kwargs) -> Node:
+        return NormApplyQ8Prepare.construct(value, stats, scale, **kwargs)
+
+    @staticmethod
     @_op_function(GatedNormApply)
     def gated_norm_apply(
         input: Node,
@@ -1075,10 +1185,12 @@ class _nn:
                               weight_block_n: int, weight_block_k: int, weight_encoding: str,
                               feature_shape: Sequence[int], field_count: int = 2,
                               output_lanes: Sequence[Sequence[int]] = ((), ()),
+                              activation_quantization: str = "none", output_data_type: str = "bfloat16",
                               name: str | None = None, metadata: Metadata = None) -> Node:
         return InterleavedProjection.construct(value, weight, weight_scale,
             weight_block_n=weight_block_n, weight_block_k=weight_block_k, weight_encoding=weight_encoding,
-            feature_shape=feature_shape, field_count=field_count, output_lanes=output_lanes, name=name, metadata=metadata)
+            feature_shape=feature_shape, field_count=field_count, output_lanes=output_lanes,
+            activation_quantization=activation_quantization, output_data_type=output_data_type, name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(Embedding)
@@ -1568,6 +1680,82 @@ class _nn:
             slots, state, layer_id, advance_sequence, layout=layout, shared_kv=shared_kv, name=name, metadata=metadata)
 
     @staticmethod
+    @_op_function(QsaIndexer)
+    def qsa_indexer(query: Node, state: Node, layer_id: Node, key_norm: Node, *, compress_ratio: int,
+                    token_budget: int, rotary_dim: int, theta: float, epsilon: float,
+                    name: str | None = None, metadata: Metadata = None) -> Node:
+        return QsaIndexer.construct(query, state, layer_id, key_norm, compress_ratio=compress_ratio,
+                                    token_budget=token_budget, rotary_dim=rotary_dim, theta=theta,
+                                    epsilon=epsilon, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(RoutedBankGateUp)
+    def routed_bank_gate_up(value, router_expert_ids, gate_weight, up_weight, *, name=None, metadata=None,
+                            weight_encoding="IQ4_XS", activation_quantization="ggml_q8_1_fp32",
+                            activation="silu", output_dtype="float32"):
+        return RoutedBankGateUp.construct(
+            value, router_expert_ids, gate_weight, up_weight, name=name, metadata=metadata,
+            weight_encoding=weight_encoding, activation_quantization=activation_quantization,
+            activation=activation, output_dtype=output_dtype,
+        )
+
+
+    @staticmethod
+    @_op_function(RoutedBankDown)
+    def routed_bank_down(value, router_expert_ids, down_weight, router_expert_weights, *,
+                         name=None, metadata=None, weight_encoding="IQ4_XS",
+                         activation_quantization="ggml_q8_1_fp32", output_dtype="float32"):
+        return RoutedBankDown.construct(
+            value, router_expert_ids, down_weight, router_expert_weights, name=name, metadata=metadata,
+            weight_encoding=weight_encoding, activation_quantization=activation_quantization,
+            output_dtype=output_dtype,
+        )
+
+
+    @staticmethod
+    @_op_function(PleGate)
+    def ple_gate(value: Node, *, name: str | None = None, metadata: Metadata = None) -> Node:
+        return PleGate.construct(value, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(PleGroupedGate)
+    def ple_grouped_gate(key: Node, query: Node, key_scale: Node, query_scale: Node, *,
+                         key_epsilon: float, query_epsilon: float, dot_scale: float,
+                         name: str | None = None, metadata: Metadata = None) -> Node:
+        return PleGroupedGate.construct(key, query, key_scale, query_scale, key_epsilon=key_epsilon,
+                                        query_epsilon=query_epsilon, dot_scale=dot_scale,
+                                        name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(PleGatedNorm)
+    def ple_gated_norm(gate: Node, value: Node, conv_scale: Node, *, epsilon: float,
+                       name: str | None = None, metadata: Metadata = None) -> Node:
+        return PleGatedNorm.construct(gate, value, conv_scale, epsilon=epsilon,
+                                      name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(PleShortConv)
+    def ple_short_conv(value: Node, history: Node, weight: Node, *residuals: Node, dilation: int,
+                       name: str | None = None, metadata: Metadata = None) -> Node:
+        return PleShortConv.construct(value, history, weight, *residuals, dilation=dilation,
+                                      name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(Qwen4HcPre)
+    def qwen4_hc_pre(streams: Node, norm_weight: Node, down_weight: Node, up_weight: Node,
+                     injection_weight: Node | None, *, hc_count: int, epsilon: float, stream_scale: float,
+                     mix_product_cast_dtype: DType | str, collapsed_dtype: DType | str, injection_scale: float,
+                     name: str | None = None, metadata: Metadata = None) -> Node:
+        """Collapse Qwen4 streams with explicit rounding and optional injection."""
+        if injection_weight is None:
+            injection_weight = NoneValue.construct()
+        return Qwen4HcPre.construct(
+            streams, norm_weight, down_weight, up_weight, injection_weight, hc_count=hc_count,
+            epsilon=epsilon, stream_scale=stream_scale, mix_product_cast_dtype=mix_product_cast_dtype,
+            collapsed_dtype=collapsed_dtype, injection_scale=injection_scale, name=name, metadata=metadata,
+        )
+
+    @staticmethod
     @_op_function(DsaPagedAttention)
     def dsa_paged_attention(q: Node, topk: Node, state: Node, layer_id: Node, *, scale: float,
                             layout: tuple[str, ...], hidden_size: int, lanes: int = 8,
@@ -1579,6 +1767,28 @@ class _nn:
                                            probability_rounding=probability_rounding,
                                            index_traversal=index_traversal,
                                            name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(DsaPagedAttentionGated)
+    def dsa_paged_attention_gated(q: Node, topk: Node, state: Node, layer_id: Node, gate: Node, *,
+                                  scale: float, layout: tuple[str, ...], hidden_size: int, lanes: int = 8,
+                                  probability_rounding: str = "normalized", index_traversal: str = "slots",
+                                  name: str | None = None, metadata: Metadata = None) -> Node:
+        return DsaPagedAttentionGated.construct(
+            q, topk, state, layer_id, gate, scale=scale, layout=layout, hidden_size=hidden_size, lanes=lanes,
+            probability_rounding=probability_rounding, index_traversal=index_traversal, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(RMSNormRoPE)
+    def rms_norm_rope(value: Node, weight: Node, cos: Node, sin: Node, *bias: Node,
+                      epsilon: float, rotary_dim: int | None = None, weight_bias: float = 0.0,
+                      compute_profile: str = "default", output_dtype: DType | str | None = None,
+                      output_lanes: tuple[int, ...] = (), round_before_scale: bool = False,
+                      math_mode: str = "fast", name: str | None = None, metadata: Metadata = None) -> Node:
+        return RMSNormRoPE.construct(
+            value, weight, cos, sin, *bias, epsilon=epsilon, rotary_dim=rotary_dim, weight_bias=weight_bias,
+            compute_profile=compute_profile, output_dtype=output_dtype, output_lanes=output_lanes,
+            round_before_scale=round_before_scale, math_mode=math_mode, name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(MlaProjection)
@@ -1736,6 +1946,7 @@ class _nn:
         qkv: Node,
         state: Node,
         conv_weight: Node,
+        state_out: Node | None = None,
         *,
         conv_kernel_size: int,
         round_products: bool = True,
@@ -1750,6 +1961,7 @@ class _nn:
             qkv,
             state,
             conv_weight,
+            *((state_out,) if state_out is not None else ()),
             conv_kernel_size=conv_kernel_size,
             round_products=round_products,
             round_before_activation=round_before_activation,
@@ -1770,6 +1982,7 @@ class _nn:
         a_log: Node,
         dt_bias: Node,
         norm_weight: Node,
+        state_out: Node | None = None,
         *,
         num_key_heads: int,
         num_value_heads: int,
@@ -1783,9 +1996,11 @@ class _nn:
         round_core: bool = False,
         gate_math_mode: str = "accurate",
         norm_math_mode: str = "fast",
+        output_gate: str = "silu",
         b_weight_encoding: str | None = None,
         a_weight_encoding: str | None = None,
         value_head_order: str = "grouped",
+        packed_projection_q8_1: bool = False,
         phase_plan: Mapping[str, object] | None = None,
         name: str | None = None,
         metadata: Metadata = None,
@@ -1802,6 +2017,7 @@ class _nn:
             a_log,
             dt_bias,
             norm_weight,
+            *((state_out,) if state_out is not None else ()),
             num_key_heads=num_key_heads,
             num_value_heads=num_value_heads,
             key_head_dim=key_head_dim,
@@ -1814,9 +2030,11 @@ class _nn:
             round_core=round_core,
             gate_math_mode=gate_math_mode,
             norm_math_mode=norm_math_mode,
+            output_gate=output_gate,
             b_weight_encoding=b_weight_encoding,
             a_weight_encoding=a_weight_encoding,
             value_head_order=value_head_order,
+            packed_projection_q8_1=packed_projection_q8_1,
             phase_plan=phase_plan,
             name=name,
             metadata=metadata,
@@ -1835,7 +2053,7 @@ class _tensors:
 
     @staticmethod
     @_op_function(BroadcastTo)
-    def broadcast_to(value: Node, *, shape: tuple[int, ...], output_lanes: tuple[int, ...] | None = None, name: str | None = None,
+    def broadcast_to(value: Node, *, shape: tuple[int | Dimension, ...], output_lanes: tuple[int, ...] | None = None, name: str | None = None,
                      metadata: Metadata = None) -> Node:
         """Broadcast logical axes and, optionally, vector element lanes independently."""
         return BroadcastTo.construct(value, shape=shape, output_lanes=output_lanes, name=name, metadata=metadata)
@@ -2010,10 +2228,7 @@ class _tensors:
         )
 
 
-
-
 class _tir:
-    @staticmethod
     @staticmethod
     @_op_function(ParameterBank)
     def parameter_bank(*, schema, source, rows, result_type=None, name=None, metadata=None):
@@ -2178,6 +2393,7 @@ class _tir:
 
 class _builtin:
     @staticmethod
+    @_op_function(BuiltinParameterBank)
     def parameter_bank(result_type=None, *, schema, source, rows, name=None, metadata=None):
         """Declare a checkpoint-backed parameter bank.
 
@@ -2187,8 +2403,7 @@ class _builtin:
         read-back.
         """
 
-        from flagmega.ir.ops.builtin.parameter_bank import ParameterBank
-        return ParameterBank.construct(result_type, schema=schema, source=source, rows=rows,
+        return BuiltinParameterBank.construct(result_type, schema=schema, source=source, rows=rows,
                                        name=name, metadata=metadata)
     @staticmethod
     @_op_function(NoneValue)
@@ -2361,14 +2576,14 @@ class _shapes:
 
 class _control:
     @staticmethod
+    @_op_function(BuiltinBankGet)
     def bank_get(bank, index, *, name=None, metadata=None):
-        from flagmega.ir.ops.builtin.parameter_bank import BankGet
-        return BankGet.construct(bank, index, name=name, metadata=metadata)
+        return BuiltinBankGet.construct(bank, index, name=name, metadata=metadata)
     @staticmethod
+    @_op_function(ForLoop)
     def for_loop(lower, upper, step, *init_args, body, captures=(),
                  effect_kind=None, effect_resource=None, name=None, metadata=None):
         """Construct a structured loop without tracing or unrolling its iterations."""
-        from flagmega.ir.ops.control.for_loop import ForLoop
         from flagmega.ir.region import Region
         if isinstance(body, Region):
             if effect_kind is None:
@@ -2381,532 +2596,6 @@ class _control:
             effect_resource=effect_resource, name=name, metadata=metadata,
         )
 
-
-from flagmega.ir.ops.ntt.rms_packed_dense_matmul_glu import RmsPackedDenseMatMulGlu as _NTTRmsPackedDenseMatMulGlu
-from flagmega.ir.ops.ntt.partial_rms_packed_dense_matmul_glu import PartialRmsPackedDenseMatMulGlu as _NTTPartialRmsPackedDenseMatMulGlu
-from flagmega.ir.ops.ntt.split_k_dense_glu import SplitKDenseGluProjection as _NTTSplitKDenseGluProjection, SplitKDenseGluEpilogue as _NTTSplitKDenseGluEpilogue
-from flagmega.ir.ops.ntt.add_norm_stats import AddNormStats as _NTTAddNormStats
-from flagmega.ir.ops.ntt.vectorized_add_norm_stats import VectorizedAddNormStats as _NTTVectorizedAddNormStats
-from flagmega.ir.ops.ntt.gather_reduce_add_norm_apply import GatherReduceAddNormApply as _NTTGatherReduceAddNormApply
-from flagmega.ir.ops.ntt.gather_reduce_norm_apply import GatherReduceNormApply as _NTTGatherReduceNormApply
-from flagmega.ir.ops.ntt.vectorized_cast import VectorizedCast as _NTTVectorizedCast
-from flagmega.ir.ops.ntt.vectorized_rope import VectorizedRoPE as _NTTVectorizedRoPE
-from flagmega.ir.ops.ntt.gather_reduce_qkv_rope_with_cache import GatherReduceQKVRoPEWithCache as _NTTGatherReduceQKVRoPEWithCache
-from flagmega.ir.ops.ntt.matmul_norm_stats import MatMulNormStats as _NTTMatMulNormStats
-from flagmega.ir.ops.ntt.packed_matmul import PackedMatMul as _NTTPackedMatMul
-from flagmega.ir.ops.ntt.packed_qkv_parallel_linear import PackedQKVParallelLinear as _NTTPackedQKVParallelLinear
-from flagmega.ir.ops.ntt.packed_qkv_parallel_linear_combine import PackedQKVParallelLinearCombine as _NTTPackedQKVParallelLinearCombine
-from flagmega.ir.ops.ntt.paged_attention_combine import PagedAttentionCombine as _NTTPagedAttentionCombine
-from flagmega.ir.ops.ntt.paged_attention_gated_combine import PagedAttentionGatedCombine as _NTTPagedAttentionGatedCombine
-from flagmega.ir.ops.ntt.paged_attention_partial import PagedAttentionPartial as _NTTPagedAttentionPartial
-from flagmega.ir.ops.ntt.sparse_experts import DispatchedExpertsGateUp as _NTTDispatchedExpertsGateUp, SparseExpertsDownCombine as _NTTSparseExpertsDownCombine
-from flagmega.ir.ops.ntt.vectorized_cast import VectorizedCast as _NTTVectorizedCast
-from flagmega.ir.ops.ntt.vectorized_rope import VectorizedRoPE as _NTTVectorizedRoPE
-
-class _ntt:
-    @staticmethod
-    @_op_function(_NTTSplitKDenseGluProjection)
-    def split_k_dense_glu_projection(value: Node, weight: Node, *,
-                                    name: str | None = None, metadata: Metadata = None) -> Node:
-        return _NTTSplitKDenseGluProjection.construct(value, weight, name=name, metadata=metadata)
-
-    @staticmethod
-    @_op_function(_NTTSplitKDenseGluEpilogue)
-    def split_k_dense_glu_epilogue(partial: Node, *,
-                                 name: str | None = None, metadata: Metadata = None) -> Node:
-        return _NTTSplitKDenseGluEpilogue.construct(partial, name=name, metadata=metadata)
-
-    @staticmethod
-    @_op_function(_NTTDispatchedExpertsGateUp)
-    def dispatched_experts_gate_up(q: Node, router_expert_ids: Node, gate_input_scale: Node, gate_weight: Node,
-                                  gate_proj_scale: Node, up_input_scale: Node, up_weight: Node, up_proj_scale: Node,
-                                  *, output_dtype=None, round_projections=False, round_activation=False,
-                                  gate_clamp_max: float | None = None, up_clamp: float | None = None,
-                                  weight_block_n: int = 128, weight_block_k: int = 128,
-                                  reduction_order: str = "relaxed", name=None, metadata: Metadata = None) -> Node:
-        return _NTTDispatchedExpertsGateUp.construct(q, router_expert_ids, gate_input_scale, gate_weight, gate_proj_scale,
-                                                up_input_scale, up_weight, up_proj_scale, output_dtype=output_dtype,
-                                                round_projections=round_projections, round_activation=round_activation,
-                                                gate_clamp_max=gate_clamp_max, up_clamp=up_clamp,
-                                                weight_block_n=weight_block_n, weight_block_k=weight_block_k,
-                                                reduction_order=reduction_order, name=name, metadata=metadata)
-
-    @staticmethod
-    @_op_function(_NTTSparseExpertsDownCombine)
-    def sparse_experts_down_combine(activations: Node, router_expert_ids: Node, down_input_scale: Node, down_weight: Node,
-                                   down_proj_scale: Node, router_expert_weights: Node, *, round_projection=False,
-                                   output_dtype=None, round_weighted_output=False, cast_output=False,
-                                   weight_block_n: int = 128, weight_block_k: int = 128,
-                                   reduction_order: str = "relaxed", name=None, metadata: Metadata = None) -> Node:
-        return _NTTSparseExpertsDownCombine.construct(activations, router_expert_ids, down_input_scale, down_weight,
-                                                 down_proj_scale, router_expert_weights, round_projection=round_projection,
-                                                 output_dtype=output_dtype, round_weighted_output=round_weighted_output,
-                                                 cast_output=cast_output, weight_block_n=weight_block_n,
-                                                 weight_block_k=weight_block_k, reduction_order=reduction_order, name=name, metadata=metadata)
-
-    @staticmethod
-    @_op_function(_NTTGatherReduceAddNormApply)
-    def gather_reduce_add_norm_apply(
-        input: Node,
-        addend: Node,
-        scale: Node,
-        bias: Node,
-        *,
-        axis: int,
-        epsilon: float,
-        use_mean: bool,
-        round_before_scale: bool = False,
-        output_dtype: DType | str | None = None,
-        input_dtype: DType | str | None = None,
-        has_bias: bool = True,
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Materialize a Sum-partial residual and apply normalization."""
-
-        return _NTTGatherReduceAddNormApply.construct(
-            input,
-            addend,
-            scale,
-            bias,
-            axis=axis,
-            epsilon=epsilon,
-            use_mean=use_mean,
-            has_bias=has_bias,
-            round_before_scale=round_before_scale,
-            output_dtype=output_dtype,
-            input_dtype=input_dtype,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTGatherReduceQKVRoPEWithCache)
-    def gather_reduce_qkv_rope_with_cache(
-        qkv: Node,
-        q_scale: Node,
-        k_scale: Node,
-        q_bias: Node,
-        k_bias: Node,
-        cos: Node,
-        sin: Node,
-        state: Node,
-        layer_id: Node,
-        advance_sequence: Node,
-        *,
-        materialized_qkv_type: IRType,
-        logical_qkv_type: IRType,
-        q_axis: int,
-        q_epsilon: float,
-        q_use_mean: bool,
-        q_round_before_scale: bool = False,
-        k_axis: int,
-        k_epsilon: float,
-        k_use_mean: bool,
-        k_round_before_scale: bool = False,
-        round_qk_intermediates: bool = True,
-        rotary_dim: int | None = None,
-        qkv_layout: tuple[str, str, str],
-        attention_layout: tuple[str, str, str],
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Reduce partial Q/K/V inside normalization, RoPE, and cache IO."""
-
-        return _NTTGatherReduceQKVRoPEWithCache.construct(
-            qkv,
-            q_scale,
-            k_scale,
-            q_bias,
-            k_bias,
-            cos,
-            sin,
-            state,
-            layer_id,
-            advance_sequence,
-            materialized_qkv_type=materialized_qkv_type,
-            logical_qkv_type=logical_qkv_type,
-            q_axis=q_axis,
-            q_epsilon=q_epsilon,
-            q_use_mean=q_use_mean,
-            k_axis=k_axis,
-            k_epsilon=k_epsilon,
-            k_use_mean=k_use_mean,
-            qkv_layout=qkv_layout,
-            attention_layout=attention_layout,
-            q_round_before_scale=q_round_before_scale,
-            k_round_before_scale=k_round_before_scale,
-            round_qk_intermediates=round_qk_intermediates,
-            rotary_dim=rotary_dim,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTRmsPackedDenseMatMulGlu)
-    def rms_packed_dense_matmul_glu(
-        raw: Node, scale: Node, bias: Node, gate_weight: Node, up_weight: Node, *,
-        epsilon: float, norm_tree_group_size: int, norm_partial_group_size: int, norm_math_mode: str = "fast",
-        round_before_scale: bool = False, activation: str = "silu", round_activation: bool = True,
-        gate_clamp_max: float | None = None, up_clamp: float | None = None,
-        packed_layout: str = "k_major_n8_k16", reduction_order: str = "relaxed",
-        name: str | None = None, metadata: Metadata = None,
-    ) -> Node:
-        """Normalize raw FP32, materialize BF16, then execute packed GLU."""
-        return _NTTRmsPackedDenseMatMulGlu.construct(
-            raw, scale, bias, gate_weight, up_weight, epsilon=epsilon,
-            norm_tree_group_size=norm_tree_group_size, norm_partial_group_size=norm_partial_group_size,
-            norm_math_mode=norm_math_mode,
-            round_before_scale=round_before_scale, activation=activation, round_activation=round_activation,
-            gate_clamp_max=gate_clamp_max, up_clamp=up_clamp, packed_layout=packed_layout,
-            reduction_order=reduction_order, name=name, metadata=metadata)
-
-    @staticmethod
-    @_op_function(_NTTPartialRmsPackedDenseMatMulGlu)
-    def partial_rms_packed_dense_matmul_glu(
-        raw: Node, scale: Node, bias: Node, gate_weight: Node, up_weight: Node, partial_stats: Node, *,
-        epsilon: float, norm_tree_group_size: int, norm_partial_group_size: int, norm_math_mode: str = "fast",
-        round_before_scale: bool = False, activation: str = "silu", round_activation: bool = True,
-        gate_clamp_max: float | None = None, up_clamp: float | None = None,
-        packed_layout: str = "k_major_n8_k16", reduction_order: str = "relaxed",
-        name: str | None = None, metadata: Metadata = None,
-    ) -> Node:
-        """Reduce explicit Sum-partial statistics, normalize raw, and execute GLU."""
-        return _NTTPartialRmsPackedDenseMatMulGlu.construct(
-            raw, scale, bias, gate_weight, up_weight, partial_stats, epsilon=epsilon,
-            norm_tree_group_size=norm_tree_group_size, norm_partial_group_size=norm_partial_group_size,
-            norm_math_mode=norm_math_mode,
-            round_before_scale=round_before_scale, activation=activation, round_activation=round_activation,
-            gate_clamp_max=gate_clamp_max, up_clamp=up_clamp, packed_layout=packed_layout,
-            reduction_order=reduction_order, name=name, metadata=metadata)
-
-    @staticmethod
-    @_op_function(_NTTGatherReduceNormApply)
-    def gather_reduce_norm_apply(
-        partial_stats: Node,
-        input: Node,
-        scale: Node,
-        bias: Node,
-        *,
-        materialized_stats_type: IRType,
-        axis: int,
-        epsilon: float,
-        use_mean: bool,
-        round_before_scale: bool = False,
-        output_dtype: DType | str | None = None,
-        input_dtype: DType | str | None = None,
-        has_bias: bool = True,
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Reduce Sum-partial statistics while applying normalization."""
-
-        return _NTTGatherReduceNormApply.construct(
-            partial_stats,
-            input,
-            scale,
-            bias,
-            materialized_stats_type=materialized_stats_type,
-            axis=axis,
-            epsilon=epsilon,
-            use_mean=use_mean,
-            has_bias=has_bias,
-            round_before_scale=round_before_scale,
-            output_dtype=output_dtype,
-            input_dtype=input_dtype,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTVectorizedRoPE)
-    def vectorized_rope(
-        input: Node,
-        cos: Node,
-        sin: Node,
-        *,
-        rotary_dim: int | None = None,
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Apply RoPE to a final-axis typed-vector representation."""
-
-        return _NTTVectorizedRoPE.construct(
-            input, cos, sin, rotary_dim=rotary_dim, name=name, metadata=metadata
-        )
-
-    @staticmethod
-    @_op_function(_NTTPackedMatMul)
-    def packed_matmul(
-        lhs: Node,
-        rhs: Node,
-        scale: Node,
-        addend: Node,
-        *,
-        fused_reduce: bool = False,
-        output_data_type: DType | str = DType.FLOAT32,
-        rhs_layout: str = "k_major",
-        reduction_order: str = "relaxed",
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """MatMul over a typed-vector packed RHS."""
-
-        return _NTTPackedMatMul.construct(
-            lhs,
-            rhs,
-            scale,
-            addend,
-            fused_reduce=fused_reduce,
-            output_data_type=output_data_type,
-            reduction_order=reduction_order,
-            rhs_layout=rhs_layout,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTPagedAttentionPartial)
-    def paged_attention_partial(
-        q: Node,
-        state: Node,
-        layer_id: Node,
-        *,
-        scale: float,
-        layout: tuple[str, str, str],
-        hidden_size: int,
-        split_hierarchy_axis: int,
-        split_count: int,
-        probability_rounding: str = "normalized",
-        softmax_block_size: int = 64,
-        softmax_traversal: str = "forward",
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Build explicit per-partition paged-attention softmax states."""
-
-        return _NTTPagedAttentionPartial.construct(
-            q,
-            state,
-            layer_id,
-            scale=scale,
-            layout=layout,
-            hidden_size=hidden_size,
-            split_hierarchy_axis=split_hierarchy_axis,
-            split_count=split_count,
-            probability_rounding=probability_rounding,
-            softmax_block_size=softmax_block_size,
-            softmax_traversal=softmax_traversal,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTPagedAttentionCombine)
-    def paged_attention_combine(
-        max_state: Node,
-        sum_state: Node,
-        acc_state: Node,
-        *,
-        layout: tuple[str, str, str],
-        hidden_size: int,
-        output_data_type,
-        output_type: IRType,
-        split_hierarchy_axis: int,
-        split_count: int,
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Discharge paged-attention partial states into one output tensor."""
-
-        return _NTTPagedAttentionCombine.construct(
-            max_state,
-            sum_state,
-            acc_state,
-            layout=layout,
-            hidden_size=hidden_size,
-            output_data_type=output_data_type,
-            output_type=output_type,
-            split_hierarchy_axis=split_hierarchy_axis,
-            split_count=split_count,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTPagedAttentionGatedCombine)
-    def paged_attention_gated_combine(
-        max_state: Node, sum_state: Node, acc_state: Node, gate: Node, *,
-        layout: tuple[str, str, str], hidden_size: int, output_data_type,
-        output_type: IRType, split_hierarchy_axis: int, split_count: int,
-        name: str | None = None, metadata: Metadata = None,
-    ) -> Node:
-        """Merge attention states and multiply by a rounded sigmoid gate."""
-        return _NTTPagedAttentionGatedCombine.construct(
-            max_state, sum_state, acc_state, gate, layout=layout, hidden_size=hidden_size,
-            output_data_type=output_data_type, output_type=output_type,
-            split_hierarchy_axis=split_hierarchy_axis, split_count=split_count, name=name, metadata=metadata)
-
-    @staticmethod
-    @_op_function(_NTTPackedQKVParallelLinearCombine)
-    def packed_qkv_parallel_linear_combine(
-        qkv: Node,
-        output_type: IRType,
-        *,
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Materialize coupled split-K Q/K/V sums into an output layout."""
-
-        return _NTTPackedQKVParallelLinearCombine.construct(
-            qkv,
-            output_type,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTPackedQKVParallelLinear)
-    def packed_qkv_parallel_linear(
-        input: Node,
-        q_weight: Node,
-        k_weight: Node,
-        v_weight: Node,
-        q_bias: Node,
-        k_bias: Node,
-        v_bias: Node,
-        q_input_scale: Node,
-        k_input_scale: Node,
-        v_input_scale: Node,
-        q_weight_scale: Node,
-        k_weight_scale: Node,
-        v_weight_scale: Node,
-        *,
-        num_heads: int,
-        num_kv_heads: int,
-        output_data_type: str,
-        rhs_layout: str = "k_major",
-        reduction_order: str = "relaxed",
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Q/K/V projection over three independent K-major vector weights."""
-
-        return _NTTPackedQKVParallelLinear.construct(
-            input,
-            q_weight,
-            k_weight,
-            v_weight,
-            q_bias,
-            k_bias,
-            v_bias,
-            q_input_scale,
-            k_input_scale,
-            v_input_scale,
-            q_weight_scale,
-            k_weight_scale,
-            v_weight_scale,
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            output_data_type=output_data_type,
-            rhs_layout=rhs_layout,
-            reduction_order=reduction_order,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTMatMulNormStats)
-    def matmul_norm_stats(
-        lhs: Node,
-        rhs: Node,
-        addend: Node,
-        *,
-        transpose_a: bool = False,
-        transpose_b: bool = False,
-        rhs_layout: str | None = None,
-        axis: int,
-        use_mean: bool,
-        addend_cast_dtypes: tuple[DType | str, ...] = (),
-        output_data_type: DType | str | None = None,
-        reduction_order: str = "relaxed",
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Dense matmul, residual addition, and explicit value/stats results."""
-
-        return _NTTMatMulNormStats.construct(
-            lhs,
-            rhs,
-            addend,
-            transpose_a=transpose_a,
-            transpose_b=transpose_b,
-            rhs_layout=rhs_layout,
-            axis=axis,
-            use_mean=use_mean,
-            addend_cast_dtypes=addend_cast_dtypes,
-            output_data_type=output_data_type,
-            reduction_order=reduction_order,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTAddNormStats)
-    def add_norm_stats(
-        input: Node,
-        addend: Node,
-        *,
-        axis: int,
-        use_mean: bool,
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Materialize a matmul partial, add a residual, and return value/stats."""
-
-        return _NTTAddNormStats.construct(
-            input,
-            addend,
-            axis=axis,
-            use_mean=use_mean,
-            name=name,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    @_op_function(_NTTVectorizedAddNormStats)
-    def vectorized_add_norm_stats(
-        lhs: Node, rhs: Node, *, local_reduction_order: str,
-        binary_op: str = "add", lhs_pack=None, rhs_pack=None, result_unpack=None,
-        axis: int = -1, use_mean: bool = False, name: str | None = None, metadata: Metadata = None,
-    ) -> Node:
-        """Return packed residual values and explicit ordered local statistics."""
-        return _NTTVectorizedAddNormStats.construct(lhs, rhs, binary_op=binary_op,
-            lhs_pack=lhs_pack, rhs_pack=rhs_pack, result_unpack=result_unpack,
-            axis=axis, use_mean=use_mean, local_reduction_order=local_reduction_order,
-            name=name, metadata=metadata)
-
-    @staticmethod
-    @_op_function(_NTTVectorizedCast)
-    def vectorized_cast(
-        value: Node,
-        new_type,
-        vectorize_axes: int | tuple[int, ...] | list[int],
-        *,
-        rounding_contract: str = "relaxed",
-        name: str | None = None,
-        metadata: Metadata = None,
-    ) -> Node:
-        """Cast a typed vector while preserving its scalar logical shape."""
-
-        return _NTTVectorizedCast.construct(
-            value,
-            new_type=new_type,
-            vectorize_axes=vectorize_axes,
-            rounding_contract=rounding_contract,
-            name=name,
-            metadata=metadata,
-        )
 
 from flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import RmsPackedDenseMatMulGlu as _FTTRmsPackedDenseMatMulGlu
 from flagmega.ir.ops.ftt.partial_rms_packed_dense_matmul_glu import PartialRmsPackedDenseMatMulGlu as _FTTPartialRmsPackedDenseMatMulGlu
@@ -2925,6 +2614,7 @@ from flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import PackedQKVPara
 from flagmega.ir.ops.ftt.paged_attention_combine import PagedAttentionCombine as _FTTPagedAttentionCombine
 from flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine as _FTTPagedAttentionGatedCombine
 from flagmega.ir.ops.ftt.paged_attention_partial import PagedAttentionPartial as _FTTPagedAttentionPartial
+from flagmega.ir.ops.ftt.paged_attention_split import PagedAttentionSplit as _FTTPagedAttentionSplit
 from flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp as _FTTDispatchedExpertsGateUp, SparseExpertsDownCombine as _FTTSparseExpertsDownCombine
 
 class _ftt:
@@ -3214,6 +2904,26 @@ class _ftt:
         )
 
     @staticmethod
+    @_op_function(_FTTPagedAttentionSplit)
+    def paged_attention_split(
+        q: Node,
+        state: Node,
+        layer_id: Node,
+        *,
+        scale: float,
+        layout: tuple[str, str, str],
+        hidden_size: int,
+        probability_rounding: str = "none",
+        name: str | None = None,
+        metadata: Metadata = None,
+    ) -> Node:
+        """Build single-owner split-KV attention with FP32 probabilities."""
+        return _FTTPagedAttentionSplit.construct(
+            q, state, layer_id, scale=scale, layout=layout, hidden_size=hidden_size,
+            probability_rounding=probability_rounding, name=name, metadata=metadata,
+        )
+
+    @staticmethod
     @_op_function(_FTTPagedAttentionPartial)
     def paged_attention_partial(
         q: Node,
@@ -3494,7 +3204,6 @@ class F:
     distributed = _distributed
     math = _math
     nn = _nn
-    ntt = _ntt
     ftt = _ftt
     shapes = _shapes
     tensors = _tensors

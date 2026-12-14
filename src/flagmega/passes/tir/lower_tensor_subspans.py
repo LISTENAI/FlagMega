@@ -11,7 +11,7 @@ from flagmega.ir.op_fusion import has_ops
 from flagmega.ir.ops.tir.buffer_subspan import dense_subspan_offset, slice_subspan_attrs
 from flagmega.ir.tir import kernel_dispatch_for_call, kernel_dispatch_of
 from flagmega.passes.tir.bufferize.alignment import storage_alignment_requirements, validate_storage_alignments
-from flagmega.passes.tir.plan_function_memory import MEMORY_SPACE_METADATA
+from flagmega.passes.tir.function_memory import MEMORY_SPACE_METADATA
 
 
 def _preserves_snapshot(module, view_id):

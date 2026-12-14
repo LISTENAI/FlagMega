@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
 from flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
 
 

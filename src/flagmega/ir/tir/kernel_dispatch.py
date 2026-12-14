@@ -168,6 +168,8 @@ class KernelDispatch(TIRStmt):
         )
         object.__setattr__(self, "semantic_facts", _freeze_mapping(self.semantic_facts))
         object.__setattr__(self, "semantic_attrs", _freeze_mapping(self.semantic_attrs))
+        if self.semantic_attrs.get("phase_plan") is not None:
+            raise IRSchemaError("KernelDispatch no longer supports phase_plan.")
         if not self.semantic_op or not self.semantic_candidate:
             raise IRSchemaError(
                 "KernelDispatch requires semantic_op and semantic_candidate."

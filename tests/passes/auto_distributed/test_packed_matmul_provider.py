@@ -7,20 +7,22 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
+from flagmega.ir.ops.distributed.boxing import chip_local_bytes
+from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
 from flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
 from flagmega.passes.auto_distributed.policy import FttDistributionPolicy
 from flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 
-def _context(*, fused_reduce=False, addend=False):
+def _context(*, fused_reduce=False, addend=False, rows=16):
 
     class Module(fm.Module):
 
         def forward(self):
-            lhs = self.input("lhs", fm.tensor_type("bfloat16", (16, 6144)), id="lhs")
+            lhs = self.input("lhs", fm.tensor_type("bfloat16", (rows, 6144)), id="lhs")
             rhs = self.input("rhs", fm.tensor_type(fm.vector_type("bfloat16", (8, 2, 8)), (384, 256)), id="rhs")
             none = fm.F.builtin.none(name="none")
-            residual = self.input("residual", fm.tensor_type(fm.vector_type("bfloat16", (8, )), (16, 256)),
+            residual = self.input("residual", fm.tensor_type(fm.vector_type("bfloat16", (8, )), (rows, 256)),
                                   id="residual")
             result = fm.F.ftt.packed_matmul(lhs, rhs, none, residual if addend else none,
                                             output_data_type=fm.DType.BFLOAT16, fused_reduce=fused_reduce,
@@ -72,6 +74,32 @@ def test_every_relation_agrees_with_op_inference_including_fused_reduce_and_adde
                                                                  context.source_call.attrs) == candidate.return_type
         if fused_reduce or addend:
             assert candidate.return_type.partial is None
+
+
+def test_fused_inter_chip_reduce_with_symbolic_rows_uses_heuristic_cost():
+    context = _context(fused_reduce=True, rows=fm.dim("rows", minimum=1, maximum=16))
+    placement = fm.Placement((2, 2), "cx", "cb")
+    row_policy = fm.SBP.split_contiguous((1,), 8)
+    lhs = fm.DistributedType(context.module.node_map["lhs"].type, (
+        row_policy, fm.SBP.split_contiguous((0,), 3072),
+    ), placement)
+    rhs = fm.DistributedType(context.module.node_map["rhs"].type, (
+        fm.SBP.split_contiguous((0,), 192), fm.SBP.broadcast(),
+    ), placement)
+    input_types = (lhs, rhs, fm.NoneType(), fm.NoneType())
+    context = replace(context, placement=placement, available_input_types=tuple((t,) for t in input_types))
+    inputs = tuple(fm.Node(f"arg{i}", "builtin.var", (), t) for i, t in enumerate(input_types))
+    attrs = context.source_call.attrs
+    output = PackedMatMul.infer_type(inputs, attrs)
+
+    assert output.partial is None
+    assert fm.local_tensor_type(output).shape[0].fixed_value == 8
+    assert chip_local_bytes(output) is None
+    assert PackedMatMul.cost_factors(inputs, attrs, output) is None
+    candidate, = (candidate for candidate in _candidates(context) if candidate.input_types == input_types)
+    assert candidate.return_type == output
+    assert candidate.objective_kind == "heuristic"
+    assert candidate.objective_model == "flagmega.packed-matmul-output-bytes/v1"
 
 
 def test_available_lhs_row_policy_survives_rhs_reduction_alignment():

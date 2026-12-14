@@ -11,6 +11,7 @@ from flagmega.ir.distributed_inference import all_broadcast, placement_of, split
 from flagmega.ir.distributed_type import SBPSplit
 from flagmega.ir.model import DistributedType, IRType, Node, SBP, SBPPartial, TensorType, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
+from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
 from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType, VectorType
 
@@ -27,12 +28,21 @@ class MatMul(OpDefinition):
     transpose_b = attribute_parameter(default=False)
     output_data_type = attribute_parameter(default=None)
     reduction_order = attribute_parameter(default="relaxed")
+    round_product = attribute_parameter(default=False)
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
         attrs = super().normalize_attrs(attributes)
         if any(not isinstance(attrs[name], bool) for name in ("transpose_a", "transpose_b")):
             raise IRSchemaError("F.math.matmul transpose flags must be bool.")
+        rounded = attrs.get("round_product", False)
+        if type(rounded) is not bool:
+            raise IRSchemaError("MatMul round_product must be a bool.")
+        if not rounded:
+            attrs.pop("round_product", None)
+        elif (attrs["transpose_a"] or not attrs["transpose_b"] or attrs.get("output_data_type") is not None
+              or attrs.get("reduction_order", "relaxed") != "relaxed"):
+            raise IRSchemaError("Rounded-product MatMul expects a transposed RHS and the input result dtype.")
         return normalize_output_data_type(normalize_reduction_order(attrs, allow_split_k4=True))
 
     @classmethod
@@ -41,8 +51,13 @@ class MatMul(OpDefinition):
         rhs_type = cls.rhs.type_of(inputs)
         lhs = tensor_of(lhs_type)
         rhs = tensor_of(rhs_type)
-        if lhs.rank != 2 or rhs.rank != 2 or lhs.dtype != rhs.dtype or isinstance(lhs.dtype, VectorType):
-            raise IRSchemaError("F.math.matmul requires rank-2 scalar tensors with matching dtype.")
+        rounded = attrs.get("round_product", False)
+        floats = {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}
+        compatible = lhs.dtype == rhs.dtype or (rounded and lhs.dtype == DType.FLOAT32 and rhs.dtype in floats)
+        if lhs.rank != 2 or rhs.rank != 2 or not compatible or isinstance(lhs.dtype, VectorType):
+            raise IRSchemaError("F.math.matmul requires compatible rank-2 scalar tensors.")
+        if rounded and (lhs.dtype not in floats or not lhs.shape[0].is_fixed or lhs.shape[0].fixed_value != 1):
+            raise IRSchemaError("Rounded-product MatMul requires a single floating-point input row.")
         lhs_m_axis, lhs_k_axis = (1, 0) if attrs["transpose_a"] else (0, 1)
         validate_reduction_order(attrs, lhs_type, lhs_k_axis)
         rhs_k_axis, rhs_n_axis = (1, 0) if attrs["transpose_b"] else (0, 1)
@@ -106,12 +121,21 @@ class MatMul(OpDefinition):
     def evaluate(cls, node, arguments, context):
         lhs = cls.lhs.read(arguments)
         rhs = cls.rhs.read(arguments)
+        if node.attrs.get("round_product"):
+            return (lhs * rhs.to(lhs.dtype)).float().sum(dim=1).to(lhs.dtype).unsqueeze(0)
         if node.attrs["transpose_a"]:
             lhs = lhs.transpose(-2, -1)
         if node.attrs["transpose_b"]:
             rhs = rhs.transpose(-2, -1)
         return matmul_value(lhs, rhs, node.attrs.get("output_data_type"), context,
                             reduction_order=node.attrs.get("reduction_order"))
+
+    @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        return projection_cost_factors(
+            inputs, return_type, k_axis=0 if attrs.get("transpose_a") else 1,
+            is_fp32_strict=tensor_of(inputs[0].type).dtype == DType.FLOAT32,
+        )
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

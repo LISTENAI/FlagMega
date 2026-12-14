@@ -9,8 +9,50 @@ from flagmega.ir.distributed_type import SBPSplit
 from flagmega.ir.memory_effect import (
     MemoryAccessMode, MemoryEffectKind, MemoryOwnerAccess, expand_memory_effect,
 )
-from flagmega.ir.model import DistributedType
+from flagmega.ir.model import DistributedType, RefType, TensorType, logical_type
 from flagmega.ir.types import VectorType
+
+
+def transfer_dtype_mismatch(implementation, argument_types):
+    """Return the first invalid source/workspace element dtype pairing."""
+    pipeline = implementation.transfer_pipeline
+    if pipeline is None:
+        return None
+    for channel in pipeline.channels:
+        sources, workspaces = channel.source_argument_indices, channel.shared_workspace_indices
+        # Paired staging uses positional fields. A shared scratch channel may
+        # reuse its workspaces across multiple sources or tile one source into
+        # several workspaces. Such channels require a common element dtype.
+        pairs = zip(sources, workspaces, strict=True) if len(sources) == len(workspaces) else (
+            (source, workspace) for source in sources for workspace in workspaces
+        )
+        for source, workspace in pairs:
+            if source >= len(argument_types):
+                raise IRVerificationError(f"Transfer channel {channel.name!r} has invalid transfer source operand {source}.")
+            tensor = argument_types[source]
+            if channel.inplace_partition is not None:
+                try:
+                    _, tensor = channel.inplace_partition.source_leaf(tensor)
+                except IRVerificationError as exc:
+                    return str(exc)
+            else:
+                path = channel.source_field_path
+                if (not path and implementation.family == "paged_attention_partial"
+                        and isinstance(tensor, RefType) and tensor.name == "paged_attention_kv_cache"
+                        and channel.name in {"key", "value"}):
+                    # Older split-attention checkpoints used the cache Ref directly.
+                    path = ("kv_caches",)
+                for field in path:
+                    tensor = dict(tensor.fields).get(field) if isinstance(tensor, RefType) else None
+            tensor = logical_type(tensor)
+            if not isinstance(tensor, TensorType):
+                return f"transfer channel {channel.name!r} source operand {source} must be a tensor."
+            dtype = tensor.dtype.elem_type if isinstance(tensor.dtype, VectorType) else tensor.dtype
+            shared = implementation.shared_workspaces[workspace]
+            if dtype != shared.type.dtype:
+                return (f"transfer channel {channel.name!r} source operand {source} has element dtype "
+                        f"{dtype.value}, but shared workspace {shared.name!r} has dtype {shared.type.dtype.value}.")
+    return None
 
 
 def verify_transfer_sources(function, dispatch, implementation, *, check_alignment=True, stage=None):
@@ -51,6 +93,11 @@ def verify_transfer_sources(function, dispatch, implementation, *, check_alignme
             if check_alignment and alignment is not None and channel.source_alignment_bytes > alignment:
                 fail(f"implementation exceeds the declared alignment of {name!r}: "
                      f"{channel.source_alignment_bytes} bytes required, exceeding its {alignment}-byte storage contract.")
+    mismatch = transfer_dtype_mismatch(
+        implementation, tuple(function.parameter_map[name].type for name in dispatch.arguments)
+    )
+    if mismatch is not None:
+        fail(mismatch)
 
 
 def _verify_inplace_partition(function, dispatch, implementation, channel, name, fail):
@@ -105,4 +152,4 @@ def _verify_inplace_partition(function, dispatch, implementation, channel, name,
     return leaf_index
 
 
-__all__ = ["verify_transfer_sources"]
+__all__ = ["transfer_dtype_mismatch", "verify_transfer_sources"]

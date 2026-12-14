@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v python3 >/dev/null 2>&1 || exit 0; f=\"$CLAUDE_PROJECT_DIR/src/flagmega/optimize/hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" context",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v python3 >/dev/null 2>&1 || exit 0; f=\"$CLAUDE_PROJECT_DIR/src/flagmega/optimize/hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" context",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v python3 >/dev/null 2>&1 || exit 0; f=\"$CLAUDE_PROJECT_DIR/src/flagmega/optimize/hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" guard",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v python3 >/dev/null 2>&1 || exit 0; f=\"$CLAUDE_PROJECT_DIR/src/flagmega/optimize/hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

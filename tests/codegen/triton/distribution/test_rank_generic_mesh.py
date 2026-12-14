@@ -9,7 +9,7 @@ from flagmega.codegen.triton.kernel_call_renderers import (
     _partial_group_owner_expression,
     _partial_group_owner_expression_for_axes,
 )
-from flagmega.codegen.triton.physical_access import (
+from flagmega.codegen.triton.layout.physical_access import (
     emit_local_scalar_offset, )
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
 from flagmega.codegen.triton.tir_package import _local_mesh, _mesh_context
@@ -68,7 +68,7 @@ def test_rank_three_mesh_uses_row_major_coordinates_without_2d_aliases():
     })
 
     source = TritonTemplateRegistry().render(
-        "kernels/elementwise/silu.py.jinja",
+        "kernels/elementwise/elementwise/silu.py.jinja",
         {
             **mesh,
             "distributed_entry": True,
@@ -94,7 +94,7 @@ def test_unit_non_block_axes_are_zero_and_excluded_from_physical_mesh():
         "hierarchy_levels": "cdb",
     })
     source = TritonTemplateRegistry().render(
-        "kernels/elementwise/silu.py.jinja",
+        "kernels/elementwise/elementwise/silu.py.jinja",
         {
             **mesh,
             "distributed_entry": True,
@@ -115,7 +115,7 @@ def test_chip_axis_lowers_to_device_mesh_and_runtime_rank():
         "hierarchy_levels": "cbb",
     })
     source = TritonTemplateRegistry().render(
-        "kernels/elementwise/silu.py.jinja",
+        "kernels/elementwise/elementwise/silu.py.jinja",
         {
             **mesh,
             "distributed_entry": True,
@@ -148,7 +148,7 @@ def test_ordinary_entry_retains_logical_mesh_coordinates_as_zero():
         "hierarchy_levels": "bb",
     })
     source = TritonTemplateRegistry().render(
-        "kernels/elementwise/silu.py.jinja",
+        "kernels/elementwise/elementwise/silu.py.jinja",
         {
             **mesh,
             "distributed_entry": False,

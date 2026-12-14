@@ -67,8 +67,8 @@ def _artifact(tmp_path, name, module, target):
 def test_amd_targets_resolve_the_amd_native_gguf_template(kernel, architecture):
     registry = TritonTemplateRegistry()
     assert registry.resolve(KernelTemplateSpec(kernel, "simt", "amd", architecture)) == \
-        f"kernels/{kernel}/platforms/amd/simt.py.jinja"
-    assert registry.resolve(KernelTemplateSpec(kernel, "simt", "nvidia", "sm120")) == f"kernels/{kernel}/simt.py.jinja"
+        f"kernels/quantized/{kernel}/platforms/amd/simt.py.jinja"
+    assert registry.resolve(KernelTemplateSpec(kernel, "simt", "nvidia", "sm120")) == f"kernels/quantized/{kernel}/simt.py.jinja"
 
 
 @pytest.mark.parametrize("encoding", ("IQ4_XS", "Q4_K"))
@@ -166,7 +166,7 @@ def amd_helpers(tmp_path):
     registry = TritonTemplateRegistry()
     source = "import triton\nimport triton.language as tl\n"
     for kernel in ("block_fp8", "matmul_glu"):
-        source += registry.render(f"kernels/{kernel}/platforms/amd/simt.py.jinja", {"tn": 16, "mesh_size": 1})
+        source += registry.render(f"kernels/quantized/{kernel}/platforms/amd/simt.py.jinja", {"tn": 16, "mesh_size": 1})
     source += '''
 @triton.jit
 def rows_kernel(source, weight, output, N: tl.constexpr, K: tl.constexpr, ROW_BYTES: tl.constexpr,
@@ -177,9 +177,9 @@ def rows_kernel(source, weight, output, N: tl.constexpr, K: tl.constexpr, ROW_BY
         offsets = row.to(tl.int64) * ROW_BYTES
         if FAMILY == "linear":
             if ENCODING == "IQ4_XS":
-                _flagmega_iq4_xs_linear_local_tile(source, weight, output, offsets, row, mask, K)
+                _flagmega_amd_iq4_xs_linear_local_tile(source, weight, output, offsets, row, mask, K)
             else:
-                _flagmega_q4_k_linear_local_tile(source, weight, output, offsets, row, mask, K)
+                _flagmega_amd_q4_k_linear_local_tile(source, weight, output, offsets, row, mask, K)
         else:
             if ENCODING == "IQ4_XS":
                 result = _flagmega_iq4_xs_dot(source, weight, offsets, mask, K)

@@ -105,7 +105,7 @@ def test_invalid_projection_geometry_is_rejected(kwargs):
 
 def test_named_projection_pattern_preserves_direction_and_operand_identity():
     from flagmega import pattern_match as pm
-    from flagmega.ir.ops.nn.mla_projection import MlaProjection
+    from flagmega.ir.ops.nn.attention.mla_projection import MlaProjection
 
     source = graph(lanes=(2, 4))
     node = next(n for n in source.nodes if n.op == "nn.mla_projection")
@@ -123,7 +123,7 @@ def test_candidate_rejects_unimplemented_device_contracts(tokens, backend, messa
     from flagmega.errors import CodegenError
     from flagmega.targets import NvidiaSm90Target
     from flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
-    from flagmega.targets.nvidia.mla import NvidiaMlaProjectionSemanticTIRCandidateProvider
+    from flagmega.targets.nvidia.ops.attention.mla import NvidiaMlaProjectionSemanticTIRCandidateProvider
 
     source = graph(tokens=tokens)
     target = NvidiaSm90Target() if backend == "nvidia" else IluvatarBiV150Target()

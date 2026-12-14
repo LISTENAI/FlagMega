@@ -33,7 +33,7 @@ def test_explicit_raw_rms_glu_has_a_registered_five_input_contract():
 
 
 def test_ordinary_glu_correctly_rejects_unnormalized_fp32():
-    from flagmega.ir.ops.nn.packed_dense_matmul_glu import PackedDenseMatMulGlu
+    from flagmega.ir.ops.nn.matmul.packed_dense_matmul_glu import PackedDenseMatMulGlu
     raw, _, _, gate, up = _arguments()
     with pytest.raises(IRSchemaError, match='dtype/K'):
         PackedDenseMatMulGlu.prepare((raw, gate, up), {})

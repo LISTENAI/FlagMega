@@ -6,7 +6,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.norm_stats import NormStats
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
 from flagmega.errors import IRSchemaError
 
 

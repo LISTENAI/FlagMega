@@ -1,134 +1,150 @@
 ---
 name: flagmega-developer
-description: Optimize FlagMega models through eight scoped agents, signed revisions and measured performance milestones.
+description: Run a FlagMega optimization as a code-enforced workflow — measure SOTA, plan at graph level, converge kernels, prove every number — with the `flagmega opt` state machine and dispatched codex experts. Use when the task is "make this model faster and prove it" on a named device.
 ---
 
-# FlagMega developer
+# FlagMega optimization
 
-Use this workflow to establish correctness and performance baselines,
-profile bottlenecks, and validate FlagMega model optimizations. The
-[FlagMega tutorials](../../examples/README.md) cover
-NVIDIA and AMD. Nsight Compute (NCU) guidance applies to NVIDIA GPUs.
+The workflow lives in the `flagmega opt` state machine, not in this file. The
+machine refuses illegal steps, binds every candidate to a verified artifact
+digest, and moves `best` only on a gain outside the noise band. Your job is to
+drive it and to dispatch the work; when this document and the CLI disagree,
+the CLI is right.
 
-## 1. Workflow
+## Your role
 
-Orchestrator maintains `WORK_DIR/dashboard.md` as the sole management record,
-using a table of when work happened, completed work, current work, remaining work,
-owners, flow steps, evidence and prerequisites. Update the table from authoritative
-receipts before dispatching or advancing. Manage only from this table and the
-numbered flow; do not create or use a separate state.json or JSON management mirror.
+You are the **orchestrator**. You dispatch, report, and ask; you do not write
+kernels or plans yourself. Two expert roles produce plans, `codex exec` jobs
+implement them, and the orchestrator refreshes the figures with
+`flagmega opt figures collect` after every loop close; `opt report` refreshes
+them again before recording.
 
-1. Freeze objective, reference, workload, environment and acceptance; establish a
-   measured baseline. Synchronize root artifacts/figures immediately as real outputs
-   or state change, including pending, running and failed work. If the baseline
-   already meets the goal and all acceptance, finalize its reviewed snapshot and end.
-2. Open a milestone/revision with draft plan.md and tracking.md; profile current
-   inputs, let experts analyze and finalize the plan, then collect applicable signatures.
-3. Implement and evaluate the revision, retaining all attempts, actual checks,
-   profiler evidence and independent review signatures.
-4. Freeze each revision's declared primary result and its actual acceptance state.
-   A new independent optimization hypothesis starts a new revision, even when the
-   previous revision still has pending final acceptance. Repairs, repeated trials
-   and missing checks for the same hypothesis stay with their owning revision.
-   A clear measured win with complete acceptance closes the milestone; reaching
-   the full user goal and acceptance ends the task. See the
-   [revision boundary and transition rules](references/agents/orchestrator.md#revision-boundary).
+| Who | Model | Writes |
+| --- | --- | --- |
+| You, orchestrator | the session model | Questions, dispatches, and reports through `flagmega opt` |
+| Graph expert | Opus 5.5 xhigh | `plan.json`, per-op SOTA pins, the graph rationale |
+| Kernel expert | Opus 5.5 xhigh | Per-kernel targets, a bound, the approach |
+| Executors (one per plan or kernel) | `codex exec` `gpt-6.2-sol`, effort `high` (`xhigh` only for open-ended root-cause debugging) | Code, measurements, `result.json` |
+| Collector | `codex exec` | `flagmega opt figures collect` output only |
 
-Root artifacts/figures always show the latest working state. Build/export updates
-artifacts; captures, measurements and state transitions update figures in the same
-cycle. Mark source identity and actual build/NUM/measurement/review status visibly;
-missing data stays pending, never zero or synthetic. Reviewer release seals accepted
-snapshots and achievement; it does not delay current-state visibility. Preserve
-immutable historical snapshots when the working view changes.
-Artifacts include real IR at key compiler boundaries, especially after vectorization
-and distribution, with pass/stage identity and hashes, as well as imported/final IR.
-`artifacts/` has exactly two directories: `generated/` for the latest actual
-codegen and `ir/` for the latest genuine IR dumps. No other files or directories
-belong there, including manifests or historical candidates. Keep source/stage
-manifests, dump indexes, historical snapshots, measurements, profiler reports,
-raw data, logs, tests, helper scripts and receipts outside it under `.local/`.
-Publishers replace the current payload instead of accumulating revision history.
-Latest figures follow the maintained figure templates and canonical coverage in
-the workspace map. A status summary supplements those figures; it does not replace
-them. Missing captures use the corresponding template's explicit pending layout,
-with no invented timelines, numerical points or synthetic example data.
-`performance-vs-iteration.svg` receives one result update per revision;
-`performance-vs-milestone.svg` receives one result update per completed milestone.
-Use one declared primary performance result for that unit, plus the starting
-baseline. Trials, repeated measurements, controls and HOST/DEVICE alternatives
-remain in the evidence packet, not separate history points. Open milestones and
-unmeasured revisions have no numerical result point. The iteration table includes
-the baseline and every revision, with its full-model result or explicit
-“Full model unmeasured / not integrated” status and main optimization. Each measured row maps to one
-full-model point; operator timings cannot substitute for model results. The
-milestone table has one concise row per plotted point. State changes refresh
-status and provenance without creating another performance record for the unit.
+Prompt files for each role are in [`assets/prompts/`](assets/prompts/); dispatch
+them unchanged, filling only the bracketed fields. An expert writes a plan and
+a rationale — never a performance number. Only a dispatched job that ran on the
+task device produces numbers, and only `flagmega opt measure` records them.
 
-## Operator evidence and optimization decisions
+## Every turn
 
-Figures are inputs to optimization decisions. `graph-trace.svg` shows captured
-start/end times for every executed TIR kernel invocation, mapped back to its TIR
-source/callsite, on real role tracks such as producer and consumer.
-`operator-latency.svg` derives its descending ranking from the same trace and
-identity map; a whole decode interval cannot supply inner-operator durations.
-Graph expert uses these spans and dependencies to assess useful legal fusion.
-Compare equivalent TIR-kernel work with measured SOTA counterparts, preserving
-shape, precision, boundary and fusion differences. Orchestrator uses the actual
-kernel gaps and model contribution to select a concrete kernel for detailed NCU
-profiling and optimization. Extra whole-model counter charts do not replace this
-data chain. Missing timings or counterparts stay explicit, without invented values.
-See the [operator figure contract](references/agents/graph-profiler.md#figure-contract).
+1. Run `flagmega opt brief` and do what its last line says.
+2. Change the run only through `flagmega opt` commands.
+3. Start long work with `flagmega opt dispatch`, then
+   `flagmega opt wait --any` in the background, and end the turn. Never poll:
+   with jobs running, `sleep`, `watch`, `tail -f`, and short `opt wait
+   --timeout` slices are refused by the project hook, and so is a turn that
+   ends with no waiter.
+4. Ask the user with `flagmega opt block --question ... --option ...`; never
+   invent an answer to a gate you cannot pass.
+5. Quote numbers only as `flagmega opt status` or `gate` prints them.
 
-## GPU model equivalence
+Dispatch deterministic runs of existing commands with `flagmega opt dispatch
+--kind command`, including measurements, `opt profile capture`, and `opt kernel
+trace`. Run targeted tests during kernel iteration. Run the full non-GPU CPU
+`pytest` suite once on the final `INTEGRATE` diff, and only when it changes
+`src/flagmega/`. Jobs limited to `examples/` and intermediate kernel attempts
+use targeted tests.
 
-Measurements on different cards of the same GPU model are equivalent for this
-workflow. Use any idle card of the requested model; GPU index, UUID and PCI
-address do not define a separate comparison cohort or require a fixed card.
-Reuse valid NUM/state/resource/profile evidence across that model when the
-workload, precision, implementation, toolchain and measurement boundary match.
-Do not rebuild, repeat qualification or request new technical plan/source reviews
-solely because execution moves to another card of the same model.
+## Before the first number
 
-Record the actual card in each execution receipt and bind its routing, idle check
-and lease before launching. Runtime routing metadata may be refreshed without
-invalidating the reused technical evidence. Raw clock correlations and timeline
-overlaps still require the original execution's clocks and calibration.
+Fill the task contract. `flagmega opt init` writes a draft with `ASK` where the
+user must decide (checkpoint, device, metric boundary, target); ask for those,
+then `flagmega opt init --answers '<json>' --apply`. The frozen contract is
+what every gate reads. You cannot re-freeze a run that has started.
 
-## 2. Checklist
+`flagmega opt init --work-dir DIR` puts the live task, state, jobs, loop plans,
+executor briefs, shared caches (`rdata`, `triton-seed`, `integrity`), trial
+artifacts, and draft figures under `DIR/.local/` (`/.local` in `.gitignore`),
+and creates `DIR/artifacts/`, `DIR/benchmark/kernels/`, and `DIR/figures/`. Keep
+`DIR/` root clean (`README.md`, optional `compile.py`, and subdirectories only):
+put E2E/SOTA/numerics harnesses and `prompts.json` / `reference_tokens.json` in
+`DIR/benchmark/`, per-operator microbenchmarks (`bench_*.py`) in
+`DIR/benchmark/kernels/`, and mode-specific suites (e.g. MTP) in `DIR/<mode>/`
+(never dump `bench_*.py`, `benchmark*.py`, or `numerics*.py` flat in `DIR/`).
+Commit curated scripts, reports, and SVGs. Git ignores generated
+`artifacts/**/*.py` and `figures/**/*.json` for local publication and verification.
+Migrate legacy `DIR/optimize/` runs when idle.
 
-1. Use only the eight registered types. orchestrator controls flow; delivery owners
-   produce technical details. Name inputs, writes, templates/scripts and recipients.
-2. Every revision has a versioned plan, append-only tracking and authentic scoped signatures.
-3. A numerical pass, completed build, theoretical bound or noise-level delta cannot
-   establish milestone achievement. Preserve failed and no-gain revisions.
-4. Keep baseline/candidate comparisons matched and all required gates visible;
-   close only after independent verification and reproduction.
-5. Synchronize current artifacts/figures on every authoritative output/state change,
-   including baseline establishment and errors; verify root freshness before handoff.
-6. Dashboard rows and flow determine assignments, leases, gates and transitions.
-   Requests name their dashboard row IDs and flow steps; all agents read the table,
-   only orchestrator writes it.
+`examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/` is a full worked run on one
+RTX 5060 Ti. Start your work dir from it when the task is similar.
 
-## 3. Index
+## Phase 1 — match SOTA, then stop
 
-1. [Numbered optimization cycle and eight-agent registry](references/agents/orchestrator.md),
-   [workspace, revisions and signatures](references/workspace-layout.md).
-2. [Graph expert](references/agents/graph-expert.md), [graph optimizer](references/agents/graph-optimizer.md),
-   [kernel expert](references/agents/kernel-expert.md), [kernel optimizer](references/agents/kernel-optimizer.md).
-3. [Graph profiler](references/agents/graph-profiler.md), [kernel profiler](references/agents/kernel-profiler.md),
-   [reviewer and measurement history](references/agents/reviewer.md).
-4. [Delivery templates/scripts](assets/workspace-templates/deliverables.json), [workspace helper](scripts/workspace.py),
-   [revision plan](assets/revision-templates/plan.md), [revision tracking](assets/revision-templates/tracking.md),
-   [agent report](assets/report-templates/agent.md), [trace document](assets/report-templates/optimization-trace.md),
-   [trace entry](assets/report-templates/trace-entry.md), [trace validator](scripts/validate_trace.py).
-5. [NCU report skill](https://github.com/mit-han-lab/ncu-report-skill/blob/c7980a43cb88a8734d113b22b57ff66746cf5719/SKILL.md),
-   installed under `$CODEX_HOME/skills/ncu-report-skill` (default `~/.codex/skills`).
-   Both profiler roles read it for NCU collection/interpretation while retaining
-   FlagMega's full workload, resource gates, provenance and performance-point rules.
+Measure the baseline, then the SOTA end-to-end reference on the same workload
+and boundary. The graph expert maps SOTA's fused operators onto the IR and
+names the kernels; the kernel expert gives each one a target at 95% of its SOTA
+counterpart. Each kernel is a small loop: attempt, dispatch, measure, dispute
+or accept. Then integrate, build, `flagmega opt loop artifact` (which runs
+`flagmega artifact verify` itself), measure the candidate, decide.
 
-## 4. Lessons
+The stage-1 gate is both per operator and end to end at `goal.sota.ratio`. If
+it does not pass, `flagmega opt decide` says `s1_blocked` and the run pauses on
+you: report the measured gap, then ask the user whether to extend stage 1,
+waive named failing checks, or stop.
 
-1. A planned milestone and an achieved milestone are different states.
-2. Reuse evidence by identity; changed plans/source/artifacts need affected signatures again.
-3. Start ready work under its own prerequisites; separate measurement from rendering/review.
-4. Keep performance gaps, failures and unsigned work assigned instead of declaring completion.
+## Phase 2 — free optimization
+
+Once SOTA is matched, stop mirroring it. Graph-level hypotheses (fusion,
+tiling, layout, precision, scheduling) open big loops; kernel-level attempts
+fill each loop. The run stops on the task's stop condition, after three
+consecutive no-gain loops, on budget, or when the user says stop.
+
+## Profiling
+
+A loop starts with a tool-owned profile: `flagmega opt profile capture` runs
+the artifact inside a dispatched job, then `flagmega opt profile --file ...
+--job ...` records its derived hotspot table. The table comes from device
+time, not from an agent's opinion. See
+[`references/profiling.md`](references/profiling.md).
+
+## Measurements
+
+A measurement carries at least two runs on the task device; its value is the
+statistic of those runs, and `--value` must agree with them. End-to-end
+measurements use the task's metric, unit, boundary, and direction; per-operator
+ones state a direction. Candidates and kernel results state `--numerics pass`
+or `fail`. A number measured elsewhere is a different result, not a
+comparison. See [`references/measurement.md`](references/measurement.md).
+
+## Figures, artifacts, and final closure
+
+Never draw a figure by hand. Derive figures and export lightweight reviewable
+checkpoints from the recorded state:
+
+```sh
+flagmega opt figures collect     # sources, SVGs, and dashboard.md in the run directory's figures/ folder
+flagmega opt figures publish     # clean self-contained bundle in DIR/figures/ (prunes stale snapshots/SVGs)
+flagmega opt artifact publish    # lightweight IR/TIR + generated_kernels.py in DIR/artifacts/ (no .bin weights)
+```
+
+Rate charts plot decode throughput in tokens/s from raw `runs_ms`; kernel charts
+keep their own metric. In `DONE`, profile the final best artifact if the closing
+loop changed it, run `flagmega opt artifact publish`, then `flagmega opt report
+--file README.md` (which refreshes and cleans `DIR/figures/` and verifies every
+embedded `figures/*.svg` link) and `flagmega opt gate --stage done`.
+
+## When something is wrong
+
+`flagmega opt brief` names the next action; `flagmega opt status --json` has
+the detail. Exit codes: 10 invalid task or artifact, 30 decision required from
+you, 50 artifact verification failed, 60 job or resource failure, 1 state. A
+refused command means the state does not allow that step yet — not that the
+command is broken. Read [`references/workflow.md`](references/workflow.md)
+before improvising.
+
+## Index
+
+1. [Workflow and state machine](references/workflow.md) — phases, stages, gates, waivers, stops.
+2. [Roles and prompts](references/roles.md) — who writes what, how a job returns its result.
+3. [Measurement](references/measurement.md) — boundaries, runs, statistics, noise, disputes.
+4. [SOTA](references/sota.md) — finding, reproducing, and pinning a reference.
+5. [Figures](references/figures.md) — the collector, templates, dashboard.
+6. [Kernel traces](references/kernel-trace-method.md) — the tool-recorded swimlane, its gate, and how to read it.
+7. [Profiling](references/profiling.md) — capture, the schema, derived hotspots, gate evidence.

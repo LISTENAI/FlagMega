@@ -6,7 +6,7 @@ import copy
 
 import pytest
 
-from flagmega.codegen.triton.amd_prefetch import (
+from flagmega.codegen.triton.layout.amd_prefetch import (
     add_next_invocation_qkv_prefetch,
     add_split_k_weight_tile_prefetch,
 )

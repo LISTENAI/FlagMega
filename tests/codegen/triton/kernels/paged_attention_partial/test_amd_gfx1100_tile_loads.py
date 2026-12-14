@@ -23,10 +23,10 @@ def _loop(source):
 
 def test_gfx1100_resolves_its_own_template():
     assert TritonTemplateRegistry().resolve(_GFX1100) == (
-        "kernels/paged_attention_partial/platforms/amd/gfx1100/decode_t16.py.jinja")
+        "kernels/attention/paged_attention_partial/platforms/amd/gfx1100/decode_t16.py.jinja")
     assert TritonTemplateRegistry().resolve(
         KernelTemplateSpec("paged_attention_partial", "decode_t16", "amd",
-                           "gfx1201")) == "kernels/paged_attention_partial/platforms/amd/decode_t16.py.jinja"
+                           "gfx1201")) == "kernels/attention/paged_attention_partial/platforms/amd/decode_t16.py.jinja"
 
 
 def test_gfx1100_tile_loads_are_unmasked_and_block_ids_load_one_tile_ahead():

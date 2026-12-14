@@ -6,9 +6,9 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.sparse_experts import SparseExperts
-from flagmega.ir.ops.nn.sparse_experts_dispatch import SparseExpertsDispatch
-from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
+from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
+from flagmega.ir.ops.nn.moe.sparse_experts_dispatch import SparseExpertsDispatch
+from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine
 from flagmega.passes.target_independent import decompose_complex_ops
 from tests.sparse_experts.helpers import operand_types
 from tests.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference

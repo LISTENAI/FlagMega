@@ -242,7 +242,7 @@ def test_profile_ir_loads_and_runs_normal_passes_without_tutorial_imports(model,
         sys.executable, "-c",
         ("import sys; from flagmega.ir import load_module; "
          "from flagmega.passes.target_independent import decompose_complex_ops; "
-         "from flagmega.passes.form_qkv_rope_with_cache import form_qkv_rope_with_cache; "
+         "from flagmega.passes.graph.attention.form_qkv_rope_with_cache import form_qkv_rope_with_cache; "
          f"m=load_module({str(path)!r}); assert m.semantic_hash == {selected.semantic_hash!r}; "
          "m=form_qkv_rope_with_cache(decompose_complex_ops(m)); "
          "assert sum(n.op == 'nn.qkv_rope_with_cache' for n in m.nodes) == 1; "

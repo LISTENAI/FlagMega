@@ -1,6 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
 from flagmega import ir as fm
@@ -68,9 +69,10 @@ def test_rule_does_not_form_an_empty_query_reduction():
     assert _rewrite(original) == original
 
 
-def test_decomposed_reference_evaluator_matches_original_attention():
+@pytest.mark.parametrize("split_count", [1, 8])
+def test_decomposed_reference_evaluator_matches_original_attention(split_count):
     original = _Graph().build()
-    rewritten = _rewrite(original)
+    rewritten = DataflowRewriter((decompose_paged_attention_rule(0, split_count),)).rewrite(original)
     state = create_paged_attention_state(PagedAttentionStateConfig(1, 2, 8, block_size=4, num_blocks=2))
     key = torch.arange(16, dtype=torch.float32).reshape(2, 8).to(torch.bfloat16)
     value = (key.float() + 10).to(torch.bfloat16)

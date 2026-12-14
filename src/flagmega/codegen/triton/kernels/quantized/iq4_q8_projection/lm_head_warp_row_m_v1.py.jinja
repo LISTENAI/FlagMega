@@ -1,0 +1,8 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+{% for call in render_calls if call.variant == "lm_head_warp_row_m_v1" %}
+from flagmega.codegen.triton.renderers.quantized.iq4_q8_lm_head import {{ call.jit_entry }} as _{{ call.symbol }}_impl
+
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _{{ call.symbol }}_impl({{ call.pointers | join(', ') }}{% for name, value in call.constexprs.items() %}, {{ name }}={% if value is sameas true %}True{% elif value is sameas false %}False{% else %}{{ value }}{% endif %}{% endfor %})
+{% endfor %}

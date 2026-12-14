@@ -175,9 +175,9 @@ def test_real_package_guard_keeps_arguments_leaf_and_external_grid_barriers():
     ]
     assert len(barriers) == 2 and barriers[0].lineno < guarded.lineno < barriers[1].lineno
     leaf_context = {**mesh, "distributed_entry": True, "num_warps": 4, "render_calls": [call]}
-    leaf = registry.render("kernels/norm_stats/_function.py.jinja", leaf_context)
+    leaf = registry.render("kernels/norm/norm_stats/_function.py.jinja", leaf_context)
     leaf_context["render_calls"] = [{**call, "participation_active": "True"}]
-    assert registry.render("kernels/norm_stats/_function.py.jinja", leaf_context) == leaf
+    assert registry.render("kernels/norm/norm_stats/_function.py.jinja", leaf_context) == leaf
 
 
 @pytest.mark.parametrize("mutation", [

@@ -1,0 +1,11 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: routed_bank_down/dp4a_q5_k platform=nvidia architecture=sm90
+from flagmega.codegen.triton.renderers.moe.routed_bank_down import routed_down
+
+{% for call in render_calls if call.family == "routed_bank_down" and call.variant == "dp4a_q5_k" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    routed_down({{ call.pointers | join(", ") }}, {{ call.hidden_size }}, {{ call.expert_rows }},
+                {{ call.tile_n }}, Q5=True, ALIGNED={{ call.bank_aligned }},
+                EXACT_DIV={{ call.exact_div }}, CACHE={{ call.weight_cache }})
+{% endfor %}

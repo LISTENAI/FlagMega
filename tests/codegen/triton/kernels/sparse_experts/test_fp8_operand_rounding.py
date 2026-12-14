@@ -82,7 +82,7 @@ def test_block_scaled_gate_up_rounds_weight_before_swiglu(tmp_path, monkeypatch,
     if not is_nvidia_sm90():
         pytest.skip("SM90 CUDA is required")
     from flagmega.compiler import Compiler
-    from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+    from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 
     from tests.codegen.triton.kernels.sparse_experts import helpers
     from tests.codegen.triton.kernels.sparse_experts.test_pipeline import pipeline_target

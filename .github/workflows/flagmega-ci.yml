@@ -49,5 +49,7 @@ jobs:
       backend: nvidia
       gpu-env-var: CUDA_VISIBLE_DEVICES
       cpu-only: true
+      # Match the hosted runner so CPU-heavy tests do not starve the hook subprocess.
+      cpu-workers: 4
       python-version: '3.12'
       flagtree-ref: ${{ inputs.flagtree-ref }}

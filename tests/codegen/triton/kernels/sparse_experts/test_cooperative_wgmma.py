@@ -11,10 +11,10 @@ import pytest
 from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.options import CompileOptions
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.nvidia.sparse_experts import sparse_experts_cooperative_implementations
+from flagmega.targets.nvidia.ops.moe.sparse_experts import sparse_experts_cooperative_implementations
 
 from tests.codegen.triton.kernels.sparse_experts.test_wgmma_runtime import expert_module
 from tests.devices import is_nvidia_sm90
@@ -288,7 +288,7 @@ def test_cooperative_complete_stage_bitwise(tmp_path, tokens, routes, rows, redu
 
 @pytest.fixture(scope="module")
 def cooperative_raw():
-    from flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagmega.codegen.triton.abi.call_abi import describe_kernel_call_abis
 
     placement = fm.Placement((4, 8, 16), "cyx", "cbb")
     graph = stage_graph(placement=placement, rows=2048, readonly=True)
@@ -304,7 +304,7 @@ def cooperative_raw():
 @pytest.mark.parametrize("chip", [0, 3])
 def test_chip_peer_addresses_match_compact_component_abi(cooperative_raw, chip):
     import torch
-    from flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagmega.codegen.triton.renderers.moe.gate_up import sparse_experts_gate_up_call
 
     raw = deepcopy(cooperative_raw)
     call = sparse_experts_gate_up_call(raw)
@@ -362,7 +362,7 @@ def test_chip_peer_addresses_match_compact_component_abi(cooperative_raw, chip):
     ],
 )
 def test_cooperative_rejects_unproved_physical_access(cooperative_raw, group, formal, changes):
-    from flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagmega.codegen.triton.renderers.moe.gate_up import sparse_experts_gate_up_call
     from flagmega.errors import CodegenError
 
     raw = deepcopy(cooperative_raw)

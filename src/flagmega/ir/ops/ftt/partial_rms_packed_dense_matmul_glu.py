@@ -10,8 +10,8 @@ from flagmega.ir.distributed_type import ReduceOp, chip_data_type, local_tensor_
 from flagmega.ir.model import DistributedType, Node
 from flagmega.ir.memory_effect import MemoryEffect
 from flagmega.ir.ops.core import OpCost, OpCostFactors, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.ops.nn.norm_apply import NormApply
-from flagmega.ir.ops.nn.packed_dense_matmul_glu import PackedDenseMatMulGlu
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
+from flagmega.ir.ops.nn.matmul.packed_dense_matmul_glu import PackedDenseMatMulGlu
 from flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import RmsPackedDenseMatMulGlu, composition_nodes
 from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType

@@ -4,7 +4,7 @@
 from dataclasses import replace
 import pytest
 from flagmega import ir as fm
-from flagmega.codegen.triton.fusion import fusion_rules
+from flagmega.codegen.triton.layout.fusion import fusion_rules
 from flagmega.passes.rewriter import DataflowPass
 from flagmega.rules.neutral._utility import make_node
 from tests.devices import is_nvidia_sm90
@@ -85,6 +85,23 @@ def test_lane_regrouping_is_not_admitted_as_coordinate_preserving():
     source = fm.verify_module(replace(source, nodes=(x, broadcast, wide)))
     result = fm.verify_module(DataflowPass('Fuse', fusion_rules()).run(source))
     assert result.node_map['wide'].op == 'ftt.vectorized_cast'
+
+
+def test_packed_binary_keeps_lane_regrouping_in_a_separate_cast():
+    mesh = fm.Placement((2, 2), 'yx', 'bb')
+    kind = fm.DistributedType(fm.tensor_type('bfloat16', (1, 4, 64)),
+                              (fm.SBP.broadcast(), fm.SBP.broadcast(), fm.SBP.split_contiguous((0, 1), 16)), mesh)
+    lhs, rhs = (fm.Node(name, 'builtin.var', (), kind, attrs={'name': name}) for name in ('lhs', 'rhs'))
+    packing = {'axes': (2,), 'lanes': (8,)}
+    mul = make_node('math.vectorized_binary', 'mul', (lhs, rhs),
+                    {'binary_op': 'mul', 'lhs_pack': packing, 'rhs_pack': packing}, {})
+    wide = make_node('ftt.vectorized_cast', 'wide', (mul,),
+                     {'new_type': fm.vector_type('float32', (2, 4)), 'vectorize_axes': (2, 2)}, {})
+    source = fm.verify_module(fm.IRModule('distributed', 'frozen_constants', (lhs, rhs, mul, wide),
+                                          (fm.Function('main', ('lhs', 'rhs'), ('wide',)),), 'main'))
+    result = fm.verify_module(DataflowPass('Fuse', fusion_rules()).run(source))
+    assert result.node_map['wide'].op == 'ftt.vectorized_cast'
+    assert result.node_map['mul'].type == mul.type
 
 
 def test_partial_reduction_does_not_absorb_numeric_boundaries():

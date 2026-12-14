@@ -17,11 +17,14 @@ silently producing a mixed package nobody asked for.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import asdict, dataclass, fields
 import ast
 import os
 import hashlib
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
+
+from flagmega.codegen.safe_expr import SafeExpressionError, parse_arithmetic_expr
 
 from flagmega.codegen.cpp.templates import (
     CppKernelTemplateSpec,
@@ -93,24 +96,20 @@ CPP_BLOCK_THREADS = 1024
 #
 # `FLAGMEGA_CPP_TILED_DEPTH` overrides it for sweeps without touching the
 # scalar path's own tuning.
-CPP_TILED_DEPTH = int(os.environ.get("FLAGMEGA_CPP_TILED_DEPTH", "2"))
 
 # Use the SME G2S engine with a batched producer/consumer loop in the GEMV
 # kernels. Target selection below additionally requires the flat SME engine.
-CPP_USE_SME = os.environ.get("FLAGMEGA_CPP_SME", "1") == "1"
 
 # Two disjoint batches of staging slots. G2S count waits complete the oldest
 # batch while retaining the newer one in flight; a full drain after each tile
 # loses that issue depth. Four slots hold two groups per batch and cost 96 KB
 # at the largest GLU site, within its 112 KB staging budget. Each lane also
 # completes its shared reads before the producer may overwrite consumed slots.
-CPP_SME_SLOTS = int(os.environ.get("FLAGMEGA_CPP_SME_SLOTS", "4"))
 
 # Padding elements appended to each staged tile, to shift its bank alignment.
 # A standalone probe showed +53% on this access pattern from padding, but that
 # probe disagreed with the kernel's own achieved bandwidth by 2x, so this is a
 # switch to be measured in the real kernel rather than a believed win.
-CPP_SME_PAD = int(os.environ.get("FLAGMEGA_CPP_SME_PAD", "0"))
 
 # Chunked payload walk in the fused QKV GEMV. Off because it loses, and the
 # reason has now been checked twice. First measured at 20.30 against 20.04
@@ -123,7 +122,6 @@ CPP_SME_PAD = int(os.environ.get("FLAGMEGA_CPP_SME_PAD", "0"))
 # This leaves QKV the least utilized GEMV site (405 GB/s, 49.5% of peak
 # against GLU's 65.4%), so it is where the headroom is -- but it needs fewer
 # live outputs per loop, not a wider payload walk.
-CPP_QKV_TILED = os.environ.get("FLAGMEGA_CPP_QKV_TILED", "0") == "1"
 
 # Hold the QKV activation element in a register across the payload items one
 # thread owns, instead of reloading it per item.
@@ -150,7 +148,6 @@ CPP_QKV_TILED = os.environ.get("FLAGMEGA_CPP_QKV_TILED", "0") == "1"
 # (49.5% of peak) because its scalar walk converts each 2-byte weight
 # separately -- `ftt::to_float(weight) * ftt::to_float(source)`, no packed
 # dot -- and neither knob addresses that.
-CPP_QKV_HOIST = os.environ.get("FLAGMEGA_CPP_QKV_HOIST", "0") == "1"
 
 # Reduce an adjacent K pair per thread in the fused QKV GEMV, so the packed
 # bf16 dot applies there too.
@@ -162,7 +159,6 @@ CPP_QKV_HOIST = os.environ.get("FLAGMEGA_CPP_QKV_HOIST", "0") == "1"
 # 405 GB/s (49.5% of peak). Pairing halves the work items, and here that is
 # exactly `block_threads`, so residency stays at 100% rather than falling off
 # the cliff a pair of 4 would reach.
-CPP_QKV_PAIR = os.environ.get("FLAGMEGA_CPP_QKV_PAIR", "1") == "1"
 
 # Load the packed weight runs as 4-byte transactions instead of 16-byte ones.
 #
@@ -172,7 +168,65 @@ CPP_QKV_PAIR = os.environ.get("FLAGMEGA_CPP_QKV_PAIR", "1") == "1"
 # neutral on this package (10.380 vs 10.378 ms/token): the advantage shows up
 # at high occupancy, and these grid-barrier megakernels are pinned to 16 CTAs,
 # one per MP. Off by default; kept because the ordering inverts with occupancy.
-CPP_NARROW_LOADS = os.environ.get("FLAGMEGA_CPP_NARROW_LOADS", "0") == "1"
+
+
+@dataclass(frozen=True)
+class CppCodegenConfig:
+    """Tuning values shared by every entry in one C++ source package."""
+
+    block_threads: int | None = None
+    tiled_depth: int = 2
+    use_sme: bool = True
+    sme_slots: int = 4
+    sme_pad: int = 0
+    qkv_tiled: bool = False
+    qkv_hoist: bool = False
+    qkv_pair: bool = True
+    narrow_loads: bool = False
+
+    def __post_init__(self) -> None:
+        if self.block_threads is not None and (type(self.block_threads) is not int or self.block_threads <= 0):
+            raise CodegenError("CppCodegenConfig.block_threads must be a positive integer or None.")
+        if type(self.tiled_depth) is not int or self.tiled_depth <= 0:
+            raise CodegenError("CppCodegenConfig.tiled_depth must be a positive integer.")
+        if type(self.sme_slots) is not int or self.sme_slots <= 0:
+            raise CodegenError("CppCodegenConfig.sme_slots must be a positive integer.")
+        if type(self.sme_pad) is not int or self.sme_pad < 0:
+            raise CodegenError("CppCodegenConfig.sme_pad must be a non-negative integer.")
+        for item in fields(self):
+            if type(item.default) is bool and type(getattr(self, item.name)) is not bool:
+                raise CodegenError(f"CppCodegenConfig.{item.name} must be a boolean.")
+
+    @classmethod
+    def from_data(cls, data: Mapping[str, object]) -> CppCodegenConfig:
+        if not isinstance(data, Mapping) or data.keys() != {item.name for item in fields(cls)}:
+            raise CodegenError("Invalid C++ codegen configuration.")
+        return cls(**data)
+
+    @classmethod
+    def from_env_or_defaults(cls, env: Mapping[str, str] | None = None) -> CppCodegenConfig:
+        source = os.environ if env is None else env
+
+        def int_env(name: str, default: int) -> int:
+            raw = source.get(name)
+            if raw is None:
+                return default
+            try:
+                return int(raw)
+            except ValueError as error:
+                raise CodegenError(f"{name} must be an integer.") from error
+
+        return cls(
+            block_threads=int_env("FLAGMEGA_CPP_BLOCK_THREADS", 0) if "FLAGMEGA_CPP_BLOCK_THREADS" in source else None,
+            tiled_depth=int_env("FLAGMEGA_CPP_TILED_DEPTH", 2),
+            use_sme=source.get("FLAGMEGA_CPP_SME", "1") == "1",
+            sme_slots=int_env("FLAGMEGA_CPP_SME_SLOTS", 4),
+            sme_pad=int_env("FLAGMEGA_CPP_SME_PAD", 0),
+            qkv_tiled=source.get("FLAGMEGA_CPP_QKV_TILED", "0") == "1",
+            qkv_hoist=source.get("FLAGMEGA_CPP_QKV_HOIST", "0") == "1",
+            qkv_pair=source.get("FLAGMEGA_CPP_QKV_PAIR", "1") == "1",
+            narrow_loads=source.get("FLAGMEGA_CPP_NARROW_LOADS", "0") == "1",
+        )
 
 
 def _target_warp_size(architecture: str) -> int:
@@ -208,15 +262,13 @@ def _target_capability(architecture: str):
     raise CodegenError(f"No registered C++ capability for {architecture!r}.")
 
 
-def _cpp_block_threads(descriptor, capability) -> int:
+def _cpp_block_threads(descriptor, capability, config: CppCodegenConfig) -> int:
     # Preserve the measured COREX default. NVIDIA follows the saved physical
     # launch plan instead of inheriting a 16-warp, 64-lane Iluvatar setting.
-    default = (CPP_BLOCK_THREADS if descriptor["platform"] == "corex"
-               else int(descriptor["num_warps"]) * int(capability.warp_size))
-    try:
-        threads = int(os.environ.get("FLAGMEGA_CPP_BLOCK_THREADS", default))
-    except ValueError as error:
-        raise CodegenError("FLAGMEGA_CPP_BLOCK_THREADS must be an integer.") from error
+    threads = config.block_threads
+    if threads is None:
+        threads = (CPP_BLOCK_THREADS if descriptor["platform"] == "corex"
+                   else int(descriptor["num_warps"]) * int(capability.warp_size))
     if threads <= 0 or threads % capability.warp_size or threads > capability.max_threads_per_block:
         raise CodegenError(
             f"C++ block_threads={threads} must be a positive multiple of the target "
@@ -224,7 +276,9 @@ def _cpp_block_threads(descriptor, capability) -> int:
     return threads
 
 
-def describe_cpp_package(module: IRModule) -> dict[str, object]:
+def describe_cpp_package(
+    module: IRModule, *, config: CppCodegenConfig | None = None,
+) -> dict[str, object]:
     """Extend the shared TIR descriptor with the C++ package's own facts."""
 
     # The C++ device-function ABI passes one pointer per buffer and types every
@@ -234,17 +288,19 @@ def describe_cpp_package(module: IRModule) -> dict[str, object]:
     # formals with no binding to be typed from and adds a table argument that
     # is not a buffer at all. Ask the shared descriptor for the unpooled
     # convention rather than teaching every template to undo it.
+    active = CppCodegenConfig.from_env_or_defaults() if config is None else config
     descriptor = dict(describe_tir_package(module, pool_function_arguments=False))
+    descriptor["cpp_codegen_config"] = asdict(active)
     if 'counter_epoch_plan' in module.metadata and (
             not descriptor.get('programs') or descriptor.get('platform') != 'nvidia'):
         raise CodegenError('Counter epoch plans require a serial NVIDIA program package.', stage=module.stage)
     if descriptor.get("programs"):
         from .programs import describe_cpp_programs
-        return describe_cpp_programs(module, descriptor, _describe_cpp_entry)
-    return _describe_cpp_entry(module, descriptor)
+        return describe_cpp_programs(module, descriptor, lambda m, d: _describe_cpp_entry(m, d, config=active))
+    return _describe_cpp_entry(module, descriptor, config=active)
 
 
-def _describe_cpp_entry(module, descriptor):
+def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig):
     descriptor = dict(descriptor)
     platform = str(descriptor.get("platform", ""))
     architecture = str(descriptor.get("target_architecture", ""))
@@ -285,14 +341,14 @@ def _describe_cpp_entry(module, descriptor):
     if isinstance(snapshot, Mapping):
         from types import SimpleNamespace
         capability = SimpleNamespace(**snapshot)
-    block_threads = _cpp_block_threads(descriptor, capability)
+    block_threads = _cpp_block_threads(descriptor, capability, config)
     warp_size = int(capability.warp_size)
     if platform == "nvidia" and warp_size != 32:
         raise CodegenError("NVIDIA FTT requires the target's physical 32-lane warp contract.")
-    use_sme = CPP_USE_SME and getattr(capability, "supports_flat_sme_count_wait", False)
+    use_sme = config.use_sme and getattr(capability, "supports_flat_sme_count_wait", False)
     if use_sme:
         descriptor.update(block_threads=block_threads, warp_size=warp_size,
-                          sme_slots=CPP_SME_SLOTS, sme_pad=CPP_SME_PAD)
+                          sme_slots=config.sme_slots, sme_pad=config.sme_pad)
         descriptor["readonly_device_layout"] = select_readonly_layouts(module, descriptor)
         for call in descriptor.get("render_calls", ()):
             if call.get("cpp_shard_major_weight") and call.get("variant") == "packed_k_major_gemv_norm_stats":
@@ -307,7 +363,7 @@ def _describe_cpp_entry(module, descriptor):
                 if source_walk is not None:
                     call["cpp_sme_source_base"], call["cpp_sme_source_stride"] = source_walk
                 call["cpp_fused_sme"] = (
-                    block_threads == 1024 and CPP_SME_PAD == 0
+                    block_threads == 1024 and config.sme_pad == 0
                     and call.get("k_lane") == 16
                     and call.get("n_lane") == 4
                     and [o["local_n_capacity"] for o in outputs] == [128, 64, 64]
@@ -328,7 +384,7 @@ def _describe_cpp_entry(module, descriptor):
         "kernel_templates": tuple(registry.resolve(spec) for spec in specs),
         "entry_template": "entrypoints/call_graph.cpp.jinja",
         "block_threads": block_threads,
-        "tiled_depth": CPP_TILED_DEPTH,
+        "tiled_depth": config.tiled_depth,
         # Warp geometry is a target property, not an FTT constant: the
         # reductions fold inside a warp before touching shared memory, so the
         # slot count follows the target's warp size. Taken from the registered
@@ -353,20 +409,20 @@ def _describe_cpp_entry(module, descriptor):
             "compute_capability": list(getattr(capability, "compute_capability", (7, 1))),
         },
         "sme": use_sme,
-        "sme_slots": CPP_SME_SLOTS,
-        "sme_pad": CPP_SME_PAD,
-        "qkv_tiled": CPP_QKV_TILED,
-        "qkv_hoist": CPP_QKV_HOIST,
-        "qkv_pair": CPP_QKV_PAIR,
-        "run_load": "load_run_narrow" if CPP_NARROW_LOADS else "load_run",
+        "sme_slots": config.sme_slots,
+        "sme_pad": config.sme_pad,
+        "qkv_tiled": config.qkv_tiled,
+        "qkv_hoist": config.qkv_hoist,
+        "qkv_pair": config.qkv_pair,
+        "run_load": "load_run_narrow" if config.narrow_loads else "load_run",
         "sme_arena_elems": _sme_arena_elems(
-            descriptor, block_threads // warp_size),
+            descriptor, block_threads // warp_size, config=config),
         "grid_total_blocks": _grid_total_blocks(descriptor),
         "grid_barrier_counter_slots": _grid_barrier_counter_slots(descriptor),
         "grid_barrier_group_bases": _barrier_group_bases(descriptor),
         "argument_types": _argument_types(descriptor, module),
     })
-    from flagmega.codegen.triton.gdn_head_gates import validate_call as validate_head_gates
+    from flagmega.codegen.triton.renderers.recurrent.gdn_head_gates import validate_call as validate_head_gates
     for call in descriptor.get("render_calls", ()):
         validate_head_gates(call, descriptor)
     if use_sme and descriptor["sme_arena_elems"]:
@@ -513,7 +569,9 @@ def _mark_shared_exit_barriers(descriptor):
             call["cpp_shared_exit_barrier_in_schedule"] = True
 
 
-def _sme_arena_elems(descriptor: Mapping[str, object], warps: int) -> int:
+def _sme_arena_elems(
+    descriptor: Mapping[str, object], warps: int, *, config: CppCodegenConfig | None = None,
+) -> int:
     """Elements the shared SME staging arena needs, or 0 if unused.
 
     Sized for the largest single staging site rather than the sum: the sites
@@ -522,12 +580,13 @@ def _sme_arena_elems(descriptor: Mapping[str, object], warps: int) -> int:
     target's per-block shared-memory budget.
     """
 
-    if not CPP_USE_SME:
+    config = CppCodegenConfig.from_env_or_defaults() if config is None else config
+    if not config.use_sme:
         return 0
     largest = 0
     for call in descriptor.get("render_calls", ()):
         family = call.get("family")
-        slots = int(call.get("sme_slots", CPP_SME_SLOTS))
+        slots = int(call.get("sme_slots", config.sme_slots))
         if family == "qkv_parallel_linear":
             if call.get("cpp_fused_sme"):
                 largest = max(largest, warps * 8 * 512)
@@ -540,7 +599,7 @@ def _sme_arena_elems(descriptor: Mapping[str, object], warps: int) -> int:
                     tiles = group // 512
                     if tiles < warps and warps % tiles == 0:
                         largest = max(
-                            largest, warps * CPP_SME_SLOTS * (512 + CPP_SME_PAD))
+                            largest, warps * config.sme_slots * (512 + config.sme_pad))
             continue
         if family not in {"dense_matmul", "dense_matmul_glu"}:
             continue
@@ -552,12 +611,12 @@ def _sme_arena_elems(descriptor: Mapping[str, object], warps: int) -> int:
         if group % 512 or (family == "dense_matmul" and group // 512 > warps):
             # Large N may contain complete tiles plus a bounded tail.
             if family == "dense_matmul" and group >= 512:
-                largest = max(largest, warps * CPP_SME_SLOTS * (512 + CPP_SME_PAD))
+                largest = max(largest, warps * config.sme_slots * (512 + config.sme_pad))
             continue
         tiles = group // 512
         if tiles > warps:
             continue
-        # `CPP_SME_SLOTS` ring slots per projection the kernel stages.
+        # `config.sme_slots` ring slots per projection the kernel stages.
         projections = 2 if family == "dense_matmul_glu" else 1
         if family == "dense_matmul" and tiles < warps:
             # A site whose k-group holds fewer tiles than there are warps
@@ -571,7 +630,7 @@ def _sme_arena_elems(descriptor: Mapping[str, object], warps: int) -> int:
             staged = tiles
         largest = max(
             largest,
-            staged * slots * projections * (512 + CPP_SME_PAD))
+            staged * slots * projections * (512 + config.sme_pad))
     return largest
 
 
@@ -697,6 +756,25 @@ def _gemv_k_streams(descriptor: Mapping[str, object]) -> None:
                 call["weight_group_stride"] = stride
 
 
+def _compile_weight_offset(
+    call: Mapping[str, object], prefix: str
+) -> Callable[[int, int], int] | None:
+    source = call.get("weight_offset") or call.get("gate_weight_offset")
+    if not isinstance(source, str) or not source:
+        return None
+    try:
+        expression = parse_arithmetic_expr(
+            source, allow_broadcast_subscript=True, allow_min_max=True
+        )
+    except SafeExpressionError:
+        return None
+
+    def offset(k: int, n: int) -> int:
+        return expression.evaluate({f"{prefix}_global_k": k, f"{prefix}_global_n": n, "one": 1})
+
+    return offset
+
+
 def _weight_block(
     call: Mapping[str, object],
     prefix: str,
@@ -727,21 +805,11 @@ def _weight_block(
     reading the wrong bytes.
     """
 
-    import re
-
     if lane < 8 or lane % 8 or capacity <= 0 or capacity % lane:
         return None
-    expression = call.get("weight_offset") or call.get("gate_weight_offset")
-    if not isinstance(expression, str) or not expression:
+    offset = _compile_weight_offset(call, prefix)
+    if offset is None:
         return None
-    flat = re.sub(r"\[\s*(?:None\s*,\s*:|:\s*,\s*None)\s*\]", "", expression)
-
-    def offset(k: int, n: int) -> int:
-        return eval(  # noqa: S307 - renderer-generated integer algebra
-            flat,
-            {"__builtins__": {}, "tl": None},
-            {f"{prefix}_global_k": k, f"{prefix}_global_n": n, "one": 1},
-        )
 
     try:
         # Widen the N extent while the tile stays contiguous. `lane` is the K
@@ -780,19 +848,9 @@ def _weight_group_stride(
     falls back to the non-staged path instead of staging wrong bytes.
     """
 
-    import re
-
-    expression = call.get("weight_offset") or call.get("gate_weight_offset")
-    if not isinstance(expression, str) or not expression:
+    offset = _compile_weight_offset(call, prefix)
+    if offset is None:
         return None
-    flat = re.sub(r"\[\s*(?:None\s*,\s*:|:\s*,\s*None)\s*\]", "", expression)
-
-    def offset(k: int, n: int) -> int:
-        return eval(  # noqa: S307 - renderer-generated integer algebra
-            flat,
-            {"__builtins__": {}, "tl": None},
-            {f"{prefix}_global_k": k, f"{prefix}_global_n": n, "one": 1},
-        )
 
     try:
         base = offset(0, 0)
@@ -826,19 +884,9 @@ def _weight_k_lane(call: Mapping[str, object], prefix: str) -> int:
     property of the formula and not of any single ABI axis.
     """
 
-    import re
-
-    expression = call.get("weight_offset") or call.get("gate_weight_offset")
-    if not isinstance(expression, str) or not expression:
+    offset = _compile_weight_offset(call, prefix)
+    if offset is None:
         return 0
-    flat = re.sub(r"\[\s*(?:None\s*,\s*:|:\s*,\s*None)\s*\]", "", expression)
-
-    def offset(k: int, n: int) -> int:
-        return eval(  # noqa: S307 - renderer-generated integer algebra
-            flat,
-            {"__builtins__": {}, "tl": None},
-            {f"{prefix}_global_k": k, f"{prefix}_global_n": n, "one": 1},
-        )
 
     try:
         base = offset(0, 0)
@@ -881,8 +929,8 @@ def _argument_types(
     """
 
     from flagmega.codegen.cpp.expressions import cpp_scalar_type
-    from flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-    from flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+    from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+    from flagmega.codegen.triton.abi.runtime_binding import describe_function_runtime_binding
     from flagmega.ir import verify_buffer_plan
 
     byte_pointer = "unsigned char"
@@ -1062,6 +1110,7 @@ def render_cpp_source_package(
     *,
     dumper: Dumper | None = None,
     cpp_operator_profile: str | None = None,
+    config: CppCodegenConfig | None = None,
 ) -> dict[str, object]:
     """Write one generated ``generated_kernels.cpp`` and describe it."""
 
@@ -1073,7 +1122,7 @@ def render_cpp_source_package(
     verify_buffer_plan(module)
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    descriptor = describe_cpp_package(module)
+    descriptor = describe_cpp_package(module, config=config)
     if cpp_operator_profile is not None:
         from flagmega.codegen.cpp.operator_profile import configure_descriptor
         descriptor = configure_descriptor(descriptor, cpp_operator_profile)
@@ -1108,7 +1157,7 @@ def render_cpp_source_package(
         },
     }
     if dumper is not None:
-        from flagmega.codegen.triton.diagnostics import (
+        from flagmega.codegen.triton.programs.diagnostics import (
             dump_codegen,
             dump_schedules,
         )
@@ -1122,6 +1171,7 @@ __all__ = [
     "CPP_BLOCK_THREADS",
     "CPP_PACKAGE_DESCRIPTOR_SCHEMA",
     "CPP_RENDERER_VERSION",
+    "CppCodegenConfig",
     "describe_cpp_package",
     "render_cpp_package",
     "render_cpp_source_package",

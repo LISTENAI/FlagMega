@@ -1,0 +1,239 @@
+# Copyright 2025- FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+from flagmega.errors import CodegenError
+from flagmega.ir import DistributedType, DType, Node, TupleType, VectorType
+from flagmega.ir.distributed_inference import tensor_of
+from flagmega.ir.ops.math._block_scaled import (
+    block_scaled_mma_supports_precision,
+    block_scaled_precision_supports_target,
+)
+from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
+from flagmega.codegen.triton.candidates.core import _proposal, _default_proposal
+
+
+def _is_gguf_block_scaled(attrs):
+    return any(attrs.get(key) is not None for key in (
+        "weight_encoding", "gate_weight_encoding", "up_weight_encoding",
+    ))
+
+
+def _matches_block_scaled_storage(implementation, gguf, target):
+    storage = implementation.contract.get("weight_storage")
+    if not gguf:
+        return storage != "gguf"
+    if implementation.variant != "simt":
+        return False
+    # Preserve explicit NVIDIA plans written against the former shared SIMT
+    # identity. Portable targets use the dedicated software-dequantized entry.
+    return storage != "fp8" or getattr(target, "codegen_platform", None) == "nvidia"
+
+
+class BlockFp8CandidateProvider:
+    op_names = frozenset({
+        "math.block_scaled_matmul",
+        "math.packed_block_scaled_matmul",
+    })
+
+    def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
+        gguf = _is_gguf_block_scaled(node.attrs)
+        if not block_scaled_precision_supports_target(
+                node.attrs, getattr(context.target, "codegen_platform", None),
+                getattr(context.target, "codegen_architecture", None)):
+            raise CodegenError("SM90 reciprocal activation quantization requires the NVIDIA SM90 target.")
+        value_dtype = tensor_of(context.module.node_map[node.inputs[0]].type).dtype
+        mma_legal = block_scaled_mma_supports_precision(node.attrs, value_dtype,
+                                                       block_k=int(node.attrs["weight_block_k"]))
+        candidates = tuple(
+            context.configure_implementation(
+                implementation,
+                facts={"explicit_only": True} if gguf and implementation.contract.get("weight_storage") == "fp8" else None,
+            )
+            for implementation in context.implementations("block_fp8")
+            if _matches_block_scaled_storage(implementation, gguf, context.target)
+            and (implementation.variant != "mma" or mma_legal)
+            and (not implementation.parameters.get("iq4_xs_dp4a")
+                 or _supports_iq4_xs_dp4a(node, context, implementation.parameters))
+            and (not implementation.parameters.get("q6_k_dp4a") or _supports_q6_k_dp4a(node, context))
+            and (not implementation.parameters.get("prequantize_q8_1")
+                 or _supports_prepared_q6_k(node, context))
+            and (not implementation.parameters.get("q5_k_dp4a")
+                 or _supports_q5_k_dp4a(node, context, implementation.parameters["dp4a_tile_n"]))
+            and (not implementation.parameters.get("q5_k_dp4a_v2")
+                 or _supports_q5_k_dp4a_v2(node, context, implementation.parameters["dp4a_tile_n"]))
+            and (not implementation.parameters.get("q5_k_dp4a_v3")
+                 or _supports_q5_k_dp4a_v3(node, context, implementation.parameters["dp4a_tile_n"]))
+            and (not implementation.parameters.get("q5_k_dp4a_v4")
+                 or _supports_q5_k_dp4a_v4(node, context, implementation.parameters))
+            and (not implementation.contract.get("requires_chip_projection_blocks", False)
+                 or _supports_chip_projection_blocks(node, context)))
+        if not candidates:
+            return None
+        return _proposal(candidates, context.choose_default("block_fp8", candidates, node=node))
+
+
+class GatedBlockFp8CandidateProvider:
+    op_names = frozenset({"nn.gated_block_scaled_matmul"})
+
+    def propose(self, node, context):
+        candidates = tuple(context.configure_implementation(implementation)
+                           for implementation in context.implementations("gated_block_fp8")
+                           if not implementation.parameters.get("iq4_xs_dp4a")
+                           or _supports_iq4_xs_dp4a(node, context, implementation.parameters))
+        return _default_proposal(context, node, "gated_block_fp8", candidates)
+
+
+def _supports_iq4_xs_dp4a(node, context, parameters):
+    from flagmega.ir.execution_mesh import effective_execution_mesh
+
+    if (node.attrs.get("weight_encoding") != "IQ4_XS"
+            or node.attrs.get("activation_quantization") != "ggml_q8_1_fp32"
+            or node.metadata.get("kernel_program_kind") not in (None, "ordinary")):
+        return False
+    mesh = effective_execution_mesh(context.module, node)
+    if mesh is None or mesh.fixed_size != 1 or mesh.mapping != "row_major":
+        return False
+    value, weight = (tensor_of(context.module.node_map[i].type) for i in node.inputs[:2])
+    if any(len(t.shape) != 2 or not all(d.is_fixed for d in t.shape) for t in (value, weight)):
+        return False
+    rows, k = (dim.fixed_value for dim in value.shape)
+    width = weight.shape[0].fixed_value
+    tile = parameters["dp4a_tile_n"]
+    if rows != 1 or value.dtype != DType.FLOAT32 or width <= tile or width % tile:
+        return False
+    from flagmega.codegen.triton.programs.kernel_programs import iq4_schedule_supports_k
+
+    if node.attrs.get("weight_block_k") != 256 or not iq4_schedule_supports_k(parameters, k):
+        return False
+
+    if node.op == "nn.interleaved_projection":
+        return (k == 2048 and isinstance(node.type, TupleType)
+                and node.attrs.get("output_data_type") == "float32"
+                and len(node.attrs["feature_shape"]) == 2
+                and node.attrs["feature_shape"][-1] % tile == 0)
+    result = tensor_of(node.type)
+    dtype = result.dtype
+    if parameters.get("iq4_schedule") and isinstance(dtype, VectorType):
+        dtype = dtype.elem_type
+    return len(result.shape) == 2 and all(d.is_fixed for d in result.shape) and dtype == DType.FLOAT32
+
+
+def _supports_q6_k_dp4a(node, context):
+    from flagmega.ir.execution_mesh import effective_execution_mesh
+
+    if (node.attrs.get("weight_encoding") != "Q6_K"
+            or node.attrs.get("activation_quantization") != "ggml_q8_1"
+            or node.metadata.get("kernel_program_kind") not in (None, "ordinary")):
+        return False
+    mesh = effective_execution_mesh(context.module, node)
+    if mesh is None or mesh.fixed_size != 1 or mesh.mapping != "row_major":
+        return False
+    value = tensor_of(context.module.node_map[node.inputs[0]].type)
+    result = tensor_of(node.type)
+    if any(len(tensor.shape) != 2 or not all(dim.is_fixed for dim in tensor.shape)
+           for tensor in (value, result)):
+        return False
+    rows, width = (dim.fixed_value for dim in result.shape)
+    return (rows == value.shape[0].fixed_value == 1 and width > 8 and width % 8 == 0
+            and value.shape[1].fixed_value % 512 == 0)
+
+
+def _supports_prepared_q6_k(node, context):
+    from flagmega.ir.distributed_inference import all_broadcast
+    from flagmega.ir.model import DistributedType
+
+    source = context.module.node_map[node.inputs[0]].type
+    value = tensor_of(source)
+    return (value.dtype == tensor_of(node.type).dtype == DType.FLOAT32
+            and value.shape[1].fixed_value > 0
+            and (not isinstance(source, DistributedType) or all_broadcast(source)))
+
+
+def _supports_q5_k_dp4a(node, context, tile, *, allow_packed=False):
+    from flagmega.ir.execution_mesh import effective_execution_mesh
+
+    if (node.attrs.get("weight_encoding") != "Q5_K"
+            or node.attrs.get("activation_quantization") != "ggml_q8_1_ds4"
+            or node.attrs.get("weight_block_k") != 256
+            or node.metadata.get("kernel_program_kind") not in (None, "ordinary")):
+        return False
+    mesh = effective_execution_mesh(context.module, node)
+    if mesh is None or mesh.fixed_size != 1 or mesh.mapping != "row_major":
+        return False
+    value = tensor_of(context.module.node_map[node.inputs[0]].type)
+    result = tensor_of(node.type)
+    dtype = result.dtype
+    lanes = 1
+    if allow_packed and isinstance(dtype, VectorType):
+        lanes = dtype.lane_count
+        dtype = dtype.elem_type
+    if dtype != DType.FLOAT32 or any(
+            len(t.shape) != 2 or not all(d.is_fixed for d in t.shape) for t in (value, result)):
+        return False
+    rows, width = (d.fixed_value for d in result.shape)
+    _, k = (d.fixed_value for d in value.shape)
+    width *= lanes
+    return rows == value.shape[0].fixed_value == 1 and width > tile and width % tile == 0 and k > 0 and k % 256 == 0
+
+
+def _supports_q5_k_dp4a_v2(node, context, tile):
+    return (_supports_q5_k_dp4a(node, context, tile)
+            and tensor_of(context.module.node_map[node.inputs[0]].type).shape[1].fixed_value % 512 == 0)
+
+
+def _supports_q5_k_dp4a_v3(node, context, tile):
+    return (_supports_q5_k_dp4a(node, context, tile)
+            and tensor_of(context.module.node_map[node.inputs[0]].type).shape[1].fixed_value in (512, 2048))
+
+
+def _supports_q5_k_dp4a_v4(node, context, parameters):
+    from flagmega.codegen.triton.programs.kernel_programs import q5_v4_geometry_supports_k
+
+    tile = parameters["dp4a_tile_n"]
+    allow_packed = tile == 4 and node.metadata.get("kernel_program_kind") == "ordinary"
+    return (_supports_q5_k_dp4a(node, context, tile, allow_packed=allow_packed)
+            and q5_v4_geometry_supports_k(parameters, tensor_of(
+                context.module.node_map[node.inputs[0]].type).shape[1].fixed_value))
+
+
+def _supports_chip_projection_blocks(node, context):
+    from flagmega.codegen.triton.renderers.quantized.block_fp8_geometry import cooperative_block_geometry
+
+    return cooperative_block_geometry(dict(zip(
+        ("value", "weight", "weight_scale"),
+        (context.module.node_map[value].type for value in node.inputs), strict=True,
+    )), node.type, node.attrs) is not None
+
+
+class MatmulGluCandidateProvider:
+    op_names = frozenset({"nn.matmul_glu", "nn.packed_matmul_glu"})
+
+    def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
+        if not block_scaled_precision_supports_target(
+                node.attrs, getattr(context.target, "codegen_platform", None),
+                getattr(context.target, "codegen_architecture", None)):
+            raise CodegenError("SM90 reciprocal activation quantization requires the NVIDIA SM90 target.")
+        gguf = _is_gguf_block_scaled(node.attrs)
+        candidates = tuple(
+            context.configure_implementation(
+                implementation,
+                facts={"explicit_only": True} if gguf and implementation.contract.get("weight_storage") == "fp8" else None,
+            )
+            for implementation in context.implementations("matmul_glu")
+            if _matches_block_scaled_storage(implementation, gguf, context.target)
+            and (not implementation.contract.get("requires_chip_glu_blocks", False)
+                 or _supports_chip_glu_blocks(node, context)))
+        if not candidates:
+            return None
+        return _proposal(candidates, context.choose_default("matmul_glu", candidates, node=node))
+
+
+def _supports_chip_glu_blocks(node, context):
+    from flagmega.codegen.triton.renderers.quantized.matmul_glu_geometry import cooperative_glu_geometry
+    from flagmega.ir.ops.core import get_definition
+
+    return cooperative_glu_geometry({
+        parameter.name: context.module.node_map[node.inputs[index]].type
+        for index, parameter in enumerate(get_definition(node.op).input_parameters)
+    }, node.type, node.attrs) is not None

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.pipeline_programs import project_pipeline_schedule
+from flagmega.codegen.triton.programs.pipeline_programs import project_pipeline_schedule
 from flagmega.errors import CodegenError
 
 

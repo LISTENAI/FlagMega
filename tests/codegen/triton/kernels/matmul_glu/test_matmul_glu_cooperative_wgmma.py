@@ -12,7 +12,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.nvidia.matmul_glu import matmul_glu_cooperative_implementations
+from flagmega.targets.nvidia.ops.quantized.matmul_glu import matmul_glu_cooperative_implementations
 from tests.devices import is_nvidia_sm90
 
 IDENTITY = "tir.matmul_glu.cooperative_wgmma"
@@ -249,7 +249,7 @@ def test_glu_complete_stage_bitwise(tmp_path, n, k, warps, distributed, limits):
 
 @pytest.fixture(scope="module", params=(("cbb", True), ("bcb", True), ("cbb", False)))
 def glu_raw(request):
-    from flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagmega.codegen.triton.abi.call_abi import describe_kernel_call_abis
 
     levels, readonly = request.param
     placement = fm.Placement((4, 8, 16), "cyx", "cbb") if levels == "cbb" else fm.Placement((8, 4, 16), "ycx", "bcb")

@@ -492,6 +492,32 @@ def max_chip_active_elements(distributed_type: DistributedType) -> int | None:
 
 
 @lru_cache(maxsize=4096)
+def chip_active_element_bounds(distributed_type: DistributedType) -> tuple[int, int] | None:
+    """Return the smallest and largest chip shard sizes in tensor elements.
+
+    Block shards on a chip contribute their active extents. Block broadcasts
+    share the same data. Vector lanes are included in the dtype.
+    """
+    if any(not extent.is_fixed for extent in distributed_type.tensor.shape):
+        return None
+    placement = distributed_type.placement
+    smallest = largest = 1
+    for extent, policy in zip(distributed_type.tensor.shape, distributed_type.axis_policies):
+        if not isinstance(policy, SBPSplit):
+            smallest *= extent.fixed_value
+            largest *= extent.fixed_value
+            continue
+        chip_axes = {axis for axis in policy.hierarchy_axes if not placement.is_physical_block_axis(axis)}
+        chips = product(*(range(size) if axis in chip_axes else (0,)
+                          for axis, size in enumerate(placement.hierarchy)))
+        active = tuple(_split_active_element_sum_on_chip(extent, policy, placement, chip) for chip in chips)
+        # Split policies on distinct tensor dimensions use disjoint mesh axes.
+        smallest *= min(active)
+        largest *= max(active)
+    return smallest, largest
+
+
+@lru_cache(maxsize=4096)
 def _split_active_element_sum_on_chip(
     extent: Dimension, policy: SBPSplit, placement: Placement, chip: tuple[int, ...],
 ) -> int:
@@ -616,6 +642,7 @@ __all__ = [
     "LocalShardDescriptor",
     "LocalShardStageDescriptor",
     "aggregate_active_elements",
+    "chip_active_element_bounds",
     "local_shard_descriptor",
     "max_chip_active_elements",
     "unravel_placement_index",

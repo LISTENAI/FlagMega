@@ -22,7 +22,7 @@ target's defaults.
 | Sparse experts gate/up | `complete_k_wgmma` | quantize once, one full-K accumulator |
 | KDA input projection | `wgmma_local`, `wgmma`, `mma` | six projections, 64-row tasks, TMA double buffer |
 | mHC pre | `cooperative_stream_fma`, `cooperative_contiguous_tf32` | three phases, two grid barriers |
-| FTT | `<ftt/ftt.h>` | NTT-derived shape and vector API for C++ codegen |
+| FTT | `<ftt/ftt.h>` | Static-shape and vector API for C++ codegen |
 
 ## Dense matmul
 
@@ -113,8 +113,8 @@ storage.
 
 ## FTT
 
-The C++ backend uses FTT headers adapted from `FlagLang/ntt` at `6f629828a`; adapted files
-keep Canaan's Apache-2.0 notices in `NTT-LICENSE`. Include `<ftt/ftt.h>`. The common API
+The C++ backend uses FTT headers. Adapted files keep Canaan's Apache-2.0 notices in
+`src/flagmega/codegen/cpp/ftt/THIRD-PARTY-LICENSE`. Include `<ftt/ftt.h>`. The common API
 supports C++17, CUDA host/device compilation, and a freestanding RISC-V toolchain. Shapes,
 dimensions, and strides are fixed or runtime values; vectors support multidimensional and
 partial indexing, broadcasting, unaligned loads/stores, arithmetic, reductions, and `vmma`.
@@ -134,6 +134,19 @@ owned by the value.
 - A kernel-level pass is not a full-model result. Correctness, spill, and performance gates
   are separate, and every timing claim carries its hardware and boundary.
 
-Source lives under `src/flagmega/codegen/triton/kernels/<family>/`; tests live under
-`tests/codegen/triton/kernels/` and `tests/runtime/`. FTT headers are in
+Triton templates live under `src/flagmega/codegen/triton/kernels/<category>/<family>/`
+and C++ templates under `src/flagmega/codegen/cpp/templates/kernels/<category>/<family>/`.
+Both backends keep cross-family template partials in `kernels/_shared/`.
+Triton uses the same categories for `renderers/<category>/`, `candidates/<category>/`,
+and `microkernels/<category>/`.
+
+The canonical categories in `flagmega.codegen.categories` are `attention`, `recurrent`,
+`matmul`, `quantized`, `moe`, `norm`, `residual`, `elementwise`, `tensor`, `embedding`,
+`sampling`, and `distributed`. Renderers may use modules in their own category
+if the imports remain acyclic. In order from lowest to highest, the import levels are
+`common`, `distributed`, `tensor` and `elementwise`, `quantized` and `norm`, then
+`matmul`, `attention`, `recurrent`, `moe`, `residual`, `embedding`, and `sampling`.
+Across categories, imports point to a lower level.
+
+Tests live under `tests/codegen/triton/kernels/` and `tests/runtime/`. FTT headers are in
 `src/flagmega/codegen/cpp/ftt/include/ftt/`.

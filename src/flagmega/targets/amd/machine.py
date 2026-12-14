@@ -19,9 +19,8 @@ from dataclasses import replace
 from flagmega.ir import IRModule, Placement
 from flagmega.errors import IRVerificationError
 from flagmega.targets.ftt_options import FttTargetOptions
-from flagmega.targets.ntt_options import NttTargetOptions
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.rules.ntt.decompose_paged_attention import (
+from flagmega.rules.ftt.decompose_paged_attention import (
     head_divisible_paged_attention_split_plan,
 )
 from flagmega.targets.amd.capability import (
@@ -30,10 +29,11 @@ from flagmega.targets.amd.capability import (
     Gfx1201Capability,
 )
 from flagmega.targets.selection import CapabilitySelectionPolicy
-from flagmega.passes.norm_stats import fold_widening_norm_stats_casts
+from flagmega.passes.graph.norm.norm_stats import fold_widening_norm_stats_casts
 from flagmega.passes.auto_distributed.realization import (
     SameChipParameterViewReshardRealizationPolicy,
 )
+from flagmega.targets.topology import DeviceTopologyProfile, bound_transfer_pipeline_to_shared_memory
 from flagmega.passes.auto_distributed.operation_cost import (
     DistributedOperationCostModel,
 )
@@ -63,10 +63,8 @@ class _AmdRdnaMachine:
     """Physical services for an RDNA device, independent of FTT graph rules."""
 
     codegen_platform = "amd"
-    # RDNA has no interleaved IQ4 projection kernel: the generic one made the
-    # Qwen3.8-27B IQ4 attention q/gate projection 2.1x (W7900) to 5.5x (R9700)
-    # slower per token than the block-FP8 native GGUF GEMV with the RDNA
-    # templates, so keep the q/gate projection a plain block-scaled MatMul.
+    # Keep native IQ4 query/gate projections in the block-scaled MatMul family
+    # so they use the RDNA GEMV instead of the generic interleaved kernel.
     forms_interleaved_projection = False
 
     def __init__(self, capability: AmdCapability, *, implementation_model=None) -> None:
@@ -77,6 +75,14 @@ class _AmdRdnaMachine:
         if implementation_model is not None:
             verify_shared_workspaces(implementation_model)
         self._implementation_model = implementation_model
+
+    @property
+    def roofline_topology(self):
+        # RDNA workgroups use the existing 128-owner cooperative profile.
+        # The device-specific DRAM model uses reference board rates.
+        if self.codegen_architecture == "gfx1100":
+            return DeviceTopologyProfile("amd-rdna3-reference", 48, 96 << 20, 960, 2500)
+        return DeviceTopologyProfile("amd-rdna4-reference", 32, 64 << 20, 640, 2970)
 
     def default_ftt_options(self) -> FttTargetOptions:
         # The placement is the on-chip physical block hierarchy ("bb") that tiles
@@ -91,14 +97,13 @@ class _AmdRdnaMachine:
             packing_k_pack=2,
         )
 
-    def paged_attention_split_plan(self, module, placements, work):
+    def paged_attention_split_plan(self, module, placements):
         """Split decode attention context on the smallest axis that keeps heads sharded.
 
         RDNA decode keeps every query head count divisible by the blocks left
-        after the context split (e.g. 24 heads: x on 8x16, y on the W7900's
-        8x24 mesh, where it measured 0.3 ms/token faster than the workload
-        plan's x split for Qwen3.8-27B IQ4). Prefill, and a mesh where no axis
-        keeps the heads shardable, use the workload plan.
+        after the context split. For 24 heads this selects x on an 8x16 mesh
+        and y on an 8x24 mesh. Prefill and meshes with no shardable axis fall
+        back to the workload plan.
         """
 
         query_heads = []
@@ -113,19 +118,6 @@ class _AmdRdnaMachine:
                 return None
             query_heads.append(heads.fixed_value)
         return head_divisible_paged_attention_split_plan(placements, query_heads)
-
-    def default_ntt_options(self) -> NttTargetOptions:
-        # The placement is the on-chip physical block hierarchy ("bb") that tiles
-        # a megakernel across the block grid of a single GPU -- not a device mesh.
-        # It must stay non-degenerate (at least one block axis extent > 1) or the
-        # paged-attention decomposition has no block axis to split across.
-        return NttTargetOptions(
-            placements=(Placement((8, 16), "yx", "bb"),),
-            vector_lane_bytes=16,
-            vector_max_axes=1,
-            packing_vector_bytes=16,
-            packing_k_pack=2,
-        )
 
     # RDNA runs the whole model as ONE cooperative megakernel: every workgroup
     # in the launch grid must be co-resident for the grid barriers to make
@@ -186,10 +178,11 @@ class _AmdRdnaMachine:
         return replace(
             model,
             implementations=tuple(
-                _cap_cooperative_warps(_rdna_parameters(impl))
+                _cap_cooperative_warps(bound_transfer_pipeline_to_shared_memory(_rdna_parameters(impl), self.capability))
                 for impl in model.implementations
                 if impl.variant != "packed_k_major_threaded_fma"
             ),
+            use_cost_model=model.use_cost_model or (supplied is None and self._implementation_model is None),
         )
 
     def bufferization_options(self):
@@ -210,6 +203,11 @@ class _AmdRdnaMachine:
             block_local_latency_cycles=20,
             elementwise_elements_per_cycle=64,
             simt_fma_per_cycle=32,
+            tensor_core_mac_per_cycle=512,
+            dp4a_mac_per_cycle=128,
+            inter_chip_read_bytes_per_cycle=13,
+            inter_chip_write_bytes_per_cycle=13,
+            inter_chip_collective_latency_cycles=37500,
             chip_global_read_bytes_per_cycle=1024,
             chip_global_write_bytes_per_cycle=1024,
             chip_global_latency_cycles=300,

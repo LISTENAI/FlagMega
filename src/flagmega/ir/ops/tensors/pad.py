@@ -9,7 +9,7 @@ from typing import Mapping, Sequence
 from flagmega.errors import IRSchemaError
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.model import DistributedType, IRType, Node, tensor_type
-from ._shape_transform import preserve_unchanged_axes
+from ._shape_transform import inverse_unchanged_axes, preserve_unchanged_axes
 from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
 from flagmega.ir.type_pattern import is_tensor
 
@@ -50,6 +50,10 @@ class Pad(OpDefinition):
             layout=value_type.layout,
         )
         return preserve_unchanged_axes(source_type, output)
+
+    @classmethod
+    def infer_distributed_input_types(cls, output_type, input_types, attrs):
+        return inverse_unchanged_axes(output_type, tensor_of(input_types[0]))
 
     @classmethod
     def evaluate(cls, node, arguments, context):

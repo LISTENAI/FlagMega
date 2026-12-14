@@ -8,7 +8,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.runtime import load
-from flagmega.ir.ops.nn.mhc_pre import MhcPre
+from flagmega.ir.ops.nn.residual.mhc_pre import MhcPre
 from flagmega.runtime.module import GeneratedTirCallGraphModule as Run
 from tests.codegen.triton.kernels.mhc.test_cooperative_stream_fma import distributed_module
 from tests.ir.ops.nn.test_mhc_ordered_projection import module

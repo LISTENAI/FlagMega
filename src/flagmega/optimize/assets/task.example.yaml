@@ -1,0 +1,56 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+schema: flagmega.optimize.task/v1
+task: ASK
+work_dir: .
+model:
+  checkpoint: ASK
+  precision: ASK
+device:
+  vendor: nvidia
+  model: ASK
+  count: auto
+workload:
+  mode: decode
+  batch: 1
+  prompt_len: 0
+  gen_len: 128
+metric:
+  name: tokens_per_s
+  direction: higher
+  unit: tokens/s
+  boundary: ASK
+goal:
+  target: ASK
+  sota:
+    e2e_stack: auto
+    per_op_oracle: true
+    ratio: 0.95
+sota:
+  allow_network: true
+  candidates:
+    - name: vllm
+      repo: auto
+    - name: sglang
+      repo: auto
+    - name: tensorrt-llm
+      repo: auto
+    - name: llama.cpp
+      repo: auto
+    - name: strata
+      repo: USER_SUPPLIED
+budgets:
+  stage1_hours: 24
+  stage2_hours: 72
+  max_big_loops: 12
+  max_attempts_per_kernel: 4
+  no_gain_rounds: 3
+  max_parallel_jobs: 2
+  noise_pct: 2.0
+acceptance:
+  numerics: exact_or_spec_tolerance
+  verifier: async
+stop:
+  target_metric: ASK
+  no_gain_rounds: 3
+  max_hours: 96

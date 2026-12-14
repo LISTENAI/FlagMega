@@ -124,6 +124,44 @@ def test_plain_mixed_calls_share_definitions_and_preserve_call_bindings():
     assert all(plan.call_map[value].callee == 'layer' for value in calls)
 
 
+def test_structured_subfunction_partitions_single_owner_row_tasks(tmp_path):
+    from flagmega.codegen.triton import render_triton_package
+    from flagmega.ir.ops.core import construction_scope
+
+    tensors = (
+        fm.tensor_type('float32', (1, 512)),
+        fm.tensor_type('uint8', (2048, 420)),
+        fm.tensor_type('float32', (2048, 2)),
+    )
+    b = fm.IRBuilder(dialect='high_level', stage='imported', metadata={'tokens_per_call': 1})
+    formals = tuple(b.var(name, kind, id=name) for name, kind in zip(('x', 'w', 's'), tensors, strict=True))
+    with construction_scope(b):
+        activation = fm.F.math.silu(formals[0], name='activate', metadata={'execution_mesh': (8, 16)})
+        result = fm.F.math.block_scaled_matmul(
+            activation, *formals[1:], weight_encoding='Q6_K', weight_block_n=1, weight_block_k=256,
+            activation_quantization='ggml_q8_1', name='project', metadata={'execution_mesh': (1,)},
+        )
+    b.function('layer', formals, (result,), attrs={'reusable': True})
+    operands = tuple(b.var(f'arg_{i}', kind, id=f'arg_{i}') for i, kind in enumerate(tensors))
+    output = b.call('builtin.call', operands, result.type, id='invoke', attrs={'callee': 'layer'})
+    b.function('main', operands, (output,))
+
+    module = Compiler().compile(b.build(entry='main')).module
+    plan = fm.ProgramExecution.from_data(module.metadata['kernel_program_execution'])
+    programs = module.metadata['kernel_program_partition']
+    gemv_program, = (p for p in programs if p['calls'] == ('project',))
+    assert gemv_program['tasks_per_owner'] == 256
+    assert gemv_program['program_kind'] == 'ordinary'
+    assert all('depends_on' not in p for p in programs)
+    layer, = (f for f in plan.functions if f.function == 'layer')
+    assert tuple(s.symbol for s in layer.steps) == tuple(p['symbol'] for p in programs if p['function'] == 'layer')
+    reloaded = fm.load_module(fm.emit_module(module, tmp_path / 'scoped.py'))
+    packaged = render_triton_package(reloaded, tmp_path / 'source')
+    kernel, = (k for k in packaged['kernels'] if k.get('entry_symbol') == gemv_program['symbol'])
+    assert kernel['grid'] == [256, 1, 1]
+    assert kernel['requires_grid_wide_sync'] is False
+
+
 def test_structured_program_types_are_public_and_reject_unknown_fields():
     from flagmega.errors import IRSchemaError
     plan = fm.ProgramExecution(

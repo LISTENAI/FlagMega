@@ -16,8 +16,17 @@ from flagmega.passes.auto_distributed.materializer import distribution_selection
 from flagmega.passes.auto_distributed.proposal_analysis import remember_proposal
 from flagmega.runtime import load
 from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.selection import apply_plan, override_plan
 from flagmega.targets import NvidiaSm90Target
 from tests.devices import is_nvidia_sm90
+
+
+def compile_packed_projection(compiler, module):
+    proposed = compiler.compile(module, stop_after="propose-packing").module
+    choices = [(point.id, candidate.id) for point in proposed.selection_points if point.kind == "packing"
+               for candidate in point.candidates if candidate.id == "packing.k_major_n8_k16"]
+    assert len(choices) == 1
+    return compiler.compile(apply_plan(proposed, override_plan(proposed, choices))).module
 
 
 class CanonicalTarget(NvidiaSm90Target):
@@ -81,7 +90,7 @@ def test_packed_bf16_mma_matches_cuda_projection(tmp_path, m, k, n, large):
     model = replace(base, preferences={**base.preferences, "dense_matmul": (identity, *defaults)})
     compiler = Compiler()
     compiler.target = CanonicalTarget(triton_implementation_model=model)
-    result = compiler.compile(Graph(dialect="high_level", stage="imported", entry="main").build()).module
+    result = compile_packed_projection(compiler, Graph(dialect="high_level", stage="imported", entry="main").build())
     artifact = write_artifact(result, tmp_path / "artifact", target="nvidia-sm90",
                               checkpoint=DirectoryCheckpoint(checkpoint), emit_executable=True)
     source = (artifact / "generated_kernels.py").read_text()

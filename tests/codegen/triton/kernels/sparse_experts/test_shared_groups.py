@@ -4,6 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
+from flagmega.compiler import Compiler
 from flagmega.importer import MemoryCheckpoint, TensorInfo
 from flagmega.importer.qwen3_5_moe.config import Qwen35MoeConfig
 from flagmega.importer.qwen3_5_moe.decoder import build_moe
@@ -44,6 +45,16 @@ def imported_moe(torch, tokens, shared_width):
     infos = {name: TensorInfo(name, fm.DType.BFLOAT16, shape, "model.safetensors") for name, shape in shapes.items()}
     checkpoint = MemoryCheckpoint({}, infos, weights)
     return module, checkpoint
+
+
+def test_imported_moe_router_keeps_the_unpadded_expert_extent():
+    import torch
+
+    module, _ = imported_moe(torch, tokens=3, shared_width=12)
+    lowered = Compiler().compile(module, stop_after="lower-vectorization-contracts").module
+    routing = lowered.node_map["moe_router_top_k"]
+    logits = fm.logical_type(lowered.node_map[routing.inputs[0]].type)
+    assert logits.shape[-1].fixed_value == 4
 
 
 @pytest.mark.parametrize("tokens", [1, 3])

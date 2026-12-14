@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from collections import Counter
-from typing import Any, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Mapping, Protocol
 
 from flagmega.errors import EvaluationError, IRSchemaError
 from flagmega.evaluator.context import EvaluationContext
@@ -14,7 +14,6 @@ from flagmega.evaluator.dump import EvaluatorDumpWriter
 from flagmega.evaluator.recipe_scope import recipe_output_scope
 from flagmega.evaluator.result import EvaluationResult
 from flagmega.evaluator.support import inspect_evaluation_support
-from flagmega.importer.checkpoint import Checkpoint
 from flagmega.ir import (
     AnyType,
     CallableType,
@@ -33,6 +32,10 @@ from flagmega.ir import (
     verify_module,
 )
 from flagmega.ir.ops.core import get_definition
+
+
+if TYPE_CHECKING:
+    from flagmega.importer.checkpoint import Checkpoint
 
 
 class WeightResolver(Protocol):

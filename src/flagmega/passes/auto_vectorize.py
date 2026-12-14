@@ -3,7 +3,6 @@
 """nncase-shaped EGraph AutoVectorize orchestration."""
 
 from __future__ import annotations
-from flagmega.ir.backend import backend_for
 
 from dataclasses import replace
 
@@ -14,8 +13,6 @@ from flagmega.passes.manager import PassManager
 from flagmega.passes.rewriter import DataflowPass, EGraphRulesPass
 from flagmega.passes.vector_layout import coordinate_layouts, region_candidates
 from flagmega.rules import RewriteRule
-from flagmega.rules.ftt.vectorize import VectorizeCandidate as _ftt_VectorizeCandidate, VectorizeRuleRegistry as _ftt_VectorizeRuleRegistry
-from flagmega.rules.ntt.vectorize import VectorizeCandidate as _ntt_VectorizeCandidate, VectorizeRuleRegistry as _ntt_VectorizeRuleRegistry
 from flagmega.rules.ftt.vectorize import VectorizeCandidate, VectorizeRuleRegistry
 
 
@@ -175,7 +172,6 @@ class AutoVectorizePass:
 
 
 def _registry(target) -> VectorizeRuleRegistry:
-    VectorizeRuleRegistry = _ntt_VectorizeRuleRegistry if backend_for(target=target) == "ntt" else _ftt_VectorizeRuleRegistry
     registry = VectorizeRuleRegistry()
     target.register_auto_vectorize_rules(registry)
     target.register_pack_propagation_rules(registry)

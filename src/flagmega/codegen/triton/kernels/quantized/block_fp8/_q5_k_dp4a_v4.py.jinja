@@ -1,0 +1,329 @@
+{% set q5_has_down_gate = render_calls | default(()) | selectattr("q5_k_dp4a_v4", "defined") | selectattr("fused_down_gate", "defined") | list %}
+{% if q5_has_down_gate %}
+from flagmega.codegen.triton.renderers.quantized.iq4_xs_dp4a import _hc_down_gate_store
+{% endif %}
+{% raw %}
+@triton.jit
+def _flagmega_q5_v4_quantize(source, group, u8, active, VECTOR_SOURCE: tl.constexpr):
+    ptr = source + group * 32 + u8 * 4
+    if VECTOR_SOURCE:
+        x0, x1, x2, x3 = tl.inline_asm_elementwise(
+            """{ .reg .pred p; setp.ne.u32 p, $5, 0;
+            @!p mov.f32 $0, 0f00000000;
+            @!p mov.f32 $1, 0f00000000;
+            @!p mov.f32 $2, 0f00000000;
+            @!p mov.f32 $3, 0f00000000;
+            @p ld.global.v4.f32 {$0, $1, $2, $3}, [$4]; }""",
+            "=f,=f,=f,=f,l,r", [ptr, tl.cast(active, tl.int32)],
+            dtype=(tl.float32, tl.float32, tl.float32, tl.float32), is_pure=True, pack=1,
+        )
+    else:
+        x0 = tl.load(ptr, active, 0).to(tl.float32)
+        x1 = tl.load(ptr + 1, active, 0).to(tl.float32)
+        x2 = tl.load(ptr + 2, active, 0).to(tl.float32)
+        x3 = tl.load(ptr + 3, active, 0).to(tl.float32)
+    maximum = tl.maximum(tl.maximum(tl.abs(x0), tl.abs(x1)), tl.maximum(tl.abs(x2), tl.abs(x3)))
+    for step in tl.static_range(3):
+        maximum = tl.maximum(maximum, _flagmega_q5_warp_xor(maximum, 4 >> step))
+    # Correct the reciprocal against amax itself so the rounded seed does not
+    # change half-integer Q8 codes. Both DS4 fields vanish below 2**-31.
+    scale, inv = tl.inline_asm_elementwise(
+        """{
+        .reg .f32 d, reciprocal, neg_max, neg_inv, error;
+        .reg .pred zero;
+        mul.rn.f32 d, $2, 0f3c010204;
+        setp.le.f32 zero, $2, 0f30000000;
+        rcp.approx.ftz.f32 reciprocal, d;
+        neg.f32 neg_max, $2;
+        fma.rn.f32 error, neg_max, reciprocal, 0f42fe0000;
+        mul.rn.f32 error, error, 0f3c010204;
+        fma.rn.f32 reciprocal, reciprocal, error, reciprocal;
+        neg.f32 neg_inv, reciprocal;
+        fma.rn.f32 error, neg_inv, d, 0f3f800000;
+        fma.rn.f32 d, d, error, d;
+        @zero mov.f32 d, 0f00000000;
+        @zero mov.f32 reciprocal, 0f00000000;
+        mov.f32 $0, d;
+        mov.f32 $1, reciprocal;
+        }""",
+        "=f,=f,f", [maximum], dtype=(tl.float32, tl.float32), is_pure=True, pack=1,
+    )
+    qs = ()
+    values = (x0, x1, x2, x3)
+    for i in tl.static_range(4):
+        qs += (tl.inline_asm_elementwise(
+            """{
+            .reg .f32 y, bias;
+            .reg .b32 bits;
+            mul.rn.f32 y, $1, $2;
+            mov.b32 bits, y;
+            lop3.b32 bits, bits, 0x80000000, 0x3f000000, 0xea;
+            mov.b32 bias, bits;
+            add.rz.f32 y, y, bias;
+            cvt.rzi.s32.f32 $0, y;
+            }""",
+            "=r,f,f", [values[i], inv], dtype=tl.int32, is_pure=True, pack=1,
+        ),)
+    q0, q1, q2, q3 = qs
+    total = (q0 + q1) + (q2 + q3)
+    for step in tl.static_range(3):
+        total += _flagmega_q5_warp_xor(total, 4 >> step)
+    low = _flagmega_q5_warp_permute(q0.to(tl.uint32), q1.to(tl.uint32), 0x0040)
+    high = _flagmega_q5_warp_permute(q2.to(tl.uint32), q3.to(tl.uint32), 0x0040)
+    packed = _flagmega_q5_warp_permute(low, high, 0x5410)
+    ds = tl.inline_asm_elementwise(
+        "cvt.rn.f16x2.f32 $0, $2, $1;", "=r,f,f", [scale, total.to(tl.float32) * scale],
+        dtype=tl.uint32, is_pure=True, pack=1,
+    )
+    return packed, ds
+
+
+@triton.jit
+def _flagmega_q5_v4_store(ptr, value, mask):
+    # Keep the two producer/consumer barriers explicit in the CTA body.
+    tl.inline_asm_elementwise(
+        """{ .reg .pred p; setp.ne.u32 p, $3, 0;
+        @p st.shared.b32 [$1], $2; mov.u32 $0, 0; }""",
+        "=r,l,r,r", [ptr, value.to(tl.uint32, bitcast=True), tl.cast(mask, tl.int32)],
+        dtype=tl.int32, is_pure=False, pack=1,
+    )
+
+
+@triton.jit
+def _flagmega_q5_v4_prepare(source, codes, sums, warp, lane, STEP: tl.constexpr,
+                            WARPS: tl.constexpr, VECTOR_SOURCE: tl.constexpr, active):
+    u8 = lane & 7
+    group = (STEP * WARPS + warp) * 4 + (lane >> 3)
+    packed, ds = _flagmega_q5_v4_quantize(source, group, u8, active, VECTOR_SOURCE)
+    pair, block, part, parity = group >> 4, (group >> 3) & 1, (group >> 1) & 3, group & 1
+    # The parity XOR gives the four 8-lane producers different banks while
+    # retaining consecutive uint64 addresses in each consumer half-warp.
+    code_idx = pair * 128 + parity * 64 + block * 32 + (part ^ (parity << 1)) * 8 + u8
+    ds_idx = pair * 16 + parity * 8 + block * 4 + part
+    _flagmega_q5_v4_store(codes + code_idx, packed, active)
+    _flagmega_q5_v4_store(sums + ds_idx, ds, (u8 == 0) & active)
+
+
+@triton.jit
+def _flagmega_q5_v4_load2(ptr, active, IMM: tl.constexpr, CACHE: tl.constexpr, PURE: tl.constexpr):
+    return tl.inline_asm_elementwise(
+        f"""{{ .reg .pred p;
+        setp.ne.u32 p, $3, 0;
+        @!p mov.b32 $0, 0;
+        @!p mov.b32 $1, 0;
+        @p ld.global{CACHE}.v2.u32 {{$0, $1}}, [$2 + {IMM}]; }}""",
+        "=r,=r,l,r", [ptr, tl.cast(active, tl.int32)],
+        dtype=(tl.uint32, tl.uint32), is_pure=PURE, pack=1,
+    )
+
+
+@triton.jit
+def _flagmega_q5_v4_load4(ptr, active, IMM: tl.constexpr, CACHE: tl.constexpr, PURE: tl.constexpr):
+    return tl.inline_asm_elementwise(
+        f"""{{ .reg .pred p;
+        setp.ne.u32 p, $5, 0;
+        @!p mov.b32 $0, 0;
+        @!p mov.b32 $1, 0;
+        @!p mov.b32 $2, 0;
+        @!p mov.b32 $3, 0;
+        @p ld.global{CACHE}.v4.u32 {{$0, $1, $2, $3}}, [$4 + {IMM}]; }}""",
+        "=r,=r,=r,=r,l,r", [ptr, tl.cast(active, tl.int32)],
+        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32), is_pure=PURE, pack=1,
+    )
+
+
+@triton.jit
+def _flagmega_q5_v4_load(bases, active, IMM: tl.constexpr, ALIGNED: tl.constexpr,
+                         CACHE: tl.constexpr, HEADER_V4: tl.constexpr, PURE: tl.constexpr = True):
+    hdr, hi, lo = bases
+    if ALIGNED:
+        lo0, lo1 = _flagmega_q5_v4_load2(lo, active, IMM, CACHE, PURE)
+        hi0, hi1 = _flagmega_q5_v4_load2(hi, active, IMM, CACHE, PURE)
+        if HEADER_V4:
+            dm, s0, s1, s2 = _flagmega_q5_v4_load4(hdr, active, IMM, CACHE, PURE)
+        else:
+            dm, s0 = _flagmega_q5_v4_load2(hdr, active, IMM, CACHE, PURE)
+            s1, s2 = _flagmega_q5_v4_load2(hdr, active, IMM + 8, CACHE, PURE)
+    else:
+        dm = _flagmega_q5_load_word(hdr + IMM, 0, active, False)
+        s0 = _flagmega_q5_load_word(hdr + IMM, 1, active, False)
+        s1 = _flagmega_q5_load_word(hdr + IMM, 2, active, False)
+        s2 = _flagmega_q5_load_word(hdr + IMM, 3, active, False)
+        hi0 = _flagmega_q5_load_word(hi + IMM, 0, active, False)
+        hi1 = _flagmega_q5_load_word(hi + IMM, 1, active, False)
+        lo0 = _flagmega_q5_load_word(lo + IMM, 0, active, False)
+        lo1 = _flagmega_q5_load_word(lo + IMM, 1, active, False)
+    return dm, s0, s1, s2, hi0, hi1, lo0, lo1
+
+
+@triton.jit
+def _flagmega_q5_v4_prefetch(ptr, active, IMM: tl.constexpr):
+    tl.inline_asm_elementwise(
+        f"""{{ .reg .pred p; setp.ne.u32 p, $2, 0;
+        @p prefetch.global.L1 [$1 + {IMM}]; mov.u32 $0, 0; }}""",
+        "=r,l,r", [ptr, tl.cast(active, tl.int32)], dtype=tl.uint32, is_pure=False, pack=1,
+    )
+
+
+@triton.jit
+def _flagmega_q5_v4_scale_min(first, second, high, part):
+    # Decode both DS4 groups as two packed bytes. In the upper four groups,
+    # each byte gets bits 0:3 from the third word and bits 4:5 from the first
+    # or second word. The two bytes can be shifted and masked together.
+    shift = (part & 1) * 16
+    sc_e, sc_o, mn_e, mn_o = tl.inline_asm_elementwise(
+        """{
+        .reg .b32 s, m, h, hs, hm;
+        .reg .pred upper;
+        setp.ge.u32 upper, $7, 2;
+        shr.u32 s, $4, $8;
+        shr.u32 m, $5, $8;
+        @upper shr.u32 h, $6, $8;
+        @upper shr.u32 s, s, 2;
+        @upper shr.u32 m, m, 2;
+        @upper and.b32 hs, h, 0x0f0f;
+        @upper shr.u32 hm, h, 4;
+        @upper lop3.b32 s, s, 0x3030, hs, 0xea;
+        @upper and.b32 hm, hm, 0x0f0f;
+        @upper lop3.b32 m, m, 0x3030, hm, 0xea;
+        and.b32 $0, s, 63;
+        bfe.u32 $1, s, 8, 6;
+        and.b32 $2, m, 63;
+        bfe.u32 $3, m, 8, 6;
+        }""",
+        "=r,=r,=r,=r,r,r,r,r,r", [first, second, high, part, shift],
+        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32), is_pure=True, pack=1,
+    )
+    return sc_e.to(tl.float32), sc_o.to(tl.float32), mn_e.to(tl.float32), mn_o.to(tl.float32)
+
+
+@triton.jit
+def _flagmega_q5_v4_dot(words, part, codes, ds, acc):
+    dm, s0, s1, s2, hi0, hi1, lo0, lo1 = words
+    xe0, xe1, xo0, xo1 = codes
+    d8_e, s8_e, d8_o, s8_o = ds
+    even = part * 2
+    h0, h1 = hi0 >> even, hi1 >> even
+    we0 = (lo0 & 0x0f0f0f0f) | ((h0 << 4) & 0x10101010)
+    we1 = (lo1 & 0x0f0f0f0f) | ((h1 << 4) & 0x10101010)
+    wo0 = ((lo0 >> 4) & 0x0f0f0f0f) | ((h0 << 3) & 0x10101010)
+    wo1 = ((lo1 >> 4) & 0x0f0f0f0f) | ((h1 << 3) & 0x10101010)
+    dot_e = _flagmega_dp4a(we1, xe1, _flagmega_dp4a(we0, xe0, 0))
+    dot_o = _flagmega_dp4a(wo1, xo1, _flagmega_dp4a(wo0, xo0, 0))
+    for delta in tl.static_range(2):
+        dot_e += _flagmega_q5_warp_xor(dot_e, 2 >> delta)
+        dot_o += _flagmega_q5_warp_xor(dot_o, 2 >> delta)
+    sc_e, sc_o, mn_e, mn_o = _flagmega_q5_v4_scale_min(s0, s1, s2, part)
+    d, dmin = _flagmega_q5_half(dm), _flagmega_q5_half(dm >> 16)
+    score_e = (d * sc_e) * (dot_e.to(tl.float32) * d8_e) - (dmin * mn_e) * s8_e
+    score_o = (d * sc_o) * (dot_o.to(tl.float32) * d8_o) - (dmin * mn_o) * s8_o
+    # Reproduce (g0 + g2) + (g1 + g3) and fold the K128 halves in order.
+    half = (score_e + _flagmega_q5_warp_xor(score_e, 4)) + (score_o + _flagmega_q5_warp_xor(score_o, 4))
+    h1 = _flagmega_q5_warp_shuffle(half, 8)
+    h2 = _flagmega_q5_warp_shuffle(half, 16)
+    h3 = _flagmega_q5_warp_shuffle(half, 24)
+    return (((acc + half) + h1) + h2) + h3
+
+
+@triton.jit
+def _flagmega_q5_k_dp4a_v4_tile(
+    source, weight, destination, weight_row, output_row, active,
+    K: tl.constexpr, TILE_N: tl.constexpr, WARPS: tl.constexpr, ALIGNED: tl.constexpr,
+    VECTOR_SOURCE: tl.constexpr = True, CACHE: tl.constexpr = "", HEADER_V4: tl.constexpr = True,
+    PREFETCH: tl.constexpr = "none", PIPELINE: tl.constexpr = False,
+{% endraw %}{% if q5_has_down_gate %}{% raw %}
+    inject_result=None, UP_RANK: tl.constexpr = 0, DOWN_SCALE: tl.constexpr = 1.,
+    INJECT_IN_SCALE: tl.constexpr = 1., INJECT_OUT_SCALE: tl.constexpr = 1.,
+{% endraw %}{% endif %}{% raw %}):
+    tl.static_assert(K > 0 and K % 512 == 0)
+    SPLIT_K: tl.constexpr = max(1, WARPS // TILE_N)
+    ROWS: tl.constexpr = max(1, TILE_N // WARPS)
+    tl.static_assert(WARPS * ROWS == TILE_N * SPLIT_K and (K // 512) % SPLIT_K == 0)
+    BLOCKS: tl.constexpr = K // 256
+    LOCAL_PAIRS: tl.constexpr = (K // 512) // SPLIT_K
+    layout: tl.constexpr = tle.gpu.BlockEncoding([1, 1], [1, 32], [WARPS, 1], [1, 0])
+    warp = tle.gpu.set_layout(tl.arange(0, WARPS), tle.gpu.SlicedEncoding(1, layout))[:, None]
+    lane = tle.gpu.set_layout(tl.arange(0, 32), tle.gpu.SlicedEncoding(0, layout))[None, :]
+    warp = tl.broadcast_to(warp, (WARPS, 32))
+    lane = tl.broadcast_to(lane, (WARPS, 32))
+    codes = tle.gpu.alloc((triton.next_power_of_2(K // 8),), tl.uint64, nv_mma_shared_layout=False)
+    metadata = tle.gpu.alloc((triton.next_power_of_2(K // 32),), tl.uint32, nv_mma_shared_layout=False)
+    output = tle.gpu.alloc((triton.next_power_of_2(TILE_N * SPLIT_K),), tl.float32, nv_mma_shared_layout=False)
+    packed = tle.gpu.local_ptr(codes, (0,))
+    packed_u32 = packed.to(tl.pointer_type(tl.uint32, 3))
+    sums = tle.gpu.local_ptr(metadata, (0,))
+    results = tle.gpu.local_ptr(output, (0,))
+    row_start = (warp // SPLIT_K) * ROWS
+    first_pair = (warp % SPLIT_K) * LOCAL_PAIRS
+    blk = weight + weight_row + (row_start * BLOCKS + 2 * first_pair + (lane >> 4)) * 176
+    hi = blk + 16 + (lane & 3) * 8
+    lo = blk + 48 + (lane & 15) * 8
+    bases = (blk, hi, lo)
+    weights = ()
+    for row in tl.static_range(ROWS):
+        if ALIGNED and PREFETCH == "l1":
+            _flagmega_q5_v4_prefetch(blk, active, row * BLOCKS * 176)
+            _flagmega_q5_v4_prefetch(lo, active, row * BLOCKS * 176)
+        if ALIGNED and PREFETCH == "register":
+            weights += (_flagmega_q5_v4_load(bases, active, row * BLOCKS * 176, ALIGNED, CACHE, HEADER_V4, False),)
+    for step in tl.static_range(triton.cdiv(K // 128, WARPS)):
+        _flagmega_q5_v4_prepare(source, packed_u32, sums, warp, lane, step, WARPS, VECTOR_SOURCE,
+                                step * WARPS + warp < K // 128)
+    tl.debug_barrier()
+
+    part = (lane >> 2) & 3
+    acc = ()
+    for row in tl.static_range(ROWS):
+        acc += (tl.full((WARPS, 32), 0., tl.float32),)
+    for pair in tl.static_range(LOCAL_PAIRS):
+        pair_id = first_pair + pair
+        if (pair == 0 and (not ALIGNED or PREFETCH != "register")) or (pair > 0 and not PIPELINE):
+            weights = ()
+            for row in tl.static_range(ROWS):
+                weights += (_flagmega_q5_v4_load(bases, active, (row * BLOCKS + 2 * pair) * 176,
+                                                  ALIGNED, CACHE, HEADER_V4),)
+        xe = tl.load(packed + pair_id * 64 + lane)
+        xo = tl.load(packed + pair_id * 64 + 32 + (lane ^ 8))
+        ds_e = tl.load(sums + pair_id * 16 + (lane >> 2))
+        ds_o = tl.load(sums + pair_id * 16 + 8 + (lane >> 2))
+        q8 = (xe.to(tl.uint32), (xe >> 32).to(tl.uint32), xo.to(tl.uint32), (xo >> 32).to(tl.uint32))
+        ds = (_flagmega_q5_half(ds_e), _flagmega_q5_half(ds_e >> 16),
+              _flagmega_q5_half(ds_o), _flagmega_q5_half(ds_o >> 16))
+        following = ()
+        if PIPELINE and ROWS <= 2 and pair + 1 < LOCAL_PAIRS:
+            for row in tl.static_range(ROWS):
+                following += (_flagmega_q5_v4_load(bases, active, (row * BLOCKS + 2 * (pair + 1)) * 176,
+                                                    ALIGNED, CACHE, HEADER_V4, False),)
+        updated = ()
+        for row in tl.static_range(ROWS):
+            updated += (_flagmega_q5_v4_dot(weights[row], part, q8, ds, acc[row]),)
+            if PIPELINE and ROWS > 2 and pair + 1 < LOCAL_PAIRS:
+                following += (_flagmega_q5_v4_load(bases, active, (row * BLOCKS + 2 * (pair + 1)) * 176,
+                                                    ALIGNED, CACHE, HEADER_V4, False),)
+        acc = updated
+        weights = following
+    for row in tl.static_range(ROWS):
+        _flagmega_q5_v4_store(results + (row_start + row) * SPLIT_K + warp % SPLIT_K, acc[row], lane == 0)
+    tl.debug_barrier()
+{% endraw %}{% if q5_has_down_gate %}{% raw %}
+    if UP_RANK and SPLIT_K > 1:
+        row = (warp * 32 + lane) // SPLIT_K
+        split = lane % SPLIT_K
+        value = tl.load(results + row * SPLIT_K + split, row < TILE_N, 0.)
+        for delta in tl.static_range(1, SPLIT_K):
+            if delta & (delta - 1) == 0:
+                value += _flagmega_q5_warp_xor(value, delta)
+        _hc_down_gate_store(destination, inject_result, output_row + row, value,
+                            (row < TILE_N) & (split == 0) & active,
+                            UP_RANK, DOWN_SCALE, INJECT_IN_SCALE, INJECT_OUT_SCALE)
+        return
+{% endraw %}{% endif %}{% raw %}    writer = (warp == 0) & (lane < TILE_N)
+    value = tl.load(results + lane * SPLIT_K, writer, 0.)
+    for part in tl.static_range(1, SPLIT_K):
+        value += tl.load(results + lane * SPLIT_K + part, writer, 0.)
+{% endraw %}{% if q5_has_down_gate %}{% raw %}    if UP_RANK:
+        _hc_down_gate_store(destination, inject_result, output_row + lane, value, writer & active,
+                            UP_RANK, DOWN_SCALE, INJECT_IN_SCALE, INJECT_OUT_SCALE)
+        return
+{% endraw %}{% endif %}{% raw %}    tl.store(destination + output_row + lane, value, writer & active)
+{% endraw %}

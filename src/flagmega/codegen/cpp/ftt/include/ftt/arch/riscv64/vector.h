@@ -2,11 +2,11 @@
  * Portions Copyright 2019-2021 Canaan Inc.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Ported from nncase NTT (ntt/include/nncase/ntt/arch/riscv64/), which FTT
- * already derives from -- see ftt/NTT-LICENSE and the design notes in
+ * Adapted from Canaan Inc.'s Apache-2.0 tensor-template headers. See
+ * ftt/THIRD-PARTY-LICENSE and the design notes in
  * ftt/include/ftt/tensor.h.
  *
- * NTT's vector layer is fixed-length RVV: `riscv_rvv_vector_bits(VLEN)` turns
+ * FTT's vector layer is fixed-length RVV: `riscv_rvv_vector_bits(VLEN)` turns
  * the sizeless RVV types into ordinary value types that can live in structs
  * and be passed by value.  That is what lets a vector be a tensor *element*
  * rather than a special case in every kernel.
@@ -32,7 +32,7 @@ namespace riscv64 {
 // Fixed-length aliases when the compiler was told the vector width
 // (-mrvv-vector-bits=zvl), otherwise the plain sizeless types.
 //
-// The fixed form is what NTT relies on: sizeless RVV types cannot be struct
+// FTT uses fixed-length RVV types because sizeless RVV types cannot be struct
 // members or template arguments, so only the fixed form lets a vector be a
 // tensor *element*.  The SDK's ggml-cpu flags do not pass that option, so the
 // header stays usable either way and FTT_RVV_FIXED says which one is active.
@@ -88,7 +88,7 @@ FTT_HOST_DEVICE inline f32xN sub(f32xN a, f32xN b) noexcept {
 FTT_HOST_DEVICE inline f32xN mul(f32xN a, f32xN b) noexcept {
     return __riscv_vfmul_vv_f32m1(a, b, f32_vl);
 }
-// acc + a*b, one rounding (the fused form), matching NTT's mul_add.
+// acc + a*b, one rounding (the fused form), matching FTT's mul_add.
 FTT_HOST_DEVICE inline f32xN mul_add(f32xN a, f32xN b, f32xN acc) noexcept {
     return __riscv_vfmacc_vv_f32m1(acc, a, b, f32_vl);
 }

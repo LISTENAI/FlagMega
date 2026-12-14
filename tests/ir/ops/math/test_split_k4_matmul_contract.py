@@ -163,7 +163,7 @@ def test_unimplemented_semantic_families_do_not_inherit_new_order(op, attrs):
 
 
 def test_expert_normalizer_does_not_silently_accept_split_order():
-    from flagmega.ir.ops.nn._sparse_experts import normalize_projection_order
+    from flagmega.ir.ops.nn.moe._sparse_experts import normalize_projection_order
     with pytest.raises(IRSchemaError, match="reduction_order"):
         normalize_projection_order({"reduction_order": ORDER})
 
@@ -231,7 +231,7 @@ def test_actual_distribution_provider_keeps_complete_k(packed):
 
 @pytest.mark.parametrize("export_projection", [False, True])
 def test_existing_norm_stats_fusion_preserves_order_and_shared_result_boundary(export_projection):
-    from flagmega.passes.norm_stats import lower_add_norm_stats
+    from flagmega.passes.graph.norm.norm_stats import lower_add_norm_stats
 
     class Module(fm.Module):
 

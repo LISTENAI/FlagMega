@@ -22,7 +22,7 @@ from flagmega.ir import (
     SBP,
 )
 from flagmega.ir.distributed_inference import broadcast_type
-from flagmega.ir.ops.nn.norm_stats import NormStats
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
 from flagmega.passes.auto_distributed.rotary_layouts import coupled_rotary_layouts
 from flagmega.passes.auto_distributed.candidates import (
     DistributedCandidate,

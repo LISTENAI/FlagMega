@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 from flagmega import ir as fm
-from flagmega.codegen.triton.vectorization import vectorization_contract
+from flagmega.codegen.triton.abi.vectorization import vectorization_contract
 
 
 def test_explicit_vector_cast_does_not_need_agent_selection_metadata():

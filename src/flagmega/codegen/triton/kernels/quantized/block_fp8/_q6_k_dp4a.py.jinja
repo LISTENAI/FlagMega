@@ -1,0 +1,90 @@
+from flagmega.codegen.triton.renderers.moe.routed_kernels import dp4a as _flagmega_dp4a
+
+{% set byte_loads = render_calls | selectattr("q6_k_aligned_words", "defined") | selectattr("q6_k_aligned_words", "equalto", false) | list %}
+{% if byte_loads %}
+
+@triton.jit
+def _flagmega_q6_k_load_half_bytes(weight, byte_offset, active):
+    low = tl.load(weight + byte_offset, active, 0).to(tl.uint16)
+    high = tl.load(weight + byte_offset + 1, active, 0).to(tl.uint16)
+    return low | (high << 8)
+
+{% endif %}
+
+@triton.jit
+def _flagmega_q6_k_packed_word(weight, byte_offset, active, ALIGNED_WORDS: tl.constexpr,
+                             ODD_BLOCK: tl.constexpr):
+    if ALIGNED_WORDS:
+        words = weight.to(tl.pointer_type(tl.uint32)) + byte_offset // 4
+        low = tl.load(words, active, 0)
+        if ODD_BLOCK:
+            high = tl.load(words + 1, active, 0)
+            low = (low >> 16) | (high << 16)
+        return low
+{% if byte_loads %}
+    low = _flagmega_q6_k_load_half_bytes(weight, byte_offset, active).to(tl.uint32)
+    high = _flagmega_q6_k_load_half_bytes(weight, byte_offset + 2, active).to(tl.uint32)
+{% else %}
+    halves = weight.to(tl.pointer_type(tl.uint16)) + byte_offset // 2
+    low = tl.load(halves, active, 0).to(tl.uint32)
+    high = tl.load(halves + 1, active, 0).to(tl.uint32)
+{% endif %}
+    return low | (high << 16)
+
+
+@triton.jit
+def _flagmega_q6_k_dp4a_tile(
+    source, weight, destination, weight_row_offsets, destination_offsets,
+    n_mask, K: tl.constexpr, TILE_N: tl.constexpr, Q8_1: tl.constexpr,
+    ALIGNED_WORDS: tl.constexpr,
+):
+    """Each lane dots four Q6_K and Q8_1 codes within the same K16 scale group."""
+    tl.static_assert(Q8_1 and TILE_N == 8 and K % 512 == 0)
+    dot_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 1], [4, 8], [2, 1], [1, 0])
+    code_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 4], [4, 8], [2, 1], [1, 0])
+    q_layout: tl.constexpr = tle.gpu.SlicedEncoding(0, code_layout)
+    lane = tl.arange(0, 8)
+    k32 = tle.gpu.set_layout(tl.arange(0, 32), q_layout)
+    byte_shifts = tl.arange(0, 4) * 8
+    active = tle.gpu.set_layout(tl.broadcast_to(n_mask[:, None], (8, 8)), dot_layout)
+    base = tle.gpu.set_layout(weight_row_offsets[:, None] + lane[None, :] * 4, dot_layout)
+    accumulator = tle.gpu.set_layout(tl.zeros((8, 8), tl.float32), dot_layout)
+    for pair in tl.range(0, K // 512):
+        for block in tl.static_range(0, 2):
+            block_byte = pair * 420 + block * 210
+            words = base + block_byte
+{% if byte_loads %}
+            if not ALIGNED_WORDS:
+                delta_bits = _flagmega_q6_k_load_half_bytes(weight, weight_row_offsets + block_byte + 208, n_mask)
+                delta = delta_bits.to(tl.float16, bitcast=True).to(tl.float32)
+            else:
+{% endif %}
+{% filter indent(4 if byte_loads else 0, first=true) %}
+            delta_ptr = weight.to(tl.pointer_type(tl.float16))
+            delta = tl.load(delta_ptr + (weight_row_offsets + block_byte + 208) // 2,
+                            n_mask, 0).to(tl.float32)
+{% endfilter %}
+            block_sum = tle.gpu.set_layout(tl.zeros((8, 8), tl.float32), dot_layout)
+            for half in tl.static_range(0, 2):
+                low_even = _flagmega_q6_k_packed_word(weight, words + half * 64, active, ALIGNED_WORDS, block == 1)
+                low_odd = _flagmega_q6_k_packed_word(weight, words + half * 64 + 32, active, ALIGNED_WORDS, block == 1)
+                high = _flagmega_q6_k_packed_word(weight, words + 128 + half * 32, active, ALIGNED_WORDS, block == 1)
+                for part in tl.static_range(0, 4):
+                    group = half * 4 + part
+                    x = tl.load(source + pair * 512 + block * 256 + group * 32 + k32).to(tl.float32)
+                    codes, scale = _flagmega_ggml_q8_1_quantize(x, 32, False)
+                    codes = tl.reshape(codes, (8, 4)).to(tl.int8).to(tl.uint8).to(tl.uint32)
+                    x_word = tl.sum(codes << byte_shifts[None, :], axis=1)
+                    lo = low_even if part % 2 == 0 else low_odd
+                    lo = (lo >> (4 * (part // 2))) & 0x0f0f0f0f
+                    hi = ((high >> (2 * part)) & 0x03030303) << 4
+                    # Bias each unsigned code and subtract 32 within its byte.
+                    signed = (((lo | hi) | 0x80808080) - 0x20202020) ^ 0x80808080
+                    dot = _flagmega_dp4a(signed, x_word[None, :], tl.full((8, 8), 0, tl.int32))
+                    scale_byte = weight_row_offsets[:, None] + block_byte + 192 + group * 2 + lane[None, :] // 4
+                    scale_ptr = weight.to(tl.pointer_type(tl.int8)) + tle.gpu.set_layout(scale_byte, dot_layout)
+                    q6_scale = tl.load(scale_ptr, active, 0).to(tl.int32)
+                    block_sum = tl.fma((dot * q6_scale).to(tl.float32), tl.sum(scale, 0), block_sum)
+            accumulator = tl.fma(block_sum, delta[:, None], accumulator)
+    result = tl.sum(accumulator, axis=1)
+    tl.store(destination + destination_offsets, result.to(destination.dtype.element_ty), n_mask)

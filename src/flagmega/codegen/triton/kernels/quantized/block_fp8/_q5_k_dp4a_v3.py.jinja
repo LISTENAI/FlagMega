@@ -1,0 +1,186 @@
+@triton.jit
+def _flagmega_q5_v3_lanes(WARPS: tl.constexpr):
+    layout: tl.constexpr = tle.gpu.BlockEncoding([1, 1], [1, 32], [WARPS, 1], [1, 0])
+    warp = tle.gpu.set_layout(tl.arange(0, WARPS), tle.gpu.SlicedEncoding(1, layout))[:, None]
+    lane = tle.gpu.set_layout(tl.arange(0, 32), tle.gpu.SlicedEncoding(0, layout))[None, :]
+    return tl.broadcast_to(warp, (WARPS, 32)), tl.broadcast_to(lane, (WARPS, 32))
+
+
+@triton.jit
+def _flagmega_q5_v3_quantize(source, group, lane):
+    x = tl.load(source + group * 32 + lane).to(tl.float32)
+    maximum = tl.abs(x)
+    for shift in tl.static_range(5):
+        maximum = tl.maximum(maximum, _flagmega_q5_warp_xor(maximum, 16 >> shift))
+    # Seed the reciprocal with amax / 127. Correct against amax itself so
+    # rounding the seed cannot move Q8 codes across a half-integer.
+    # Below 2**-31, both DS4 half fields round to zero even at the largest code sum.
+    code, scale = tl.inline_asm_elementwise(
+        """{
+        .reg .f32 d, inv, neg_maximum, neg_inv, error, y, bias;
+        .reg .b32 bits;
+        .reg .pred zero;
+        mul.rn.f32 d, $3, 0f3c010204;
+        setp.le.f32 zero, $3, 0f30000000;
+        rcp.approx.ftz.f32 inv, d;
+        neg.f32 neg_maximum, $3;
+        fma.rn.f32 error, neg_maximum, inv, 0f42fe0000;
+        mul.rn.f32 error, error, 0f3c010204;
+        fma.rn.f32 inv, inv, error, inv;
+        neg.f32 neg_inv, inv;
+        fma.rn.f32 error, neg_inv, d, 0f3f800000;
+        fma.rn.f32 d, d, error, d;
+        mul.rn.f32 y, $2, inv;
+        mov.b32 bits, y;
+        lop3.b32 bits, bits, 0x80000000, 0x3f000000, 0xea;
+        mov.b32 bias, bits;
+        add.rz.f32 y, y, bias;
+        cvt.rzi.s32.f32 $0, y;
+        @zero mov.b32 $0, 0;
+        @zero mov.f32 d, 0f00000000;
+        mov.f32 $1, d;
+        }""",
+        "=r,=f,f,f", [x, maximum], dtype=(tl.int32, tl.float32), is_pure=True, pack=1,
+    )
+    total = code
+    for shift in tl.static_range(5):
+        total += _flagmega_q5_warp_xor(total, 16 >> shift)
+    byte = code.to(tl.uint32)
+    two = _flagmega_q5_warp_permute(byte, _flagmega_q5_warp_xor(byte, 1), 0x0040)
+    four = _flagmega_q5_warp_permute(two, _flagmega_q5_warp_xor(two, 2), 0x5410)
+    upper = _flagmega_q5_warp_xor(four, 4)
+    ds = tl.inline_asm_elementwise(
+        "cvt.rn.f16x2.f32 $0, $2, $1;", "=r,f,f", [scale, total.to(tl.float32) * scale],
+        dtype=tl.uint32, is_pure=True, pack=1,
+    )
+    return four, upper, ds
+
+
+@triton.jit
+def _flagmega_q5_v3_store_shared_pair(ptr, lo, hi, mask):
+    tl.inline_asm_elementwise(
+        """{ .reg .pred p; setp.ne.u32 p, $4, 0;
+        @p st.shared.v2.u32 [$1], {$2, $3}; mov.u32 $0, 0; }""",
+        "=r,l,r,r,r", [ptr, lo, hi, mask.to(tl.int32)], dtype=tl.int32, is_pure=False, pack=1,
+    )
+
+
+@triton.jit
+def _flagmega_q5_v3_store_shared_word(ptr, value, mask):
+    tl.inline_asm_elementwise(
+        """{ .reg .pred p; setp.ne.u32 p, $3, 0;
+        @p st.shared.b32 [$1], $2; mov.u32 $0, 0; }""",
+        "=r,l,r,r", [ptr, value.to(tl.uint32, bitcast=True), mask.to(tl.int32)],
+        dtype=tl.int32, is_pure=False, pack=1,
+    )
+
+
+@triton.jit
+def _flagmega_q5_v3_load_pair(weight, offset, active, ALIGNED: tl.constexpr):
+    if ALIGNED:
+        bits = tl.load(weight.to(tl.pointer_type(tl.uint64)) + offset // 8, active, 0)
+        return bits.to(tl.uint32), (bits >> 32).to(tl.uint32)
+    return (_flagmega_q5_load_word(weight + offset, 0, active, False),
+            _flagmega_q5_load_word(weight + offset, 1, active, False))
+
+
+@triton.jit
+def _flagmega_q5_v3_load(weight, offset, lane, active, ALIGNED: tl.constexpr):
+    lo0, lo1 = _flagmega_q5_v3_load_pair(weight, offset + 48 + (lane & 15) * 8, active, ALIGNED)
+    hi0, hi1 = _flagmega_q5_v3_load_pair(weight, offset + 16 + (lane & 3) * 8, active, ALIGNED)
+    dm, s0 = _flagmega_q5_v3_load_pair(weight, offset, active, ALIGNED)
+    s1, s2 = _flagmega_q5_v3_load_pair(weight, offset + 8, active, ALIGNED)
+    return dm, s0, s1, s2, hi0, hi1, lo0, lo1
+
+
+@triton.jit
+def _flagmega_q5_v3_dot(words, lane, xe, xo, ds_e, ds_o, acc):
+    dm, s0, s1, s2, hi0, hi1, lo0, lo1 = words
+    xe0, xe1 = xe.to(tl.uint32), (xe >> 32).to(tl.uint32)
+    xo0, xo1 = xo.to(tl.uint32), (xo >> 32).to(tl.uint32)
+    even = ((lane >> 2) & 3) * 2
+    odd = even + 1
+    we0 = (lo0 & 0x0f0f0f0f) | (((hi0 >> even) << 4) & 0x10101010)
+    we1 = (lo1 & 0x0f0f0f0f) | (((hi1 >> even) << 4) & 0x10101010)
+    wo0 = ((lo0 >> 4) & 0x0f0f0f0f) | (((hi0 >> odd) << 4) & 0x10101010)
+    wo1 = ((lo1 >> 4) & 0x0f0f0f0f) | (((hi1 >> odd) << 4) & 0x10101010)
+    dot_e = _flagmega_dp4a(we1, xe1, _flagmega_dp4a(we0, xe0, 0))
+    dot_o = _flagmega_dp4a(wo1, xo1, _flagmega_dp4a(wo0, xo0, 0))
+    for delta in tl.static_range(2):
+        dot_e += _flagmega_q5_warp_xor(dot_e, 2 >> delta)
+        dot_o += _flagmega_q5_warp_xor(dot_o, 2 >> delta)
+    sc_e, mn_e = _flagmega_q5_scale_min(s0, s1, s2, even)
+    sc_o, mn_o = _flagmega_q5_scale_min(s0, s1, s2, odd)
+    d, dmin = _flagmega_q5_half(dm), _flagmega_q5_half(dm >> 16)
+    score_e = (d * sc_e) * (dot_e.to(tl.float32) * _flagmega_q5_half(ds_e))
+    score_e -= (dmin * mn_e) * _flagmega_q5_half(ds_e >> 16)
+    score_o = (d * sc_o) * (dot_o.to(tl.float32) * _flagmega_q5_half(ds_o))
+    score_o -= (dmin * mn_o) * _flagmega_q5_half(ds_o >> 16)
+    # Reproduce (g0 + g2) + (g1 + g3) and fold the K128 halves in order.
+    half = (score_e + _flagmega_q5_warp_xor(score_e, 4)) + (score_o + _flagmega_q5_warp_xor(score_o, 4))
+    h1 = _flagmega_q5_warp_shuffle(half, 8)
+    h2 = _flagmega_q5_warp_shuffle(half, 16)
+    h3 = _flagmega_q5_warp_shuffle(half, 24)
+    return (((acc + half) + h1) + h2) + h3
+
+
+@triton.jit
+def _flagmega_q5_v3_rows(weight, weight_row, active, packed, sums, warp, lane,
+                        K: tl.constexpr, ROWS: tl.constexpr, ALIGNED: tl.constexpr):
+    acc = ()
+    for row in tl.static_range(ROWS):
+        acc += (tl.broadcast_to(tl.full((), 0., tl.float32), lane.shape),)
+    block, part, word = lane >> 4, (lane >> 2) & 3, lane & 3
+    code_idx = part * 8 + block * 4 + word
+    sum_idx = block * 4 + part
+    for pair in tl.static_range(K // 512):
+        weights = ()
+        for row in tl.static_range(ROWS):
+            offset = weight_row + (warp * ROWS + row) * (K // 256 * 176) + (2 * pair + block) * 176
+            weights += (_flagmega_q5_v3_load(weight, offset, lane, active, ALIGNED),)
+        xe = tl.load(packed + pair * 64 + code_idx)
+        xo = tl.load(packed + pair * 64 + code_idx + 32)
+        ds_e = tl.load(sums + pair * 16 + sum_idx)
+        ds_o = tl.load(sums + pair * 16 + sum_idx + 8)
+        updated = ()
+        for row in tl.static_range(ROWS):
+            updated += (_flagmega_q5_v3_dot(weights[row], lane, xe, xo, ds_e, ds_o, acc[row]),)
+        acc = updated
+    return acc
+
+
+@triton.jit
+def _flagmega_q5_k_dp4a_v3_tile(
+    source, weight, destination, weight_row, output_row, active,
+    K: tl.constexpr, TILE_N: tl.constexpr, WARPS: tl.constexpr,
+    ALIGNED: tl.constexpr,
+):
+    tl.static_assert(K == 512 or K == 2048)
+    ROWS: tl.constexpr = TILE_N // WARPS
+    warp, lane = _flagmega_q5_v3_lanes(WARPS)
+    codes = tle.gpu.alloc((K // 8,), tl.uint64, nv_mma_shared_layout=False)
+    metadata = tle.gpu.alloc((K // 32,), tl.uint32, nv_mma_shared_layout=False)
+    output = tle.gpu.alloc((TILE_N,), tl.float32, nv_mma_shared_layout=False)
+    packed = tle.gpu.local_ptr(codes, (0,))
+    sums = tle.gpu.local_ptr(metadata, (0,))
+    results = tle.gpu.local_ptr(output, (0,))
+    # Inline stores keep the one producer barrier outside the quantization
+    # loop. These arrays are private to the CTA and each slot is written once.
+    for i in tl.range(K // (32 * WARPS), loop_unroll_factor=1):
+        group = i * WARPS + warp
+        lo, hi, ds = _flagmega_q5_v3_quantize(source, group, lane)
+        # Pair of K256 blocks, even/odd K32 group, K64 part, and word pair.
+        pair, block, part, parity = group >> 4, (group >> 3) & 1, (group >> 1) & 3, group & 1
+        code_idx = pair * 64 + parity * 32 + part * 8 + block * 4 + (lane >> 3)
+        sum_idx = pair * 16 + parity * 8 + block * 4 + part
+        _flagmega_q5_v3_store_shared_pair(packed + code_idx, lo, hi, (lane & 7) == 0)
+        _flagmega_q5_v3_store_shared_word(sums + sum_idx, ds, lane == 0)
+    tl.debug_barrier()
+    acc = _flagmega_q5_v3_rows(weight, weight_row, active, packed, sums, warp, lane,
+                              K, ROWS, ALIGNED)
+    for row in tl.static_range(ROWS):
+        _flagmega_q5_v3_store_shared_word(results + warp * ROWS + row, acc[row], lane == 0)
+    tl.debug_barrier()
+    writer = (warp == 0) & (lane < TILE_N)
+    value = tl.load(results + lane, writer, 0.)
+    tl.store(destination + output_row + lane, value, writer & active)

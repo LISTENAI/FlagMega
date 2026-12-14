@@ -11,6 +11,10 @@ def sm90_launch_parameters(module, kernel_nodes) -> dict[str, object]:
     del module
     if not kernel_nodes:
         raise IRVerificationError("SM90 launch planning requires selected TIR kernels.")
+    if len(kernel_nodes) == 1:
+        exact = kernel_nodes[0].attrs.get("parameters", {}).get("exact_num_warps")
+        if type(exact) is int and exact in (1, 2, 4, 8, 16, 32):
+            return {"num_warps": exact}
     if any(
         "warp_specialize" in node.attrs.get("facts", {}).get("requires", ())
         for node in kernel_nodes

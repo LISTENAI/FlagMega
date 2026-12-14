@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Expose the selected-expert GateUp/Down handoff, as in nncase."""
 
-from flagmega.ir.ops.nn.sparse_experts import SparseExperts
+from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
 from flagmega.pattern_match import F, wildcard
 from flagmega.rules import RewriteResult, RewriteRule
 from flagmega.rules.neutral._utility import decomposition_metadata

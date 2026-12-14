@@ -14,11 +14,14 @@ from flagmega.ir.tir.inplace_transfer_partition import TIRInplaceTransferPartiti
 @tir_node("transfer_pipeline_channel")
 @dataclass(frozen=True)
 class TIRTransferPipelineChannel(TIRNode):
+    """Paired operands map by position. Shared scratch uses a common element dtype."""
+
     name: str
     source_argument_indices: tuple[int, ...]
     shared_workspace_indices: tuple[int, ...]
     source_alignment_bytes: int = 1
     inplace_partition: TIRInplaceTransferPartition | None = None
+    source_field_path: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -49,6 +52,11 @@ class TIRTransferPipelineChannel(TIRNode):
             or len(self.shared_workspace_indices) != 1
         ):
             raise IRSchemaError("Inplace transfer requires a typed partition, one source and one workspace.")
+        path = self.source_field_path
+        if (not isinstance(path, (tuple, list)) or any(not isinstance(field, str) or not field for field in path)
+                or path and (len(self.source_argument_indices) != 1 or self.inplace_partition is not None)):
+            raise IRSchemaError("A transfer source field path requires one read-only source.")
+        object.__setattr__(self, "source_field_path", tuple(path))
 
 
 def _indices(values) -> tuple[int, ...]:

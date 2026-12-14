@@ -11,9 +11,9 @@ from flagmega import ir as fm
 from flagmega import pattern_match as pm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
-from flagmega.ir.ops.nn.gdn_convolution import GatedDeltaNetConvolution
-from flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
+from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagmega.ir.ops.nn.recurrent.gdn_convolution import GatedDeltaNetConvolution
+from flagmega.ir.ops.nn.recurrent.gdn_convolution import gated_delta_net_convolution
 from tests.ir.ops.primitive_helpers import primitive_module
 
 

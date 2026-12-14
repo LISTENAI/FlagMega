@@ -76,13 +76,13 @@ def _selected(module, target, family):
 @pytest.mark.parametrize("encoding", ("IQ4_XS", "Q4_K"))
 @pytest.mark.parametrize("build,family", ((_native_projection, "block_fp8"), (_native_glu, "matmul_glu")))
 def test_native_gguf_gemv_selects_the_fp8_free_simt_without_fp8(build, family, encoding):
-    assert _selected(build(encoding), "amd-gfx1100", family) == {f"tir.{family}.native_simt"}
+    assert _selected(build(encoding), "amd-gfx1100", family) == {f"tir.{family}.gguf_simt"}
 
 
 @pytest.mark.parametrize("target", ("amd-gfx1201", "nvidia-sm120", "nvidia-sm90"))
 @pytest.mark.parametrize("build,family", ((_native_projection, "block_fp8"), (_native_glu, "matmul_glu")))
-def test_fp8_targets_keep_the_existing_native_gguf_selection(build, family, target):
-    assert _selected(build("IQ4_XS"), target, family) == {f"tir.{family}.simt"}
+def test_fp8_targets_also_default_to_fp8_free_native_gguf(build, family, target):
+    assert _selected(build("IQ4_XS"), target, family) == {f"tir.{family}.gguf_simt"}
 
 
 def test_block_fp8_activation_quantization_still_requires_fp8():

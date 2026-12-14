@@ -7,7 +7,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.delta_rule_block_update import DeltaRuleBlockUpdate
+from flagmega.ir.ops.nn.recurrent.delta_rule_block_update import DeltaRuleBlockUpdate
 from tests.ir.ops.nn.delta_rule.test_block_update_types import block_types
 
 

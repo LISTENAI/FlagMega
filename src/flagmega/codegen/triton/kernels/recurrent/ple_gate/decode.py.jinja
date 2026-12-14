@@ -1,0 +1,16 @@
+# flagmega-kernel: ple_gate/decode
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "ple_gate" and call.variant == "decode" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    if {{ call.writer_active }}:
+        index = tl.arange(0, {{ call.tile }})
+        x = tl.load({{ call.value }} + index, mask=index < {{ call.count }}, other=0.).to(tl.float32)
+        root = tl.sqrt(tl.maximum(tl.abs(x), 1e-6))
+        signed = tl.where(x > 0., root, tl.where(x < 0., -root, 0.)).to({{ call.value }}.dtype.element_ty).to(tl.float32)
+        gate = 1.0 / (1.0 + libdevice.exp(-signed))
+        tl.store({{ call.result }} + index, gate, mask=index < {{ call.count }})
+{% endif %}
+{% endfor %}

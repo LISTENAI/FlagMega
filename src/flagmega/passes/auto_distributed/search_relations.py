@@ -4,7 +4,11 @@
 
 from collections import defaultdict
 
+from flagmega.ir import get_definition
+
 from .publication_cost import shared_publication
+
+from .call_boundaries import call_output_type
 
 
 def _relation_classes(indexes, signature):
@@ -50,9 +54,11 @@ def add_reshard_relations(model, graph, domains, variables):
         return indexes[signature]
 
     paths, originals, costs, publications = {}, {}, [], {}
+    view_publications = []
     estimates = {}
     for ordinal, (key, sites) in enumerate(edges.items()):
-        producer_id, consumer_id, input_index = key
+        edge = sites[0]
+        producer_id, consumer_id, input_index = edge.producer_id, edge.consumer_id, edge.input_index
         groups, choices = {}, {}
         for site in sites:
             source = graph.bucket_map[producer_id].candidates[site.producer_index].return_type
@@ -83,7 +89,7 @@ def add_reshard_relations(model, graph, domains, variables):
         if not groups and all(cost == 0 for options in matrix.values() for _, cost in options):
             continue
 
-        output = sites[0].consumer_index is None
+        output = edge.consumer_index is None
         producer_bucket = graph.bucket_map[producer_id]
         if output:
             target = function_output_type(
@@ -100,8 +106,12 @@ def add_reshard_relations(model, graph, domains, variables):
                 source = producer_bucket.candidates[producer].return_type
                 for consumer in consumers:
                     candidate = consumer_bucket.candidates[consumer]
-                    target = (candidate.return_type if sites[0].edge_kind == "loop_yield"
-                              else candidate.input_types[input_index])
+                    if edge.edge_kind == "loop_yield":
+                        target = candidate.return_type
+                    elif edge.edge_kind == "call_output":
+                        target = call_output_type(graph.module, consumer_id, candidate, input_index)
+                    else:
+                        target = candidate.input_types[input_index]
                     if (producer, consumer) not in matrix and source == target:
                         matrix[(producer, consumer)] = ((0, 0),)
         producer_classes, producers = _relation_classes(
@@ -132,11 +142,19 @@ def add_reshard_relations(model, graph, domains, variables):
         if not output:
             columns.append(selected_class(consumer_id, consumer_classes))
         columns.extend((path, cost))
+        view_input = False
+        if groups and edge.edge_kind == "input" and not output:
+            node = graph.module.node_map[consumer_id]
+            definition = get_definition(node.op)
+            inputs = tuple(graph.module.node_map[value] for value in node.inputs)
+            view_input = definition.zero_copy_input_index(inputs, node.attrs, node.type) == input_index
         for group, code in groups.items():
             published = model.NewBoolVar(f"edge_publication__{ordinal}_{code}")
             columns.append(published)
             publications.setdefault(group, []).append(published)
+            if view_input:
+                view_publications.append(published)
         model.AddAllowedAssignments(columns, rows)
         paths[key] = path
         costs.append(cost)
-    return paths, originals, costs, publications
+    return paths, originals, costs, publications, view_publications

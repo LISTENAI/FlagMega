@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.delta_rule_block_update import DeltaRuleBlockUpdate
+from flagmega.ir.ops.nn.recurrent.delta_rule_block_update import DeltaRuleBlockUpdate
 from tests.passes.auto_distributed.test_router_primitive_providers import candidates_for
 
 

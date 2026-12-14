@@ -7,7 +7,7 @@
 // RMS-norm statistics and application.
 //
 // Qwen3 decode uses RMSNorm, so the statistic is the mean of squares with no
-// mean subtraction (NTT's `layer_norm.h` carries a `UseMean` switch for the
+// mean subtraction (FTT's `layer_norm.h` carries a `UseMean` switch for the
 // general case; FlagMega's IR has already specialized that away by the time
 // the kernel is generated).
 //

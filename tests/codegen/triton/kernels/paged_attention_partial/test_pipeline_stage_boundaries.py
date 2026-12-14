@@ -69,7 +69,7 @@ def test_mma_tile_helpers_inline_inside_attention_op_roles():
         ),
     }
     source = TritonTemplateRegistry().render(
-        "kernels/paged_attention_partial/platforms/nvidia/sm90/mma_tma_smem_pipeline.py.jinja",
+        "kernels/attention/paged_attention_partial/platforms/nvidia/sm90/mma_tma_smem_pipeline.py.jinja",
         {
             **_mesh_context({"hierarchy": (2, 4), "hierarchy_levels": "bb", "name": "yx"}),
             "distributed_entry": True,

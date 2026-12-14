@@ -8,7 +8,7 @@ import pytest
 
 from flagmega.targets import get_target
 
-SM90_MMA = "kernels/block_fp8/platforms/nvidia/sm90/mma.py.jinja"
+SM90_MMA = "kernels/quantized/block_fp8/platforms/nvidia/sm90/mma.py.jinja"
 
 
 def _projection_module(n=256, k=1024):

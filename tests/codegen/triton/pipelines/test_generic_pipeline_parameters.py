@@ -4,7 +4,7 @@
 from copy import deepcopy
 
 from flagmega.codegen.triton.kernel_call_renderers import _bind_transfer_pipeline_parameters
-from flagmega.codegen.triton.pipeline_source import _Context, _PipelineSourceBuilder
+from flagmega.codegen.triton.programs.pipeline_source import _Context, _PipelineSourceBuilder
 from flagmega.codegen.triton.tir_package import describe_tir_package
 from flagmega.ir import KernelInvoke
 from flagmega.ir.tir import iter_tir_children

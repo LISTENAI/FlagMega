@@ -49,12 +49,12 @@ def compile_stage(source, placement, *, cooperative, warps=8, include_stream=Fal
     target = NvidiaSm90Target()
     catalog = target.triton_implementation_model
     if cooperative:
-        from flagmega.targets.nvidia.mhc import mhc_cooperative_contiguous_tf32_implementations
+        from flagmega.targets.nvidia.ops.residual.mhc import mhc_cooperative_contiguous_tf32_implementations
         extra = tuple(
             replace(value, parameters={**value.parameters, "compute_num_warps": warps})
             for value in mhc_cooperative_contiguous_tf32_implementations())
         if include_stream:
-            from flagmega.targets.nvidia.mhc import mhc_cooperative_stream_fma_implementations
+            from flagmega.targets.nvidia.ops.residual.mhc import mhc_cooperative_stream_fma_implementations
             extra += mhc_cooperative_stream_fma_implementations()
         catalog = replace(catalog, implementations=(*catalog.implementations, *extra),
                           preferences={**catalog.preferences, "mhc_pre": tuple(value.id for value in extra)})

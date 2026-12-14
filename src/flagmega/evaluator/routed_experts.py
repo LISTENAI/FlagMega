@@ -7,8 +7,8 @@ from functools import lru_cache
 import numpy as np
 
 from flagmega.errors import EvaluationError
-from flagmega.ir.ops.nn.routed_experts import (
-    BLOCK_BYTES, ENCODING_IDS, STAGE_SLOT_BYTES, expert_extent, layer_formats,
+from flagmega.ir.ops.nn.moe.routed_experts import (
+    BLOCK_BYTES, ENCODING_IDS, STAGE_SLOT_BYTES, gather_extent,
 )
 
 _IQ4_CODES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.int32)
@@ -117,34 +117,37 @@ def project_rows(weights, packets, encoding, grid=None):
     x = q[..., 4:].view(np.int8)
     integer = np.sum(codes * x * scale, axis=-1, dtype=np.int32)
     values = ((dw[..., None] * dx) * integer.astype(np.float32)).reshape(weights.shape[0], -1)
-    if values.shape[-1] == 64:
-        values = values[:, :32] + values[:, 32:]
-    else:
-        values = np.pad(values, ((0, 0), (0, 16)))
-    return integer, _xor_sum(values)
+    lanes = np.zeros((weights.shape[0], 32), dtype=np.float32)
+    initial = values[:, :32]
+    lanes[:, :initial.shape[1]] = initial
+    for start in range(32, values.shape[1], 32):
+        groups = values[:, start:start + 32]
+        lanes[:, :groups.shape[1]] += groups
+    return integer, _xor_sum(lanes)
 
 
 def ordered_combine(parts, scores):
-    products = parts * scores.reshape(8, 1)
+    products = parts * scores.reshape(-1, 1)
     result = products[0].copy()
-    for rank in range(1, 8):
+    for rank in range(1, len(products)):
         result += products[rank]
     return result[None, :]
 
 
-def validate_ids(ids):
-    ids = np.asarray(ids).reshape(8)
-    if (np.any(ids < 0) or np.any(ids >= 256) or len(np.unique(ids)) != 8):
-        raise EvaluationError("Routed expert IDs must be distinct and in [0, 256).")
+def validate_ids(ids, num_experts):
+    ids = np.asarray(ids).reshape(-1)
+    if (np.any(ids < 0) or np.any(ids >= num_experts) or len(np.unique(ids)) != ids.size):
+        raise EvaluationError(f"Routed expert IDs must be distinct and in [0, {num_experts}).")
     return ids
 
 
-def _routes(layer, descriptors, offsets, ids):
+def _routes(layer, descriptors, offsets, ids, slot, expected_extent=None):
     desc = descriptors[layer]
-    extent = expert_extent(layer)
-    if desc[0] != 1 or desc[1] != extent:
+    extent = int(desc[1])
+    if (desc[0] != 1 or not 0 < extent <= slot or extent % 4
+            or expected_extent is not None and extent != expected_extent):
         raise EvaluationError("Invalid routed expert layer descriptor.")
-    for rank, expert in enumerate(validate_ids(ids)):
+    for rank, expert in enumerate(validate_ids(ids, offsets.shape[1])):
         resident, cold = offsets[layer, expert]
         if resident >= 0 and cold == -1:
             if resident + extent > desc[3]:
@@ -164,28 +167,30 @@ def _span(arena, offset, extent):
     return arena[offset:offset + extent]
 
 
-def gather(cold, descriptors, offsets, ids, layer):
-    extent = expert_extent(layer)
-    stage = np.empty(8 * STAGE_SLOT_BYTES, dtype=np.uint8)
-    for rank, hit, source in _routes(layer, descriptors, offsets, ids):
+def gather(cold, descriptors, offsets, ids, layer, *, stage_slot_bytes=STAGE_SLOT_BYTES, expected_extent=None):
+    extent = int(descriptors[layer, 1])
+    stage = np.empty(ids.size * stage_slot_bytes, dtype=np.uint8)
+    for rank, hit, source in _routes(layer, descriptors, offsets, ids, stage_slot_bytes, expected_extent):
         if not hit:
-            _span(stage, rank * STAGE_SLOT_BYTES, extent)[:] = _span(cold, source, extent)
+            _span(stage, rank * stage_slot_bytes, extent)[:] = _span(cold, source, extent)
     return stage
 
 
-def project(resident, stage, descriptors, offsets, ids, packets, layer, *, gate_up, grid=None):
-    encoding = layer_formats(layer)[0 if gate_up else 1]
-    rows, k = (512, 2048) if gate_up else (2048, 512)
+def project(resident, stage, descriptors, offsets, ids, packets, layer, *, gate_up, encoding, rows, grid=None):
+    k = packets.shape[1] * 32
     planes = (0, 1) if gate_up else (2,)
     stride = (k // 256) * BLOCK_BYTES[encoding]
-    result = np.empty((len(planes), 8, rows), dtype=np.float32)
-    for rank, hit, source in _routes(layer, descriptors, offsets, ids):
-        arena, start = (resident, source) if hit else (stage, rank * STAGE_SLOT_BYTES)
+    result = np.empty((len(planes), ids.size, rows), dtype=np.float32)
+    slot = len(stage) // ids.size
+    extent = int(descriptors[layer, 1])
+    for rank, hit, source in _routes(layer, descriptors, offsets, ids, slot):
+        arena, start = (resident, source) if hit else (stage, rank * slot)
         for i, plane in enumerate(planes):
-            offset, size, row_bytes, fmt = descriptors[layer, 6 + 4 * plane:10 + 4 * plane]
-            if (size, row_bytes, fmt) != (rows * stride, stride, ENCODING_IDS[encoding]):
+            offset, size, row_bytes, fmt = map(int, descriptors[layer, 6 + 4 * plane:10 + 4 * plane])
+            if ((size, row_bytes, fmt) != (rows * stride, stride, ENCODING_IDS[encoding])
+                    or offset < 0 or offset + size > extent):
                 raise EvaluationError("Projection encoding or shape disagrees with the layer descriptor.")
-            weights = _span(arena, start + int(offset), int(size)).reshape(rows, stride)
+            weights = _span(arena, start + offset, size).reshape(rows, stride)
             _, result[i, rank] = project_rows(weights, packets[0 if gate_up else rank], encoding, grid)
     return result if gate_up else result[0]
 
@@ -233,10 +238,15 @@ def evaluate(node, arguments, context):
                 return _evaluate_cuda_primitive(context, "silu", values)
         result = prepare_q8(swiglu(args[0], silu), reciprocal)
     elif stage == "gather":
-        result = gather(*args, layer)
+        slot = node.attrs.get("stage_slot_bytes", STAGE_SLOT_BYTES)
+        extent = gather_extent(node.attrs) if node.attrs.get("gate_weight_encoding") is not None else None
+        result = gather(*args, layer, stage_slot_bytes=slot, expected_extent=extent)
     elif stage == "combine":
         result = ordered_combine(*args)
     else:
         gate_up = stage == "gate_up"
-        result = project(*args[:6], layer, gate_up=gate_up, grid=args[6] if gate_up else None)
+        encoding = node.attrs["gate_weight_encoding" if gate_up else "down_weight_encoding"]
+        rows = node.attrs.get("intermediate_dim", 512) if gate_up else node.attrs.get("hidden_dim", 2048)
+        result = project(*args[:6], layer, gate_up=gate_up, encoding=encoding, rows=rows,
+                         grid=args[6] if gate_up else None)
     return context.torch.from_numpy(result)

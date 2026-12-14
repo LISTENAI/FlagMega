@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from pathlib import Path
 
 import pytest
 
+from flagmega import cli, emit_module, load
 from flagmega.artifacts import ARTIFACT_SCHEMA, ARTIFACT_VERSION, load_artifact, write_artifact
 from flagmega.compiler import Compiler
 from flagmega.errors import ArtifactError
@@ -155,3 +157,177 @@ def test_deferred_section_hash_still_checks_size(tmp_path):
     payload.write_bytes(b"wrong size")
     with pytest.raises(ArtifactError, match="size"):
         verify_sections(root, (section, ), defer_hashes=frozenset({"payload"}))
+
+
+@pytest.mark.parametrize("status", [["executable"], {"bad": 1}])
+def test_verify_invalid_status_has_artifact_exit_code(tmp_path, capsys, status):
+    root, _ = _write(tmp_path)
+    manifest = _manifest(root)
+    manifest["status"] = status
+    _replace_manifest(root, manifest)
+
+    exit_code = cli.main(["artifact", "verify", str(root), "--json"])
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert exit_code == 50, error
+    assert error["code"] == "artifact_error"
+    assert "Unsupported artifact status" in error["message"]
+
+
+@pytest.mark.parametrize("split_sources", [False, True])
+def test_legacy_v2_triton_artifact_loads_relocated_jit_helpers(tmp_path, capsys, split_sources):
+    from triton.runtime.jit import JITFunction
+
+    root, _ = _write(tmp_path, executable=True)
+    manifest = _manifest(root)
+    codegen = manifest["codegen"]
+    helpers = (
+        ("ggml_quantization", "renderers.quantized.ggml_quantization", "q8_1_quantize"),
+        ("kernels.gdn_recurrent.whole_head_sm90_phased",
+         "kernels.recurrent.gdn_recurrent.whole_head_sm90_phased", "whole_head_sm90_prep_v4"),
+        ("iq4_q8_warp_row", "renderers.quantized.iq4_q8_warp_row", "iq4_q8_gemv_warp_row"),
+    )
+    prefix = "flagmega.codegen.triton."
+    imports = "".join(f"from {prefix}{legacy} import {name}\n" for legacy, _, name in helpers)
+    source = root / codegen["source"]
+    source.write_text(source.read_text() + "\n" + imports)
+    records = codegen.pop("program_sources", [])
+    codegen.pop("program_source_layout", None)
+    codegen.pop("program_entry_aliases", None)
+    manifest["sections"] = [
+        section for section in manifest["sections"]
+        if not section["name"].startswith("codegen.program.") and section["name"] != "codegen.source"
+    ]
+    section = record_section(root, source, name="codegen.source", kind="codegen.triton-python/v1")
+    manifest["sections"].append(section.to_data())
+    codegen["source_sha256"] = section.sha256
+    if split_sources:
+        assert len(records) == 1
+        [record] = records
+        program = root / record["source"]
+        program.write_text(program.read_text() + "\n" + imports)
+        section = record_section(
+            root, program, name=f"codegen.program.{record['symbol']}", kind="codegen.triton-program/v1",
+        )
+        manifest["sections"].append(section.to_data())
+        record["source_sha256"] = section.sha256
+        codegen.update(program_source_layout="flagmega.triton-program-sources/v2", program_sources=records)
+    _replace_manifest(root, manifest)
+
+    assert cli.main(["artifact", "verify", str(root), "--json"]) == 0, capsys.readouterr().out
+    generated = load(root).kernel
+    assert isinstance(generated, JITFunction)
+    for _, canonical, name in helpers:
+        symbol = getattr(importlib.import_module(prefix + canonical), name)
+        assert isinstance(symbol, JITFunction)
+        assert generated.fn.__globals__[name] is symbol
+
+
+@pytest.mark.parametrize("partially_relocated", [False, True])
+def test_verify_legacy_vectorized_q8_artifact(tmp_path, capsys, partially_relocated):
+    import numpy as np
+
+    from flagmega import ir as fm
+    from flagmega.codegen.triton.kernel_programs import verify_q8_schedule_export
+
+    gguf = pytest.importorskip("gguf")
+    n, k = 512, 2048
+    weight_shape = (n, 34 * (k // 32))
+
+    class Projection(fm.Module):
+        def forward(self):
+            value = self.input("value", fm.tensor_type("float32", (1, k)))
+            weight = self.weight("weight", fm.tensor_type("uint8", weight_shape),
+                                 source="gguf", key="token_embd.weight")
+            scale = self.input("scale", fm.tensor_type("float32", (n, k // 32)))
+            activation = fm.F.math.silu(value, name="activation")
+            result = fm.F.math.block_scaled_matmul(
+                activation, weight, scale, weight_encoding="Q8_0", activation_quantization="dynamic_fp8",
+                weight_block_n=1, weight_block_k=32, name="projection",
+            )
+            self.function("main", (value, scale), (fm.F.math.silu(result, name="output"),))
+
+    module = Projection(
+        dialect="high_level", stage="imported", entry="main",
+        metadata={
+            "tokens_per_call": 1,
+            "q8_schedule": {"requested": "vectorized"},
+            "kernel_program_partition": [{
+                "symbol": "decode",
+                "calls": ["activation.vectorized.compute", "projection.packed", "output.vectorized.compute"],
+                "grid": [1, 1, 1], "num_warps": 4,
+                "execution_mesh": fm.ExecutionMesh.fixed((1,)).to_data(),
+                "program_kind": "ordinary",
+                "data_placement": fm.Placement((1,), "x", "b").to_data(),
+            }],
+        },
+    ).build()
+    ir_path = emit_module(module, tmp_path / "projection.py")
+    checkpoint = tmp_path / "weights.gguf"
+    writer = gguf.GGUFWriter(checkpoint, arch="qwen3")
+    for key, value in (("embedding_length", k), ("feed_forward_length", n), ("attention.head_count", 16),
+                       ("block_count", 1), ("context_length", 32)):
+        writer.add_uint32(f"qwen3.{key}", value)
+    writer.add_tensor("token_embd.weight", np.zeros(weight_shape, dtype=np.uint8),
+                      raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    root = tmp_path / "artifact"
+    assert cli.main([
+        "verify", str(ir_path), "--expect-stage", "imported", "--expect-dialect", "high_level", "--json",
+    ]) == 0, capsys.readouterr().out
+    capsys.readouterr()
+    assert cli.main([
+        "resume", "--input", str(ir_path), "--checkpoint", str(checkpoint), "--target", "nvidia-sm120",
+        "--placement", "x=1/b", "--emit-executable", "--output", str(root), "--json",
+    ]) == 0, capsys.readouterr().out
+    capsys.readouterr()
+    verify = ["artifact", "verify", str(root), "--json"]
+    assert cli.main(verify) == 0, capsys.readouterr().out
+    capsys.readouterr()
+
+    manifest, final_module = load_artifact(root)
+    codegen = manifest["codegen"]
+    records = codegen["program_sources"]
+    verify_q8_schedule_export(manifest, final_module, records)
+    assert manifest["status"] == "executable"
+    schedule = codegen["q8_schedule"]
+    assert schedule["resolved"] == "vectorized"
+    [launch] = [kernel for kernel in codegen["kernels"] if kernel["calls"] == schedule["vectorized_calls"]]
+    current_import = b"from flagmega.codegen.triton.renderers.quantized.ggml_quantization import "
+    legacy_import = b"from flagmega.codegen.triton.ggml_quantization import "
+    [program] = [record for record in codegen["program_sources"] if record["symbol"] == launch["symbol"]]
+    assert (root / program["source"]).read_bytes().count(current_import) >= 2
+
+    def update_source(record, section_name, contents):
+        path = root / record["source"]
+        path.write_bytes(contents)
+        [section] = [item for item in manifest["sections"] if item["name"] == section_name]
+        updated = record_section(root, path, name=section_name, kind=section["kind"])
+        section.update(updated.to_data())
+        record["source_sha256"] = updated.sha256
+
+    program_section = f"codegen.program.{program['symbol']}"
+    sources = [(codegen, "codegen.source"), *(
+        (record, f"codegen.program.{record['symbol']}") for record in codegen["program_sources"]
+    )]
+    for record, section_name in sources:
+        source = (root / record["source"]).read_bytes()
+        legacy = source.replace(current_import, legacy_import, 1 if partially_relocated else -1)
+        update_source(record, section_name, legacy)
+    with pytest.raises(ArtifactError, match="Q8_0 source differs from the resolved schedule"):
+        verify_q8_schedule_export(manifest, final_module, records)
+    _replace_manifest(root, manifest)
+    assert cli.main(verify) == 0, capsys.readouterr().out
+    capsys.readouterr()
+
+    source = (root / program["source"]).read_bytes()
+    assert b"# Generated by " in source
+    tampered = source.replace(b"# Generated by ", b"# generated by ", 1)
+    update_source(program, program_section, tampered)
+    _replace_manifest(root, manifest)
+    assert cli.main(verify) == 50
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "artifact_error"
+    assert "Q8_0 source differs from the resolved schedule" in error["message"]

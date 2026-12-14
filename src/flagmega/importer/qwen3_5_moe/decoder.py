@@ -10,7 +10,7 @@ def linear(value, weight, *, name=None, output_dtype=None):
     return F.math.matmul(value, weight, transpose_b=True, output_data_type=output_dtype, name=name)
 
 
-def rms_norm(value, weight, epsilon, *, name):
+def rms_norm(value, weight, epsilon, *, name, output_dtype="bfloat16"):
     # Qwen3.5 uses Gemma-style (1 + w) in FP32, without the older Qwen3
     # intermediate BF16 normalized-value/scale rounding boundary.
     wide_weight = F.tensors.cast(weight, "float32")
@@ -19,7 +19,7 @@ def rms_norm(value, weight, epsilon, *, name):
     scale = F.math.add(wide_weight, one)
     stats = F.nn.norm_stats(value, axis=-1, use_mean=False)
     return F.nn.norm_apply(value, stats, scale, zero, axis=-1, epsilon=epsilon, use_mean=False,
-                           round_before_scale=False, output_dtype="bfloat16", name=name)
+                           round_before_scale=False, output_dtype=output_dtype, name=name)
 
 
 def gdn_output_projection(value, weight, *, name):
@@ -119,10 +119,12 @@ def build_full_attention(value, state, layer_id, advance, cosine, sine, weights,
     return output, state
 
 
-def build_moe(value, weights, config, *, prefix):
+def build_moe(value, weights, config, *, prefix, build_shared_expert=None, router_output_dtype="float32"):
     c = config
     tokens = value.type.shape[0].fixed_value
-    router_logits = linear(value, weights["mlp.gate.weight"], output_dtype="float32", name=f"{prefix}_router_logits")
+    router_logits = linear(value, weights["mlp.gate.weight"], output_dtype=router_output_dtype, name=f"{prefix}_router_logits")
+    if router_output_dtype != "float32":
+        router_logits = F.tensors.cast(router_logits, "float32")
     probabilities = F.nn.softmax(router_logits, axis=-1, name=f"{prefix}_router_softmax")
     top = F.tensors.top_k(probabilities, k=c.num_experts_per_tok, name=f"{prefix}_router_top_k")
     scores, ids = F.tensors.get_items(top, 0, 1, name_prefix=f"{prefix}_router")
@@ -134,6 +136,9 @@ def build_moe(value, weights, config, *, prefix):
                                  weights["mlp.experts.down_proj"], ones, ones, weights["mlp.experts.up_proj"], ones,
                                  name=f"{prefix}_routed_experts")
     shared_gate = F.math.sigmoid(linear(value, weights["mlp.shared_expert_gate.weight"]), name=f"{prefix}_shared_gate")
+    if build_shared_expert is not None:
+        shared = build_shared_expert(value, weights, shared_gate, prefix=prefix)
+        return F.math.add(routed, shared, name=f"{prefix}_moe_output")
     shared_ids = F.builtin.splat_const(tensor_type("int32", (tokens, 1)), 0)
     shared_scales = F.builtin.splat_const(tensor_type("float32", (1, 1)), 1.0)
     shared_weights = {

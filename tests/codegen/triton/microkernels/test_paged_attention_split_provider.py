@@ -19,9 +19,6 @@ def test_split_attention_microkernel_provider_is_target_neutral_and_registered()
         "ftt.paged_attention_partial",
         "ftt.paged_attention_combine",
         "ftt.paged_attention_gated_combine",
-        "ntt.paged_attention_partial",
-        "ntt.paged_attention_combine",
-        "ntt.paged_attention_gated_combine",
     })
     for op in provider.op_names:
         assert isinstance(registry.provider_for(op), PagedAttentionSplitMicroKernelProvider)

@@ -8,9 +8,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import json
+from math import prod
 from types import MappingProxyType
 
 from flagmega.errors import CodegenError
+from flagmega.ir import VectorType, logical_type
 from flagmega.ir.tir.microkernel_selection import TIRMicroKernelSelection
 from flagmega.ir.tir.shared_workspace_descriptor import (
     TIRSharedWorkspaceDescriptor,
@@ -18,6 +20,15 @@ from flagmega.ir.tir.shared_workspace_descriptor import (
 from flagmega.ir.tir.transfer_pipeline_contract import (
     TIRTransferPipelineContract,
 )
+
+
+@dataclass(frozen=True)
+class TaskProgramCut:
+    task_count: int
+    num_warps: int
+    symbol_kind: str
+    default_maxnreg: int | None
+    requires_grid_wide_sync: bool
 
 
 @dataclass(frozen=True)
@@ -42,6 +53,19 @@ class TritonImplementation:
         default_factory=tuple
     )
     transfer_pipeline: TIRTransferPipelineContract | None = None
+
+    def supports_projection_dtypes(self, source, weights, outputs) -> bool:
+        def element_dtype(value):
+            dtype = logical_type(value).dtype
+            return (dtype.elem_type if isinstance(dtype, VectorType) else dtype).value
+
+        for role, types in (("input", (source,)), ("weight", weights), ("output", outputs)):
+            required = self.contract.get(f"required_{role}_dtype")
+            supported = self.contract.get(f"supported_{role}_dtypes")
+            for dtype in map(element_dtype, types):
+                if (required is not None and dtype != required) or (supported is not None and dtype not in supported):
+                    return False
+        return True
 
     def __post_init__(self) -> None:
         if not self.id or not self.family or not self.variant:
@@ -107,6 +131,157 @@ class TritonImplementation:
         object.__setattr__(self, "shared_workspaces", shared_workspaces)
 
 
+    def matches_whole_head_domain(self, node, module) -> bool:
+        if self.facts.get("whole_head_cta") is not True:
+            return False
+        if self.family == "dsa_paged_attention" and node.op in ("nn.dsa_paged_attention", "nn.dsa_paged_attention_gated"):
+            from flagmega.targets.nvidia.ops.attention.dsa_paged_attention import dsa_decode_extents
+
+            return dsa_decode_extents(node.attrs, tuple(module.node_map[arg].type for arg in node.inputs)) is not None
+        if self.family == "rms_norm_rope" and node.op == "nn.rms_norm_rope":
+            from flagmega.ir.ops.nn.attention.rms_norm_rope import scalar_tensor
+
+            shape = scalar_tensor(node.type).shape
+            return shape[0].value == 1 and all(dim.is_fixed for dim in shape)
+        if node.op != "nn.gdn_recurrent_core":
+            return False
+        if self.facts.get("packed_head_projection") is True:
+            from flagmega.targets.nvidia.ops.recurrent.gdn import matches_sm90_direct_kernel
+
+            return matches_sm90_direct_kernel(node, module, self)
+        from flagmega.codegen.triton.candidates.recurrent.gdn_head_cta import matches_task_domain
+
+        return matches_task_domain(node, module)
+
+
+    def plan_task_launch(
+        self, *, semantic_attrs, resolved_parameters, result_type, input_types, capability, topology,
+        requested_warps=None, q8_vectorized=False, workspaces=(),
+    ) -> TaskProgramCut | None:
+        """Resolve a selected implementation's independent program geometry."""
+        from flagmega.ir import DistributedType, DType, TensorType, TupleType, VectorType, local_tensor_type
+        from flagmega.codegen.triton.programs.kernel_programs import native_gemv_task_geometry, q8_k256_tile
+
+        params = {**self.parameters, **resolved_parameters}
+        kind, cap = "gemv", self.facts.get("default_maxnreg")
+        if self.facts.get("internal_grid_barriers") or "grid_sync" in self.requires:
+            return None
+        if self.family == "gdn_recurrent" and self.facts.get("whole_head_cta") is True:
+            tasks = self.facts.get("tasks_per_owner", semantic_attrs.get("num_value_heads"))
+            if self.facts.get("packed_head_projection"):
+                tasks *= semantic_attrs["value_head_dim"] // params["tile_state"][1]
+            if not tasks:
+                return None
+            geometry = tasks, params["num_warps"]
+            kind = "recurrent"
+        elif self.variant == "warp_gemv" and self.family == "dense_matmul":
+            value = local_tensor_type(result_type) if isinstance(result_type, DistributedType) else result_type
+            if not isinstance(value, TensorType) or not value.shape[-1].is_fixed:
+                return None
+            geometry = value.shape[-1].fixed_value // params["tile_n"], params["compute_num_warps"]
+        elif self.family == "qsa_indexer" and self.facts.get("phased_qsa"):
+            geometry = 1, params["compute_num_warps"]
+            kind = "qsa"
+        elif self.family == "greedy_sample" and self.variant == "distributed_argmax" and params.get("single_owner"):
+            from flagmega.codegen.triton.programs.kernel_programs import greedy_sample_phase_geometry
+
+            logits, = input_types
+            logits = local_tensor_type(logits) if isinstance(logits, DistributedType) else logits
+            if not isinstance(logits, TensorType) or logits.rank != 2 or not all(dim.is_fixed for dim in logits.shape):
+                return None
+            batch, vocab_size = (dim.fixed_value for dim in logits.shape)
+            scratch = {workspace.name: workspace.type.shape for workspace in workspaces}
+            shape = scratch.get("partial_max", ())
+            if (len(shape) != 2 or scratch.get("partial_index") != shape
+                    or not all(dim.is_fixed for dim in shape) or shape[0].fixed_value != batch):
+                return None
+            phased = greedy_sample_phase_geometry(
+                vocab_size, params["vocab_tile"], shape[1].fixed_value, getattr(topology, "sm_count", None),
+            )
+            if phased is None:
+                return None
+            owner_ctas, _, partials_warps, _ = phased
+            geometry, kind = (owner_ctas, partials_warps), "greedy_sample"
+        elif self.family == "gated_residual_inject":
+            geometry = params["inject_ctas"], params["compute_num_warps"]
+            kind = "inject"
+        elif self.family == "rms_norm_rope":
+            from flagmega.ir.ops.nn.attention.rms_norm_rope import scalar_tensor
+
+            shape = scalar_tensor(result_type).shape
+            if shape[0].value != 1 or not shape[1].is_fixed:
+                return None
+            geometry, kind = (shape[1].fixed_value, params["num_warps"]), "rms_norm_rope"
+        elif self.family == "dsa_paged_attention" and self.variant == "gqa_split_kv":
+            from flagmega.targets.nvidia.ops.attention.dsa_paged_attention import dsa_decode_geometry
+
+            split = dsa_decode_geometry(semantic_attrs, input_types, params, topology)
+            if split is None:
+                return None
+            geometry, kind = (split.combine_grid, params["num_warps"]), "gqa_split_kv"
+        elif self.family == "fp32_router_logits":
+            result = local_tensor_type(result_type) if isinstance(result_type, DistributedType) else result_type
+            if not isinstance(result, TensorType) or result.rank != 2 or not result.shape[1].is_fixed:
+                return None
+            geometry = result.shape[1].fixed_value, params["num_warps"]
+            kind = "router_logits"
+        elif self.family == "q6_k_q8_1_prepare":
+            geometry = semantic_attrs["k"] // 128, params["num_warps"]
+            kind = "q8_prepare"
+        elif self.variant == "simt" and self.family in ("block_fp8", "gated_block_fp8", "interleaved_projection"):
+            attrs = semantic_attrs
+            interleaved = self.family == "interleaved_projection"
+            if interleaved and (not params.get("iq4_xs_dp4a") or not isinstance(result_type, TupleType)):
+                return None
+            result = result_type.fields[0] if interleaved else result_type
+            result = local_tensor_type(result) if isinstance(result, DistributedType) else result
+            if (not isinstance(result, TensorType) or result.rank != (3 if interleaved else 2)
+                    or any(not dim.is_fixed for dim in result.shape)):
+                return None
+            rows, *features = (dim.fixed_value for dim in result.shape)
+            lanes = attrs.get("output_lanes", ((), ()) if interleaved else ())
+            width = prod(features) * prod(lanes[0] if interleaved else lanes)
+            if interleaved:
+                width *= 2
+            if self.family == "gated_block_fp8":
+                width //= 4
+            encoding = attrs.get("weight_encoding")
+            k = None
+            if encoding == "Q8_0" and q8_vectorized and input_types:
+                value = input_types[0]
+                value = local_tensor_type(value) if isinstance(value, DistributedType) else value
+                output_dtype = result.dtype.elem_type if isinstance(result.dtype, VectorType) else result.dtype
+                if (isinstance(value, TensorType) and value.rank == 2 and all(d.is_fixed for d in value.shape)
+                        and value.shape[0].fixed_value == 1
+                        and value.dtype in (DType.BFLOAT16, DType.FLOAT32)
+                        and output_dtype in (DType.BFLOAT16, DType.FLOAT32)):
+                    k = value.shape[1].fixed_value
+                if q8_k256_tile(width, k) is None:
+                    return None
+            elif encoding not in ("Q6_K", "Q5_K", "IQ4_XS"):
+                return None
+            prepared = params.get("prequantize_q8_1")
+            geometry = native_gemv_task_geometry(
+                encoding, rows, width, params["tile_n"], q8_k=k,
+                q5_tile=params.get("dp4a_tile_n"), q5_warps=params.get("dp4a_warps"),
+                iq4_tile=params.get("dp4a_tile_n") if params.get("iq4_xs_dp4a") else None,
+                iq4_warps=params.get("dp4a_warps") if params.get("iq4_xs_dp4a") else None,
+                iq4_gated=self.family == "gated_block_fp8", iq4_scheduled=bool(params.get("iq4_schedule")),
+                prepared_warps=(requested_warps or 4) if prepared else None,
+            )
+            if prepared:
+                kind = "prepared_gemv"
+        else:
+            return None
+        if geometry is None or geometry[0] < 1 or requested_warps not in (None, geometry[1]):
+            return None
+        if capability is not None and geometry[1] * capability.warp_size > capability.max_threads_per_block:
+            return None
+        if "maxnreg" not in getattr(capability, "supported_program_compile_options", ()):
+            cap = None
+        return TaskProgramCut(*geometry, kind, cap, False)
+
+
 @dataclass(frozen=True)
 class TritonImplementationModel:
     """Concrete implementations separated from semantic candidate providers.
@@ -120,6 +295,8 @@ class TritonImplementationModel:
     implementations: Sequence[TritonImplementation] = field(default_factory=tuple)
     preferences: Mapping[str, Sequence[str]] = field(default_factory=dict)
     name: str = "unspecified"
+    use_cost_model: bool = False
+    _cost_model_preferences: Mapping[str, Sequence[str]] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -160,6 +337,12 @@ class TritonImplementationModel:
                     f"Triton implementation preference {family!r} contains entries from "
                     f"another family: {wrong_family}."
                 )
+        if self.use_cost_model:
+            if self._cost_model_preferences is None:
+                object.__setattr__(self, "_cost_model_preferences", MappingProxyType(preferences))
+            elif self._cost_model_preferences != preferences:
+                # A caller who edits the catalog preferences owns selection.
+                object.__setattr__(self, "use_cost_model", False)
         object.__setattr__(self, "implementations", implementations)
         object.__setattr__(self, "preferences", MappingProxyType(preferences))
         object.__setattr__(self, "_by_id", MappingProxyType(by_id))
@@ -241,10 +424,19 @@ class TritonImplementationModel:
         candidate_ids: Sequence[str],
         *,
         portable_fallback: str | None = None,
+        cost_context=None,
     ) -> str:
         available = tuple(candidate_ids)
         if not available:
             raise CodegenError(f"Triton family {family!r} has no applicable candidate.")
+        if self.use_cost_model and cost_context is not None:
+            from flagmega.codegen.triton.cost_model import choose_best_implementation
+
+            best = choose_best_implementation(self, family, available, cost_context)
+            if best is not None:
+                return best
+        if len(available) == 1 and self.use_cost_model:
+            return available[0]
         for candidate_id in self.preferences.get(family, ()):
             if candidate_id in available:
                 return candidate_id
@@ -268,4 +460,4 @@ def _plain(value):
     )
 
 
-__all__ = ["TritonImplementation", "TritonImplementationModel"]
+__all__ = ["TaskProgramCut", "TritonImplementation", "TritonImplementationModel"]

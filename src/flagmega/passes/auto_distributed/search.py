@@ -24,6 +24,7 @@ from flagmega.ir import (
     get_definition,
 )
 from flagmega.ir.distributed_inference import broadcast_ir_type
+from flagmega.passes.auto_distributed.call_boundaries import call_output_boundary_id
 from flagmega.passes.auto_distributed.candidate_identity import (
     distributed_candidate_id,
 )
@@ -83,13 +84,20 @@ class ReshardSite:
 
     @cached_property
     def key(self) -> tuple[str, str, int]:
-        return (self.producer_id, self.consumer_id, self.input_index)
+        edge_consumer = (call_output_boundary_id(self.consumer_id)
+                         if self.edge_kind == "call_output" else self.consumer_id)
+        return self.producer_id, edge_consumer, self.input_index
+
+    @cached_property
+    def indexed_key(self) -> tuple[str, int, str, int | None, int]:
+        producer, edge_consumer, index = self.key
+        return producer, self.producer_index, edge_consumer, self.consumer_index, index
 
     @cached_property
     def id(self) -> str:
         consumer_index = "output" if self.consumer_index is None else str(self.consumer_index)
         return (
-            f"{self.producer_id}_{self.producer_index}__{self.consumer_id}_"
+            f"{self.producer_id}_{self.producer_index}__{self.key[1]}_"
             f"{consumer_index}_{self.input_index}"
         )
 
@@ -117,6 +125,11 @@ class SearchGraph:
     @cached_property
     def bucket_map(self) -> dict[str, CandidateBucket]:
         return {bucket.node_id: bucket for bucket in self.buckets}
+
+    @cached_property
+    def sharded_callees(self):
+        from .call_boundaries import eligible_sharded_callees
+        return eligible_sharded_callees(self.module, self.placement)
 
     @cached_property
     def fusions(self) -> tuple[CandidateFusion, ...]:
@@ -355,6 +368,19 @@ def build_search_graph(
 
     from .loops import add_binding_candidates
     buckets = add_binding_candidates(module, buckets)
+    from .call_boundaries import (
+        add_call_boundary_candidates, call_output_edges, call_output_type, eligible_sharded_callees,
+    )
+    sharded_callees = eligible_sharded_callees(module, placement)
+    if sharded_callees:
+        buckets = add_call_boundary_candidates(
+            module, buckets, placement, constant_ids, function_parameter_kinds, registry.split_candidate_provider,
+        )
+        # Project tuple results and propagate the new parameter and call layouts
+        # through the same operation-owned relations as ordinary DAG edges.
+        buckets = complete_candidate_relations(
+            module, tuple(buckets), placement, registry, reshard_cost_model or DistributedReshardCostModel(),
+            operation_cost_model or DistributedOperationCostModel(), type_inference_memo)
     bucket_map = {bucket.node_id: bucket for bucket in buckets}
     from .search_domains import fixed_candidate_domains
     fixed = dict(fixed_selections or {})
@@ -427,8 +453,25 @@ def build_search_graph(
                         candidate.return_type, plans, DistributedReshardUsageKind.FUNCTION_BOUNDARY.value,
                         node_invocations.get(output, 1), edge_kind="loop_yield",
                     ))
+    for output_id, call_id, output_index in call_output_edges(module, sharded_callees):
+        call = module.node_map[call_id]
+        usage = DistributedReshardUsageKind.FUNCTION_BOUNDARY
+        for abi_index in sorted(domains[call_id]):
+            abi = bucket_map[call_id].candidates[abi_index]
+            target_type = call_output_type(module, call_id, abi, output_index)
+            for producer_index in sorted(domains[output_id]):
+                producer = bucket_map[output_id].candidates[producer_index]
+                plans = reshard_plans(
+                    producer.return_type, target_type, realization_policy,
+                    source_kind_for_node(module.node_map[output_id]), usage,
+                )
+                if plans:
+                    sites.append(ReshardSite(
+                        output_id, producer_index, call_id, abi_index, output_index, target_type, plans,
+                        usage.value, function_invocations.get(str(call.attrs["callee"]), 1), edge_kind="call_output",
+                    ))
     for function in module.functions:
-        if is_region(function):
+        if is_region(function) or function.name in sharded_callees:
             continue
         consumer_id = function_boundary_id(function.name)
         for output_index, output_id in enumerate(function.outputs):
@@ -555,10 +598,7 @@ def solve_search_graph(
     cp_model = _load_cp_model()
     model = cp_model.CpModel()
     bucket_map = graph.bucket_map
-    site_map = {
-        (site.producer_id, site.producer_index, site.consumer_id, site.consumer_index, site.input_index): site
-        for site in graph.reshard_sites
-    }
+    site_map = {site.indexed_key: site for site in graph.reshard_sites}
     from .search_domains import propagate_domains
     domains = propagate_domains(graph, fixed, site_map)
     variables = {}
@@ -597,6 +637,29 @@ def solve_search_graph(
     objective_terms = []
     objective_weights = []
     simplicity_weights = []
+    # Constant islands are materialized into assets during compilation.
+    runtime_invocations = {
+        bucket.node_id: 0 if bucket.node_id in graph.constant_ids else graph.invocation_counts.get(bucket.node_id, 1)
+        for bucket in graph.buckets
+    }
+    # Prefer a cheaper offline implementation within the same layout without
+    # making offline work influence the runtime layout objective.
+    offline_variants = {}
+    for bucket in graph.buckets:
+        if bucket.node_id not in graph.constant_ids:
+            continue
+        best_costs = {}
+        higher_cost_indexes = set()
+        for index in sorted(domains[bucket.node_id], key=lambda i: bucket.candidates[i].operation_cost):
+            candidate = bucket.candidates[index]
+            layout = (candidate.input_types, candidate.return_type)
+            best_cost = best_costs.setdefault(layout, candidate.operation_cost)
+            if candidate.operation_cost > best_cost:
+                higher_cost_indexes.add(index)
+        if higher_cost_indexes:
+            offline_variants[bucket.node_id] = higher_cost_indexes
+    offline_variant_buckets = len(offline_variants)
+    simplicity_scale = offline_variant_buckets + 1
     fusion_variables = {}
     member_fusions = {}
     for ordinal, fusion in enumerate(graph.fusions):
@@ -624,16 +687,21 @@ def solve_search_graph(
                 model.Add(standalone + sum(member_fusions[member]) == selected_var)
                 objective_terms.append(selected_var)
                 objective_weights.append(0)
-                simplicity_weights.append(_candidate_distribution_complexity(candidate))
+                simplicity_weights.append(simplicity_scale * _candidate_distribution_complexity(candidate))
             objective_terms.append(standalone)
             # Candidate construction rejects invalid ranges.  Do not clamp:
             # silently turning a broken negative/overflow estimate into a
             # legal objective would change compiler decisions.
             objective_weights.append(
                 candidate.operation_cost
-                * graph.invocation_counts.get(bucket.node_id, 1)
+                * runtime_invocations[bucket.node_id]
             )
-            simplicity_weights.append(0 if member in member_fusions else _candidate_distribution_complexity(candidate))
+            simplicity_weights.append(
+                0 if member in member_fusions else (
+                    simplicity_scale * _candidate_distribution_complexity(candidate)
+                    + int(index in offline_variants.get(bucket.node_id, ()))
+                )
+            )
 
     # Index producer candidates by return type, and by reshard-site edge, once.
     # The producer/consumer compatibility constraints below otherwise re-scan
@@ -660,11 +728,16 @@ def solve_search_graph(
     # path prices/publication choices are auxiliary optimization variables.
     candidate_model = cp_model.CpModel()
     candidate_model.Proto().CopyFrom(model.Proto())
-    plan_variables, independent_paths, edge_costs, publications = add_reshard_relations(
+    plan_variables, independent_paths, edge_costs, publications, view_publications = add_reshard_relations(
         model, graph, domains, variables)
     objective_terms.extend(edge_costs)
     objective_weights.extend((1,) * len(edge_costs))
     simplicity_weights.extend((0,) * len(edge_costs))
+    # Carry the existing layout through a zero-copy view when publication
+    # has the same runtime cost at the reader.
+    objective_terms.extend(view_publications)
+    objective_weights.extend((0,) * len(view_publications))
+    simplicity_weights.extend((simplicity_scale,) * len(view_publications))
 
     for consumer in graph.module.nodes:
         consumer_bucket = bucket_map[consumer.id]
@@ -710,9 +783,11 @@ def solve_search_graph(
 
     from .loops import add_solver_constraints
     add_solver_constraints(model, candidate_model, graph, domains, variables, site_map)
+    from .call_boundaries import add_call_solver_constraints
+    add_call_solver_constraints(model, candidate_model, graph, domains, variables, site_map)
 
     for function in graph.module.functions:
-        if is_region(function):
+        if is_region(function) or function.name in graph.sharded_callees:
             continue
         consumer_id = function_boundary_id(function.name)
         for output_index, output_id in enumerate(function.outputs):
@@ -739,7 +814,7 @@ def solve_search_graph(
         )
         for bucket in graph.buckets
     )
-    primary_scale = maximum_simplicity + 1
+    primary_scale = (maximum_simplicity + len(view_publications)) * simplicity_scale + offline_variant_buckets + 1
     objective_coefficients: list[int] = []
     maximum_objective = 0
     for index, (primary, simplicity) in enumerate(zip(
@@ -798,7 +873,7 @@ def solve_search_graph(
                 selected_reshard_sites[site.key] = site
                 break
     primary_objective = sum(
-        candidate.operation_cost * graph.invocation_counts.get(node_id, 1)
+        candidate.operation_cost * runtime_invocations[node_id]
         for node_id, candidate in selected.items()
     )
     selected_fusions = tuple(graph.fusions[index] for index, variable in fusion_variables.items()

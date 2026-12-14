@@ -32,7 +32,7 @@ from flagmega.rules.ftt.decompose_paged_attention import (
 class PyFttTarget(FttTarget):
 
     def pre_post_ops_rules(self):
-        from flagmega.codegen.triton.fusion import fusion_rules
+        from flagmega.codegen.triton.layout.fusion import fusion_rules
         return fusion_rules()
 
     """FTT graph stages plus Triton codegen, parameterized by a machine.
@@ -90,6 +90,8 @@ class PyFttTarget(FttTarget):
             bufferization_options,
             rdata_chip_sharding=chip_sharded_rdata,
         )
+        realization_policy = getattr(machine, "distributed_reshard_realization_policy",
+                                     PyFttDistributedReshardRealizationPolicy)
         super().__init__(
             machine.capability,
             options,
@@ -103,7 +105,7 @@ class PyFttTarget(FttTarget):
             distribution_policy=(distribution_policy or FttDistributionPolicy(
                 options.placements,
                 split_candidate_provider,
-                PyFttDistributedReshardRealizationPolicy(),
+                realization_policy(),
             )),
             reshard_cost_model=machine.distributed_reshard_cost_model(),
             operation_cost_model=machine.distributed_operation_cost_model(),
@@ -118,6 +120,10 @@ class PyFttTarget(FttTarget):
                                           or TritonMicroKernelSelectionPolicy(default_triton_microkernel_registry())),
             triton_implementation_model=implementation_model,
         )
+
+    def propose_vectorization(self, module):
+        rewrite = getattr(self.machine, "pre_vectorization_rewrite", None)
+        return super().propose_vectorization(module if rewrite is None else rewrite(module))
 
     def verify(self, module) -> None:
         self.machine.verify(

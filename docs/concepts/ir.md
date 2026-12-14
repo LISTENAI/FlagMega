@@ -74,7 +74,7 @@ boundary" without per-op dtype switches or stringly-typed source templates.
 
 ```python
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.softmax import Softmax
+from flagmega.ir.ops.nn import Softmax
 
 @fm.fusion(fm.tensor_type("bfloat16", (4, 32)))
 def widen(value):
@@ -94,7 +94,7 @@ their own SSA scope. Rules that understand fusion boundaries declare `supports_f
 existing rules do not implicitly treat a fused call as a naked op.
 
 Fusion bodies participate in inference-cache keys, e-graph identity, and cost accounting.
-On the PyNTT path, automatic fusion currently covers unary casts/activations around
+On the PyFTT path, automatic fusion currently covers unary casts/activations around
 elementwise and scalar-axis softmax kernels. Other families need explicit boundary-emitter
 support. The long-form contract is in
 [Compiler contracts](../internals/compiler-contracts.md).

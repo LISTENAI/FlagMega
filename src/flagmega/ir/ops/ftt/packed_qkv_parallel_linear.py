@@ -34,7 +34,7 @@ from flagmega.ir.ops.core import (
     input_parameter,
     op_definition,
 )
-from flagmega.ir.ops.nn.qkv_parallel_linear import _check_heads, _project
+from flagmega.ir.ops.nn.matmul.qkv_parallel_linear import _check_heads, _project
 from flagmega.ir.type_pattern import has_rank, is_none, is_tensor
 from flagmega.ir.types import VectorType
 from flagmega.ir.ops.math.matmul import normalize_reduction_order, validate_reduction_order
@@ -259,7 +259,10 @@ class PackedQKVParallelLinear(OpDefinition):
                for field in fields(OpCostFactors)})
         # The fused operation shares its LHS. Weight traffic and arithmetic
         # remain distinct for all three projections, including padded lanes.
-        loads = result.block_local_memory_load_bytes - 2 * _fixed_tensor_nbytes(_local_cost_tensor(inputs[0].type))
+        dedup_block_loads = result.block_local_memory_load_bytes - 2 * _fixed_tensor_nbytes(
+            _local_cost_tensor(inputs[0].type)
+        )
+        scale_loads = 0
         scale_work = 0
         for index in range(3):
             scale = inputs[index + 10].type
@@ -268,11 +271,15 @@ class PackedQKVParallelLinear(OpDefinition):
             scale_tensor = _local_cost_tensor(scale)
             if any(not d.is_fixed for d in scale_tensor.shape):
                 return None
-            loads += _fixed_tensor_nbytes(scale_tensor)
+            scale_loads += _fixed_tensor_nbytes(scale_tensor)
             weight = _local_cost_tensor(inputs[index + 1].type)
             scale_work += prod(d.fixed_value for d in weight.shape) * weight.dtype.lane_count
-        return replace(result, block_local_memory_load_bytes=loads,
-                       elementwise_operations=result.elementwise_operations + scale_work)
+        return replace(
+            result,
+            block_local_memory_load_bytes=dedup_block_loads,
+            chip_global_memory_load_bytes=result.chip_global_memory_load_bytes + scale_loads,
+            elementwise_operations=result.elementwise_operations + scale_work,
+        )
 
 
 def _unpack_k_major(value, value_type: TensorType):

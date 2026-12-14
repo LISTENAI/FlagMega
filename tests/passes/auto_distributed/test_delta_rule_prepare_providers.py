@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.delta_rule_gates import DeltaRuleGates
+from flagmega.ir.ops.nn.recurrent.delta_rule_gates import DeltaRuleGates
 from tests.ir.ops.nn.delta_rule.test_gates_types import gate_types
 from tests.passes.auto_distributed.test_router_primitive_providers import candidates_for
 

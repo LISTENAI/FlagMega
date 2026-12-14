@@ -1,0 +1,171 @@
+# flagmega-kernel: dsa_paged_attention/gqa_split_kv
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "dsa_paged_attention" and call.variant == "gqa_split_kv" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.whole_head_phase == "partial" %}
+    split = _flagmega_task_index % {{ call.num_splits }}
+    group = _flagmega_task_index // {{ call.num_splits }}
+    kv_head = group // {{ call.q_groups }}
+    first_head = ((group % {{ call.q_groups }}) * {{ call.q_group_size }}
+                  + kv_head * {{ call.num_query_heads // call.num_kv_heads }})
+    q_layout: tl.constexpr = tle.gpu.BlockEncoding(
+        [1, {{ [1, call.padded_head_dim // 32] | max }}], [1, 32], [{{ num_warps }}, 1], [1, 0])
+    q_heads: tl.constexpr = tle.gpu.SlicedEncoding(1, q_layout)
+    q_dims: tl.constexpr = tle.gpu.SlicedEncoding(0, q_layout)
+    tile_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 2], [1, 32], [{{ num_warps }}, 1], [1, 0])
+    tile_tokens: tl.constexpr = tle.gpu.SlicedEncoding(1, tile_layout)
+    tile_dims: tl.constexpr = tle.gpu.SlicedEncoding(0, tile_layout)
+
+    head_local = tl.arange(0, {{ call.padded_q_group }})
+    head_local = tle.gpu.set_layout(head_local, q_heads)
+    head = first_head + head_local
+    head_valid = (head_local < {{ call.q_group_size }}) & (head < (kv_head + 1) * {{ call.num_query_heads // call.num_kv_heads }})
+    stat_offset = head * {{ call.num_splits }} + split
+    token_index = tle.gpu.set_layout(tl.arange(0, {{ call.padded_tokens }}), tile_tokens)
+    slot = split * {{ call.tokens_per_split }} + token_index
+    token = tl.load({{ call.topk }} + slot * {{ call.topk_stride }},
+                    (token_index < {{ call.tokens_per_split }}) & (slot < {{ call.topk_width }}), -1)
+    position = tl.load({{ call.slot_mapping }}).to(tl.int32)
+    valid = (token >= 0) & (token <= position)
+    if tl.sum(valid.to(tl.int32), axis=0) == 0:
+        tl.store({{ call.partial_max }} + stat_offset, -float("inf"), head_valid)
+        tl.store({{ call.partial_sum }} + stat_offset, 0.0, head_valid)
+    else:
+        d = tle.gpu.set_layout(tl.arange(0, {{ call.padded_head_dim }}), tile_dims)
+        page = tl.load({{ call.block_table }} + token // {{ call.block_size }}, valid, 0)
+        offset = (page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                  + (token % {{ call.block_size }}) * {{ call.cache_strides[3] }}
+                  + kv_head * {{ call.cache_strides[4] }})
+        mask = valid[:, None] & (d[None, :] < {{ call.head_dim }})
+        k = tl.load({{ call.kv_cache }} + offset[:, None] + d[None, :], mask, 0)
+        v = tl.load({{ call.kv_cache }} + offset[:, None] + {{ call.cache_strides[2] }} + d[None, :], mask, 0)
+        k_smem = tle.gpu.alloc(({{ call.padded_tokens }}, {{ call.padded_head_dim }}),
+                               {{ call.kv_cache }}.dtype.element_ty, nv_mma_shared_layout=False)
+        v_smem = tle.gpu.alloc(({{ call.padded_tokens }}, {{ call.padded_head_dim }}),
+                               {{ call.kv_cache }}.dtype.element_ty, nv_mma_shared_layout=False)
+        valid_smem = tle.gpu.alloc(({{ call.padded_tokens }},), tl.int32, nv_mma_shared_layout=False)
+        k_base = tle.gpu.local_ptr(k_smem, (0, 0))
+        v_base = tle.gpu.local_ptr(v_smem, (0, 0))
+        valid_base = tle.gpu.local_ptr(valid_smem, (0,))
+        address = token_index[:, None] * {{ call.padded_head_dim }} + d[None, :]
+        tl.store(k_base + address, k)
+        tl.store(v_base + address, v)
+        tl.store(valid_base + token_index, valid.to(tl.int32))
+        tl.debug_barrier()
+
+        q_dim = tle.gpu.set_layout(tl.arange(0, {{ call.padded_head_dim }}), q_dims)
+        q = tl.load({{ call.query }} + head[:, None] * {{ call.query_head_stride }}
+                    + q_dim[None, :] * {{ call.query_dim_stride }},
+                    head_valid[:, None] & (q_dim[None, :] < {{ call.head_dim }}), 0)
+        # In a short context, retain the semantic boundary where normalized
+        # FP32 probabilities are rounded before multiplying by V.
+        if position < {{ call.tokens_per_split }}:
+            probability_smem = tle.gpu.alloc(({{ call.padded_q_group }}, {{ call.padded_tokens }}),
+                                            tl.float32, nv_mma_shared_layout=False)
+            probability_base = tle.gpu.local_ptr(probability_smem, (0, 0))
+            for i in tl.range(0, {{ call.padded_tokens }}, loop_unroll_factor=4):
+                live = tl.load(valid_base + i) != 0
+                item = i * {{ call.padded_head_dim }} + q_dim
+                key = tl.load(k_base + item, live, 0).to(tl.float32)
+                score = tl.sum(q * key[None, :], axis=1) * {{ call.scale }}
+                tl.store(probability_base + head_local * {{ call.padded_tokens }} + i,
+                         tl.where(live, score, -float("inf")))
+            tl.debug_barrier()
+            soft_layout: tl.constexpr = tle.gpu.BlockEncoding(
+                [1, 1], [1, 32], [{{ num_warps }}, 1], [1, 0])
+            soft_heads: tl.constexpr = tle.gpu.SlicedEncoding(1, soft_layout)
+            soft_tokens: tl.constexpr = tle.gpu.SlicedEncoding(0, soft_layout)
+            soft_head = tle.gpu.set_layout(tl.arange(0, {{ call.padded_q_group }}), soft_heads)
+            soft_token = tle.gpu.set_layout(tl.arange(0, {{ call.padded_tokens }}), soft_tokens)
+            soft_offset = soft_head[:, None] * {{ call.padded_tokens }} + soft_token[None, :]
+            scores = tl.load(probability_base + soft_offset)
+            maximum = tl.max(scores, axis=1)
+            exponential = tl.exp(scores - maximum[:, None])
+            mass = tl.sum(exponential, axis=1)
+            tl.store(probability_base + soft_offset, exponential / mass[:, None])
+            tl.debug_barrier()
+            acc = tle.gpu.set_layout(tl.zeros(({{ call.padded_q_group }}, {{ call.padded_head_dim }}), tl.float32), q_layout)
+            for i in tl.range(0, {{ call.padded_tokens }}, 4):
+                products = ()
+                for j in tl.static_range(4):
+                    token_slot_local = i + j
+                    value = tl.load(v_base + token_slot_local * {{ call.padded_head_dim }} + q_dim, token_slot_local < {{ call.padded_tokens }}, 0)
+                    probability = tl.load(probability_base + head_local * {{ call.padded_tokens }} + token_slot_local,
+                                          token_slot_local < {{ call.padded_tokens }}, 0)
+                    products += (libdevice.mul_rn(probability[:, None], value[None, :].to(tl.float32)),)
+                acc += (products[0] + products[1]) + (products[2] + products[3])
+            stat_head = first_head + soft_head
+            stat_active = (soft_head < {{ call.q_group_size }}) & (
+                stat_head < (kv_head + 1) * {{ call.num_query_heads // call.num_kv_heads }})
+            stat = stat_head * {{ call.num_splits }} + split
+            tl.store({{ call.partial_max }} + stat, maximum * 1.4426950408889634, stat_active)
+            tl.store({{ call.partial_sum }} + stat, mass, stat_active)
+        else:
+            m = tle.gpu.set_layout(tl.full(({{ call.padded_q_group }},), -float("inf"), tl.float32), q_heads)
+            l = tle.gpu.set_layout(tl.zeros(({{ call.padded_q_group }},), tl.float32), q_heads)
+            acc = tle.gpu.set_layout(tl.zeros(({{ call.padded_q_group }}, {{ call.padded_head_dim }}), tl.float32), q_layout)
+            for i in tl.range(0, {{ call.tokens_per_split }}, 4):
+                scores = ()
+                next_max = m
+                for j in tl.static_range(4):
+                    token_offset = i + j
+                    live = tl.load(valid_base + token_offset, token_offset < {{ call.tokens_per_split }}, 0) != 0
+                    item = token_offset * {{ call.padded_head_dim }} + q_dim
+                    key = tl.load(k_base + item, live, 0).to(tl.float32)
+                    score = tl.where(live, tl.sum(q * key[None, :], axis=1) * {{ call.scale_log2 }}, -float("inf"))
+                    scores += (score,)
+                    next_max = tl.maximum(next_max, score)
+                origin = tl.where(next_max == -float("inf"), 0.0, next_max)
+                previous = tl.exp2(m - origin)
+                l *= previous
+                acc *= previous[:, None]
+                for j in tl.static_range(4):
+                    token_offset = i + j
+                    item = token_offset * {{ call.padded_head_dim }} + q_dim
+                    value = tl.load(v_base + item, token_offset < {{ call.tokens_per_split }}, 0).to(tl.float32)
+                    weight = tl.exp2(scores[j] - origin)
+                    l += weight
+                    acc = tl.fma(weight[:, None], value[None, :], acc)
+                m = next_max
+            tl.store({{ call.partial_max }} + stat_offset, m, head_valid)
+            tl.store({{ call.partial_sum }} + stat_offset, l, head_valid)
+        tl.store({{ call.partial_acc }} + stat_offset[:, None] * {{ call.head_dim }} + q_dim[None, :],
+                 acc, head_valid[:, None] & (q_dim[None, :] < {{ call.head_dim }}))
+{% else %}
+    head = _flagmega_task_index // {{ call.d_chunks }}
+    chunk = _flagmega_task_index % {{ call.d_chunks }}
+    tile: tl.constexpr = tle.gpu.BlockEncoding([1, 2], [1, 32], [{{ num_warps }}, 1], [1, 0])
+    split_layout: tl.constexpr = tle.gpu.SlicedEncoding(1, tile)
+    dim_layout: tl.constexpr = tle.gpu.SlicedEncoding(0, tile)
+    split = tle.gpu.set_layout(tl.arange(0, {{ call.padded_splits }}), split_layout)
+    d = chunk * {{ call.d_chunk }} + tle.gpu.set_layout(tl.arange(0, {{ call.d_chunk }}), dim_layout)
+    offset = head * {{ call.num_splits }} + split
+    l = tl.load({{ call.partial_sum }} + offset, split < {{ call.num_splits }}, 0)
+    active = l > 0
+    m = tl.load({{ call.partial_max }} + offset, active, -float("inf"))
+    maximum = tl.max(m, axis=0)
+    origin = tl.where(maximum == -float("inf"), 0.0, maximum)
+    weight = tl.exp2(m - origin)
+    total = tl.sum(weight * l, axis=0)
+    partial = tl.load({{ call.partial_acc }} + offset[:, None] * {{ call.head_dim }} + d[None, :],
+                      active[:, None] & (d[None, :] < {{ call.head_dim }}), 0)
+    if tl.load({{ call.slot_mapping }}) < {{ call.tokens_per_split }}:
+        if tl.sum(active.to(tl.int32), axis=0) == 1:
+            output = tl.sum(partial, axis=0)
+        else:
+            output = tl.sum(partial * (weight * l)[:, None], axis=0) / tl.where(total > 0, total, 1.0)
+    else:
+        output = tl.sum(partial * weight[:, None], axis=0) / tl.where(total > 0, total, 1.0)
+{% if call.gate %}
+    gate = tl.load({{ call.gate }} + head * {{ call.gate_strides[-2] }} + d * {{ call.gate_strides[-1] }},
+                   d < {{ call.head_dim }}, 0)
+    output *= tl.sigmoid(gate)
+{% endif %}
+    tl.store({{ call.result }} + head * {{ call.result_head_stride }} + d * {{ call.result_dim_stride }},
+             output, d < {{ call.head_dim }})
+{% endif %}
+{% endif %}
+{% endfor %}

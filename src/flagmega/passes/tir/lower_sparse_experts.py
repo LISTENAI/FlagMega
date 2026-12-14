@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Expose owner sums, then fuse only private, owner-local expert stages."""
 
-from flagmega.ir.backend import backend_for, backend_op
 from collections import Counter
 from dataclasses import replace
 
@@ -10,16 +9,12 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir import DistributedType, VectorType, verify_module
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.op_fusion import has_ops
-from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsWeightedSum
-from flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp as _ftt_DispatchedExpertsGateUp, SparseExpertsDownCombine as _ftt_SparseExpertsDownCombine
-from flagmega.ir.ops.ntt.sparse_experts import DispatchedExpertsGateUp as _ntt_DispatchedExpertsGateUp, SparseExpertsDownCombine as _ntt_SparseExpertsDownCombine
+from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsWeightedSum
 from flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp, SparseExpertsDownCombine
 from flagmega.rules.neutral._utility import make_node
 
 
 def lower_sparse_experts(module):
-    DispatchedExpertsGateUp = _ntt_DispatchedExpertsGateUp if backend_for(module) == "ntt" else _ftt_DispatchedExpertsGateUp
-    SparseExpertsDownCombine = _ntt_SparseExpertsDownCombine if backend_for(module) == "ntt" else _ftt_SparseExpertsDownCombine
     nodes, changed = [], set()
     source = module.node_map
     for node in module.nodes:
@@ -40,7 +35,7 @@ def lower_sparse_experts(module):
         if local.type != node.type:
             dtype = tensor_of(node.type).dtype
             if isinstance(dtype, VectorType):
-                local = make_node(backend_op(module, "vectorized_cast"), node.id, (local,),
+                local = make_node("ftt.vectorized_cast", node.id, (local,),
                                   {"new_type": dtype, "vectorize_axes": (-1,)}, node.metadata)
             else:
                 local = make_node("tensors.cast", node.id, (local,), {"dtype": dtype}, node.metadata)
@@ -72,7 +67,7 @@ def lower_sparse_experts(module):
             definition = SparseExpertsDownCombine
             arguments = (*(sources[key] for key in producer.inputs), inputs[1])
             attrs = {**producer.attrs, **node.attrs}
-        elif node.op in {"tensors.cast", "ftt.vectorized_cast", 'ntt.vectorized_cast'} and producer.op in {_ntt_SparseExpertsDownCombine.op_name, _ftt_SparseExpertsDownCombine.op_name}:
+        elif node.op in {"tensors.cast", "ftt.vectorized_cast"} and producer.op == SparseExpertsDownCombine.op_name:
             definition = SparseExpertsDownCombine
             arguments = tuple(sources[key] for key in producer.inputs)
             attrs = {**producer.attrs, "output_dtype": tensor_of(node.type).dtype, "cast_output": True}

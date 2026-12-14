@@ -214,7 +214,7 @@ class DiagnosticResourceContract:
             _error("requires existing timing-ineligible typed diagnostics.")
         if {key: trace.get(key) for key in _TRACE_FIELDS} != data["trace_identity"]:
             _error("trace configuration/dictionary identity differs.")
-        from flagmega.codegen.triton.trace_config import validate_option
+        from flagmega.codegen.triton.programs.trace_config import validate_option
         from flagmega.errors import CodegenError
         try:
             validate_option(trace.get("config"), target=data["target"], codegen_backend=data["codegen_backend"])

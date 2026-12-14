@@ -14,7 +14,7 @@ from flagmega.passes.tir import (
 from flagmega.ir.printer import script_source
 
 
-def _selected_workspace_kernels() -> fm.IRModule:
+def _selected_workspace_kernels(lifetime="invocation") -> fm.IRModule:
     builder = fm.IRBuilder(dialect="semantic_tir", stage="selected_tir")
     value_type = fm.tensor_type("bfloat16", (1, 16))
     lhs = builder.var("lhs", value_type, id="lhs")
@@ -31,6 +31,7 @@ def _selected_workspace_kernels() -> fm.IRModule:
                 "type": fm.tensor_type("float32", (32, )),
                 "memory_space": "workspace",
                 "alignment": 512,
+                "lifetime": lifetime,
             }, ),
         },
         "facts": {},
@@ -42,8 +43,8 @@ def _selected_workspace_kernels() -> fm.IRModule:
     return materialize_kernel_prim_functions(builder.build(entry="main"))
 
 
-def _bufferized_module():
-    selected = _selected_workspace_kernels()
+def _bufferized_module(lifetime="invocation"):
+    selected = _selected_workspace_kernels(lifetime)
     plan = fm.make_buffer_plan(selected)
     bound = bind_prim_function_buffers(selected)
     module = replace(
@@ -142,6 +143,17 @@ def test_kernel_workspaces_are_caller_owned_sat_allocations():
         "second",
     )
     assert module.kernel_definitions[0].workspaces[0].buffers[0].elem_type == fm.DType.FLOAT32
+
+
+def test_persistent_zeroed_workspaces_have_separate_entry_lifetime_storage():
+    module, plan = _bufferized_module("persistent_zeroed")
+    assert fm.verify_buffer_plan(module).to_data() == plan.to_data()
+    first = plan.resolve_kernel_workspace("first", "partials")
+    second = plan.resolve_kernel_workspace("second", "partials")
+    assert first.role == second.role == "kernel_workspace_zeroed"
+    assert first.live_start == second.live_start == 0
+    assert first.live_end == second.live_end
+    assert first.offset != second.offset
 
 
 def test_simultaneously_live_attention_scratch_cannot_alias_each_other_or_result():

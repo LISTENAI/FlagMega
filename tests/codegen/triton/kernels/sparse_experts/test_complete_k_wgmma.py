@@ -14,7 +14,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.nvidia.sparse_experts import sparse_experts_complete_k_implementations
+from flagmega.targets.nvidia.ops.moe.sparse_experts import sparse_experts_complete_k_implementations
 
 from tests.codegen.triton.kernels.sparse_experts.test_cooperative_wgmma import (
     TensorCheckpoint,
@@ -46,7 +46,7 @@ def compile_complete(graph, mesh, task_n, stages=1, warps=8):
 
 @pytest.fixture(scope="module")
 def complete_raw():
-    from flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagmega.codegen.triton.abi.call_abi import describe_kernel_call_abis
 
     mesh = fm.Placement((4, 8, 16), "cyx", "cbb")
     module = compile_complete(stage_graph(placement=mesh, packed=True, readonly=True, rows=2048, reduction=512), mesh,
@@ -63,7 +63,7 @@ def complete_raw():
 @pytest.mark.parametrize("storage", ["compact_per_chip", "canonical_global"])
 def test_complete_k_peer_output_retains_chip_route_row_and_lanes(complete_raw, chip, storage):
     import torch
-    from flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagmega.codegen.triton.renderers.moe.gate_up import sparse_experts_gate_up_call
 
     raw = deepcopy(complete_raw)
     abi = raw["outputs"][0]["buffers"][0]["abi"]
@@ -97,8 +97,8 @@ def test_complete_k_peer_output_retains_chip_route_row_and_lanes(complete_raw, c
 @pytest.mark.parametrize("chip", [0, 3])
 def test_complete_k_internal_output_substitutes_full_owner_coordinates(chip):
     import torch
-    from flagmega.codegen.triton.call_abi import describe_kernel_call_abis
-    from flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagmega.codegen.triton.abi.call_abi import describe_kernel_call_abis
+    from flagmega.codegen.triton.renderers.moe.gate_up import sparse_experts_gate_up_call
 
     mesh = fm.Placement((4, 8, 16), "cyx", "cbb")
     module = compile_complete(
@@ -140,7 +140,7 @@ def test_complete_k_internal_output_substitutes_full_owner_coordinates(chip):
 
 @pytest.mark.parametrize("cause", ["result_scope", "input_scope", "scratch", "task", "barrier", "owner_map"])
 def test_complete_k_rejects_unproved_peer_contract(complete_raw, cause):
-    from flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagmega.codegen.triton.renderers.moe.gate_up import sparse_experts_gate_up_call
     from flagmega.errors import CodegenError
 
     raw = deepcopy(complete_raw)

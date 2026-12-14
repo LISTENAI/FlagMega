@@ -15,10 +15,12 @@ from flagmega.ir.ops._compute_profile import compute_profile_supports_target
 Q8_1_RNE = "q8_1_rne"
 Q8_1_GROUP = 32
 _NATIVE_ACTIVATION_QUANTIZATION = {"IQ4_XS": frozenset({Q8_1_RNE})}
+GGML_Q8_1_WEIGHTS = frozenset({"IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
+_GGML_Q8_1_MODES = frozenset({"ggml_q8_1", "ggml_q8_1_fp32", "ggml_q8_1_ds4"})
 
 
 def normalize_block_scaled_precision(attrs, opname):
-    """Normalize optional computation precision independently of FP8 storage."""
+    """Normalize optional operand precision independently of packed storage."""
     quantization = attrs.get("activation_quantization", "dynamic_fp8")
     if quantization == Q8_1_RNE:
         encoding = attrs.get("weight_encoding")
@@ -28,10 +30,16 @@ def normalize_block_scaled_precision(attrs, opname):
         if attrs.get("weight_dequant_dtype") is not None:
             raise IRSchemaError(f"{opname} q8_1_rne activations keep the native weight dequantization.")
         return {"activation_quantization": Q8_1_RNE}
-    if not isinstance(quantization, str) or quantization not in {"dynamic_fp8", "none", "dynamic_fp8_sm90"}:
-        raise IRSchemaError(f"{opname} activation_quantization must be dynamic_fp8, none, dynamic_fp8_sm90 or "
-                            "(native IQ4_XS) q8_1_rne.")
+    if not isinstance(quantization, str) or quantization not in (
+            {"dynamic_fp8", "none", "dynamic_fp8_sm90"} | _GGML_Q8_1_MODES):
+        raise IRSchemaError(f"{opname} has an unsupported activation_quantization.")
     dtype = attrs.get("weight_dequant_dtype")
+    if quantization in _GGML_Q8_1_MODES:
+        if attrs.get("weight_encoding") not in GGML_Q8_1_WEIGHTS or dtype is not None:
+            raise IRSchemaError(f"{opname} GGML Q8_1 activations require supported packed GGUF weights.")
+        if quantization == "ggml_q8_1_ds4" and attrs.get("weight_encoding") not in {"Q4_K", "Q5_K"}:
+            raise IRSchemaError(f"{opname} GGML Q8_1 DS4 activations require Q4_K or Q5_K weights.")
+        return {"activation_quantization": quantization}
     if dtype is not None:
         try:
             dtype = DType(dtype)
@@ -51,11 +59,16 @@ def normalize_block_scaled_precision(attrs, opname):
 
 
 def verify_block_scaled_precision_inputs(value, weight, scale, attrs, opname):
-    if attrs.get("activation_quantization") == Q8_1_RNE:
+    quantization = attrs.get("activation_quantization", "dynamic_fp8")
+    if quantization == Q8_1_RNE:
         if value.dtype != DType.BFLOAT16:
             raise IRSchemaError(f"{opname} q8_1_rne activation quantization requires scalar BF16 activations.")
         return
-    if attrs.get("activation_quantization", "dynamic_fp8") == "dynamic_fp8" and attrs.get("weight_dequant_dtype") is None:
+    if quantization in _GGML_Q8_1_MODES:
+        if value.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}:
+            raise IRSchemaError(f"{opname} GGML Q8_1 requires a scalar floating-point activation.")
+        return
+    if quantization == "dynamic_fp8" and attrs.get("weight_dequant_dtype") is None:
         return
     scalar_weight = weight.dtype.elem_type if isinstance(weight.dtype, VectorType) else weight.dtype
     if (value.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}
@@ -71,7 +84,7 @@ def normalize_glu_activation_quantization(attrs, opname):
     result = normalize_block_scaled_precision(
         {"activation_quantization": attrs.get("activation_quantization", "dynamic_fp8"),
          "weight_encoding": attrs.get("gate_weight_encoding") or attrs.get("up_weight_encoding")}, opname)
-    if result.get("activation_quantization") == "none":
+    if result.get("activation_quantization") in ({"none"} | _GGML_Q8_1_MODES):
         raise IRSchemaError(f"{opname} activation_quantization must be dynamic_fp8 or dynamic_fp8_sm90.")
     return result
 
@@ -162,13 +175,27 @@ def block_scaled_linear(value, weight, weight_scale_inv, *, block_n: int, block_
     if value.ndim < 2 or weight.ndim != 2 or weight_scale_inv.ndim != 2:
         raise EvaluationError("Block-scaled linear requires value rank >=2 and rank-2 weight/scale.")
     if weight_encoding is not None:
-        from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements, native_linear
+        from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements, decode_native_rows, native_linear
         if weight_encoding not in BLOCK_BYTES:
             raise EvaluationError(f"Unsupported native GGUF encoding {weight_encoding!r}.")
         k = weight.shape[1] // BLOCK_BYTES[weight_encoding] * block_elements(weight_encoding)
         expected_scale = ((weight.shape[0] + block_n - 1) // block_n, (k + block_k - 1) // block_k)
         if weight_scale_inv.dtype != torch.float32 or tuple(weight_scale_inv.shape) != expected_scale:
             raise EvaluationError(f"Native projection placeholder scales require FP32 shape {expected_scale}.")
+        if activation_quantization == "ggml_q8_1_ds4":
+            decoded, minima = decode_native_rows(weight, weight_encoding, logical_k=value.shape[-1],
+                                                return_group_minima=True)
+            codes, scale = _ggml_q8_1_quantize(value, fp32=True)
+            narrow_scale = scale.half().float()
+            operand = (codes * narrow_scale).reshape_as(value)
+            code_sum = codes.sum(dim=-1)
+            header_sum = (code_sum * scale.squeeze(-1)).half().float()
+            correction = header_sum - code_sum * narrow_scale.squeeze(-1)
+            return (operand @ decoded.T - correction @ minima.T).to(output_dtype or value.dtype)
+        if activation_quantization in _GGML_Q8_1_MODES:
+            return native_linear(ggml_q8_1_dequantize(value, fp32=activation_quantization == "ggml_q8_1_fp32"),
+                                 weight, weight_encoding,
+                                 output_dtype=output_dtype or value.dtype)
         # Native header scales own dequantization; placeholder FP8 scales and
         # dynamic FP8 activation quantization do not participate in native math.
         output_dtype = output_dtype or value.dtype
@@ -191,6 +218,30 @@ def block_scaled_linear(value, weight, weight_scale_inv, *, block_n: int, block_
         dequantized_weight = dequantized_weight.to(getattr(torch, weight_dequant_dtype)).float()
     output = torch.matmul(activation, dequantized_weight.transpose(0, 1))
     return output.to(dtype=output_dtype or value.dtype)
+
+
+def ggml_q8_1_dequantize(value, *, fp32=False):
+    """Reconstruct the Q8_1 operand with the requested scale precision."""
+    codes, scale = _ggml_q8_1_quantize(value, fp32=fp32)
+    return (codes * scale).reshape_as(value)
+
+
+def _ggml_q8_1_quantize(value, *, fp32):
+    torch = _torch()
+    lanes = value.float().reshape(*value.shape[:-1], -1, 32)
+    maximum = lanes.abs().amax(dim=-1, keepdim=True)
+    if fp32:
+        inverse = 127.0 / torch.where(maximum > 0, maximum, 1.0)
+        scale = torch.where(maximum > 0, 1.0 / inverse, 0.0)
+        normalized = lanes * inverse
+    else:
+        scale = maximum / 127.0
+        normalized = lanes / torch.where(scale > 0, scale, 1.0)
+        scale = scale.half().float()
+    magnitude = normalized.abs()
+    integer = magnitude.floor()
+    codes = torch.copysign(integer + (magnitude - integer >= 0.5), normalized)
+    return codes, scale
 
 
 def _torch():

@@ -229,7 +229,7 @@ def test_token_sharded_single_row_stats_index_partials_per_token():
         "internal_grid_barriers": 1,
     }
     source = TritonTemplateRegistry().render(
-        "kernels/gather_reduce_add_norm_stats/sum_rms.py.jinja",
+        "kernels/norm/gather_reduce_add_norm_stats/sum_rms.py.jinja",
         {
             "render_calls": (rendered, ),
             "distributed_entry": True,
@@ -304,7 +304,7 @@ def test_owner_reduction_loads_bounded_owner_vectors_instead_of_scalar_gathers(a
         "internal_grid_barriers": 1,
     }
     source = TritonTemplateRegistry().render(
-        "kernels/gather_reduce_add_norm_stats/sum_rms.py.jinja",
+        "kernels/norm/gather_reduce_add_norm_stats/sum_rms.py.jinja",
         {
             "render_calls": (call, ),
             "distributed_entry": True,

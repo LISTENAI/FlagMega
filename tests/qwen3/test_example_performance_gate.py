@@ -69,11 +69,15 @@ def test_gate_measures_only_the_candidate(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setitem(namespace, "build_artifact", build_artifact)
     monkeypatch.setitem(namespace, "run_sample", run_sample)
+    result = tmp_path / "result.json"
     args = SimpleNamespace(baseline=BENCHMARK / "performance_baseline.json", candidate_revision="tree-head",
-                           candidate_flagmega="mega-head")
+                           candidate_flagmega="mega-head", result_json=result)
     run_gate(args, tmp_path)
     assert calls == ["build and verify", "check", *(["measure"] * 5)]
     assert "tree-head" in capsys.readouterr().out
+    report = json.loads(result.read_text())
+    assert report["target"] == "nvidia-sm90"
+    assert report["candidate_median_ms_per_token"] == 1.0
 
 
 def test_rejects_unmeasured_hardware():

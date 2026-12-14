@@ -36,7 +36,7 @@ def test_entry_result_view_promotes_the_complete_alias_group_to_external_storage
 
 
 def test_runtime_binding_exposes_a_view_result_as_an_output_argument():
-    from flagmega.codegen.triton.runtime_binding import (
+    from flagmega.codegen.triton.abi.runtime_binding import (
         describe_function_runtime_binding, )
     module = _view_result_module()
     plan = fm.make_buffer_plan(module)

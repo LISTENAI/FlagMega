@@ -5,7 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.greedy_sample import GreedySample
+from flagmega.ir.ops.nn.sampling.greedy_sample import GreedySample
 
 
 def infer(value_type):

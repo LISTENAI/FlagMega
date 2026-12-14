@@ -86,7 +86,7 @@ def test_verifier_rejects_execution_call_to_missing_target():
 
 
 def test_codegen_call_abi_does_not_recover_order_from_graph(monkeypatch):
-    import flagmega.codegen.triton.call_abi as call_abi
+    import flagmega.codegen.triton.abi.call_abi as call_abi
 
     result = scheduled_nested_module()
     monkeypatch.setattr(

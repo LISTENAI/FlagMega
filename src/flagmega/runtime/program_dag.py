@@ -9,23 +9,38 @@ from flagmega.ir.program_order import program_ancestors
 from flagmega.runtime.program_resources import maximum_antichain_weight
 
 
-def verify_joint_resources(specs, prepared, sm_count):
+_NVIDIA_CAPABILITIES = {"nvidia-sm89": (8, 9), "nvidia-sm90": (9, 0), "nvidia-sm120": (12, 0)}
+
+
+def verify_joint_resources(
+    specs, prepared, sm_count, *, target="nvidia-sm90", max_threads_per_sm=2048,
+    max_blocks_per_sm=32, warpgroup_warps=4, cta_shared_overhead_bytes=1024,
+):
     """Bound each SM resource over the actual dependency/stream frontiers."""
     if program_ancestors(specs) is None:
         raise RuntimeContractError("Joint resource admission requires an explicit dependency DAG.")
+    architecture = target.removeprefix("nvidia-").upper()
+    group_size = "four" if warpgroup_warps == 4 else str(warpgroup_warps)
     ancestors, tails, footprints = {}, {}, {}
     rounded = lambda value, unit: -(-value // unit) * unit
     for spec, kernel in zip(specs, prepared, strict=True):
         report, contract = kernel.resource_report, kernel.contract
-        if contract.warp_size != 32 or report["num_warps"] % 4:
-            raise RuntimeContractError("Joint SM90 residency currently requires complete four-warp groups.")
-        resident = -(-prod(spec["grid"]) // sm_count) if spec["requires_grid_wide_sync"] else 1
+        if contract.warp_size != 32:
+            raise RuntimeContractError(f"Joint {architecture} residency requires 32-thread warps.")
+        warps = report["num_warps"]
+        grid_sync = spec["requires_grid_wide_sync"]
+        # Whole warp groups are required by the joint placement model for grids
+        # that must be resident together. Ordinary CTAs can run in waves.
+        if grid_sync and warps % warpgroup_warps:
+            raise RuntimeContractError(
+                f"Joint {architecture} residency currently requires complete {group_size}-warp groups."
+            )
+        resident = -(-prod(spec["grid"]) // sm_count) if grid_sync else 1
+        threads = warps * contract.warp_size
         footprint = (
-            rounded(report["registers_per_thread"], 8) * report["num_warps"] * contract.warp_size * resident,
-            # CUDA also reserves 1 KiB per resident CTA on Hopper:
-            # https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html
-            (rounded(report["shared_memory_bytes"], 256) + 1024) * resident,
-            report["num_warps"] * contract.warp_size * resident,
+            rounded(report["registers_per_thread"], 8) * threads * resident,
+            (rounded(report["shared_memory_bytes"], 256) + cta_shared_overhead_bytes) * resident,
+            threads * resident,
             resident,
         )
         parents = set(spec["depends_on"])
@@ -40,9 +55,11 @@ def verify_joint_resources(specs, prepared, sm_count):
                    for i in range(4))
     register_limit = min(p.contract.register_file_capacity_per_sm for p in prepared)
     shared_limit = min(p.contract.shared_memory_capacity_bytes for p in prepared)
-    if totals[0] > register_limit or totals[1] > shared_limit or totals[2] > 2048 or totals[3] > 32:
+    if any(total > limit for total, limit in zip(
+        totals, (register_limit, shared_limit, max_threads_per_sm, max_blocks_per_sm), strict=True,
+    )):
         raise RuntimeContractError(
-            "Concurrent kernel programs exceed their joint SM90 residency contract: "
+            f"Concurrent kernel programs exceed their joint {architecture} residency contract: "
             f"registers={totals[0]}, shared={totals[1]}, threads={totals[2]}."
         )
     return {
@@ -58,13 +75,21 @@ class ProgramDAG:
     def __init__(self, specs, prepared, *, device, target):
         import torch
 
-        if target != "nvidia-sm90":
-            raise RuntimeContractError("Concurrent kernel programs require the declared SM90 resource model.")
+        expected_cc = _NVIDIA_CAPABILITIES.get(target)
+        if expected_cc is None:
+            raise RuntimeContractError(f"Concurrent kernel programs require a supported NVIDIA target, got {target!r}.")
         self.specs, self.prepared, self.device = specs, prepared, device
         properties = torch.cuda.get_device_properties(device)
-        if (properties.major, properties.minor) != (9, 0):
-            raise RuntimeContractError("Concurrent kernel programs require an SM90 device.")
-        self.resource_report = verify_joint_resources(specs, prepared, properties.multi_processor_count)
+        if (properties.major, properties.minor) != expected_cc:
+            architecture = target.removeprefix("nvidia-").upper()
+            raise RuntimeContractError(f"Concurrent kernel programs require an {architecture} device.")
+        self.resource_report = verify_joint_resources(
+            specs, prepared, properties.multi_processor_count, target=target,
+            max_threads_per_sm=int(getattr(properties, "max_threads_per_multiprocessor",
+                                           2048 if expected_cc == (9, 0) else 1536)),
+            max_blocks_per_sm=int(getattr(properties, "max_blocks_per_multiprocessor",
+                                          24 if expected_cc == (8, 9) else 32)),
+        )
         from flagmega.runtime.nvidia_function_config import configure_joint_shared_carveout
 
         with torch.cuda.device(device):

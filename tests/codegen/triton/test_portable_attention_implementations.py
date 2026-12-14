@@ -4,6 +4,7 @@
 import ast
 from types import SimpleNamespace
 
+from flagmega.codegen.categories import KERNEL_FAMILY_CATEGORIES
 from flagmega.codegen.triton.portable_implementations import (
     portable_attention_implementations,
     portable_attention_preferences,
@@ -31,7 +32,8 @@ def test_attention_catalog_is_target_neutral_and_has_real_generic_templates():
             "nvidia",
             "sm90",
         )
-        assert registry.resolve(spec) == (f"kernels/{implementation.family}/{implementation.variant}.py.jinja")
+        category = KERNEL_FAMILY_CATEGORIES[implementation.family]
+        assert registry.resolve(spec) == f"kernels/{category}/{implementation.family}/{implementation.variant}.py.jinja"
         rendered = registry.render_kernel(spec, {"render_calls": ()}).source
         compile(rendered, f"{implementation.family}.py", "exec")
 

@@ -41,7 +41,7 @@ from flagmega.stages import get_stage
 
 HEAD_DIM = 128
 LANES = 8
-MMA_TEMPLATE = ("kernels/paged_attention_partial/platforms/nvidia/sm90/"
+MMA_TEMPLATE = ("kernels/attention/paged_attention_partial/platforms/nvidia/sm90/"
                 "mma_tma_smem_pipeline.py.jinja")
 
 # --------------------------------------------------------------------------

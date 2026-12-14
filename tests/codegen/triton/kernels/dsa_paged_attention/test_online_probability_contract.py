@@ -62,7 +62,7 @@ def test_default_index_traversal_keeps_its_canonical_hash():
 
 @pytest.mark.parametrize("value", ["unknown", 1, True, None, []])
 def test_invalid_index_traversal_is_rejected(value):
-    from flagmega.ir.ops.nn.dsa_paged_attention import DsaPagedAttention
+    from flagmega.ir.ops.nn.attention.dsa_paged_attention import DsaPagedAttention
 
     config, _, _, _ = inputs()
     attrs = next(node.attrs for node in attention_module(config, 3).nodes if node.op == "nn.dsa_paged_attention")

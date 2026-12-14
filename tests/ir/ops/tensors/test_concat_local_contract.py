@@ -7,6 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.errors import IRSchemaError
+from flagmega.ir.ops.tensors.concat import Concat
 
 
 def concat_module(shapes, *, axis=-1, vector=False, split=False):
@@ -46,3 +47,19 @@ def test_concat_preserves_unchanged_axis_block_cyclic_distribution():
 def test_concat_split_axis_requires_explicit_boxing():
     with pytest.raises(IRSchemaError):
         concat_module(((8, 3), (8, 3)), axis=0, split=True)
+
+
+def test_concat_candidate_inputs_join_matching_owners_across_different_extents():
+    placement = fm.Placement((2, 2), "xy", "bb")
+    broadcast = fm.SBP.broadcast()
+    split = fm.SBP.split_block_cyclic((0,), 2)
+    options = []
+    for extent in (4, 8):
+        tensor = fm.tensor_type("float32", (8, extent))
+        options.append(tuple(fm.DistributedType(tensor, policies, placement) for policies in
+                             ((broadcast, broadcast), (split, broadcast), (broadcast, split))))
+
+    assert tuple(Concat.distributed_input_type_tuples(options, {"axis": -1})) == (
+        (options[0][0], options[1][0]),
+        (options[0][1], options[1][1]),
+    )

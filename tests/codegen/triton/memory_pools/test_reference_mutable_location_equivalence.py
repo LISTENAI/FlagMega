@@ -3,8 +3,8 @@
 """Address-equivalence rules for reference mutable memory locations."""
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from flagmega.codegen.triton.physical_access import emit_buffer_pointer
+from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+from flagmega.codegen.triton.layout.physical_access import emit_buffer_pointer
 from flagmega.ir.bufferization import FunctionBufferPlan
 
 

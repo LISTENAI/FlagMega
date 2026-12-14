@@ -7,7 +7,7 @@ from __future__ import annotations
 from flagmega.errors import IRSchemaError
 from flagmega.ir import DistributedType, IRModule, Node, TensorType, VectorType, get_definition
 from flagmega.ir.distributed_inference import all_broadcast, tensor_of
-from flagmega.ir.ops.nn.norm_apply import NormApply
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
 from flagmega.pattern_match import F, wildcard
 from flagmega.rules import RewriteRule
 from flagmega.rules.neutral._utility import decomposition_metadata

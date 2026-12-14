@@ -6,9 +6,9 @@ from dataclasses import replace
 import pytest
 
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from flagmega.codegen.triton.candidates.sparse_experts import SparseExpertsCandidateProvider
+from flagmega.codegen.triton.candidates.moe.sparse_experts import SparseExpertsCandidateProvider
 from flagmega.errors import CodegenError
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.targets import NvidiaSm90Target
 from tests.codegen.triton.kernels.sparse_experts.helpers import stage_module
 

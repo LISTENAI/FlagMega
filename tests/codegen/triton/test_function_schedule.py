@@ -4,7 +4,7 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.function_schedule import (
+from flagmega.codegen.triton.programs.function_schedule import (
     describe_function_schedule, )
 from flagmega.passes.tir import (
     bind_prim_function_buffers,

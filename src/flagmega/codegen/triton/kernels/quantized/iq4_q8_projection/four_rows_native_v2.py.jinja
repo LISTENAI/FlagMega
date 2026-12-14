@@ -1,0 +1,14 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+{% for call in render_calls %}
+{% if call.family == "iq4_q8_projection" and call.variant == "four_rows_native_v2" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    q = {{ call.pointers[0] }}
+    w = {{ call.pointers[1] }}
+    y = {{ call.pointers[3] }}
+    z = {{ call.pointers[4] }}
+    tl.inline_asm_elementwise({{ call.native_ptx }},
+        constraints="=r,l,l,l,l", args=[w.to(tl.uint64), q.to(tl.uint64), y.to(tl.uint64), z.to(tl.uint64)],
+        dtype=tl.int32, is_pure=False, pack=1)
+{% endif %}
+{% endfor %}

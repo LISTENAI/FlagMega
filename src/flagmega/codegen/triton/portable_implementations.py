@@ -17,13 +17,16 @@ from flagmega.codegen.triton.implementation import TritonImplementation
 
 
 def portable_sparse_experts_implementations() -> tuple[TritonImplementation, ...]:
-    """SIMT selected-expert projections without moving route rounding across K."""
+    """SIMT selected-expert projections without moving route rounding across K.
+
+    Candidate selection adds the FP8 requirement for partitioned down projections
+    that use FP8 weights or activations.
+    """
     return tuple(
         TritonImplementation(
             f"tir.{family}.simt", family, "simt",
             {"block_n": 8, "block_k": 128},
             {"indexing": "local", "rounding": "explicit"},
-            requires=("fp8",) if family == "partitioned_sparse_experts_down" else (),
             facts={"portable_triton": True},
         ) for family in ("sparse_experts_gate_up", "sparse_experts_down", "sparse_experts_dispatch", "sparse_experts_weighted_sum",
                          "partitioned_sparse_experts_down"))
@@ -177,6 +180,23 @@ def portable_attention_implementations() -> tuple[TritonImplementation, ...]:
             requires=("cooperative_grid", "grid_sync"),
             facts={**portable, "internal_grid_barriers": 1},
         ),
+        TritonImplementation("tir.qsa_indexer.decode", "qsa_indexer", "decode", {"groups_per_tile": 2},
+                             {"mode": "decode"}, requires=("cooperative_grid", "grid_sync"),
+                             facts={**portable, "internal_grid_barriers": 2}),
+        TritonImplementation("tir.ple_short_conv.decode", "ple_short_conv", "decode", {},
+                             {"mode": "decode"}, facts=portable),
+        TritonImplementation(
+            "tir.ple_short_conv.decode_sharded", "ple_short_conv", "decode",
+            {"channel_tile": 128, "compute_num_warps": 4, "channel_sharded": True},
+            {"mode": "decode"}, facts={**portable, "independent_ple_tasks": True},
+        ),
+        *(TritonImplementation(
+            f"tir.{family}.decode", family, "decode",
+            {"tile_d": 2048, "compute_num_warps": 8},
+            {"mode": "decode"}, facts={**portable, "independent_ple_tasks": True},
+        ) for family in ("ple_grouped_gate", "ple_gated_norm")),
+        TritonImplementation("tir.ple_gate.decode", "ple_gate", "decode", {},
+                             {"mode": "decode"}, facts=portable),
         TritonImplementation(
             "tir.dsa_indexer.decode",
             "dsa_indexer",
@@ -234,7 +254,7 @@ def portable_attention_implementations() -> tuple[TritonImplementation, ...]:
             facts=portable,
         ),
         # Larger token tiles. These templates
-        # (kernels/paged_attention_partial/decode_t128.py.jinja,
+        # (kernels/attention/paged_attention_partial/decode_t128.py.jinja,
         # decode_t256.py.jinja, decode_layout4/32 above and
         # decode_t128_layout32 below) were in the tree but had no registration
         # entry, so they were unselectable. ITERATION.md's t128 measurement
@@ -323,6 +343,11 @@ def portable_attention_preferences() -> Mapping[str, tuple[str, ...]]:
         # which is what batch-one decode serves. The rest are ordered so a
         # target that filters out earlier entries still lands on a legal tile.
         "update_paged_attention_kv_cache_pair": ("tir.update_paged_attention_kv_cache_pair.decode",),
+        "qsa_indexer": ("tir.qsa_indexer.decode",),
+        "ple_gate": ("tir.ple_gate.decode",),
+        "ple_short_conv": ("tir.ple_short_conv.decode_sharded", "tir.ple_short_conv.decode"),
+        "ple_grouped_gate": ("tir.ple_grouped_gate.decode",),
+        "ple_gated_norm": ("tir.ple_gated_norm.decode",),
         "dsa_indexer": ("tir.dsa_indexer.decode",),
         "dsa_paged_attention": ("tir.dsa_paged_attention.decode",),
         "paged_attention_partial": (

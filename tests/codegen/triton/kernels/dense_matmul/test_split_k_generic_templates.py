@@ -28,4 +28,4 @@ def test_split_k_templates_resolve_generically(variant, platform, architecture):
     resolved = registry.resolve(KernelTemplateSpec("dense_matmul", variant, platform, architecture))
     # Every portable target resolves to the single generic template; the
     # fallback must not require a platform-specific copy.
-    assert resolved == f"kernels/dense_matmul/{variant}.py.jinja"
+    assert resolved == f"kernels/matmul/dense_matmul/{variant}.py.jinja"

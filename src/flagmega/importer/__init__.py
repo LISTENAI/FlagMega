@@ -30,6 +30,7 @@ from flagmega.importer.qwen3 import (
     import_qwen3_model,
 )
 from flagmega.importer.qwen3_5 import Qwen35Layer0Importer, Qwen35LayerConfig, import_qwen3_8_layer0
+from flagmega.importer.qwen3_5_dense import supports_sm120_ordinary_decode
 from flagmega.importer.qwen3_5_moe import Qwen35MoeConfig, Qwen35MoeImporter
 
 __all__ = [

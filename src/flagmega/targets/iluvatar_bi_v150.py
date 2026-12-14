@@ -3,38 +3,58 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Mapping
 
 from flagmega.errors import IRSchemaError, CodegenError
 from flagmega.ir import Placement
 from flagmega.targets.nvidia.machine import NvidiaSm90Machine
 from flagmega.targets.pyftt import PyFttTarget
-from flagmega.targets.pyntt import PyNttTarget
 from flagmega.targets.ftt_options import FttTargetOptions
-from flagmega.targets.ntt_options import NttTargetOptions
 
 
-def corex_triton_implementation_model():
+@dataclass(frozen=True)
+class IluvatarTargetConfig:
+    """QKV implementation geometry and preference for one BI-V150 compile."""
+
+    qkv_pipeline_stages: int = 2
+    qkv_block_n: int = 32
+    enable_qkv_pipeline: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.qkv_pipeline_stages) is not int or self.qkv_pipeline_stages not in {2, 4}:
+            raise ValueError(
+                "FLAGMEGA_QKV_PIPELINE_STAGES must be 2 or 4; "
+                "COREX shared layouts require a power-of-two stage extent"
+            )
+        if type(self.qkv_block_n) is not int or self.qkv_block_n not in {16, 32, 64}:
+            raise ValueError("FLAGMEGA_QKV_BLOCK_N must be 16, 32, or 64")
+        if type(self.enable_qkv_pipeline) is not bool:
+            raise ValueError("IluvatarTargetConfig.enable_qkv_pipeline must be a bool")
+
+    @classmethod
+    def from_env_or_defaults(cls, env: Mapping[str, str] | None = None) -> IluvatarTargetConfig:
+        source = os.environ if env is None else env
+        return cls(
+            qkv_pipeline_stages=int(source.get("FLAGMEGA_QKV_PIPELINE_STAGES", "2")),
+            qkv_block_n=int(source.get("FLAGMEGA_QKV_BLOCK_N", "32")),
+            enable_qkv_pipeline=source.get("FLAGMEGA_QKV_PIPELINE") == "1",
+        )
+
+
+def corex_triton_implementation_model(*, config: IluvatarTargetConfig | None = None):
     """Return the SM90 catalog restricted to templates available on COREX."""
     from flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
     from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
     model = portable_triton_implementation_model()
     registry = TritonTemplateRegistry()
-    from dataclasses import replace
     from flagmega.codegen.triton.implementation import TritonImplementation
     from flagmega.ir import tensor_type
     from flagmega.ir.tir import (TIRSharedWorkspaceDescriptor,
         TIRTransferPipelineChannel, TIRTransferPipelineContract)
-    qkv_pipeline_stages = int(os.environ.get("FLAGMEGA_QKV_PIPELINE_STAGES", "2"))
-    if qkv_pipeline_stages not in {2, 4}:
-        raise ValueError(
-            "FLAGMEGA_QKV_PIPELINE_STAGES must be 2 or 4; "
-            "COREX shared layouts require a power-of-two stage extent"
-        )
-    qkv_block_n = int(os.environ.get("FLAGMEGA_QKV_BLOCK_N", "32"))
-    if qkv_block_n not in {16, 32, 64}:
-        raise ValueError("FLAGMEGA_QKV_BLOCK_N must be 16, 32, or 64")
+    active = IluvatarTargetConfig.from_env_or_defaults() if config is None else config
+    qkv_pipeline_stages = active.qkv_pipeline_stages
+    qkv_block_n = active.qkv_block_n
     pointer_pipeline_id = "tir.qkv_parallel_linear.packed_gemv_async_smem_pipeline"
     pointer_pipeline = TritonImplementation(
         pointer_pipeline_id, "qkv_parallel_linear", "packed_pointer_smem_pipeline",
@@ -63,6 +83,7 @@ def corex_triton_implementation_model():
         # renderer ABI handle the rest.
         {"input_kind": "fused_rhs", "rhs_layout": "k_major",
          "required_input_dtype": "bfloat16", "required_weight_dtype": "bfloat16",
+         "supported_output_dtypes": ("bfloat16", "float32"),
          "required_input_lanes": (),
          "required_weight_rank": 3,
          "required_local_rows": 1,
@@ -109,7 +130,7 @@ def corex_triton_implementation_model():
     # has not completed full 28-layer serving validation.
     # FLAGMEGA_QKV_PIPELINE=1 promotes it to the front of the qkv
     # preference order for producer/consumer experiments (Trial 80).
-    if os.environ.get("FLAGMEGA_QKV_PIPELINE") == "1" and pointer_pipeline_id in supported:
+    if active.enable_qkv_pipeline and pointer_pipeline_id in supported:
         qkv_pref = preferences.get("qkv_parallel_linear", ())
         preferences["qkv_parallel_linear"] = (
             (pointer_pipeline_id,) + tuple(c for c in qkv_pref if c != pointer_pipeline_id))
@@ -225,7 +246,11 @@ class IluvatarBiV150Machine(NvidiaSm90Machine):
     codegen_platform = "corex"
     codegen_architecture = "bi_v150"
 
-    def __init__(self, capability: IluvatarBiV150Capability | None = None, *, implementation_model=None):
+    def __init__(
+        self, capability: IluvatarBiV150Capability | None = None, *,
+        config: IluvatarTargetConfig | None = None, implementation_model=None,
+    ):
+        self.config = config or IluvatarTargetConfig()
         self.capability = capability or IluvatarBiV150Capability()
         if implementation_model is not None:
             from flagmega.targets.nvidia.shared_layout import verify_shared_workspaces
@@ -238,16 +263,7 @@ class IluvatarBiV150Machine(NvidiaSm90Machine):
         return (
             supplied
             or self._implementation_model
-            or corex_triton_implementation_model()
-        )
-
-    def default_ntt_options(self) -> NttTargetOptions:
-        return NttTargetOptions(
-            placements=(Placement((4, 4), "yx", "bb"),),
-            vector_lane_bytes=16,
-            vector_max_axes=1,
-            packing_vector_bytes=16,
-            packing_k_pack=2,
+            or corex_triton_implementation_model(config=self.config)
         )
 
     def default_ftt_options(self) -> FttTargetOptions:
@@ -267,6 +283,11 @@ class IluvatarBiV150Machine(NvidiaSm90Machine):
             block_local_latency_cycles=20,
             elementwise_elements_per_cycle=64,
             simt_fma_per_cycle=64,
+            tensor_core_mac_per_cycle=512,
+            dp4a_mac_per_cycle=256,
+            inter_chip_read_bytes_per_cycle=64,
+            inter_chip_write_bytes_per_cycle=64,
+            inter_chip_collective_latency_cycles=12000,
             chip_global_read_bytes_per_cycle=512,
             chip_global_write_bytes_per_cycle=512,
             chip_global_latency_cycles=300,
@@ -276,32 +297,58 @@ class IluvatarBiV150Machine(NvidiaSm90Machine):
         )
 
 
-class IluvatarBiV150Target(PyFttTarget):
+class _IluvatarTargetConfiguration:
+    def with_config(self, config: IluvatarTargetConfig):
+        target = type(self)(
+            self.machine.capability,
+            config=config,
+            options=self.options,
+            vectorization_policy=self.vectorization_policy,
+            distribution_policy=self.distribution_policy,
+            selection_policy=self.selection_policy,
+            bufferization_policy=self.bufferization_policy,
+            packing_policy=self.packing_policy,
+            tir_selection_policy=self.tir_selection_policy,
+            tir_lowering_policy=self.tir_lowering_policy,
+            microkernel_selection_policy=self.microkernel_selection_policy,
+            triton_implementation_model=(
+                self.triton_implementation_model if self._explicit_implementation_model else None
+            ),
+        )
+        if hasattr(self, "codegen_backend"):
+            target.codegen_backend = self.codegen_backend
+        return target
+
+    def for_module(self, module):
+        if self._explicit_config or self._explicit_implementation_model:
+            return self
+        config = IluvatarTargetConfig.from_env_or_defaults()
+        return self.with_config(config) if config != self.machine.config else self
+
+
+class IluvatarBiV150Target(_IluvatarTargetConfiguration, PyFttTarget):
     """FlagMega PyFTT target selecting COREX-compatible Triton kernels."""
 
     name = "iluvatar-bi-v150"
     policy_version = "pyftt-iluvatar-bi-v150/v1"
 
-    def __init__(self, capability: IluvatarBiV150Capability | None = None, *,
-                 options: FttTargetOptions | NttTargetOptions | None = None, triton_implementation_model=None, **kwargs):
-        machine = IluvatarBiV150Machine(capability, implementation_model=triton_implementation_model)
+    def __init__(
+        self, capability: IluvatarBiV150Capability | None = None, *,
+        options: FttTargetOptions | None = None,
+        config: IluvatarTargetConfig | None = None, triton_implementation_model=None, **kwargs,
+    ):
+        self._explicit_config = config is not None
+        self._explicit_implementation_model = triton_implementation_model is not None
+        machine = IluvatarBiV150Machine(capability, config=config, implementation_model=triton_implementation_model)
         super().__init__(machine, target_name=self.name, policy_version=self.policy_version,
                          options=options or machine.default_ftt_options(),
                          triton_implementation_model=triton_implementation_model, **kwargs)
 
 
-__all__ = ["IluvatarBiV150Capability", "IluvatarBiV150Machine", "IluvatarBiV150Target", "corex_triton_implementation_model"]
-
-
-class IluvatarBiV150TargetNtt(PyNttTarget):
-    """FlagMega PyNTT target selecting COREX-compatible Triton kernels."""
-
-    name = "iluvatar-bi-v150"
-    policy_version = "pyntt-iluvatar-bi-v150/v1"
-
-    def __init__(self, capability: IluvatarBiV150Capability | None = None, *,
-                 options: NttTargetOptions | None = None, triton_implementation_model=None, **kwargs):
-        machine = IluvatarBiV150Machine(capability, implementation_model=triton_implementation_model)
-        super().__init__(machine, target_name=self.name, policy_version=self.policy_version,
-                         options=options or machine.default_ntt_options(),
-                         triton_implementation_model=triton_implementation_model, **kwargs)
+__all__ = [
+    "IluvatarBiV150Capability",
+    "IluvatarBiV150Machine",
+    "IluvatarBiV150Target",
+    "IluvatarTargetConfig",
+    "corex_triton_implementation_model",
+]

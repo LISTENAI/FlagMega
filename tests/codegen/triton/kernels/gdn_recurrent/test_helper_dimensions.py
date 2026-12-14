@@ -10,6 +10,7 @@ import pytest
 
 from flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 from flagmega.codegen.triton.tir_package import _shared_template_context
+from tests.devices import require_nvidia_sm90
 
 
 @pytest.mark.parametrize("first", ["persistent", "state_smem_pipeline"])
@@ -47,7 +48,7 @@ def _flagmega_silu(x):
 def norm_kernel(z, result, weight, scratch, V: tl.constexpr):
     row = tl.arange(0, triton.next_power_of_2(V))
     _flagmega_gdn_recurrent_local_norm_tile(z, result, weight, scratch,
-        row, row, row, row < V, V, 1e-6)
+        row, row, row, row < V, V, 1e-6, OUTPUT_GATE="silu")
 
 @triton.jit
 def core_kernel(qkv, state, scratch, K: tl.constexpr):
@@ -70,8 +71,7 @@ def core_kernel(qkv, state, scratch, K: tl.constexpr):
 @pytest.mark.gpu
 def test_norm_helper_uses_its_own_value_dimension(tmp_path, value_dim):
     torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    require_nvidia_sm90()
     module = _helpers(tmp_path)
     z = torch.ones(value_dim, device="cuda", dtype=torch.bfloat16)
     weight = torch.ones_like(z)
@@ -86,8 +86,7 @@ def test_norm_helper_uses_its_own_value_dimension(tmp_path, value_dim):
 @pytest.mark.gpu
 def test_core_helper_uses_its_own_query_scale(tmp_path, key_dim):
     torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    require_nvidia_sm90()
     module = _helpers(tmp_path)
     qkv = torch.ones(2 * key_dim + 8, device="cuda", dtype=torch.bfloat16)
     state = torch.zeros((8, key_dim), device="cuda")

@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from math import prod
 from pathlib import Path
 
-from flagmega.errors import ArtifactError, RuntimeContractError
+from flagmega.errors import ArtifactError, CodegenError, RuntimeContractError
 from flagmega.codegen.cpp.program_abi import (
     ABI_VERSION, PROGRAM_SCHEMA, ArgTag, ArgSlot, ResourceRecord, canonical_json,
     identity, slot, validate_slots, SCALAR_TAGS, ProgramRow, PlanResult, PlanStage,
@@ -27,16 +27,21 @@ class ProgramTrace(ctypes.Structure):
                 ('entry_id', ctypes.c_uint32), ('invocation', ctypes.c_uint32)]
 
 
-def verified_cpp_programs(codegen, module):
-    from flagmega.codegen.cpp.renderer import describe_cpp_package
-    descriptor = describe_cpp_package(module)
+def verified_cpp_programs(codegen, module, *, config=None):
+    from flagmega.codegen.cpp.renderer import CppCodegenConfig, describe_cpp_package
+    if config is None and 'cpp_codegen_config' in codegen:
+        try:
+            config = CppCodegenConfig.from_data(codegen['cpp_codegen_config'])
+        except CodegenError as error:
+            raise ArtifactError('Invalid native program render config.') from error
+    descriptor = describe_cpp_package(module, config=config)
     expected = descriptor.get('cpp_programs')
     actual = codegen.get('cpp_programs')
     if expected is None or canonical_json(actual) != canonical_json(expected):
         raise ArtifactError('Native program manifest differs from authoritative typed TIR.')
     if codegen.get('program_profile'):
         from flagmega.codegen.cpp.program_profile import configure_descriptor, MODE
-        profile = configure_descriptor(describe_cpp_package(module), MODE)['program_profile']
+        profile = configure_descriptor(descriptor, MODE)['program_profile']
         if canonical_json(profile) != canonical_json(codegen['program_profile']):
             raise ArtifactError('Native trace profile differs from its typed entry census.')
     key = 'cpp_counter_epoch_plan'

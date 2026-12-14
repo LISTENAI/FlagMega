@@ -16,7 +16,7 @@ from flagmega.ir import (
     tensor_type,
 )
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.nn.greedy_sample import GreedySample
+from flagmega.ir.ops.nn.sampling.greedy_sample import GreedySample
 
 
 def attach_workspace_requirements(
@@ -25,12 +25,13 @@ def attach_workspace_requirements(
     module: IRModule,
     *,
     mesh_hierarchy: tuple[int, ...],
+    topology=None,
 ) -> tuple[Candidate, ...]:
     """Make internal scratch explicit before candidate selection is frozen."""
 
     result = []
     for candidate in candidates:
-        requirements = _requirements(node, candidate, module, mesh_hierarchy)
+        requirements = _requirements(node, candidate, module, mesh_hierarchy, topology)
         result.append(
             replace(candidate, parameters={
                 **dict(candidate.parameters),
@@ -41,7 +42,7 @@ def attach_workspace_requirements(
     return tuple(result)
 
 
-def _requirements(node, candidate, module, mesh_hierarchy):
+def _requirements(node, candidate, module, mesh_hierarchy, topology):
     family = str(candidate.parameters.get("family", ""))
     variant = str(candidate.parameters.get("variant", ""))
     mesh_size = prod(mesh_hierarchy)
@@ -58,6 +59,33 @@ def _requirements(node, candidate, module, mesh_hierarchy):
             "lifetime": lifetime,
         })
 
+    if family == "paged_attention_split" and variant == "ordinary_split_kv":
+        from flagmega.ir.ops.nn.attention._paged_attention_state import paged_attention_state_config_from_type
+
+        query = tensor_of(module.node_map[node.inputs[0]].type)
+        config = paged_attention_state_config_from_type(module.node_map[node.inputs[1]].type)
+        layout = node.attrs["layout"]
+        heads = query.shape[layout.index("head")].fixed_value
+        # Keep CTA coverage near one chip wave and bound empty short-context
+        # shards. The split points themselves use the actual context length.
+        slots = max(1, min(8, (topology.sm_count + heads - 1) // heads,
+                           config.max_sequence_length // candidate.parameters["token_tile"]))
+        stats = (heads, slots)
+        workspace("partial_max", DType.FLOAT32, stats)
+        workspace("partial_sum", DType.FLOAT32, stats)
+        workspace("partial_acc", DType.FLOAT32, (*stats, config.head_dim))
+
+    if family == "dsa_paged_attention" and variant == "gqa_split_kv":
+        from flagmega.targets.nvidia.ops.attention.dsa_paged_attention import dsa_decode_extents, dsa_decode_geometry
+
+        inputs = tuple(module.node_map[value].type for value in node.inputs)
+        geometry = dsa_decode_geometry(node.attrs, inputs, candidate.parameters, topology)
+        extents = dsa_decode_extents(node.attrs, inputs)
+        stats = (extents["num_query_heads"], geometry.num_splits)
+        workspace("partial_max", DType.FLOAT32, stats)
+        workspace("partial_sum", DType.FLOAT32, stats)
+        workspace("partial_acc", DType.FLOAT32, (*stats, extents["head_dim"]))
+
     if family == "mhc_pre" and variant in {"cooperative_stream_fma", "cooperative_contiguous_tf32"}:
         streams = tensor_of(module.node_map[node.inputs[0]].type)
         hc = streams.shape[1].fixed_value
@@ -68,7 +96,7 @@ def _requirements(node, candidate, module, mesh_hierarchy):
                   (streams.shape[0], (hc * (hc + 2) + 1) * splits + hc))
 
     if family == "sparse_experts_gate_up" and variant == "cooperative_wgmma":
-        from flagmega.codegen.triton.sparse_experts.cooperative_geometry import cooperative_gate_geometry
+        from flagmega.codegen.triton.renderers.moe.cooperative_geometry import cooperative_gate_geometry
         from flagmega.ir.ops.core import get_definition
 
         geometry = cooperative_gate_geometry({
@@ -81,7 +109,7 @@ def _requirements(node, candidate, module, mesh_hierarchy):
         workspace("activation_scales", DType.FLOAT32, geometry.scale_shape)
 
     if family == "sparse_experts_gate_up" and variant == "complete_k_wgmma":
-        from flagmega.codegen.triton.sparse_experts.cooperative_geometry import cooperative_gate_geometry
+        from flagmega.codegen.triton.renderers.moe.cooperative_geometry import cooperative_gate_geometry
         from flagmega.ir.ops.core import get_definition
 
         geometry = cooperative_gate_geometry({
@@ -95,7 +123,7 @@ def _requirements(node, candidate, module, mesh_hierarchy):
         workspace("activation_scales", DType.FLOAT32, geometry.scale_shape)
 
     if family == "matmul_glu" and variant == "cooperative_wgmma":
-        from flagmega.codegen.triton.matmul_glu_geometry import cooperative_glu_geometry
+        from flagmega.codegen.triton.renderers.quantized.matmul_glu_geometry import cooperative_glu_geometry
         from flagmega.ir.ops.core import get_definition
 
         geometry = cooperative_glu_geometry({
@@ -109,7 +137,7 @@ def _requirements(node, candidate, module, mesh_hierarchy):
         workspace("activation_scales", DType.FLOAT32, geometry.scale_shape)
 
     if family == "block_fp8" and variant == "cooperative_wgmma":
-        from flagmega.codegen.triton.block_fp8_geometry import cooperative_block_geometry
+        from flagmega.codegen.triton.renderers.quantized.block_fp8_geometry import cooperative_block_geometry
 
         geometry = cooperative_block_geometry(dict(zip(
             ("value", "weight", "weight_scale"),
@@ -120,7 +148,26 @@ def _requirements(node, candidate, module, mesh_hierarchy):
         workspace("projection_partials", DType.FLOAT32, geometry.partial_shape)
         workspace("activation_scales", DType.FLOAT32, geometry.scale_shape)
 
-    if family == "gdn_recurrent":
+    if family == "gdn_fused_q8":
+        from flagmega.codegen.triton.renderers.recurrent.gdn_fused_q8_metadata import geometry_for_node, workspaces_for
+
+        geometry = geometry_for_node(node, module)
+        for name, (dtype, shape) in workspaces_for(
+            geometry.rows, geometry.conv_channels, geometry.num_value_heads, geometry.value_dim
+        ).items():
+            workspace(name, dtype, shape, 128 if name == "core_scratch" else 16)
+
+    if family == "gdn_recurrent" and variant in {"whole_head_sm90_phased_v4", "whole_head_sm90_phased_v5"}:
+        from flagmega.targets.nvidia.ops.recurrent.gdn import sm90_head_geometry, sm90_phased_scratch_for
+
+        for name, (dtype, shape) in sm90_phased_scratch_for(**sm90_head_geometry(node.attrs)).items():
+            workspace(name, dtype, shape, 128)
+    elif family == "gdn_recurrent" and variant != "whole_head_sm90_direct32":
+        from flagmega.codegen.triton.candidates.recurrent.gdn_sm120 import RECURRENT
+        if variant == RECURRENT:
+            workspace("normalized_qkv", DType.FLOAT32, (10240,))
+            workspace("beta", DType.FLOAT32, (48,))
+            workspace("gate", DType.FLOAT32, (48,))
         # Each owner computes its dense local value slice, while RMS
         # normalization is over a complete value head. nncase materializes
         # this as the recurrent core scratch buffer; making it a caller-owned
@@ -135,11 +182,22 @@ def _requirements(node, candidate, module, mesh_hierarchy):
             128,
         )
 
-    if family == "greedy_sample" and variant == "distributed_argmax":
+        if variant == "whole_head_sm90_direct128" or variant.endswith("_v3") and variant.startswith("whole_head_sm90_direct"):
+            heads = node.attrs["num_value_heads"]
+            slices = node.attrs["value_head_dim"] // candidate.parameters["tile_state"][1]
+            partials = slices if variant == "whole_head_sm90_direct128" else slices * candidate.parameters["num_warps"]
+            workspace("partial_ss", DType.FLOAT32, (heads, partials), 128)
+            workspace("head_arrival_counter", DType.INT32, (heads,), 128, lifetime="persistent_zeroed")
+
+    if family == "greedy_sample" and variant in ("distributed_argmax", "sm120_two_pass"):
         logits = module.node_map[GreedySample.logits.read(node.inputs)].type
         local = local_tensor_type(logits) if isinstance(logits, DistributedType) else logits
-        workspace("partial_max", DType.FLOAT32, (local.shape[0], mesh_size), 128)
-        workspace("partial_index", DType.INT32, (local.shape[0], mesh_size), 128)
+        owners = mesh_size
+        if variant == "sm120_two_pass":
+            tile = candidate.parameters["vocab_tile"]
+            owners = (local.shape[1].fixed_value + tile - 1) // tile
+        workspace("partial_max", DType.FLOAT32, (local.shape[0], owners), 128)
+        workspace("partial_index", DType.INT32, (local.shape[0], owners), 128)
 
     if family == "gather_reduce_add_norm_stats":
         if not isinstance(node.type, TupleType) or len(node.type.fields) != 2:
@@ -219,7 +277,7 @@ def _requirements(node, candidate, module, mesh_hierarchy):
         workspace("norm_stats_partials", DType.FLOAT32, partials_shape, 128)
 
     if (
-        node.op in {'ntt.matmul_norm_stats', 'ftt.matmul_norm_stats'}
+        node.op == 'ftt.matmul_norm_stats'
         and family == "dense_matmul"
         and candidate.parameters.get("distribution_schedule", {}).get("kind")
         == "reduction_split"

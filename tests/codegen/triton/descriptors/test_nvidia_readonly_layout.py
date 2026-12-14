@@ -13,7 +13,7 @@ import pytest
 from flagmega.codegen.readonly_layout_policy import ReadonlyLayoutPolicy
 from flagmega.codegen.triton import describe_tir_package
 from flagmega.codegen.triton.renderer import render_triton_package
-from flagmega.codegen.triton.nvidia_readonly_layout import (
+from flagmega.codegen.triton.layout.nvidia_readonly_layout import (
     plan_readonly_layout,
     validate_layout_data,
 )

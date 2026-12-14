@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from flagmega.codegen.triton.diagnostics import (
+from flagmega.codegen.triton.programs.diagnostics import (
     dump_codegen,
     dump_schedules,
 )
@@ -18,7 +18,7 @@ from flagmega.codegen.triton.registry import (
     PackageRendererSpec,
     PreparedSourceRenderer,
 )
-from flagmega.codegen.triton.program_sources import render_program_source_files
+from flagmega.codegen.triton.programs.program_sources import render_program_source_files
 from flagmega.codegen.triton.tir_package import (
     describe_tir_package,
     prepare_tir_package,
@@ -102,7 +102,7 @@ def render_triton_package(
         **program_sources,
     }
     if readonly_layout_policy is not None:
-        from .nvidia_readonly_layout import write_layout_manifest
+        from .layout.nvidia_readonly_layout import write_layout_manifest
         write_layout_manifest(destination, package)
     if triton_trace is not None:
         trace = package["triton_trace"]

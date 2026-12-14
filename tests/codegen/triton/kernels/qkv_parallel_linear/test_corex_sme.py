@@ -6,7 +6,7 @@ import importlib.util
 
 import pytest
 
-from flagmega.codegen.triton.corex_sme_abi import attach_flat_sme_calls
+from flagmega.codegen.triton.abi.corex_sme_abi import attach_flat_sme_calls
 from flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 

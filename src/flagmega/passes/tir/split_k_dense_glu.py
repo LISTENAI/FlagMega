@@ -1,14 +1,11 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """GU-only semantic rewrite and scoped distribution providers."""
-from flagmega.ir.backend import backend_for
 from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir import DistributedType, SBP, Node, TupleType, get_definition, tensor_type, verify_module, ExecutionMesh
 from flagmega.ir.distributed_inference import broadcast_ir_type
-from flagmega.ir.ops.ftt.split_k_dense_glu import SplitKDenseGluProjection as _ftt_SplitKDenseGluProjection, SplitKDenseGluEpilogue as _ftt_SplitKDenseGluEpilogue
-from flagmega.ir.ops.ntt.split_k_dense_glu import SplitKDenseGluProjection as _ntt_SplitKDenseGluProjection, SplitKDenseGluEpilogue as _ntt_SplitKDenseGluEpilogue
 from flagmega.ir.ops.ftt.split_k_dense_glu import SplitKDenseGluProjection, SplitKDenseGluEpilogue
 from flagmega.passes.auto_distributed.candidates import DistributedCandidate, DistributedCandidateProviderBase
 
@@ -19,15 +16,13 @@ class _SplitGluDistributionProvider(DistributedCandidateProviderBase):
     is_exhaustive = True
 
     def _enumerate_candidates(self, context):
-        SplitKDenseGluEpilogue = _ntt_SplitKDenseGluEpilogue if backend_for(context.module, context.source_call) == "ntt" else _ftt_SplitKDenseGluEpilogue
-        SplitKDenseGluProjection = _ntt_SplitKDenseGluProjection if backend_for(context.module, context.source_call) == "ntt" else _ftt_SplitKDenseGluProjection
         node, placement = context.source_call, context.placement
-        required = (48, 2) if node.op in {_ntt_SplitKDenseGluProjection.op_name, _ftt_SplitKDenseGluProjection.op_name} else (24,)
+        required = (48, 2) if node.op == SplitKDenseGluProjection.op_name else (24,)
         if placement.hierarchy != required or placement.hierarchy_levels != 'b' * len(required):
             return ()
         inputs = tuple(broadcast_ir_type(context.module.node_map[v].type, placement) for v in node.inputs)
         operands = tuple(replace(context.module.node_map[v], type=t) for v, t in zip(node.inputs, inputs, strict=True))
-        definition = SplitKDenseGluProjection if node.op in {_ntt_SplitKDenseGluProjection.op_name, _ftt_SplitKDenseGluProjection.op_name} else SplitKDenseGluEpilogue
+        definition = SplitKDenseGluProjection if node.op == SplitKDenseGluProjection.op_name else SplitKDenseGluEpilogue
         output = definition.infer_type(operands, node.attrs)
         return (DistributedCandidate('distribution.' + node.id + '.split_glu_physical_domain',
             output, inputs, 0, 'explicit-complete-disjoint-GU-domain', objective_kind='agent',
@@ -66,8 +61,6 @@ def rewrite_split_k_dense_glu(module, *, node_id='decode_layer_mlp_gate_up'):
     roots. Pure concat/transpose expressions remain ordinary graph operations
     until the normal constant-island pass proves and freezes their recipes.
     """
-    SplitKDenseGluEpilogue = _ntt_SplitKDenseGluEpilogue if backend_for(module) == "ntt" else _ftt_SplitKDenseGluEpilogue
-    SplitKDenseGluProjection = _ntt_SplitKDenseGluProjection if backend_for(module) == "ntt" else _ftt_SplitKDenseGluProjection
     if module.execution_functions or module.metadata.get('buffer_plan'):
         raise IRSchemaError('Split GU rewrite requires a preallocation graph checkpoint.')
     old = module.node_map[node_id]

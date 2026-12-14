@@ -7,7 +7,7 @@ import torch
 from flagmega import ir as fm, pattern_match as pm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
+from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
 from tests.ir.ops.nn._shared_latent_cache_fixtures import SharedModule, physical
 
 

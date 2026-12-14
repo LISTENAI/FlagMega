@@ -81,6 +81,25 @@ def test_selection_materializes_shared_buffers_and_transfer_contract(tmp_path):
     assert "T.transfer_pipeline_contract(" in source
 
 
+def test_tir_verifier_rejects_workspace_with_different_element_dtype():
+    target = _target()
+    source = semantic_packed_qkv_module()
+    selected = _policy().apply(_policy().propose(source, target), target)
+    function = selected.prim_function_map["packed_qkv"]
+    dispatch = kernel_dispatch_of(function)
+    stage, accumulator = dispatch.microkernel.shared_workspaces
+    stage_buffer, accumulator_buffer = dispatch.shared_workspace_buffers
+    edited = replace(
+        dispatch,
+        microkernel=replace(dispatch.microkernel, shared_workspaces=(
+            replace(stage, type=replace(stage.type, dtype=fm.DType.FLOAT16)), accumulator,
+        )),
+        shared_workspace_buffers=(replace(stage_buffer, elem_type=fm.DType.FLOAT16), accumulator_buffer),
+    )
+    with pytest.raises(IRVerificationError, match="element dtype bfloat16, but shared workspace 'rhs_stage' has dtype float16"):
+        fm.verify_module(replace(selected, prim_functions=(replace(function, body=fm.T.sequential((edited,))),)))
+
+
 def test_selection_rejects_out_of_range_and_non_read_only_transfer_sources():
     module = semantic_packed_qkv_module()
     target = _target(source_index=2)

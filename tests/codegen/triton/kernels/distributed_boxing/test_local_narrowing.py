@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.dimension_expression import emit_dimension
+from flagmega.codegen.triton.layout.dimension_expression import emit_dimension
 from flagmega.errors import CodegenError
 from .test_partial_reduce_local_abi import _abi, _prepare
 

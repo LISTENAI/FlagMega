@@ -5,7 +5,7 @@
 import pytest
 import torch
 from flagmega import ir as fm
-from flagmega.codegen.triton.vectorization import vectorization_contract
+from flagmega.codegen.triton.abi.vectorization import vectorization_contract
 from flagmega.errors import IRSchemaError
 from flagmega.rules.neutral._utility import make_node
 from tests.devices import is_nvidia_sm90

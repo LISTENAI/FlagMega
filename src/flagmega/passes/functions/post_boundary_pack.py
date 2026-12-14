@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Post-function-boundary equality propagation for vector layouts."""
 
-from flagmega.ir.backend import backend_for
 from flagmega.ir import DistributedType, IRModule, Node, TensorType, TupleType
 from flagmega.ir.types import VectorType
 from flagmega.diagnostics import DumpScope
@@ -13,34 +12,19 @@ from flagmega.passes.functions.rotary_output_cast import absorb_rotary_output_ca
 from flagmega.passes.rewriter import DataflowPass, EGraphRulesPass
 from flagmega.rules.neutral import post_boundary_auto_packing_neutral_rules
 from flagmega.rules.neutral.fuse_norm_stats_input_cast import fuse_norm_stats_input_cast_rule
-from flagmega.rules.ntt.vectorize import VectorizeRuleRegistry as _ntt_VectorizeRuleRegistry
-from flagmega.rules.ftt.vectorize import VectorizeRuleRegistry as _ftt_VectorizeRuleRegistry
-from flagmega.rules.ntt.vectorize import VectorizeRuleRegistry
-from flagmega.rules.ntt.vectorize.propagation.embedding import embedding_producer_rule as _ntt_embedding_producer_rule
-from flagmega.rules.ftt.vectorize.propagation.embedding import embedding_producer_rule as _ftt_embedding_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.embedding import embedding_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.interleaved_projection import interleaved_projection_producer_rule as _ntt_interleaved_projection_producer_rule
-from flagmega.rules.ftt.vectorize.propagation.interleaved_projection import interleaved_projection_producer_rule as _ftt_interleaved_projection_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.interleaved_projection import interleaved_projection_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.block_scaled_matmul import block_scaled_matmul_producer_rule as _ntt_block_scaled_matmul_producer_rule
-from flagmega.rules.ftt.vectorize.propagation.block_scaled_matmul import block_scaled_matmul_producer_rule as _ftt_block_scaled_matmul_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.block_scaled_matmul import block_scaled_matmul_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.mhc_pre import mhc_pre_producer_rule as _ntt_mhc_pre_producer_rule
-from flagmega.rules.ftt.vectorize.propagation.mhc_pre import mhc_pre_producer_rule as _ftt_mhc_pre_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.mhc_pre import mhc_pre_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.kda import kda_recurrent_producer_rule as _ntt_kda_recurrent_producer_rule
-from flagmega.rules.ftt.vectorize.propagation.kda import kda_recurrent_producer_rule as _ftt_kda_recurrent_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.kda import kda_recurrent_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.kda_input_projection import kda_input_projection_input_rule as _ntt_kda_input_projection_input_rule, kda_input_projection_producer_rule as _ntt_kda_input_projection_producer_rule
-from flagmega.rules.ftt.vectorize.propagation.kda_input_projection import kda_input_projection_input_rule as _ftt_kda_input_projection_input_rule, kda_input_projection_producer_rule as _ftt_kda_input_projection_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.kda_input_projection import (
-    kda_input_projection_input_rule, kda_input_projection_producer_rule,
+from flagmega.rules.ftt.vectorize import VectorizeRuleRegistry
+from flagmega.rules.ftt.vectorize.propagation.embedding import embedding_producer_rule
+from flagmega.rules.ftt.vectorize.propagation.interleaved_projection import (
+    interleaved_projection_producer_rule,
 )
-from flagmega.rules.ftt.vectorize.propagation.reduce_sum import reduce_sum_producer_rule as _ftt_reduce_sum_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.reduce_sum import reduce_sum_producer_rule as _ntt_reduce_sum_producer_rule
+from flagmega.rules.ftt.vectorize.propagation.block_scaled_matmul import block_scaled_matmul_producer_rule
+from flagmega.rules.ftt.vectorize.propagation.mhc_pre import mhc_pre_producer_rule
+from flagmega.rules.ftt.vectorize.propagation.kda import kda_recurrent_producer_rule
+from flagmega.rules.ftt.vectorize.propagation.kda_input_projection import (
+    kda_input_projection_input_rule,
+    kda_input_projection_producer_rule,
+)
 from flagmega.rules.ftt.vectorize.propagation.reduce_sum import reduce_sum_producer_rule
-from flagmega.rules.ftt.vectorize.propagation.rotary_embedding import rotary_embedding_producer_rule as _ftt_rotary_embedding_producer_rule
-from flagmega.rules.ntt.vectorize.propagation.rotary_embedding import rotary_embedding_producer_rule as _ntt_rotary_embedding_producer_rule
 from flagmega.rules.ftt.vectorize.propagation.rotary_embedding import rotary_embedding_producer_rule
 
 
@@ -54,7 +38,6 @@ def post_function_boundary_pack_propagation(module: IRModule, target) -> IRModul
     this deterministic default.
     """
 
-    VectorizeRuleRegistry = _ntt_VectorizeRuleRegistry if backend_for(module) == "ntt" else _ftt_VectorizeRuleRegistry
     registry = VectorizeRuleRegistry()
     target.register_pack_propagation_rules(registry)
     rules = (
@@ -79,16 +62,7 @@ def _propagation_round(module, rules, boundary_rules, dumper):
     # already materialized and the remaining propagation rules are local
     # dataflow rewrites. Avoid rebuilding a quadratic-size e-graph while
     # retaining saturation for ordinary kernels.
-    block_scaled_matmul_producer_rule = _ntt_block_scaled_matmul_producer_rule if backend_for(module) == "ntt" else _ftt_block_scaled_matmul_producer_rule
-    embedding_producer_rule = _ntt_embedding_producer_rule if backend_for(module) == "ntt" else _ftt_embedding_producer_rule
-    interleaved_projection_producer_rule = _ntt_interleaved_projection_producer_rule if backend_for(module) == "ntt" else _ftt_interleaved_projection_producer_rule
-    kda_input_projection_input_rule = _ntt_kda_input_projection_input_rule if backend_for(module) == "ntt" else _ftt_kda_input_projection_input_rule
-    kda_input_projection_producer_rule = _ntt_kda_input_projection_producer_rule if backend_for(module) == "ntt" else _ftt_kda_input_projection_producer_rule
-    kda_recurrent_producer_rule = _ntt_kda_recurrent_producer_rule if backend_for(module) == "ntt" else _ftt_kda_recurrent_producer_rule
-    mhc_pre_producer_rule = _ntt_mhc_pre_producer_rule if backend_for(module) == "ntt" else _ftt_mhc_pre_producer_rule
-    reduce_sum_producer_rule = _ntt_reduce_sum_producer_rule if backend_for(module) == "ntt" else _ftt_reduce_sum_producer_rule
-    rotary_embedding_producer_rule = _ntt_rotary_embedding_producer_rule if backend_for(module) == "ntt" else _ftt_rotary_embedding_producer_rule
-    if len(module.nodes) > 20_000:
+    if len(module.nodes) > EGraphRulesPass("budget", ()).class_limit / 2:
         current = DataflowPass(
             "PostFunctionBoundaryPackPropagationLargeModel",
             tuple(rules),

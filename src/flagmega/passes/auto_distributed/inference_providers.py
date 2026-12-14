@@ -10,6 +10,7 @@ from math import prod
 from flagmega.ir import (
     DistributedType,
     IRType,
+    OpCostFactors,
     ParameterKind,
     RefType,
     TensorType,
@@ -149,8 +150,8 @@ class TypeInferenceCandidateProvider(DistributedCandidateProviderBase):
             distributed_candidate_id(node.id, "operation-type-inference-sbp", return_type, input_types),
             return_type,
             tuple(input_types),
-            (_operation_local_work_bytes(return_type, tuple(input_types)) if factors is None
-             else context.operation_cost_model.get_latency(factors, return_type)),
+            context.operation_cost_model.get_latency(
+                factors if factors is not None else memory_cost_factors(return_type, input_types), return_type),
             "operation-type-inference-sbp",
             objective_kind="heuristic" if factors is None else "analytic",
             objective_model=("flagmega.operation-type-inference-local-work/v1" if factors is None
@@ -218,17 +219,11 @@ def _local_work_bytes(value: IRType) -> int:
     return min(elements * tensor.dtype.itemsize, 2_000_000_000)
 
 
-def _operation_local_work_bytes(
-    return_type: IRType,
-    input_types: tuple[IRType, ...],
-) -> int:
-    output_bytes = _local_work_bytes(return_type)
-    if output_bytes:
-        return output_bytes
-    # Stateful operations return an identity/reference handle.  The handle has
-    # no payload bytes, but reading or writing its tensor operand is still
-    # local work and must distinguish replicated from sharded candidates.
-    return min(sum(_local_work_bytes(value) for value in input_types), 2_000_000_000)
+def memory_cost_factors(return_type, input_types):
+    return OpCostFactors(
+        chip_global_memory_load_bytes=sum(_local_work_bytes(value) for value in input_types),
+        chip_global_memory_store_bytes=_local_work_bytes(return_type),
+    )
 
 
 __all__ = ["TypeInferenceCandidateProvider"]

@@ -7,8 +7,8 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
 from flagmega.importer import Qwen35MoeImporter
-from flagmega.ir.ops.nn._gdn_state import create_gdn_state
-from flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
+from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
 from flagmega.ir.print_weights import WeightPrintAnalysis
 from tests.importer.qwen3_5_moe.helpers import checkpoint
 from tests.devices import is_nvidia_sm90

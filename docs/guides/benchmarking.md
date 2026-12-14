@@ -99,14 +99,19 @@ bitwise equal to a single K = 10240 dot product.
 
 A figure should name its input, its transformation, and its hash. In the Qwen3.8 example,
 each figure is rendered from one captured invocation of the compiled artifact; the sources
-and derived datasets live under `figures/`, and a figure can be re-rendered from its pinned
-source:
+and derived datasets live under `figures/` in the local publication. With the
+published JSON available, re-render a figure from its pinned source.
 
 ```sh
-python skills/flagmega-developer/scripts/render_workspace_figures.py \
-  examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/figures/sources/graph-trace.json \
+flagmega opt figures render \
+  --source examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/figures/sources/graph-trace.json \
   --output examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/figures/graph-trace.svg
 ```
+
+During an optimization run, `flagmega opt figures collect` derives every figure from the
+recorded state instead, plotting decode throughput in tokens/s whatever the task metric is;
+`flagmega opt figures publish --output <dir>` copies that bundle, with its pinned snapshot,
+for a tutorial to commit. See [Developer skill](../agents/skill.md).
 
 A chart without provenance is decoration. A chart with provenance is evidence.
 
@@ -121,10 +126,16 @@ A chart without provenance is decoration. A chart with provenance is evidence.
 - [ ] Figures have pinned sources.
 - [ ] The artifact was verified before timing.
 
-## Qwen3-1.7B example performance gate
+## Decode performance gates in FlagTree CI
 
 FlagTree's `FlagMega-Test` reuses the current job's installed FlagTree and
-FlagMega. The gate builds one temporary Qwen3-1.7B BF16 artifact with locally
+FlagMega. A single step runs Qwen3 on NVIDIA and AMD pull requests to `main`
+and Qwen4 IQ4_XS on the H100 job for those pull requests or manual runs.
+The job summary shows the baseline and candidate medians, change, threshold,
+and verdict for each model. The job log retains all samples and the revisions
+and measurement boundaries.
+
+The Qwen3 gate builds one temporary Qwen3-1.7B BF16 artifact with locally
 generated random weights (seed 2026), verifies it, and checks that logits are
 finite and greedy tokens match the logits before timing.
 

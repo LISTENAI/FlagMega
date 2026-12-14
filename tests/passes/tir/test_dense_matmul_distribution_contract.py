@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.distribution import (
+from flagmega.codegen.triton.abi.distribution import (
     dense_matmul_distribution_contract, )
 from flagmega.errors import CodegenError
 from flagmega.targets import NvidiaSm90Target

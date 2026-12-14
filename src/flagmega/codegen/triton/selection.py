@@ -12,8 +12,9 @@ from flagmega.codegen.triton.candidates import (
     TritonCandidateProviderRegistry,
     default_triton_candidate_registry,
 )
-from flagmega.codegen.triton.distribution import requires_distributed_grid
-from flagmega.ir import Candidate, IRModule, SelectionPoint
+from flagmega.codegen.triton.cost_model import choose_best_launch_geometry, shared_memory_legal_candidates
+from flagmega.codegen.triton.abi.distribution import requires_distributed_grid
+from flagmega.ir import Candidate, IRModule, LaunchGeometry, SelectionPoint
 from flagmega.errors import CodegenError
 from flagmega.ir.ops._compute_profile import compute_profile_supports_target
 from flagmega.passes.tir import (
@@ -66,7 +67,8 @@ class TritonTirSelectionPolicy:
         return self.registry.op_names
 
     def propose(self, module: IRModule, target) -> IRModule:
-        existing = {point.id for point in module.selection_points}
+        existing_points = {point.id: point for point in module.selection_points}
+        existing = set(existing_points)
         context = TritonCandidateContext(
             module=module,
             target=target,
@@ -84,15 +86,22 @@ class TritonTirSelectionPolicy:
             if not compute_profile_supports_target(node.attrs, getattr(target, "codegen_platform", None),
                                                     getattr(target, "codegen_architecture", None)):
                 raise CodegenError(f"{node.op} has a native compute profile unsupported by this target.")
-            from flagmega.codegen.triton.fusion import require_fusion
+            from flagmega.codegen.triton.layout.fusion import require_fusion
             require_fusion(node, tuple(module.node_map[value] for value in node.inputs))
             point_id = f"tir.{node.id}"
             if point_id in existing:
+                prior = existing_points[point_id]
+                launch_point = self._launch_geometry_point(
+                    target, module, node, prior.candidates, prior.default_candidate)
+                if launch_point is not None and launch_point.id not in existing:
+                    points.append(launch_point)
                 continue
             provider = self.registry.provider_for(node.op)
             if provider is None:
-                continue
-            proposal = provider.propose(node, context)
+                from .renderers.quantized.iq4_q8_warp_row_renderer import propose as propose_warp_row
+                proposal = propose_warp_row(node, context)
+            else:
+                proposal = provider.propose(node, context)
             if proposal is None:
                 continue
             for candidate in proposal.candidates:
@@ -104,11 +113,17 @@ class TritonTirSelectionPolicy:
                 module,
                 mesh_hierarchy=mesh_hierarchy,
             )
+            candidates = shared_memory_legal_candidates(target, candidates)
+            default = proposal.default_candidate
+            if default not in {candidate.id for candidate in candidates}:
+                implementation = context.implementation_model.implementation(default)
+                default = context.choose_default(implementation.family, candidates, node=node,
+                                                 portable_fallback=candidates[0].id)
             # Validate callbacks at the policy boundary. A target may annotate
             # facts, but may not silently remove the provider's default.
             proposal = TritonCandidateProposal(
                 candidates,
-                proposal.default_candidate,
+                default,
                 proposal.selection_kind,
             )
             points.append(SelectionPoint(
@@ -118,6 +133,10 @@ class TritonTirSelectionPolicy:
                 proposal.default_candidate,
                 owner=node.id,
             ))
+            launch_point = self._launch_geometry_point(
+                target, module, node, proposal.candidates, proposal.default_candidate)
+            if launch_point is not None and launch_point.id not in existing:
+                points.append(launch_point)
         return target.add_default_selections(
             module,
             tuple(points),
@@ -126,6 +145,50 @@ class TritonTirSelectionPolicy:
                 "by the active target."
             ),
             policy_version=target.policy_version,
+        )
+
+    def _launch_geometry_point(
+        self,
+        target,
+        module: IRModule,
+        node,
+        candidates,
+        default_candidate: str,
+    ) -> SelectionPoint | None:
+        hook = getattr(target, "launch_geometry_candidates", None)
+        if hook is None:
+            return None
+        geometries = tuple(hook(module, node, candidates, default_candidate))
+        if not geometries:
+            return None
+        values = [Candidate("default", {}, {"owner": "implementation"})]
+        seen = {"default"}
+        for geometry in geometries:
+            if not isinstance(geometry, LaunchGeometry):
+                raise CodegenError(
+                    f"Target launch geometry hook returned {type(geometry).__name__} "
+                    f"for {node.id!r}.")
+            identifier = geometry.candidate_id(geometry.base_candidate or default_candidate)
+            if identifier in seen:
+                raise CodegenError(
+                    f"Target launch geometry hook proposed duplicate candidate {identifier!r}.")
+            seen.add(identifier)
+            values.append(
+                Candidate(
+                    identifier,
+                    {"geometry": geometry.to_data()},
+                    {"owner": "launch-geometry"},
+                ))
+        base = next(candidate for candidate in candidates if candidate.id == default_candidate)
+        default_launch = "default"
+        if getattr(target.triton_implementation_model, "use_cost_model", False) and base.facts.get("launch_geometry"):
+            default_launch = choose_best_launch_geometry(module, node, target, base, values)
+        return SelectionPoint(
+            f"launch.{node.id}",
+            "launch",
+            tuple(values),
+            default_launch,
+            owner=node.id,
         )
 
 

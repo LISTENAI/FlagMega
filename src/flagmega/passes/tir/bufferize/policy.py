@@ -21,10 +21,10 @@ from flagmega.passes.tir import (
 from flagmega.passes.tir.bufferize import plan_memory_synchronization
 from flagmega.passes.tir.bufferize.planner import BufferizationOptions
 from flagmega.passes.tir.bufferize.allocation_session import AllocationSession
-from flagmega.passes.tir.plan_function_memory import plan_function_memory
+from flagmega.passes.tir.function_memory import plan_function_memory
 
 
-class NttBufferizationPolicy:
+class FttBufferizationPolicy:
     def __init__(self, options: BufferizationOptions, *, synchronization_protocol_provider=None) -> None:
         self.options = options
         self.synchronization_protocol_provider = synchronization_protocol_provider
@@ -163,8 +163,4 @@ class NttBufferizationPolicy:
         return asset.id
 
 
-__all__ = ["FttBufferizationPolicy", "NttBufferizationPolicy"]
-
-
-class FttBufferizationPolicy(NttBufferizationPolicy):
-    """Shared physical memory policy for the FTT semantic backend."""
+__all__ = ["FttBufferizationPolicy"]

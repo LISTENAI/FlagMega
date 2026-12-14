@@ -5,7 +5,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.delta_rule_block_update import delta_rule_block_update
+from flagmega.ir.ops.nn.recurrent.delta_rule_block_update import delta_rule_block_update
 from tests.codegen.triton.kernels.delta_rule_block_update.helpers import execute_block_update
 from tests.devices import is_nvidia_sm90
 

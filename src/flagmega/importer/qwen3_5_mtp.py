@@ -10,9 +10,11 @@ from flagmega.importer.qwen3_5_dense import Qwen35DenseImporter
 
 
 class Qwen35MTPImporter(Qwen35DenseImporter):
-    def __init__(self, checkpoint, *, revision=None, block_size=256, num_blocks=16, hidden_lanes=1):
+    def __init__(self, checkpoint, *, revision=None, block_size=256, num_blocks=16, hidden_lanes=1,
+                 num_tokens=1, kv_sync=False):
         super().__init__(checkpoint, revision=revision, block_size=block_size,
-                         num_blocks=num_blocks, _mtp=True, _mtp_hidden_lanes=hidden_lanes)
+                         num_blocks=num_blocks, num_tokens=num_tokens, _mtp=True, _mtp_kv_sync=kv_sync,
+                         _mtp_hidden_lanes=hidden_lanes)
 
 
 def import_qwen35_mtp(checkpoint, **options):

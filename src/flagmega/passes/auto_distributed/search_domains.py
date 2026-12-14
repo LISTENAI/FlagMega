@@ -30,12 +30,13 @@ def fixed_candidate_domains(buckets, fixed_selections, *, stage):
 
 def propagate_domains(graph, fixed_selections, site_map):
     from .search import function_boundary_id, function_output_type
+    from .call_boundaries import call_binding_relations, call_output_relations
     from flagmega.ir.region import is_region
 
     buckets = graph.bucket_map
     domains = fixed_candidate_domains(buckets, fixed_selections, stage=graph.module.stage)
     for function in graph.module.functions:
-        if is_region(function):
+        if is_region(function) or function.name in graph.sharded_callees:
             continue
         for index, output in enumerate(function.outputs):
             target = function_output_type(graph.module, function.name, output, graph.placement)
@@ -50,7 +51,8 @@ def propagate_domains(graph, fixed_selections, site_map):
     # below is otherwise a quadratic scan over every (producer, consumer)
     # candidate pair testing site_map membership -- the dominant cost when a
     # node carries many distribution candidates (coarse block grids, multi-token
-    # prefill). Boundary sites (consumer candidate is None) are not edge adapters.
+    # prefill). Call returns are indexed by their boundary id, distinct from call
+    # arguments. Published outputs have no consumer candidate.
     adapters_by_edge: dict[tuple[object, object, int], set[tuple[int, int]]] = {}
     for producer_id, producer_index, consumer_id, consumer_index, input_index in site_map:
         if consumer_index is None:
@@ -101,6 +103,11 @@ def propagate_domains(graph, fixed_selections, site_map):
                       if source.return_type == target.return_type
                       or (output, p, parameter, c, yield_index) in site_map)
         add_relation(output, parameter, pairs)
+
+    for producer, consumer, pairs in call_binding_relations(graph.module, buckets, graph.sharded_callees):
+        add_relation(producer, consumer, pairs)
+    for producer, consumer, pairs in call_output_relations(graph.module, buckets, graph.sharded_callees, site_map):
+        add_relation(producer, consumer, pairs)
 
     pending = deque(buckets)
     queued = set(buckets)

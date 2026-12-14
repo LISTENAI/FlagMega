@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from flagmega.codegen.triton.pool_abi import emit_pool_scope_base
+from flagmega.codegen.triton.abi.pool_abi import emit_pool_scope_base
 from flagmega.errors import CodegenError
 from flagmega.ir.bufferization.memory_pool import FunctionMemoryPool
 

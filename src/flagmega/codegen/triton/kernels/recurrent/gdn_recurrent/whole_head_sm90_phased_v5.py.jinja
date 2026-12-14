@@ -1,0 +1,30 @@
+# flagmega-kernel: gdn_recurrent/whole_head_sm90_phased_v5
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_phased import (
+    whole_head_sm90_prep_v5, whole_head_sm90_state_load_v5, whole_head_sm90_core_v5,
+    whole_head_sm90_norm_v5,
+)
+
+{% for call in render_calls %}
+{% if call.family == "gdn_recurrent" and call.variant == "whole_head_sm90_phased_v5" and call.whole_head_phase != "core" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.whole_head_phase == "prep" %}
+    whole_head_sm90_prep_v5(
+        {{ call.qkv }}, {{ call.projection_input }}, {{ call.b_weight }}, {{ call.a_weight }},
+        {{ call.a_log }}, {{ call.dt_bias }}, {{ call.qk_norm_scratch }}, {{ call.gate_scratch }},
+        _flagmega_task_index, {{ call.qk_norm_epsilon }}, {{ tasks_per_owner }}, {{ num_warps }},
+        KEY_HEADS={{ call.key_heads }}, VALUE_HEADS={{ call.value_heads }},
+        KEY_DIM={{ call.key_dim }}, VALUE_DIM={{ call.value_dim }}, PROJ_K={{ call.projection_k }},
+    )
+{% elif call.whole_head_phase == "norm" %}
+    whole_head_sm90_norm_v5(
+        {{ call.core_scratch }}, {{ call.z }}, {{ call.norm_weight }}, {{ call.result }},
+        _flagmega_task_index, {{ call.epsilon }}, {{ tasks_per_owner }}, {{ num_warps }}, ".cs", ".cs",
+        KEY_HEADS={{ call.key_heads }}, VALUE_HEADS={{ call.value_heads }},
+        KEY_DIM={{ call.key_dim }}, VALUE_DIM={{ call.value_dim }}, PROJ_K={{ call.projection_k }},
+    )
+{% endif %}
+{% endif %}
+{% endfor %}

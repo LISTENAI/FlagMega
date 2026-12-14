@@ -17,7 +17,7 @@ def test_bf16_gemv_retains_product_bits_before_reduction(tmp_path, family):
     helper_name = "_accumulate"
     context = {family + "_accumulate_helper": helper_name}
     helper = TritonTemplateRegistry().render(
-        f"kernels/{family}/_local_accumulate.py.jinja",
+        f"kernels/matmul/{family}/_local_accumulate.py.jinja",
         context,
     )
     arguments = "X, W, offsets, offsets[None, :], offsets < 16, tl.arange(0, 1) < 1"

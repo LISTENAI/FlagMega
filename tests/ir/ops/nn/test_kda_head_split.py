@@ -18,8 +18,8 @@ state, gate and projections must live on one owner.
 import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
-from flagmega.ir.ops.nn.kda_gated_recurrent_core import KdaGatedRecurrentCore
+from flagmega.ir.ops.nn.recurrent.kda import KdaConvolution, KdaRecurrentCore
+from flagmega.ir.ops.nn.recurrent.kda_gated_recurrent_core import KdaGatedRecurrentCore
 
 HEADS, DIM, KERNEL = 8, 4, 4
 CONV_ATTRS = {"kernel_size": KERNEL, "activation": "silu"}

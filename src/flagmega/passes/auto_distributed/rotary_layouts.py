@@ -8,7 +8,7 @@ from math import prod
 
 from flagmega.ir import DistributedType, SBP, dim, is_distributable
 from flagmega.ir.distributed_type import ContiguousSplit, scale_split_units
-from flagmega.ir.ops.nn._rotary_distribution import has_remote_rotary_pairs
+from flagmega.ir.ops.nn.attention._rotary_distribution import has_remote_rotary_pairs
 from flagmega.passes.auto_distributed.split_candidates import DistributedSplitCandidateContext
 
 

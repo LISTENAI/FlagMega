@@ -4,9 +4,9 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn._dsa_indexer_state import DsaIndexerStateConfig
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.ops.nn.attention._dsa_indexer_state import DsaIndexerStateConfig
+from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
+from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
 from flagmega.runtime import module as runtime_module
 
 

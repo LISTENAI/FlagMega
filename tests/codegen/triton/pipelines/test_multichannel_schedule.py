@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from flagmega.codegen.triton.kernel_call_renderers import (
     _bind_transfer_pipeline_parameters, )
-from flagmega.codegen.triton.pipeline_source import (
+from flagmega.codegen.triton.programs.pipeline_source import (
     _Context,
     _PipelineSourceBuilder,
 )

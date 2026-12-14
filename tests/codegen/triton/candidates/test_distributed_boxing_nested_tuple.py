@@ -5,7 +5,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.candidates.distributed_boxing import _leaf_transitions
+from flagmega.codegen.triton.candidates.distributed.distributed_boxing import _leaf_transitions
 from flagmega.targets import NvidiaSm90Target
 
 

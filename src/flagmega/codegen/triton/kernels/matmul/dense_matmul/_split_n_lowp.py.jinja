@@ -1,0 +1,37 @@
+{# Tensor loads share the activation inside one CTA across all output rows. #}
+    _fm_rows = tl.program_id(0) * {{ call.tile_n }} + tl.arange(0, {{ call.tile_n }})
+    _fm_n = _fm_rows[:, None]
+    _fm_cols = tl.arange(0, {{ call.block_k }})
+    _fm_acc = tl.full(({{ call.tile_n }}, {{ call.block_k }}), 0, tl.float32)
+{% if call.family == "dense_matmul_glu" %}
+    _fm_up_acc = tl.full(({{ call.tile_n }}, {{ call.block_k }}), 0, tl.float32)
+{% endif %}
+    for _fm_block in tl.range(0, {{ (call.k + call.block_k - 1) // call.block_k }}):
+        _fm_k = _fm_block * {{ call.block_k }} + _fm_cols
+        _fm_x = tl.load({{ call.source }} + ({{ call.source_offset }}), mask={{ call.source_active }}, other=0.0{% if call.eviction_policy %}, eviction_policy="evict_last"{% endif %}).to(tl.float32)
+        _fm_k = _fm_k[None, :]
+        _fm_mask = (_fm_n < {{ call.n }}) & (_fm_k < {{ call.k }})
+        _fm_w = tl.load({{ call.weight }} + ({{ call.weight_offset }}), _fm_mask, 0{% if call.eviction_policy %}, eviction_policy="{{ call.eviction_policy }}"{% endif %}).to(tl.float32)
+        _fm_acc = tl.fma(_fm_x[None, :], _fm_w, _fm_acc)
+{% if call.family == "dense_matmul_glu" %}
+        _fm_up = tl.load({{ call.up_weight }} + ({{ call.up_offset }}), _fm_mask, 0).to(tl.float32)
+        _fm_up_acc = tl.fma(_fm_x[None, :], _fm_up, _fm_up_acc)
+{% endif %}
+    _fm_n = _fm_rows
+    _fm_result = tl.sum(_fm_acc, 1)
+{% if call.family == "dense_matmul_glu" %}
+    _fm_gate = _fm_result.to({{ call.output_type }}).to(tl.float32)
+    _fm_up = tl.sum(_fm_up_acc, 1).to({{ call.output_type }}).to(tl.float32)
+{% if call.gate_clamp_max is not none %}
+    _fm_gate = tl.minimum(_fm_gate, {{ call.gate_clamp_max }})
+{% endif %}
+{% if call.up_clamp is not none %}
+    _fm_up = tl.clamp(_fm_up, -{{ call.up_clamp }}, {{ call.up_clamp }})
+{% endif %}
+    _fm_activation = _fm_gate * tl.sigmoid(_fm_gate)
+{% if call.round_activation %}
+    _fm_activation = _fm_activation.to({{ call.output_type }}).to(tl.float32)
+{% endif %}
+    _fm_result = _fm_activation * _fm_up
+{% endif %}
+    tl.store({{ call.result }} + ({{ call.result_offset }}), _fm_result.to({{ call.output_type }}), mask=({{ call.result_active }}) & ({{ call.writer_active }}))

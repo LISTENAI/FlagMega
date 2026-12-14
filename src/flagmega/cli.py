@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from flagmega.artifacts import load_artifact, write_artifact
-from flagmega.codegen.triton.function_schedule import (
+from flagmega.codegen.triton.programs.function_schedule import (
     describe_function_schedule, )
-from flagmega.codegen.triton.runtime_binding import (
+from flagmega.codegen.triton.abi.runtime_binding import (
     describe_function_runtime_binding, )
 from flagmega.compiler import Compiler
 from flagmega.diagnostics import DumpFlags, dump_flags_text, parse_dump_flags
@@ -32,11 +32,13 @@ from flagmega.errors import (
 )
 from flagmega.ir import IRModule, companion_suffix, emit_module, load_module
 from flagmega.importer import Checkpoint, checkpoint_from_path, import_model, import_model_layer
+from flagmega.optimize import cli as _optimize_cli
+from flagmega.optimize import stage_ir
 from flagmega.options import CompileOptions
 from flagmega.options import parse_placement
 from flagmega.selection import emit_plan, load_plan, override_plan
 from flagmega.stages import stage_names
-from flagmega.targets import TARGET_BACKENDS, target_names
+from flagmega.targets import target_names
 from flagmega.runtime import load as load_runtime
 
 CLI_SCHEMA = "flagmega.cli/v1"
@@ -97,6 +99,7 @@ def _parser() -> argparse.ArgumentParser:
     stage.add_argument("--input", required=True)
     stage.add_argument("--output", required=True)
     stage.add_argument("--decisions")
+    _codegen_option(stage, default_backend=None, include_cpp_executable_options=False)
     _compiler_options(stage)
 
     compile_command = subparsers.add_parser("compile", help="Compile an imported checkpoint end to end")
@@ -121,6 +124,7 @@ def _parser() -> argparse.ArgumentParser:
     compile_rdata_cache = compile_command.add_mutually_exclusive_group()
     compile_rdata_cache.add_argument("--rdata-cache-dir")
     compile_rdata_cache.add_argument("--no-rdata-cache", action="store_true")
+    _stage_evidence_option(compile_command)
     _compiler_options(compile_command)
 
     for name in ("resume", "replay"):
@@ -135,7 +139,32 @@ def _parser() -> argparse.ArgumentParser:
         rdata_cache = command.add_mutually_exclusive_group()
         rdata_cache.add_argument("--rdata-cache-dir")
         rdata_cache.add_argument("--no-rdata-cache", action="store_true")
+        _stage_evidence_option(command)
         _compiler_options(command)
+
+    analyze = subparsers.add_parser(
+        "analyze", help="Analyze every kernel of an executable artifact")
+    analyze.add_argument("--artifact", required=True)
+    analyze.add_argument(
+        "subject", nargs="?", choices=("ttgir",),
+        help="Optional evidence subject: collect TTGIR dumps instead of kernel findings")
+    analyze.add_argument("--dump-dir", help="Triton IR dump directory (TRITON_DUMP_DIR) for analyze ttgir")
+    analyze.add_argument(
+        "--ttgir-evidence",
+        help="Pinned TTGIR evidence directory; its convert_layout findings join the analysis",
+    )
+    analyze.add_argument(
+        "--pack", action="append", default=[], dest="packs",
+        help="Rule pack to run (default: every registered pack)")
+    analyze.add_argument(
+        "--rule", action="append", default=[], dest="rules",
+        help="Rule to run (default: every rule in the selected packs)")
+    analyze.add_argument("--format", choices=("json", "markdown"), default="json")
+    analyze.add_argument("--output", help="Write the analysis document or report to this path")
+    analyze.add_argument(
+        "--skip-rdata-verify", action="store_true",
+        help="Skip packed-weight payload verification while reading the artifact")
+    _json_option(analyze)
 
     artifact = subparsers.add_parser("artifact", help="Artifact operations")
     artifact_subparsers = artifact.add_subparsers(dest="artifact_command", required=True)
@@ -148,7 +177,13 @@ def _parser() -> argparse.ArgumentParser:
     artifact_run.add_argument("--output", required=True)
     artifact_run.add_argument("--device", default="cuda:0")
     artifact_run.add_argument("--steps", type=int, default=1)
+    artifact_run.add_argument(
+        "--dump-ttgir",
+        help="Dump every compiled program's TTGIR into this directory and pin a hashed manifest")
     _json_option(artifact_run)
+
+    opt = subparsers.add_parser("opt", help="SOTA-first optimization workflow")
+    _optimize_cli.add_parser(opt)
     return parser
 
 
@@ -156,22 +191,46 @@ def _json_option(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", dest="json_output")
 
 
-def _codegen_option(parser: argparse.ArgumentParser) -> None:
+def _stage_evidence_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--dump-stages", metavar="all|none|STAGE,...",
+        help="Keep all or selected IR stage boundaries in the opt job directory, or disable capture with 'none'. "
+        "Executable builds in a job capture distribution and bufferized TIR boundaries by default.",
+    )
+
+
+def _codegen_option(
+    parser: argparse.ArgumentParser,
+    *,
+    default_backend: str | None = "triton",
+    include_cpp_executable_options: bool = True,
+) -> None:
     from flagmega.artifacts.module import CODEGEN_BACKENDS
-    parser.add_argument("--codegen-backend", choices=CODEGEN_BACKENDS, default="triton",
-                        help="Executable source backend (default: triton)")
-    parser.add_argument("--cpp-operator-profile", choices=("cta-globaltimer-v1", "cta-globaltimer-v2"),
-                        help="Separate eager diagnostic operator timestamps; ordinary timing ineligible")
-    parser.add_argument("--cpp-max-registers", type=int,
-                        help="Optional NVIDIA executable C++ register limit per thread (1..255)")
+
+    help_text = (
+        f"Executable source backend (default: {default_backend})"
+        if default_backend is not None
+        else "Select the backend for backend-specific passes and proposals. Omitting this option leaves "
+        "codegen_backend unset (None) and preserves target-defined stage defaults. An explicit backend such "
+        "as cpp can change which rewrites run."
+    )
+    parser.add_argument("--codegen-backend", choices=CODEGEN_BACKENDS, default=default_backend, help=help_text)
+    if include_cpp_executable_options:
+        parser.add_argument("--cpp-operator-profile", choices=("cta-globaltimer-v1", "cta-globaltimer-v2"),
+                            help="Separate eager diagnostic operator timestamps; ordinary timing ineligible")
+        parser.add_argument("--cpp-max-registers", type=int,
+                            help="Optional NVIDIA executable C++ register limit per thread (1..255)")
 
 
 def _compiler_options(parser: argparse.ArgumentParser) -> None:
+    from flagmega.targets.topology import topology_preset_names
+
     parser.add_argument("--target", choices=target_names(), default="nvidia-sm90")
     parser.add_argument(
-        "--target-backend",
-        choices=TARGET_BACKENDS,
-        help="Graph backend of the target (default: the target's own; FTT on AMD, Iluvatar and SM90, NTT on SM120)",
+        "--topology",
+        choices=("auto", *topology_preset_names()),
+        help="Device topology profile preset or 'auto' to probe the active GPU; "
+             "updates default placement unless --placement is also given",
     )
     parser.add_argument(
         "--placement",
@@ -209,28 +268,16 @@ def _compiler_options(parser: argparse.ArgumentParser) -> None:
     _json_option(parser)
 
 
-def _inherit_graph_backend(args: argparse.Namespace, module) -> None:
-    """Continue a checkpoint through the graph backend it was compiled with.
-
-    An explicit --target-backend is kept; a conflicting one is rejected by the
-    first stage that runs.
-    """
-    from flagmega.stages import checkpoint_graph_backend
-
-    if getattr(args, "target_backend", None) is None and hasattr(args, "target_backend"):
-        args.target_backend = checkpoint_graph_backend(module)
-
-
 def _options(args: argparse.Namespace) -> CompileOptions:
     return CompileOptions(
         target=args.target,
-        target_backend=getattr(args, "target_backend", None),
         emit_every_stage=bool(args.emit_every_stage),
         require_review=bool(args.require_review),
         work_dir=None if args.work_dir is None else Path(args.work_dir),
         dump_flags=DumpFlags(args.dump_flags),
         bufferize_opt_level=args.bufferize_opt_level,
         placement=args.placement,
+        topology=getattr(args, "topology", None),
         codegen_backend=getattr(args, "codegen_backend", None),
         shape_bucket_segment=getattr(args, "shape_bucket_segment", None),
         require_adapter_free=args.require_adapter_free,
@@ -363,7 +410,6 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "stage":
         module = load_module(args.input)
         plan = None if args.decisions is None else load_plan(args.decisions)
-        _inherit_graph_backend(args, module)
         compiler = Compiler(_options(args))
         result = compiler.run_stage(module, args.stage, plan=plan, output=args.output)
         return _ok(
@@ -394,7 +440,6 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
                                       numerical_profile=args.numerical_profile or "nncase", mode=args.mode
                                       or "decode-1", num_tokens=1 if args.num_tokens is None else args.num_tokens))
                   if args.command == "compile" and args.model is not None else load_module(args.input))
-        _inherit_graph_backend(args, source)
         compiler = Compiler(_options(args))
         if args.command == "compile" and args.input is not None:
             if args.mode is not None and args.mode != source.metadata.get("mode", "decode-1"):
@@ -404,28 +449,35 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         if (args.command == "compile" and args.input is not None and args.numerical_profile is not None
                 and args.numerical_profile != source.metadata.get("numerical_contract", "nncase")):
             raise IRSchemaError("--numerical-profile does not match the saved IR; select the contract at import.")
-        result = compiler.compile(source, stop_after=args.stop_after)
-        checkpoint_path = (args.model if args.command == "compile" and args.model is not None else getattr(
-            args, "checkpoint", None))
-        checkpoint = None if checkpoint_path is None else checkpoint_from_path(checkpoint_path)
-        integrity_report = getattr(args, "checkpoint_integrity_report", None)
-        if integrity_report is not None:
-            if not isinstance(checkpoint, DirectoryCheckpoint):
-                raise CheckpointError("Checkpoint integrity reports require a safetensors directory.")
-            checkpoint.attach_integrity_report(integrity_report)
-        rdata_cache_dir = _rdata_cache_dir(args, checkpoint)
-        artifact = write_artifact(
-            result.module,
-            args.output,
-            target=args.target,
-            checkpoint=checkpoint,
-            emit_executable=bool(getattr(args, "emit_executable", False)),
-            codegen_backend=args.codegen_backend,
-            cpp_max_registers=args.cpp_max_registers,
-            cpp_operator_profile=args.cpp_operator_profile,
-            dumper=compiler.diagnostics.dumper,
-            rdata_cache_dir=rdata_cache_dir,
-        )
+        evidence = None
+        with stage_ir.capture(args.dump_stages, executable=args.emit_executable) as capture:
+            result = compiler.compile(source, stop_after=args.stop_after,
+                                      on_boundary=capture.record if capture is not None else None)
+            if capture is not None:
+                capture.check_requested()
+            checkpoint_path = (args.model if args.command == "compile" and args.model is not None else getattr(
+                args, "checkpoint", None))
+            checkpoint = None if checkpoint_path is None else checkpoint_from_path(checkpoint_path)
+            integrity_report = getattr(args, "checkpoint_integrity_report", None)
+            if integrity_report is not None:
+                if not isinstance(checkpoint, DirectoryCheckpoint):
+                    raise CheckpointError("Checkpoint integrity reports require a safetensors directory.")
+                checkpoint.attach_integrity_report(integrity_report)
+            rdata_cache_dir = _rdata_cache_dir(args, checkpoint)
+            artifact = write_artifact(
+                result.module,
+                args.output,
+                target=args.target,
+                checkpoint=checkpoint,
+                emit_executable=args.emit_executable,
+                codegen_backend=args.codegen_backend,
+                cpp_max_registers=args.cpp_max_registers,
+                cpp_operator_profile=args.cpp_operator_profile,
+                dumper=compiler.diagnostics.dumper,
+                rdata_cache_dir=rdata_cache_dir,
+            )
+            if capture is not None:
+                evidence = capture.publish(artifact)
         return _ok(
             args.command,
             input_semantic_hash=source.semantic_hash,
@@ -435,7 +487,10 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             reports=[report.to_data() for report in result.reports],
             dump_flags=dump_flags_text(compiler.options.effective_dump_flags),
             rdata_cache_dir=(None if rdata_cache_dir is None else str(rdata_cache_dir)),
+            **({"stage_evidence": str(evidence)} if evidence is not None else {}),
         )
+    if args.command == "analyze":
+        return _run_analyze(args)
     if args.command == "artifact" and args.artifact_command == "verify":
         manifest, module = load_artifact(args.path)
         return _ok(
@@ -449,86 +504,38 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             import torch
         except ImportError as error:
             raise RuntimeContractError("Artifact CLI run requires PyTorch tensor serialization.") from error
+        dump_ttgir = getattr(args, "dump_ttgir", None)
+        if dump_ttgir is not None:
+            import os
+
+            os.environ["TRITON_KERNEL_DUMP"] = "1"
+            os.environ["TRITON_DUMP_DIR"] = str((Path(dump_ttgir) / "raw").resolve())
         device = _artifact_run_device(args.device, torch)
         inputs = tuple(torch.load(path, map_location=device, weights_only=True) for path in args.inputs)
         if args.steps <= 0:
             raise RuntimeContractError("Artifact run --steps must be positive.")
         runtime = load_runtime(args.path, device=device)
         try:
-            if hasattr(runtime, "create_state"):
+            if hasattr(runtime, "run_cli_steps"):
                 if len(inputs) not in {1, args.steps}:
                     raise RuntimeContractError(
                         "Stateful artifact expects one reusable input tensor or exactly "
-                        f"--steps tensors, got {len(inputs)} inputs for {args.steps} steps.")
+                        f"--steps tensors, got {len(inputs)} inputs for {args.steps} steps."
+                    )
                 step_inputs = inputs * args.steps if len(inputs) == 1 else inputs
-                state = runtime.create_state()
-                result_kind = getattr(runtime, "result_kind", None)
-                if result_kind == "logits_token_state":
-                    output, next_token = runtime.create_outputs()
-                    runtime.prepare(
-                        step_inputs[0], state, logits=output, next_token=next_token)
-                    for input_ids in step_inputs:
-                        runtime.run_into(output, next_token, input_ids, state)
-                elif result_kind == "tensor_state":
-                    output = runtime.create_outputs()
-                    runtime.prepare(step_inputs[0], state, output=output)
-                    for input_ids in step_inputs:
-                        runtime.run_into(output, input_ids, state)
-                elif result_kind == "composite_logits_token_state":
-                    output, next_token = runtime.create_outputs()
-                    runtime.prepare(
-                        step_inputs[0], state, logits=output, next_token=next_token)
-                    for input_ids in step_inputs:
-                        runtime.run_into(output, next_token, input_ids, state)
-                else:
-                    raise RuntimeContractError(
-                        f"Stateful runtime has unsupported result contract {result_kind!r}."
-                    )
-                torch.cuda.synchronize(torch.device(device))
-                if hasattr(state, "kv_caches"):
-                    serialized_output = {
-                        (
-                            "logits"
-                            if result_kind == "logits_token_state"
-                            else "hidden"
-                        ): output.detach().cpu(),
-                        "kv_caches": state.kv_caches.detach().cpu(),
-                        "query_start_loc": state.query_start_loc.detach().cpu(),
-                        "seq_lens": state.seq_lens.detach().cpu(),
-                        "slot_mapping": state.slot_mapping.detach().cpu(),
-                        "block_table": state.block_table.detach().cpu(),
-                    }
-                    if result_kind == "logits_token_state":
-                        serialized_output["next_token"] = next_token.detach().cpu()
-                elif hasattr(state, "convolution") and hasattr(state, "recurrent"):
-                    serialized_output = {
-                        "hidden": output.detach().cpu(),
-                        "convolution_state": state.convolution.detach().cpu(),
-                        "recurrent_state": state.recurrent.detach().cpu(),
-                    }
-                elif result_kind == "composite_logits_token_state":
-                    serialized_output = {
-                        "logits": output.detach().cpu(),
-                        "next_token": next_token.detach().cpu(),
-                        "kda_states": {
-                            layer: (conv.detach().cpu(), rec.detach().cpu())
-                            for layer, (conv, rec) in state.tensor_states.items()
-                        },
-                        "kv_caches": state.paged.kv_caches.detach().cpu(),
-                        "query_start_loc": state.paged.query_start_loc.detach().cpu(),
-                        "seq_lens": state.paged.seq_lens.detach().cpu(),
-                        "slot_mapping": state.paged.slot_mapping.detach().cpu(),
-                        "block_table": state.paged.block_table.detach().cpu(),
-                    }
-                else:
-                    raise RuntimeContractError(
-                        "Stateful runtime returned an unsupported state ABI."
-                    )
+                serialized_output = runtime.run_cli_steps(step_inputs)
+            elif hasattr(runtime, "create_state"):
+                raise RuntimeContractError(
+                    f"Stateful runtime {type(runtime).__name__!r} does not implement run_cli_steps()."
+                )
             else:
                 if args.steps != 1:
                     raise RuntimeContractError("Stateless artifacts only support --steps 1.")
-                runtime.prepare(*inputs)
-                serialized_output = runtime.run(*inputs).detach().cpu()
+                if hasattr(runtime, "run"):
+                    runtime.prepare(*inputs)
+                    serialized_output = runtime.run(*inputs).detach().cpu()
+                else:
+                    serialized_output = _run_raw_tir_artifact(runtime, inputs, torch)
             # The FlagCX context replaces the CUDA-side state used by the caller's
             # NCCL process group.  Do not issue a second NCCL barrier here: the
             # generated cooperative kernel already synchronizes its participating
@@ -538,6 +545,13 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             if rank is None or rank == 0:
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(serialized_output, output_path)
+            ttgir = None
+            if dump_ttgir is not None and (rank is None or rank == 0):
+                from flagmega.analyze.ttgir import collect_ttgir_evidence, write_ttgir_evidence
+
+                raw = Path(dump_ttgir) / "raw"
+                evidence = collect_ttgir_evidence(args.path, raw)
+                ttgir = write_ttgir_evidence(evidence, dump_ttgir, dump_dir=raw)
             result = _ok(
                 "artifact.run",
                 input_semantic_hash=runtime.ir_module.semantic_hash,
@@ -546,6 +560,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
                 steps=args.steps,
                 prepare_count=runtime.prepare_count,
                 resources=runtime.resource_report,
+                **({"ttgir": ttgir} if ttgir is not None else {}),
             )
             return result
         finally:
@@ -560,13 +575,18 @@ def _rdata_cache_dir(
     args: argparse.Namespace,
     checkpoint: Checkpoint | None,
 ) -> Path | None:
-    """Keep CLI cache entries beside artifacts so Linux FICLONE can apply."""
+    """Resolve an explicit cache, the job cache, or the artifact-local default."""
+
+    import os
 
     if checkpoint is None or bool(getattr(args, "no_rdata_cache", False)):
         return None
     requested = getattr(args, "rdata_cache_dir", None)
     if requested is not None:
         return Path(requested)
+    job_cache = os.environ.get("FLAGMEGA_OPT_RDATA_CACHE_DIR")
+    if job_cache:
+        return Path(job_cache)
     return Path(args.output).parent / ".flagmega-rdata-cache"
 
 
@@ -581,6 +601,29 @@ def _artifact_run_rank() -> int | None:
         return int(raw)
     except ValueError as error:
         raise RuntimeContractError(f"RANK must be an integer, got {raw!r}.") from error
+
+
+def _run_raw_tir_artifact(runtime, inputs, torch):
+    from flagmega.runtime.module import _torch_dtype
+
+    arguments = runtime.external_arguments
+    if len(inputs) != len(arguments):
+        raise RuntimeContractError(
+            f"TIR entry expects {len(arguments)} external buffers, got {len(inputs)}."
+        )
+    for argument, value in zip(arguments, inputs, strict=True):
+        if argument.get("runtime_value_kind") == "scalar":
+            continue
+        buffer = runtime.buffer_plan.buffer_map[argument["buffer"]]
+        extent = buffer.physical_access_span.end.maximum
+        if (extent is None or not isinstance(value, torch.Tensor)
+                or value.dtype != _torch_dtype(torch, buffer.dtype)
+                or value.numel() * value.element_size() < extent):
+            raise RuntimeContractError(f"TIR external buffer {buffer.id!r} has an invalid dtype or extent.")
+    runtime.prepare(*inputs)
+    runtime.run_into(*inputs)
+    return tuple(value.detach().cpu() for argument, value in zip(arguments, inputs, strict=True)
+                 if argument.get("role") == "result")
 
 
 def _artifact_run_device(requested: str, torch) -> str:
@@ -610,6 +653,90 @@ def _artifact_run_device(requested: str, torch) -> str:
             f"[0, {int(torch.cuda.device_count())})."
         )
     return f"cuda:{index}"
+
+
+def _run_analyze(args: argparse.Namespace) -> dict[str, Any]:
+    if args.subject == "ttgir":
+        from flagmega.analyze.ttgir import collect_ttgir_evidence, write_ttgir_evidence
+
+        if not args.dump_dir:
+            raise FlagMegaError("analyze ttgir requires --dump-dir DIR (Triton's TRITON_DUMP_DIR).")
+        if not args.output:
+            raise FlagMegaError("analyze ttgir requires --output DIR for the pinned evidence.")
+        evidence = collect_ttgir_evidence(args.artifact, args.dump_dir)
+        manifest = write_ttgir_evidence(evidence, args.output, dump_dir=args.dump_dir)
+        return _ok(
+            "analyze.ttgir",
+            artifact=evidence.artifact,
+            target=evidence.target,
+            evidence=manifest,
+            output=str(Path(args.output).resolve()),
+        )
+
+    from flagmega.analyze import (
+        collect_artifact_facts,
+        collect_ttgir_facts,
+        render_report,
+        render_ttgir_report,
+        require_matching_artifact,
+        run_analysis,
+        run_ttgir_analysis,
+    )
+
+    facts = collect_artifact_facts(
+        args.artifact, verify_rdata_payload=not args.skip_rdata_verify)
+    requested_packs = tuple(args.packs)
+    # ``--ttgir-evidence`` makes the TTGIR pack directly selectable on the
+    # ordinary analyze command. This keeps the command useful for callers
+    # that already have a pinned evidence directory while preserving the
+    # artifact-only subject check when evidence is absent.
+    ttgir_only = bool(args.ttgir_evidence and requested_packs and
+                      set(requested_packs) <= {"triton-ttgir-v1"})
+    if ttgir_only:
+        data = None
+        report = None
+    else:
+        document = run_analysis(facts, packs=requested_packs, rules=tuple(args.rules))
+        data = document.to_data()
+        report = render_report(document)
+    ttgir_data: dict[str, Any] | None = None
+    ttgir_report: str | None = None
+    if args.ttgir_evidence:
+        ttgir_facts = collect_ttgir_facts(args.ttgir_evidence)
+        require_matching_artifact(ttgir_facts, facts)
+        ttgir_document = run_ttgir_analysis(
+            ttgir_facts,
+            packs=requested_packs if ttgir_only else (),
+            rules=tuple(args.rules),
+        )
+        ttgir_data = ttgir_document.to_data()
+        ttgir_report = render_ttgir_report(ttgir_document)
+    if args.output:
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if args.format == "markdown":
+            text = (report if ttgir_report is None else ttgir_report) if report is None else (
+                report if ttgir_report is None else report + "\n" + ttgir_report
+            )
+        else:
+            payload = data if ttgir_data is None else (
+                ttgir_data if data is None else {"artifact": data, "ttgir": ttgir_data}
+            )
+            text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        output.write_text(text, encoding="utf-8")
+    fields: dict[str, Any] = {
+        "artifact": facts.artifact,
+        "format": args.format,
+        "analysis": ttgir_data if data is None else data,
+        "report": ttgir_report if report is None else report,
+    }
+    if ttgir_data is not None:
+        fields["ttgir"] = {
+            "analysis": ttgir_data,
+            "report": ttgir_report,
+            "evidence": str(Path(args.ttgir_evidence).resolve()),
+        }
+    return _ok("analyze", **fields)
 
 
 def _ok(command: str, **fields: Any) -> dict[str, Any]:
@@ -656,6 +783,8 @@ def _exit_code(error: BaseException) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.command == "opt":
+        return _optimize_cli.main(args)
     try:
         result = _run(args)
     except Exception as error:
@@ -671,6 +800,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _exit_code(error)
     if getattr(args, "json_output", False):
         print(json.dumps(_json_value(result), sort_keys=True))
+    elif (args.command == "analyze" and getattr(args, "subject", None) is None
+          and getattr(args, "format", "json") == "markdown"):
+        print(result["report"])
     else:
         print(json.dumps(_json_value(result), indent=2, sort_keys=True))
     return 0

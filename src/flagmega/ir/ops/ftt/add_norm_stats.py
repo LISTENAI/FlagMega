@@ -22,12 +22,12 @@ from flagmega.ir.ops.core import (
     tensor_elements,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn._norm import (
+from flagmega.ir.ops.nn.norm._norm import (
     norm_stats_value,
     normalize_axis,
     unpack_default_vector,
 )
-from flagmega.ir.ops.nn.norm_stats import NormStats
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
 from flagmega.ir.type_pattern import is_tensor
 
 

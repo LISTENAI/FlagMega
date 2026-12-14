@@ -2,15 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fuse private attention materialization with a typed sigmoid/mul epilogue."""
 
-from flagmega.ir.backend import backend_for
 from collections import Counter
 from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir import verify_module, logical_type
 from flagmega.ir.op_fusion import has_ops
-from flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine as _ftt_PagedAttentionGatedCombine
-from flagmega.ir.ops.ntt.paged_attention_gated_combine import PagedAttentionGatedCombine as _ntt_PagedAttentionGatedCombine
 from flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine
 
 
@@ -51,10 +48,9 @@ def fuse_attention_gate(module):
             while value.op == "distributed.sharded_view" and uses[value.id] == 1 and not has_ops(value.attrs):
                 private.append(value.id)
                 value = nodes[value.inputs[0]]
-            if (value.op not in {'ftt.paged_attention_combine', 'ntt.paged_attention_combine'} or uses[value.id] != 1 or has_ops(value.attrs)
+            if (value.op != 'ftt.paged_attention_combine' or uses[value.id] != 1 or has_ops(value.attrs)
                     or logical_type(value.type) != logical_type(root.type)):
                 continue
-            PagedAttentionGatedCombine = _ntt_PagedAttentionGatedCombine if backend_for(module, value) == "ntt" else _ftt_PagedAttentionGatedCombine
             arguments = (*(nodes[key] for key in value.inputs), gate)
             try:
                 prepared = PagedAttentionGatedCombine.prepare(arguments, {**value.attrs, "output_type": root.type})

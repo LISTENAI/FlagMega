@@ -7,8 +7,8 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.norm_apply import NormApply
-from flagmega.ir.ops.nn.norm_stats import NormStats
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
 
 
 def _node(name, value_type):

@@ -10,7 +10,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsWeightedSum
+from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsWeightedSum
 from flagmega.passes.tir.lower_sparse_experts import lower_sparse_experts
 
 
@@ -94,7 +94,7 @@ def test_legacy_weighted_sum_keeps_fp32_default():
 
 
 def test_complete_combine_cost_has_no_separate_cast_materialization():
-    from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
+    from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine
 
     module = graph((8, ), False)
     node = module.node_map["combined"]

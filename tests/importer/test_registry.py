@@ -95,3 +95,10 @@ def test_numerical_profiles_are_explicit_immutable_and_never_silently_fall_back(
 def test_importer_rejects_invalid_numerical_profile_registration(profiles):
     with pytest.raises(ImporterError, match="Numerical profiles require"):
         ModelImporterSpec("unit", frozenset(), frozenset({"unit"}), _layer, numerical_profiles=profiles)
+
+
+@pytest.mark.parametrize("model_type", ["qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4exp"])
+def test_qwen4_registry_supports_full_model_decode(model_type):
+    spec = importer_registry.resolve({"model_type": model_type}, full_model=True)
+    assert spec.name == "qwen4_moe"
+    assert "decode-1" in spec.execution_modes

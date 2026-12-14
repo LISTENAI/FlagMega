@@ -1,0 +1,34 @@
+{
+  "kernels": [
+    {
+      "id": "attn_decode",
+      "spec": "paged decode attention, one query token per head, bf16 KV",
+      "covers": ["attention"],
+      "note": "mirrors vLLM's paged_attention_v2 split-K reduction",
+      "sota": {
+        "id": "sota-attn_decode-vllm",
+        "kind": "sota_per_op",
+        "kernel": "attn_decode",
+        "metric": "latency_ms",
+        "unit": "ms",
+        "direction": "lower",
+        "boundary": "attention decode kernel, batch 1, bf16, kernel time only",
+        "hardware": "NVIDIA GeForce RTX 5090",
+        "software": "vllm@v0.11.0",
+        "status": "verified",
+        "runs": [0.412, 0.409, 0.411],
+        "job": "j-attn-sota"
+      }
+    },
+    {
+      "id": "rmsnorm_qkv",
+      "spec": "RMSNorm fused into the QKV projection prologue",
+      "covers": ["rmsnorm", "qkv_proj"],
+      "no_sota": true,
+      "no_sota_reason": "searched vllm, sglang, tensorrt-llm, llama.cpp: each keeps RMSNorm a separate launch at batch 1"
+    }
+  ],
+  "unplanned": {
+    "lm_head": "already at the memory-bandwidth bound in the profile; revisit in stage 2"
+  }
+}

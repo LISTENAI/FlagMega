@@ -28,7 +28,7 @@ from flagmega.runtime import (
     load as load_runtime,
 )
 from flagmega.codegen.triton import describe_tir_package
-from flagmega.codegen.triton.distribution import requires_distributed_grid
+from flagmega.codegen.triton.abi.distribution import requires_distributed_grid
 from tests.devices import is_nvidia_sm90
 
 torch = pytest.importorskip("torch")

@@ -1,0 +1,12 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: routed_bank_down/simt_iq4_xs_v4 platform=nvidia architecture=sm90
+from flagmega.codegen.triton.renderers.moe.routed_bank_down import routed_down_v4
+
+{% for call in render_calls if call.family == "routed_bank_down" and call.variant == "simt_iq4_xs_v4" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    routed_down_v4({{ call.pointers | join(", ") }}, {{ call.hidden_size }}, {{ call.expert_rows }},
+                   {{ call.tile_n }}, Q5=False, WARPS={{ call.num_warps }}, PRE_LOAD={{ call.pre_load }},
+                   ALIGNED={{ call.bank_aligned }}, VECTOR_SOURCE={{ call.vector_source }},
+                   EXACT_DIV={{ call.exact_div }}, CACHE={{ call.weight_cache }})
+{% endfor %}

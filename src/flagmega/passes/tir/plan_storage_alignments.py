@@ -4,7 +4,7 @@
 
 from dataclasses import replace
 
-from flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext
+from flagmega.ir.tir.microkernel_registry import TIRMicroKernelContext
 from flagmega.errors import IRVerificationError
 from flagmega.ir import kernel_dispatch_of, verify_module
 from flagmega.ir.tir.kernel_definition import replace_kernel_callables

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from flagmega.ir import IRModule, Node
-from flagmega.ir.ops.nn.layer_norm import LayerNorm
+from flagmega.ir.ops.nn.norm.layer_norm import LayerNorm
 from flagmega.pattern_match import F, wildcard
 from flagmega.rules import RewriteResult, RewriteRule
 from flagmega.rules.neutral._utility import decomposition_metadata, make_node

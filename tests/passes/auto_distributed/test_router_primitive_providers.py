@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
+from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
 from flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
 from flagmega.passes.auto_distributed.policy import FttDistributionPolicy
 from flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider

@@ -5,10 +5,10 @@
 
 // FTT -- FlagMega Tensor Template.
 //
-// Dimension, shape and vector infrastructure adapted from nncase NTT.
+// Dimension, shape and vector infrastructure for FTT (see THIRD-PARTY-LICENSE).
 // Tensor views use caller-owned storage from the generated buffer plan.
 //
-// Arch dispatch follows NTT's pattern: one macro selects the arch directory,
+// Arch dispatch uses one macro to select the arch directory,
 // and only `arch/<name>/*` changes per target.  Iluvatar BI-V150 is the first
 // arch; adding another means adding a sibling directory with `arch_types.h`
 // and `primitive_ops.h`, not touching the layers above.

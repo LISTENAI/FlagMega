@@ -5,8 +5,8 @@ from copy import deepcopy
 
 import pytest
 
-from flagmega.codegen.triton.descriptor_resources import DescriptorResources
-from flagmega.codegen.triton.pipeline_function_abi import descriptor_requests
+from flagmega.codegen.triton.descriptors.descriptor_resources import DescriptorResources
+from flagmega.codegen.triton.abi.pipeline_function_abi import descriptor_requests
 from flagmega.codegen.triton.tir_package import _instantiate_descriptor_requests
 from flagmega.errors import CodegenError
 

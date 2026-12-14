@@ -20,20 +20,21 @@ CONTEXT = {"mesh_size": 1}
 @pytest.mark.parametrize("architecture", ("gfx1100", "gfx1201"))
 def test_amd_targets_resolve_the_amd_lookup_template(kernel, variant, architecture):
     registry = TritonTemplateRegistry()
+    family = {"gdn_recurrent": "recurrent/gdn_recurrent", "embedding": "embedding/embedding"}[kernel]
     # gfx1201 GDN wraps the AMD template with its nontemporal state store.
-    amd = f"kernels/{kernel}/platforms/amd/{variant}.py.jinja"
+    amd = f"kernels/{family}/platforms/amd/{variant}.py.jinja"
     if (kernel, architecture) == ("gdn_recurrent", "gfx1201"):
-        amd = f"kernels/{kernel}/platforms/amd/gfx1201/{variant}.py.jinja"
+        amd = f"kernels/{family}/platforms/amd/gfx1201/{variant}.py.jinja"
     assert registry.resolve(KernelTemplateSpec(kernel, variant, "amd", architecture)) == amd
-    assert registry.resolve(KernelTemplateSpec(kernel, variant, "nvidia", "sm120")) == \
-        f"kernels/{kernel}/{variant}.py.jinja"
+    assert registry.resolve(KernelTemplateSpec(kernel, variant, "nvidia", "sm90")) == \
+        f"kernels/{family}/{variant}.py.jinja"
 
 
 @pytest.mark.parametrize("kernel,variant", (("gdn_recurrent", "persistent"), ("embedding", "decode")))
 def test_amd_source_uses_the_lookup_and_generic_source_keeps_the_codebook(kernel, variant):
     registry = TritonTemplateRegistry()
     amd = registry.render_kernel(KernelTemplateSpec(kernel, variant, "amd", "gfx1201"), CONTEXT).source
-    generic = registry.render_kernel(KernelTemplateSpec(kernel, variant, "nvidia", "sm120"), CONTEXT).source
+    generic = registry.render_kernel(KernelTemplateSpec(kernel, variant, "nvidia", "sm90"), CONTEXT).source
     assert f"# flagmega-kernel: {kernel}/{variant} platform=amd" in amd and "v_perm_b32" in amd
     assert f"# flagmega-kernel: {kernel}/{variant}\n" in generic
     assert "_flagmega_amd_" not in generic and "v_perm_b32" not in generic

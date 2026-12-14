@@ -20,7 +20,7 @@ from flagmega.ir.distributed_type import (
 )
 from flagmega.ir.model import DistributedType, IRType, Node, TensorLayout, TensorType, tensor_type
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
+from flagmega.ir.ops.core import OpCost, OpCostFactors, OpDefinition, _local_cost_type, attribute_parameter, input_parameter, op_definition, tensor_nbytes
 from flagmega.ir.type_pattern import is_tensor
 
 
@@ -110,6 +110,19 @@ class Reshape(OpDefinition):
     def cost(cls, node: Node) -> OpCost:
         size = tensor_nbytes(tensor_of(node.type))
         return OpCost(bytes_read=size, bytes_written=size, notes=("reshape",))
+
+    @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        if cls.zero_copy_input_index(inputs, attrs, return_type) is not None:
+            return OpCostFactors()
+        local = _local_cost_type(return_type)
+        size = tensor_nbytes(local) if isinstance(local, TensorType) else None
+        if size is None:
+            return None
+        return OpCostFactors(
+            block_local_memory_load_bytes=size,
+            block_local_memory_store_bytes=size,
+        )
 
     @classmethod
     def zero_copy_input_index(cls, inputs, attrs, return_type):

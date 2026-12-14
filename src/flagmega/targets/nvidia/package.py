@@ -7,9 +7,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from math import prod
 
-from flagmega.codegen.triton.distributed_abi import kernel_execution_kind
+from flagmega.codegen.triton.abi.distributed_abi import kernel_execution_kind
 from flagmega.codegen.triton.package_plan import PACKAGE_PLAN_SCHEMA
-from flagmega.codegen.triton.kernel_programs import target_kernel_programs
+from flagmega.codegen.triton.programs.kernel_programs import target_kernel_programs
 from flagmega.errors import IRVerificationError
 
 

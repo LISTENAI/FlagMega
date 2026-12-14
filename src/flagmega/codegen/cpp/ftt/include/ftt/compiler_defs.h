@@ -5,7 +5,7 @@
 
 // FTT (FlagMega Tensor Template) compiler and arch detection.
 //
-// Modelled on nncase NTT's compiler_defs.h / arch dispatch: a single macro
+// Compiler definitions and arch dispatch use a single macro that
 // selects which arch backend the headers specialize against, so kernel code
 // stays arch-neutral and only `arch/<name>/*` changes per target.
 

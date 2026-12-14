@@ -8,7 +8,7 @@ import pytest
 
 from flagmega.codegen.triton import describe_tir_package
 from flagmega.codegen.triton.renderer import render_triton_package
-from flagmega.codegen.triton.trace_config import TracePlan, digest, validate_option
+from flagmega.codegen.triton.programs.trace_config import TracePlan, digest, validate_option
 from flagmega.errors import CodegenError
 
 
@@ -174,7 +174,7 @@ def test_unproven_schedule_forms_are_rejected(change, message):
 
 
 def test_site_hash_collision_is_an_error(monkeypatch):
-    from flagmega.codegen.triton import trace_config
+    from flagmega.codegen.triton.programs import trace_config
     plan = nested_plan()
     values = iter(['00000001' + 'a' * 56, '00000001' + 'b' * 56])
     monkeypatch.setattr(trace_config, 'digest', lambda value: next(values))

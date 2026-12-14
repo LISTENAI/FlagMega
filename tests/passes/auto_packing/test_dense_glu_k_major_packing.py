@@ -10,7 +10,7 @@ from flagmega.evaluator import (
     TorchEvaluator,
     materialize_constant_assets,
 )
-from flagmega.ir.ops.nn.packed_dense_matmul_glu import (
+from flagmega.ir.ops.nn.matmul.packed_dense_matmul_glu import (
     unpack_k_major_n8_k16_weight, )
 from flagmega.passes.constants import FreezeConstantIslandsPass
 

@@ -10,8 +10,8 @@ from flagmega.codegen.triton.templates import TritonTemplateRegistry
 @pytest.mark.parametrize(
     "template",
     [
-        "kernels/add_norm_stats/persistent_rms.py.jinja",
-        "kernels/add_norm_stats/rms.py.jinja",
+        "kernels/norm/add_norm_stats/persistent_rms.py.jinja",
+        "kernels/norm/add_norm_stats/rms.py.jinja",
     ],
 )
 def test_broadcast_rms_reduces_each_outer_row_independently(template):

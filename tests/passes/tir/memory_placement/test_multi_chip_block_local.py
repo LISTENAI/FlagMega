@@ -8,7 +8,7 @@ from math import prod
 
 import pytest
 from flagmega import ir as fm
-from flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+from flagmega.codegen.triton.abi.runtime_binding import describe_function_runtime_binding
 from flagmega.passes.tir import (
     MEMORY_SPACE_METADATA,
     bind_prim_function_buffers,

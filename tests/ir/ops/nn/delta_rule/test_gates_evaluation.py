@@ -6,7 +6,7 @@ import torch
 import json
 from pathlib import Path
 
-from flagmega.ir.ops.nn.delta_rule_gates import DeltaRuleGates
+from flagmega.ir.ops.nn.recurrent.delta_rule_gates import DeltaRuleGates
 from tests.ir.ops.primitive_helpers import evaluate
 
 

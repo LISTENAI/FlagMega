@@ -34,6 +34,7 @@ from flagmega.ir.ops.tensors._k_major import (
     parse_k_major_layout,
     unpack_k_major_weight,
 )
+from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
 from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType
 from flagmega.ir.ops.math.matmul import SPLIT_K4_REDUCTION_ORDER, matmul_value, normalize_output_data_type, normalize_reduction_order, validate_reduction_order
@@ -195,6 +196,12 @@ class PackedDenseMatMul(OpDefinition):
         )
         return matmul_value(lhs, weight.transpose(-2, -1), node.attrs.get("output_data_type"), context,
                               reduction_order=node.attrs.get("reduction_order"))
+
+    @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        return projection_cost_factors(
+            inputs, return_type, is_fp32_strict=tensor_of(inputs[0].type).dtype == DType.FLOAT32,
+        )
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

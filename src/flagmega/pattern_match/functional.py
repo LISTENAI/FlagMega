@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from inspect import Parameter, Signature
 from typing import Any, Callable, Mapping
 
+from flagmega.ir.dim_expr import Dimension
 from flagmega.ir.model import DType, Effect, IRType, Node
+from flagmega.ir.ops.core import definitions
 from flagmega.ir.ops.builtin.call import Call as BuiltinCall
 from flagmega.ir.ops.builtin.get_item import GetItem
 from flagmega.ir.ops.builtin.none import NoneValue
@@ -24,7 +27,7 @@ from flagmega.ir.ops.math.add import Add
 from flagmega.ir.ops.math.div import Div
 from flagmega.ir.ops.math.sigmoid import Sigmoid
 from flagmega.ir.ops.math.reduce_sum import ReduceSum
-from flagmega.ir.ops.nn.softmax import Softmax
+from flagmega.ir.ops.nn.elementwise.softmax import Softmax
 from flagmega.ir.ops.tensors.broadcast_to import BroadcastTo
 from flagmega.ir.ops.tensors.slice import Slice
 from flagmega.ir.ops.tensors.top_k import TopK
@@ -37,48 +40,48 @@ from flagmega.ir.ops.math.silu import Silu
 from flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
 from flagmega.ir.ops.math.vectorized_matmul import VectorizedMatMul
 from flagmega.ir.ops.math.vectorized_unary import VectorizedUnary
-from flagmega.ir.ops.nn.embedding import Embedding
-from flagmega.ir.ops.nn.greedy_sample import GreedySample
-from flagmega.ir.ops.nn.sparse_experts import SparseExperts
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
-from flagmega.ir.ops.nn.sparse_experts_dispatch import SparseExpertsDispatch
-from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine, SparseExpertsWeightedSum
-from flagmega.ir.ops.nn.dense_matmul_glu import DenseMatMulGlu
-from flagmega.ir.ops.nn.gated_delta_net import GatedDeltaNet
-from flagmega.ir.ops.nn.gdn_convolution import GatedDeltaNetConvolution
-from flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore
-from flagmega.ir.ops.nn.delta_rule_coefficients import DeltaRuleCoefficients
-from flagmega.ir.ops.nn.delta_rule_log_prefix import DeltaRuleLogPrefix
-from flagmega.ir.ops.nn.delta_rule_block_update import DeltaRuleBlockUpdate
-from flagmega.ir.ops.nn.delta_rule_gates import DeltaRuleGates
-from flagmega.ir.ops.nn.l2_normalization import L2Normalization
-from flagmega.ir.ops.nn.gdn_state_slice import GatedDeltaNetStateSlice
-from flagmega.ir.ops.nn.matmul_glu import MatMulGlu
-from flagmega.ir.ops.nn.mla_projection import MlaProjection
-from flagmega.ir.ops.nn.kda_input_projection import KdaInputProjection
-from flagmega.ir.ops.nn.partitioned_linear import PartitionedLinear
-from flagmega.ir.ops.nn.partitioned_block_scaled_linear import PartitionedBlockScaledLinear
-from flagmega.ir.ops.nn.packed_matmul_glu import PackedMatMulGlu
-from flagmega.ir.ops.nn.packed_dense_matmul_glu import PackedDenseMatMulGlu
-from flagmega.ir.ops.nn.packed_qwen3_paged_attention import PackedQwen3PagedAttention
-from flagmega.ir.ops.nn.rms_norm import RMSNorm
-from flagmega.ir.ops.nn.qkv_parallel_linear import QKVParallelLinear
-from flagmega.ir.ops.nn.qwen3_paged_attention import Qwen3PagedAttention
-from flagmega.ir.ops.nn.qkv_rope_with_cache import QKVRoPEWithCache
-from flagmega.ir.ops.nn.vectorized_rms_norm import VectorizedRMSNorm
-from flagmega.ir.ops.nn.bind_norm_stats import BindNormStats
-from flagmega.ir.ops.nn.layer_norm import LayerNorm
-from flagmega.ir.ops.nn.norm_apply import NormApply
-from flagmega.ir.ops.nn.norm_stats import NormStats
-from flagmega.ir.ops.nn.paged_attention import PagedAttention
-from flagmega.ir.ops.nn.rope import RoPE
-from flagmega.ir.ops.nn.rotary_embedding import RotaryEmbedding
-from flagmega.ir.ops.nn.update_paged_attention_kv_cache import (
+from flagmega.ir.ops.nn.embedding.token_embedding import Embedding
+from flagmega.ir.ops.nn.sampling.greedy_sample import GreedySample
+from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
+from flagmega.ir.ops.nn.moe.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_dispatch import SparseExpertsDispatch
+from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine, SparseExpertsWeightedSum
+from flagmega.ir.ops.nn.matmul.dense_matmul_glu import DenseMatMulGlu
+from flagmega.ir.ops.nn.recurrent.gated_delta_net import GatedDeltaNet
+from flagmega.ir.ops.nn.recurrent.gdn_convolution import GatedDeltaNetConvolution
+from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import GatedDeltaNetRecurrentCore
+from flagmega.ir.ops.nn.recurrent.delta_rule_coefficients import DeltaRuleCoefficients
+from flagmega.ir.ops.nn.recurrent.delta_rule_log_prefix import DeltaRuleLogPrefix
+from flagmega.ir.ops.nn.recurrent.delta_rule_block_update import DeltaRuleBlockUpdate
+from flagmega.ir.ops.nn.recurrent.delta_rule_gates import DeltaRuleGates
+from flagmega.ir.ops.nn.norm.l2_normalization import L2Normalization
+from flagmega.ir.ops.nn.recurrent.gdn_state_slice import GatedDeltaNetStateSlice
+from flagmega.ir.ops.nn.quantized.matmul_glu import MatMulGlu
+from flagmega.ir.ops.nn.attention.mla_projection import MlaProjection
+from flagmega.ir.ops.nn.recurrent.kda_input_projection import KdaInputProjection
+from flagmega.ir.ops.nn.matmul.partitioned_linear import PartitionedLinear
+from flagmega.ir.ops.nn.quantized.partitioned_block_scaled_linear import PartitionedBlockScaledLinear
+from flagmega.ir.ops.nn.quantized.packed_matmul_glu import PackedMatMulGlu
+from flagmega.ir.ops.nn.matmul.packed_dense_matmul_glu import PackedDenseMatMulGlu
+from flagmega.ir.ops.nn.attention.packed_qwen3_paged_attention import PackedQwen3PagedAttention
+from flagmega.ir.ops.nn.norm.rms_norm import RMSNorm
+from flagmega.ir.ops.nn.matmul.qkv_parallel_linear import QKVParallelLinear
+from flagmega.ir.ops.nn.attention.qwen3_paged_attention import Qwen3PagedAttention
+from flagmega.ir.ops.nn.attention.qkv_rope_with_cache import QKVRoPEWithCache
+from flagmega.ir.ops.nn.norm.vectorized_rms_norm import VectorizedRMSNorm
+from flagmega.ir.ops.nn.norm.bind_norm_stats import BindNormStats
+from flagmega.ir.ops.nn.norm.layer_norm import LayerNorm
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
+from flagmega.ir.ops.nn.attention.paged_attention import PagedAttention
+from flagmega.ir.ops.nn.attention.rope import RoPE
+from flagmega.ir.ops.nn.attention.rotary_embedding import RotaryEmbedding
+from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache import (
     UpdatePagedAttentionKVCache,
 )
-from flagmega.ir.ops.nn.update_paged_attention_kv_cache_pair import UpdatePagedAttentionKVCachePair
+from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache_pair import UpdatePagedAttentionKVCachePair
 from flagmega.ir.ops.tensors.bitcast import Bitcast
 from flagmega.ir.ops.tensors.cast import Cast
 from flagmega.ir.ops.tensors.concat import Concat
@@ -133,7 +136,7 @@ def _call_pattern(
     call_name: str | None = None,
     condition: Condition = None,
 ) -> CallPattern:
-    """Shared mechanics; public pattern signatures remain handwritten."""
+    """Bind operand patterns and attribute constraints to an operation."""
 
     parameters = definition.input_parameters
     variadic = parameters[-1] if parameters and parameters[-1].variadic else None
@@ -1648,8 +1651,6 @@ class _nn:
         )
 
 
-
-
 class _tensors:
 
     @staticmethod
@@ -1664,7 +1665,7 @@ class _tensors:
 
     @staticmethod
     @_op_pattern_function(BroadcastTo)
-    def is_broadcast_to(value: PatternInput = None, *, shape: tuple[int, ...] | None = None,
+    def is_broadcast_to(value: PatternInput = None, *, shape: tuple[int | Dimension, ...] | None = None,
                         target_name: str | None = None, call_name: str | None = None,
                         condition: Condition = None) -> CallPattern:
         return _call_pattern(BroadcastTo, (value, ), attributes={"shape": shape}, target_name=target_name,
@@ -2070,413 +2071,6 @@ def _with_node_constraints(
     return combined
 
 
-from flagmega.ir.ops.ntt.sparse_experts import DispatchedExpertsGateUp as _NTTDispatchedExpertsGateUp, SparseExpertsDownCombine as _NTTSparseExpertsDownCombine
-from flagmega.ir.ops.ntt.vectorized_cast import VectorizedCast as _NTTVectorizedCast
-from flagmega.ir.ops.ntt.vectorized_rope import VectorizedRoPE as _NTTVectorizedRoPE
-from flagmega.ir.ops.ntt.add_norm_stats import AddNormStats as _NTTAddNormStats
-from flagmega.ir.ops.ntt.gather_reduce_add_norm_apply import GatherReduceAddNormApply as _NTTGatherReduceAddNormApply
-from flagmega.ir.ops.ntt.gather_reduce_norm_apply import GatherReduceNormApply as _NTTGatherReduceNormApply
-from flagmega.ir.ops.ntt.matmul_norm_stats import MatMulNormStats as _NTTMatMulNormStats
-from flagmega.ir.ops.ntt.packed_matmul import PackedMatMul as _NTTPackedMatMul
-from flagmega.ir.ops.ntt.packed_qkv_parallel_linear import PackedQKVParallelLinear as _NTTPackedQKVParallelLinear
-from flagmega.ir.ops.ntt.packed_qkv_parallel_linear_combine import PackedQKVParallelLinearCombine as _NTTPackedQKVParallelLinearCombine
-from flagmega.ir.ops.ntt.paged_attention_combine import PagedAttentionCombine as _NTTPagedAttentionCombine
-from flagmega.ir.ops.ntt.paged_attention_gated_combine import PagedAttentionGatedCombine as _NTTPagedAttentionGatedCombine
-from flagmega.ir.ops.ntt.paged_attention_partial import PagedAttentionPartial as _NTTPagedAttentionPartial
-
-class _ntt:
-    @staticmethod
-    @_op_pattern_function(_NTTDispatchedExpertsGateUp)
-    def is_dispatched_experts_gate_up(q=None, router_expert_ids=None, gate_input_scale=None, gate_weight=None,
-                                     gate_proj_scale=None, up_input_scale=None, up_weight=None, up_proj_scale=None,
-                                     *, output_dtype=None, round_projections=None, round_activation=None,
-                                     target_name=None, call_name=None, condition=None):
-        return _call_pattern(_NTTDispatchedExpertsGateUp,
-                             (q, router_expert_ids, gate_input_scale, gate_weight, gate_proj_scale,
-                              up_input_scale, up_weight, up_proj_scale),
-                             attributes={"output_dtype": _sparse_dtype_pattern(output_dtype),
-                                         "round_projections": round_projections, "round_activation": round_activation},
-                             target_name=target_name, call_name=call_name, condition=condition)
-
-    @staticmethod
-    @_op_pattern_function(_NTTSparseExpertsDownCombine)
-    def is_sparse_experts_down_combine(activations=None, router_expert_ids=None, down_input_scale=None, down_weight=None,
-                                      down_proj_scale=None, router_expert_weights=None, *, round_projection=None,
-                                      output_dtype=None, round_weighted_output=None, cast_output=None,
-                                      target_name=None, call_name=None, condition=None):
-        return _call_pattern(_NTTSparseExpertsDownCombine,
-                             (activations, router_expert_ids, down_input_scale, down_weight, down_proj_scale, router_expert_weights),
-                             attributes={"output_dtype": _sparse_dtype_pattern(output_dtype), "round_projection": round_projection,
-                                         "round_weighted_output": round_weighted_output, "cast_output": cast_output},
-                             target_name=target_name, call_name=call_name, condition=condition)
-
-    @staticmethod
-    @_op_pattern_function(_NTTGatherReduceAddNormApply)
-    def is_gather_reduce_add_norm_apply(
-        input: PatternInput = None,
-        addend: PatternInput = None,
-        scale: PatternInput = None,
-        bias: PatternInput = None,
-        *,
-        axis: int | None = None,
-        epsilon: float | None = None,
-        use_mean: bool | None = None,
-        round_before_scale: bool | None = None,
-        output_dtype: DType | str | None = None,
-        input_dtype: DType | str | None = None,
-        has_bias: bool | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTGatherReduceAddNormApply,
-            (input, addend, scale, bias),
-            attributes={
-                "axis": axis,
-                "epsilon": epsilon,
-                "use_mean": use_mean,
-                "round_before_scale": round_before_scale,
-                "output_dtype": output_dtype,
-                "input_dtype": input_dtype,
-                "has_bias": has_bias,
-            },
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTGatherReduceNormApply)
-    def is_gather_reduce_norm_apply(
-        partial_stats: PatternInput = None,
-        input: PatternInput = None,
-        scale: PatternInput = None,
-        bias: PatternInput = None,
-        *,
-        materialized_stats_type: IRType | None = None,
-        axis: int | None = None,
-        epsilon: float | None = None,
-        use_mean: bool | None = None,
-        round_before_scale: bool | None = None,
-        output_dtype: DType | str | None = None,
-        input_dtype: DType | str | None = None,
-        has_bias: bool | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTGatherReduceNormApply,
-            (partial_stats, input, scale, bias),
-            attributes={
-                "materialized_stats_type": materialized_stats_type,
-                "axis": axis,
-                "epsilon": epsilon,
-                "use_mean": use_mean,
-                "round_before_scale": round_before_scale,
-                "output_dtype": output_dtype,
-                "input_dtype": input_dtype,
-                "has_bias": has_bias,
-            },
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTVectorizedRoPE)
-    def is_vectorized_rope(
-        input: PatternInput = None,
-        cos: PatternInput = None,
-        sin: PatternInput = None,
-        *,
-        rotary_dim: int | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTVectorizedRoPE,
-            (input, cos, sin),
-            attributes={"rotary_dim": rotary_dim},
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTPackedMatMul)
-    def is_packed_matmul(
-        lhs: PatternInput = None,
-        rhs: PatternInput = None,
-        scale: PatternInput = None,
-        addend: PatternInput = None,
-        *,
-        fused_reduce: bool | None = None,
-        output_data_type=None,
-        rhs_layout: str | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTPackedMatMul,
-            (lhs, rhs, scale, addend),
-            attributes={
-                "fused_reduce": fused_reduce,
-                "output_data_type": output_data_type,
-                "rhs_layout": rhs_layout,
-            },
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTPagedAttentionPartial)
-    def is_paged_attention_partial(
-        q: PatternInput = None,
-        state: PatternInput = None,
-        layer_id: PatternInput = None,
-        *,
-        scale: float | None = None,
-        layout: tuple[str, str, str] | None = None,
-        hidden_size: int | None = None,
-        split_hierarchy_axis: int | None = None,
-        split_count: int | None = None,
-        probability_rounding: str | None = None,
-        softmax_block_size: int | None = None,
-        softmax_traversal: str | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTPagedAttentionPartial,
-            (q, state, layer_id),
-            attributes={
-                "scale": scale,
-                "layout": layout,
-                "hidden_size": hidden_size,
-                "split_hierarchy_axis": split_hierarchy_axis,
-                "split_count": split_count,
-                "probability_rounding": probability_rounding,
-                "softmax_block_size": softmax_block_size,
-                "softmax_traversal": softmax_traversal,
-            },
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTPagedAttentionCombine)
-    def is_paged_attention_combine(
-        max_state: PatternInput = None,
-        sum_state: PatternInput = None,
-        acc_state: PatternInput = None,
-        *,
-        layout: tuple[str, str, str] | None = None,
-        hidden_size: int | None = None,
-        output_data_type=None,
-        output_type: IRType | None = None,
-        split_hierarchy_axis: int | None = None,
-        split_count: int | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTPagedAttentionCombine,
-            (max_state, sum_state, acc_state),
-            attributes={
-                "layout": layout,
-                "hidden_size": hidden_size,
-                "output_data_type": output_data_type,
-                "output_type": output_type,
-                "split_hierarchy_axis": split_hierarchy_axis,
-                "split_count": split_count,
-            },
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTPagedAttentionGatedCombine)
-    def is_paged_attention_gated_combine(
-        max_state: PatternInput = None, sum_state: PatternInput = None,
-        acc_state: PatternInput = None, gate: PatternInput = None, *,
-        layout: tuple[str, str, str] | None = None, hidden_size: int | None = None,
-        output_data_type=None, output_type: IRType | None = None,
-        split_hierarchy_axis: int | None = None, split_count: int | None = None,
-        target_name: str | None = None, call_name: str | None = None, condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTPagedAttentionGatedCombine, (max_state, sum_state, acc_state, gate),
-            attributes={"layout": layout, "hidden_size": hidden_size, "output_data_type": output_data_type,
-                        "output_type": output_type, "split_hierarchy_axis": split_hierarchy_axis,
-                        "split_count": split_count},
-            target_name=target_name, call_name=call_name, condition=condition)
-
-    @staticmethod
-    @_op_pattern_function(_NTTPackedQKVParallelLinearCombine)
-    def is_packed_qkv_parallel_linear_combine(
-        qkv: PatternInput = None,
-        output_type: IRType | None = None,
-        *,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTPackedQKVParallelLinearCombine,
-            (qkv,),
-            attributes={"output_type": output_type},
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTPackedQKVParallelLinear)
-    def is_packed_qkv_parallel_linear(
-        input: PatternInput = None,
-        q_weight: PatternInput = None,
-        k_weight: PatternInput = None,
-        v_weight: PatternInput = None,
-        q_bias: PatternInput = None,
-        k_bias: PatternInput = None,
-        v_bias: PatternInput = None,
-        q_input_scale: PatternInput = None,
-        k_input_scale: PatternInput = None,
-        v_input_scale: PatternInput = None,
-        q_weight_scale: PatternInput = None,
-        k_weight_scale: PatternInput = None,
-        v_weight_scale: PatternInput = None,
-        *,
-        num_heads: int | None = None,
-        num_kv_heads: int | None = None,
-        output_data_type: str | None = None,
-        rhs_layout: str | None = None,
-        reduction_order: str | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTPackedQKVParallelLinear,
-            (
-                input,
-                q_weight,
-                k_weight,
-                v_weight,
-                q_bias,
-                k_bias,
-                v_bias,
-                q_input_scale,
-                k_input_scale,
-                v_input_scale,
-                q_weight_scale,
-                k_weight_scale,
-                v_weight_scale,
-            ),
-            attributes={
-                "num_heads": num_heads,
-                "num_kv_heads": num_kv_heads,
-                "output_data_type": output_data_type,
-                "rhs_layout": rhs_layout,
-                "reduction_order": reduction_order,
-            },
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTMatMulNormStats)
-    def is_matmul_norm_stats(
-        lhs: PatternInput = None,
-        rhs: PatternInput = None,
-        addend: PatternInput = None,
-        *,
-        transpose_a: bool | None = None,
-        transpose_b: bool | None = None,
-        rhs_layout: str | None = None,
-        axis: int | None = None,
-        use_mean: bool | None = None,
-        addend_cast_dtypes: tuple[DType | str, ...] | None = None,
-        output_data_type: DType | str | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTMatMulNormStats,
-            (lhs, rhs, addend),
-            attributes={
-                "transpose_a": transpose_a,
-                "transpose_b": transpose_b,
-                "rhs_layout": rhs_layout,
-                "axis": axis,
-                "use_mean": use_mean,
-                "addend_cast_dtypes": addend_cast_dtypes,
-                "output_data_type": output_data_type,
-            },
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTAddNormStats)
-    def is_add_norm_stats(
-        input: PatternInput = None,
-        addend: PatternInput = None,
-        *,
-        axis: int | None = None,
-        use_mean: bool | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        return _call_pattern(
-            _NTTAddNormStats,
-            (input, addend),
-            attributes={"axis": axis, "use_mean": use_mean},
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
-    @staticmethod
-    @_op_pattern_function(_NTTVectorizedCast)
-    def is_vectorized_cast(
-        value: PatternInput = None,
-        *,
-        new_type=None,
-        vectorize_axes: tuple[int, ...] | None = None,
-        target_name: str | None = None,
-        call_name: str | None = None,
-        condition: Condition = None,
-    ) -> CallPattern:
-        attributes: dict[str, object] = {}
-        if new_type is not None:
-            attributes["new_type"] = _NTTVectorizedCast.normalize_attrs(
-                {"new_type": new_type, "vectorize_axes": vectorize_axes or (0,)}
-            )["new_type"]
-        if vectorize_axes is not None:
-            attributes["vectorize_axes"] = tuple(vectorize_axes)
-        return _call_pattern(
-            _NTTVectorizedCast,
-            (value,),
-            attributes=attributes,
-            target_name=target_name,
-            call_name=call_name,
-            condition=condition,
-        )
-
 from flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp as _FTTDispatchedExpertsGateUp, SparseExpertsDownCombine as _FTTSparseExpertsDownCombine
 from flagmega.ir.ops.ftt.vectorized_cast import VectorizedCast as _FTTVectorizedCast
 from flagmega.ir.ops.ftt.vectorized_rope import VectorizedRoPE as _FTTVectorizedRoPE
@@ -2490,6 +2084,7 @@ from flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import PackedQKVPara
 from flagmega.ir.ops.ftt.paged_attention_combine import PagedAttentionCombine as _FTTPagedAttentionCombine
 from flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine as _FTTPagedAttentionGatedCombine
 from flagmega.ir.ops.ftt.paged_attention_partial import PagedAttentionPartial as _FTTPagedAttentionPartial
+from flagmega.ir.ops.ftt.paged_attention_split import PagedAttentionSplit as _FTTPagedAttentionSplit
 
 class _ftt:
 
@@ -2641,6 +2236,31 @@ class _ftt:
             target_name=target_name,
             call_name=call_name,
             condition=condition,
+        )
+
+    @staticmethod
+    @_op_pattern_function(_FTTPagedAttentionSplit)
+    def is_paged_attention_split(
+        q: PatternInput = None,
+        state: PatternInput = None,
+        layer_id: PatternInput = None,
+        *,
+        scale: float | None = None,
+        layout: tuple[str, str, str] | None = None,
+        hidden_size: int | None = None,
+        probability_rounding: str | None = None,
+        target_name: str | None = None,
+        call_name: str | None = None,
+        condition: Condition = None,
+    ) -> CallPattern:
+        return _call_pattern(
+            _FTTPagedAttentionSplit,
+            (q, state, layer_id),
+            attributes={
+                "scale": scale, "layout": layout, "hidden_size": hidden_size,
+                "probability_rounding": probability_rounding,
+            },
+            target_name=target_name, call_name=call_name, condition=condition,
         )
 
     @staticmethod
@@ -2893,17 +2513,77 @@ class _ftt:
             condition=condition,
         )
 
+class _control:
+    pass
+
+
+class _shapes:
+    pass
+
+
+def _make_op_pattern(definition, name):
+    inputs = definition.input_parameters
+    attributes = definition.attribute_parameters
+    options = ("target_name", "call_name", "condition")
+    parameters = [
+        Parameter(parameter.name, Parameter.VAR_POSITIONAL, annotation=PatternInput)
+        if parameter.variadic else Parameter(
+            parameter.name, Parameter.POSITIONAL_OR_KEYWORD, default=None, annotation=PatternInput
+        )
+        for parameter in inputs
+    ]
+    parameters.extend(
+        Parameter(name, Parameter.KEYWORD_ONLY, default=None)
+        for name in (*[parameter.name for parameter in attributes], *options)
+    )
+    signature = Signature(parameters, return_annotation=CallPattern)
+
+    @_op_pattern_function(definition)
+    def pattern(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values = bound.arguments
+        operands = tuple(
+            operand for parameter in inputs
+            for operand in (values[parameter.name] if parameter.variadic else (values[parameter.name],))
+        )
+        return _call_pattern(
+            definition, operands,
+            attributes={parameter.name: values[parameter.name] for parameter in attributes},
+            **{name: values[name] for name in options},
+        )
+
+    pattern.__name__ = name
+    pattern.__qualname__ = f"_{definition.namespace}.{name}"
+    pattern.__signature__ = signature
+    return staticmethod(pattern)
+
+
+def _bind_missing_op_patterns(functional):
+    for definition in sorted(definitions(), key=lambda item: item.op_name):
+        if definition.namespace is None or definition.functional_name is None:
+            continue
+        namespace = getattr(functional, definition.namespace)
+        name = f"is_{definition.functional_name}"
+        if name not in vars(namespace):
+            setattr(namespace, name, _make_op_pattern(definition, name))
+
+
 class F:
     """Static PatternMatch namespaces with op and convenience patterns."""
 
     builtin = _builtin
+    control = _control
     distributed = _distributed
     math = _math
     nn = _nn
-    ntt = _ntt
     ftt = _ftt
+    shapes = _shapes
     tensors = _tensors
     tir = _tir
+
+
+_bind_missing_op_patterns(F)
 
 
 __all__ = ["F"]

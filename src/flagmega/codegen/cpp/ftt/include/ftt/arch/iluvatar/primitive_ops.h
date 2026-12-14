@@ -6,7 +6,7 @@
 
 // Iluvatar lane/warp/CTA primitives.
 //
-// Same role as NTT's `arch/<name>/primitive_ops.h`: wrap the vendor builtins
+// Target primitive ops (`arch/<name>/primitive_ops.h`) wrap the vendor builtins
 // so generic code never names them directly.  Everything here was checked
 // against the COREX builtin table (BuiltinsIluvatar.def) rather than assumed
 // from the CUDA equivalents, because several differ:

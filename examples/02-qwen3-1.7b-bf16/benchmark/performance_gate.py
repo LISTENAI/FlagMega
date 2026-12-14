@@ -140,6 +140,8 @@ def run_gate(args, work):
 
     reference = baseline["samples_ms_per_token"]
     slowdown, regressed = compare_latency(reference, candidate)
+    reference_median = median_latency(reference)
+    candidate_median = median_latency(candidate)
     gpu_runtime = f"ROCm {torch.version.hip}" if torch.version.hip else f"CUDA {torch.version.cuda}"
     summary = ("### FlagMega Qwen3-1.7B decode performance\n\n"
                f"- GPU: {gpu_name or baseline['hardware']} (`{target}`), PyTorch {torch.__version__}, {gpu_runtime}\n"
@@ -150,14 +152,22 @@ def run_gate(args, work):
                f"- Recorded baseline: {baseline['hardware']}, PyTorch {baseline['pytorch']}, {baseline['gpu_runtime']}, "
                f"FlagTree `{baseline['flagtree_revision']}`, FlagMega `{baseline['flagmega_revision']}`, "
                f"artifact `{baseline['artifact_semantic_hash']}`, [CI run]({baseline['source']})\n"
-               f"- Baseline: {reference} ms/token (median {median_latency(reference):.6f})\n"
+               f"- Baseline: {reference} ms/token (median {reference_median:.6f})\n"
                f"- Candidate: FlagTree `{args.candidate_revision}`, FlagMega `{args.candidate_flagmega}`, "
-               f"{candidate} ms/token (median {median_latency(candidate):.6f})\n"
+               f"{candidate} ms/token (median {candidate_median:.6f})\n"
                f"- Median change: {slowdown:+.2%}. Maximum permitted slowdown: {MAX_SLOWDOWN:.0%}.\n")
     print(summary, flush=True)
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary_path, "a", encoding="utf-8") as output:
             output.write(summary)
+    if args.result_json:
+        args.result_json.write_text(json.dumps({
+            "gpu": gpu_name or baseline["hardware"],
+            "target": target,
+            "baseline_median_ms_per_token": reference_median,
+            "candidate_median_ms_per_token": candidate_median,
+            "max_slowdown": MAX_SLOWDOWN,
+        }) + "\n", encoding="utf-8")
     if regressed:
         raise SystemExit("FlagMega example decode performance regressed.")
 
@@ -165,6 +175,7 @@ def run_gate(args, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, default=BASELINE_PATH)
+    parser.add_argument("--result-json", type=Path, help="Write the gate measurements for CI")
     parser.add_argument("--candidate-revision")
     parser.add_argument("--candidate-flagmega")
     parser.add_argument("--artifact", type=Path, help=argparse.SUPPRESS)

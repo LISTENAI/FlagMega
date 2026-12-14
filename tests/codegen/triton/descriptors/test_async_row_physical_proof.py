@@ -7,8 +7,8 @@ from math import prod
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from flagmega.codegen.triton.row_transfer import validate_async_row_copy
+from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+from flagmega.codegen.triton.layout.row_transfer import validate_async_row_copy
 from flagmega.errors import CodegenError
 
 

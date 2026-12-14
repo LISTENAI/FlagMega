@@ -20,7 +20,7 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn.paged_attention import (
+from flagmega.ir.ops.nn.attention.paged_attention import (
     PagedAttention,
     normalize_paged_attention_attrs,
     paged_attention_scalar_value,
@@ -64,8 +64,8 @@ class PagedAttentionPartial(OpDefinition):
         count = attrs["split_count"]
         if isinstance(axis, bool) or not isinstance(axis, int) or axis < 0:
             raise IRSchemaError("PagedAttentionPartial split_hierarchy_axis must be non-negative.")
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 1:
-            raise IRSchemaError("PagedAttentionPartial split_count must exceed one.")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise IRSchemaError("PagedAttentionPartial split_count must be positive.")
         result.update({
             "split_hierarchy_axis": axis,
             "split_count": count,

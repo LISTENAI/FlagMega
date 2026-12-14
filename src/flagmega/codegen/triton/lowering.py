@@ -7,17 +7,19 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 
-from flagmega.codegen.triton.distribution import requires_distributed_grid
-from flagmega.codegen.triton.kernel_dispatch import selected_kernel_nodes
+from flagmega.codegen.triton.abi.distribution import requires_distributed_grid
+from flagmega.codegen.triton.programs.kernel_dispatch import selected_kernel_nodes
 from flagmega.codegen.triton.microkernels.materialization import (
     materialize_shared_workspace_buffers,
     validate_transfer_pipeline,
 )
-from flagmega.codegen.triton.vectorization import require_vector_schedule
-from flagmega.errors import IRVerificationError
+from flagmega.codegen.triton.abi.vectorization import require_vector_schedule
+from flagmega.errors import IRSchemaError, IRVerificationError
 from flagmega.ir import IRModule, Node, Placement, TIRMicroKernelSelection, kernel_dispatch_of
+from flagmega.ir.launch_geometry import LaunchGeometry
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.entry_abi import redirect_entry_abi
+from flagmega.ir.ops.math.q6_k_q8_1_prepare import Q6KQ8_1Prepare
 from flagmega.ir.ops.tensors.pack import normalize_axes
 from flagmega.ir.ops.tensors.unpack import Unpack
 from flagmega.ir.tir.kernel_definition import replace_kernel_callables, replace_kernel_dispatch
@@ -43,7 +45,7 @@ _VECTORIZABLE_SEMANTIC_OPS = frozenset({
     "ftt.vectorized_add_norm_stats",
     "ftt.packed_matmul",
     "ftt.vectorized_cast",
-    "tensors.cast", 'ntt.add_norm_stats', 'ntt.matmul_norm_stats', 'ntt.packed_matmul', 'ntt.vectorized_add_norm_stats', 'ntt.vectorized_cast'})
+    "tensors.cast"})
 
 
 class TritonTirLoweringPolicy:
@@ -66,7 +68,7 @@ class TritonTirLoweringPolicy:
             return node_id
 
         for node in module.nodes:
-            from flagmega.codegen.triton.fusion import require_fusion
+            from flagmega.codegen.triton.layout.fusion import require_fusion
             require_fusion(node, tuple(module.node_map[value] for value in node.inputs))
             inputs = tuple(resolve(input_id) for input_id in node.inputs)
             if node.op in {"nn.gdn_state_slice", "tir.ref_slice"}:
@@ -239,6 +241,70 @@ class TritonTirLoweringPolicy:
                     ),
                     "output_type": node.type,
                 }
+            launch_metadata: dict[str, object] = {}
+            launch_point_id = f"launch.{node.id}"
+            from .renderers.quantized.iq4_q8_lm_head_renderer import VARIANTS as LM_HEAD_VARIANTS
+            warp_row_lm_head = parameters.get("variant") in LM_HEAD_VARIANTS
+            if warp_row_lm_head:
+                # The Q8 graph records the baseline's launch before TIR selection.
+                node = replace(node, metadata={key: value for key, value in node.metadata.items()
+                                               if key not in {"kernel_num_warps", "kernel_maxnreg"}})
+            if launch_point_id in selection_points:
+                launch_metadata = _apply_launch_geometry(
+                    module,
+                    node,
+                    selection_points[launch_point_id],
+                    selections,
+                    candidate_id,
+                    parameters,
+                )
+            if warp_row_lm_head:
+                from .renderers.quantized.iq4_q8_lm_head_renderer import apply_launch
+                apply_launch(semantic_attrs["logical_n"], parameters, launch_metadata)
+            from .renderers.quantized.iq4_q8_sm120 import ORDINARY_VARIANTS
+            if parameters.get("variant") in ORDINARY_VARIANTS:
+                from flagmega.ir.execution_mesh import ExecutionMesh
+                launch_metadata.update(
+                    execution_mesh=ExecutionMesh.dynamic().to_data(),
+                    kernel_program_kind="ordinary",
+                    kernel_enable_static_shared=bool(parameters.get("enable_static_shared", False)),
+                )
+            if parameters.get("prequantize_q8_1"):
+                source = module.node_map[inputs[0]]
+                value = tensor_of(source.type)
+                k = value.shape[1].fixed_value
+                prep_attrs = {"k": k}
+                prep_type = Q6KQ8_1Prepare.infer_type((source,), prep_attrs)
+                prep = target.triton_implementation_model.implementation("tir.q6_k_q8_1_prepare.simt")
+                prep_id = f"{node.id}.q8_prepare"
+                mesh_metadata = {key: node.metadata[key] for key in ("execution_mesh",) if key in node.metadata}
+                nodes.append(Node(
+                    id=prep_id,
+                    op="tir.kernel",
+                    inputs=(inputs[0],),
+                    type=prep_type,
+                    effect=Q6KQ8_1Prepare.infer_effect((source,), prep_attrs),
+                    attrs={
+                        "semantic_op": "math.q6_k_q8_1_prepare",
+                        "semantic_attrs": prep_attrs,
+                        "candidate": prep.id,
+                        "parameters": {"family": prep.family, "variant": prep.variant, **prep.parameters},
+                        "facts": dict(prep.facts),
+                    },
+                    metadata={
+                        **mesh_metadata,
+                        "lowered_from": "math.q6_k_q8_1_prepare",
+                        "kernel_program_kind": "ordinary",
+                        "kernel_num_warps": prep.parameters["num_warps"],
+                    },
+                ))
+                semantic_inputs = (prep_id, *inputs[1:])
+                semantic_attrs["output_data_type"] = "float32"
+                if "distribution" in parameters:
+                    distribution = parameters["distribution"]
+                    parameters["distribution"] = {
+                        **distribution, "input_types": (prep_type, *distribution["input_types"][1:]),
+                    }
             dispatch_attrs = {
                 "semantic_op": semantic_op,
                 "semantic_attrs": semantic_attrs,
@@ -260,7 +326,11 @@ class TritonTirLoweringPolicy:
                 op="tir.kernel",
                 inputs=semantic_inputs,
                 attrs=dispatch_attrs,
-                metadata={**dict(node.metadata), "lowered_from": semantic_op},
+                metadata={
+                    **dict(node.metadata),
+                    "lowered_from": semantic_op,
+                    **launch_metadata,
+                },
             ))
         # Logical broadcast does not imply one CTA: an implementation can
         # partition a complete chip tensor internally and publish chip writes.
@@ -393,6 +463,7 @@ def _materialize_direct_implementation_resources(module: IRModule, target) -> IR
                     "differ from the active implementation catalog.",
                     stage=module.stage,
                 )
+            validate_transfer_pipeline(function, dispatch, selection, stage=module.stage)
             functions.append(function)
             continue
         materialized = TIRMicroKernelSelection(
@@ -421,7 +492,6 @@ def _materialize_direct_implementation_resources(module: IRModule, target) -> IR
         functions.append(replace_kernel_dispatch(function, rewritten))
         changed = True
     return module if not changed else replace_kernel_callables(module, functions)
-
 
 
 def _is_zero_copy_unpack(node: Node, module: IRModule) -> bool:
@@ -488,6 +558,127 @@ def _is_zero_copy_reshape(node: Node, module: IRModule) -> bool:
     return Reshape.zero_copy_input_index(
         tuple(module.node_map[value] for value in node.inputs), node.attrs, node.type,
     ) == 0
+
+
+def _apply_launch_geometry(module, node, point, selections, candidate_id, parameters):
+    """Apply one selected launch variant after data ownership is frozen.
+
+    The launch surface is separate from ``tir.<node>``: a geometry records
+    the TIR candidate it was proposed for and only changes launch knobs.
+    """
+    try:
+        record = selections[point.id]
+    except KeyError as error:
+        raise IRVerificationError(
+            f"Launch selection point {point.id!r} has no applied selection.",
+            stage=module.stage,
+            node_id=node.id,
+        ) from error
+    if record.candidate_id == "default":
+        return {}
+    candidate = next((value for value in point.candidates if value.id == record.candidate_id), None)
+    if candidate is None:
+        raise IRVerificationError(
+            f"Launch selection point {point.id!r} has no candidate {record.candidate_id!r}.",
+            stage=module.stage,
+            node_id=node.id,
+        )
+    try:
+        geometry = LaunchGeometry.from_data(candidate.parameters["geometry"])
+    except (KeyError, IRSchemaError) as error:
+        raise IRVerificationError(
+            f"Launch candidate {record.candidate_id!r} has no valid geometry.",
+            stage=module.stage,
+            node_id=node.id,
+        ) from error
+    if geometry.base_candidate is not None and geometry.base_candidate != candidate_id:
+        base_selection = selections.get(f"tir.{node.id}")
+        if (record.origin == "default-policy" and base_selection is not None
+                and base_selection.origin != "default-policy"):
+            # The base override takes precedence over an automatic geometry.
+            return {}
+        raise IRVerificationError(
+            f"Launch geometry {record.candidate_id!r} was proposed for candidate "
+            f"{geometry.base_candidate!r}, but {point.id!r} resolves to {candidate_id!r}.",
+            stage=module.stage,
+            node_id=node.id,
+        )
+    if geometry.num_warps is not None:
+        required = parameters.get("compute_num_warps", 1)
+        required = required if type(required) is int and required > 0 else 1
+        if geometry.num_warps < required:
+            raise IRVerificationError(
+                f"Launch geometry {record.candidate_id!r} uses {geometry.num_warps} warps, "
+                f"below the {required} required by candidate {candidate_id!r}.",
+                stage=module.stage,
+                node_id=node.id,
+            )
+    updates: dict[str, object] = {}
+    if geometry.num_warps is not None:
+        updates["kernel_num_warps"] = geometry.num_warps
+    if geometry.maxnreg is not None:
+        updates["kernel_maxnreg"] = geometry.maxnreg
+    if parameters.get("variant") in ("warp_row_v1", "warp_row_m_v1"):
+        from .renderers.quantized.iq4_q8_warp_row_renderer import parameters as warp_row_parameters
+
+        parameters.update(warp_row_parameters(
+            parameters["family"], node.attrs, rows=parameters.get("token_rows", 1),
+            variant=parameters["variant"],
+            num_warps=geometry.num_warps or parameters["num_warps"],
+            maxnreg=geometry.maxnreg or parameters["maxnreg"],
+        ))
+    for key, value in updates.items():
+        if key in node.metadata and node.metadata[key] != value:
+            raise IRVerificationError(
+                f"Launch geometry {record.candidate_id!r} conflicts with kernel metadata "
+                f"{key}={node.metadata[key]!r}.",
+                stage=module.stage,
+                node_id=node.id,
+            )
+    if geometry.task_mapping is not None:
+        from flagmega.ir.execution_mesh import ExecutionMeshKind, effective_execution_mesh
+        from flagmega.ir.launch_recipe import TaskLaunchRecipe
+
+        mesh = effective_execution_mesh(module, node)
+        if mesh is None or mesh.kind is not ExecutionMeshKind.DYNAMIC:
+            raise IRVerificationError(
+                "A task-mapping launch geometry requires a dynamic execution mesh.",
+                stage=module.stage,
+                node_id=node.id,
+            )
+        current = parameters.get("task_mapping")
+        if not isinstance(current, Mapping):
+            raise IRVerificationError(
+                f"Launch geometry {record.candidate_id!r} changes a task mapping the "
+                "selected implementation does not own.",
+                stage=module.stage,
+                node_id=node.id,
+            )
+        base_mapping = {key: value for key, value in current.items() if key != "max_ctas"}
+        variant_mapping = {key: value for key, value in geometry.task_mapping.items() if key != "max_ctas"}
+        if base_mapping != variant_mapping:
+            raise IRVerificationError(
+                f"Launch geometry {record.candidate_id!r} changes more than the CTA cap.",
+                stage=module.stage,
+                node_id=node.id,
+            )
+        if set(geometry.task_mapping) != {"schema", "program_kind", "max_ctas", "ctas_per_sm"}:
+            try:
+                recipe = TaskLaunchRecipe.from_data(geometry.task_mapping)
+            except (IRSchemaError, KeyError, TypeError, ValueError) as error:
+                raise IRVerificationError(
+                    f"Launch geometry {record.candidate_id!r} has an invalid task mapping.",
+                    stage=module.stage,
+                    node_id=node.id,
+                ) from error
+            if type(recipe) is not TaskLaunchRecipe:
+                raise IRVerificationError(
+                    f"Launch geometry {record.candidate_id!r} does not refine the base task mapping.",
+                    stage=module.stage,
+                    node_id=node.id,
+                )
+        parameters["task_mapping"] = dict(geometry.task_mapping)
+    return updates
 
 
 __all__ = ["TritonTirLoweringPolicy"]

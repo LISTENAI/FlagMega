@@ -59,6 +59,7 @@ def memory_pool_view_specs(
     *,
     entry: str,
     memory_space: str,
+    role: str | None = None,
 ) -> tuple[WorkspaceViewSpec, ...]:
     """Resolve one function-scoped SAT pool through nested call frames."""
 
@@ -97,6 +98,7 @@ def memory_pool_view_specs(
                 descriptor.function != function_name
                 or descriptor.storage != memory_space
                 or descriptor.mem_span.buffer.memory_space != memory_space
+                or (role is not None and descriptor.role != role)
             ):
                 continue
             scalar_dtype, lane_shape = _scalar_type(descriptor.dtype)

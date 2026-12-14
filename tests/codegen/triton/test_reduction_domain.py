@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from flagmega.codegen.triton.reduction_domain import local_reduction_domain
+from flagmega.codegen.triton.layout.reduction_domain import local_reduction_domain
 from flagmega.errors import CodegenError
 
 

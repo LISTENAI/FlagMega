@@ -5,7 +5,7 @@ import pytest
 import json
 from pathlib import Path
 
-from flagmega.ir.ops.nn.delta_rule_log_prefix import DeltaRuleLogPrefix
+from flagmega.ir.ops.nn.recurrent.delta_rule_log_prefix import DeltaRuleLogPrefix
 from tests.ir.ops.primitive_helpers import evaluate
 
 

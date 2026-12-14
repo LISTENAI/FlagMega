@@ -7,8 +7,8 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.bind_norm_stats import BindNormStats
-from flagmega.ir.ops.nn.norm_stats import NormStats
+from flagmega.ir.ops.nn.norm.bind_norm_stats import BindNormStats
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
 
 
 def _node(name, value_type):

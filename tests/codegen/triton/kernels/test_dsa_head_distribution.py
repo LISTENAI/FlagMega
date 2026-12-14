@@ -3,7 +3,7 @@
 import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.dsa_paged_attention import DsaPagedAttention
+from flagmega.ir.ops.nn.attention.dsa_paged_attention import DsaPagedAttention
 from tests.ir.ops.nn._mla_head_fixtures import policies
 from tests.ir.ops.nn._dsa_head_fixtures import graph, compile_attention
 

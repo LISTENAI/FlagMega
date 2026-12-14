@@ -30,7 +30,7 @@ def test_partial_reduction_obeys_operator_dtype_and_owner_tail(tmp_path, reduce_
     call = prepare_kernel_calls((_raw((source_abi, ), (result_abi, ), ("gather_reduce_scatter", )), ),
                                 function_name="main")[0]
     source = TritonTemplateRegistry().render(
-        "kernels/distributed_boxing/gather_reduce_scatter.py.jinja",
+        "kernels/distributed/distributed_boxing/gather_reduce_scatter.py.jinja",
         {"render_calls": (call, ), "distributed_entry": False, "mesh_hierarchy": (3, 5)},
     )
     path = tmp_path / "boxing_kernel.py"

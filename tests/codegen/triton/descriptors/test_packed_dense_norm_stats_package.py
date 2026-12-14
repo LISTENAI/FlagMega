@@ -10,7 +10,7 @@ from flagmega.codegen.triton import (
 )
 from flagmega.codegen.triton.kernel_call_renderers import (
     _dense_matmul_norm_stats_call, )
-from flagmega.codegen.triton.runtime_binding import (
+from flagmega.codegen.triton.abi.runtime_binding import (
     describe_function_runtime_binding, )
 
 

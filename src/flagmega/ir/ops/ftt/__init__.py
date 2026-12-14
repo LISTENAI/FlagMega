@@ -21,6 +21,7 @@ from flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import (
 from flagmega.ir.ops.ftt.paged_attention_combine import PagedAttentionCombine
 from flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine
 from flagmega.ir.ops.ftt.paged_attention_partial import PagedAttentionPartial
+from flagmega.ir.ops.ftt.paged_attention_split import PagedAttentionSplit
 from flagmega.ir.ops.ftt.vectorized_cast import VectorizedCast
 from flagmega.ir.ops.ftt.vectorized_add_norm_stats import VectorizedAddNormStats
 from flagmega.ir.ops.ftt.vectorized_rope import VectorizedRoPE
@@ -47,6 +48,7 @@ __all__ = [
     "PagedAttentionCombine",
     "PagedAttentionGatedCombine",
     "PagedAttentionPartial",
+    "PagedAttentionSplit",
     "VectorizedCast",
     "VectorizedAddNormStats",
     "VectorizedRoPE",

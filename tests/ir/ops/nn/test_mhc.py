@@ -15,8 +15,8 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.mhc_post import MhcPost
-from flagmega.ir.ops.nn.mhc_pre import MhcPre
+from flagmega.ir.ops.nn.residual.mhc_post import MhcPost
+from flagmega.ir.ops.nn.residual.mhc_pre import MhcPre
 
 B = fm.SBP.broadcast()
 MESH = fm.Placement((2, 2), "yx", "bb")

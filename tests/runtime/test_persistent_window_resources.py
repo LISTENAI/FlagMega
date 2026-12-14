@@ -80,7 +80,12 @@ def test_load_reserves_and_initializes_persistent_window_tail(monkeypatch):
     runtime._mark_loaded = lambda device: None
     monkeypatch.setattr(runtime_module, "_torch", lambda: torch)
     monkeypatch.setattr(runtime_module, "_validate_artifact_device", lambda *args: None)
-    monkeypatch.setattr(tle, "allocate_dist_tensor", lambda shape, **kwargs: torch.full(shape, 165, dtype=torch.uint8))
+    monkeypatch.setattr(
+        tle,
+        "allocate_dist_tensor",
+        lambda shape, **kwargs: torch.full(shape, 165, dtype=torch.uint8),
+        raising=False,
+    )
 
     runtime.load("cpu")
     assert runtime._device_window.numel() == 4352

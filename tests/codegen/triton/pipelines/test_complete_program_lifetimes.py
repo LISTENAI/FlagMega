@@ -8,8 +8,8 @@ import ast
 
 import pytest
 
-from flagmega.codegen.triton.kernel_programs import describe_kernel_programs
-from flagmega.codegen.triton.pipeline_programs import project_pipeline_schedule
+from flagmega.codegen.triton.programs.kernel_programs import describe_kernel_programs
+from flagmega.codegen.triton.programs.pipeline_programs import project_pipeline_schedule
 from flagmega.errors import CodegenError
 
 
@@ -119,7 +119,7 @@ def test_normal_complete_program_preserves_all_physical_roles(
     depth,
     auxiliary,
 ):
-    from flagmega.codegen.triton.kernel_programs import _incoming_completion
+    from flagmega.codegen.triton.programs.kernel_programs import _incoming_completion
     from flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
 
     implementation = "tir.dense_matmul.tensor_descriptor_smem_pipeline_" + ("aux_gemv" if auxiliary else "gemv")

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from flagmega.ir import IRModule, Node, TensorType
-from flagmega.ir.ops.nn.rms_norm import RMSNorm
+from flagmega.ir.ops.nn.norm.rms_norm import RMSNorm
 from flagmega.pattern_match import F, wildcard
 from flagmega.rules import RewriteResult, RewriteRule
 from flagmega.rules.neutral._utility import decomposition_metadata, make_node

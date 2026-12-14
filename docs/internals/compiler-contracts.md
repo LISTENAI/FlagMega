@@ -15,7 +15,7 @@ inspect a checkpoint, edit it, override a selection and resume through the CLI.
 without Slice/Concat nodes. `rotary_dim` is a positive even scalar-coordinate
 prefix length, bounded by the input head dimension; omitting it preserves full-head
 rotation and the existing serialized contract. Tables cover only that prefix.
-The tail is copied unchanged. `F.ntt.vectorized_rope` uses the same scalar units
+The tail is copied unchanged. `F.ftt.vectorized_rope` uses the same scalar units
 after packing. RoPE promotes inputs and tables independently to FP32, computes the products
 and sum in FP32, and rounds only the result back to the input dtype, as nncase
 does. `F.nn.rotary_embedding(..., output_dtype="bfloat16")` expresses a rounded
@@ -80,7 +80,7 @@ Use `--require-adapter-free` to require zero runtime representation adapters
 after packing and distribution. `--shape-bucket-segment` selects the declared
 shape bucket for specialization. Both controls can be used together.
 
-The standalone package keeps FTT as well as the NTT/IQ4 backend and the SM120
+The standalone package keeps FTT as well as the IQ4 backend and the SM120
 native consumer. Install dependencies through the `flagmega` package extra.
 
 ## Workspace implementation summary
@@ -95,7 +95,7 @@ native consumer. Install dependencies through the `flagmega` package extra.
 | `diagnostics` | Pass/stage Before and After directories, per-function names, dump flags, editable Python IR and readable `.il`/`.script` companions. |
 | `evaluator`, `artifacts` | Lazy constant islands compatible with graph/egraph rewriting, reference evaluation, readonly-data materialization/cache, section hashes and artifact validation. |
 | `targets` | Target-machine capabilities, selection policies, implementation catalogs and launch/package contracts, separated from model import. |
-| `codegen/triton` | Kernel-family/variant/platform templates; function-level producer/consumer regions; reusable decode functions, kernel definitions and tensor-map tables. |
+| `codegen/triton` | Templates in `kernels/<category>/<family>/` and operation-specific modules in `renderers/<category>/`, `candidates/<category>/`, and `microkernels/<category>/`. Shared infrastructure lives in `abi/`, `layout/`, `descriptors/`, and `programs/`. |
 | `runtime` | Prepared launches, argument binding, persistent state, descriptors, compiler scratch and explicit resource/spill validation. |
 | `serving` | Standalone artifact-only prompt prefill and decode, chat templates, prefix-cache reuse, sampling, interactive CLI and per-turn performance metrics. |
 
@@ -195,7 +195,7 @@ or source strings are needed.
 
 ```python
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.softmax import Softmax
+from flagmega.ir.ops.nn import Softmax
 
 @fm.fusion(fm.tensor_type("bfloat16", (4, 32)))
 def widen(value):
@@ -217,7 +217,7 @@ Existing rules do not implicitly treat a fused call as a naked op; a rule that
 understands these boundaries declares `supports_fusion=True`. Fusion bodies
 participate in inference-cache keys, e-graph identity and cost accounting.
 
-The PyNTT target registers shared Pattern rules in the existing
+The PyFTT target registers shared Pattern rules in the existing
 `FuseDistributedOps` DataflowPass. Automatic fusion currently covers unary
 casts/activations around **elementwise and scalar-axis softmax** kernels.
 Elementwise supports explicit vectorized-cast lane repacking. Manually authored
@@ -245,7 +245,7 @@ unsupported bodies/families, partial reductions and effectful boundaries;
 they never silently drop a Fusion. Other kernel families require explicit
 boundary-emitter support before they can use this facility.
 
-`FuseDistributedOps` also forms `NTT.PagedAttentionGatedCombine` from a private
+`FuseDistributedOps` also forms `FTT.PagedAttentionGatedCombine` from a private
 attention combine followed by `attention * sigmoid(gate)`. Unlike a unary
 `Fusion`, this op has four explicit operands: max/sum/acc partial states and
 the gate. It preserves both BF16 producer rounding boundaries and the final
@@ -665,10 +665,10 @@ separately. The device implementation neither selects ownership nor reads
 another owner's Q/K elements. Full-head normalization, the untouched normalized
 tail, cache writes and sequence advancement remain part of the contract.
 
-`NTT.AddNormStats` (`F.ntt.add_norm_stats`) adds two values and returns the
+`FTT.AddNormStats` (`F.ftt.add_norm_stats`) adds two values and returns the
 rounded sum plus additive normalization statistics. Its first input may be
 materialized or Sum-partial; it does not perform a matrix multiplication or
-require a MatMul producer. `NTT.MatMulNormStats` is the distinct operation that
+require a MatMul producer. `FTT.MatMulNormStats` is the distinct operation that
 also performs the projection. The former `MatMulNormStatsCombine` name is not
 an alias; regenerate old checkpoints from an earlier stage when resuming.
 
@@ -685,7 +685,7 @@ For a multi-result producer, a value publication and a statistics reduction
 share the same input-completion barrier. Search charges that barrier once per
 invocation, including callee returns, while retaining each reduction's data
 transfer and arithmetic costs. Independent producers never share completion.
-PyNTT applies its canonical-storage view proof to callee-owned return values
+PyFTT applies its canonical-storage view proof to callee-owned return values
 as well as internal uses, rather than requiring an artificial copy at every
 function return. This does not grant canonical provenance to an unknown
 function parameter or turn a Partial reduction into a view.
@@ -861,11 +861,9 @@ raises, so a new renderer construct surfaces as a codegen error instead of
 wrong arithmetic.
 
 The emitted source is built against **FTT** (FlagMega Tensor Template), a small
-C++20 header library under `codegen/cpp/ftt/include/ftt`, modelled on nncase's
-NTT and scoped to what the FlagMega IR emits. Two deliberate differences from
-NTT: shapes are always fixed, because the IR resolves every extent before a
-codegen package plan exists; and tensors are views only, because generated
-kernels never allocate. Arch dispatch follows NTT's pattern — `ftt.h` includes
+C++20 header library under `codegen/cpp/ftt/include/ftt`, for fixed-shape tensor operations. The IR resolves every extent before codegen,
+and generated kernels operate on caller-owned tensor views without allocating.
+For architecture dispatch, `ftt.h` includes
 `arch/<name>/{arch_types,primitive_ops}.h`, and adding a target means adding a
 sibling directory rather than touching the layers above. Iluvatar BI-V150 is
 the first arch.
@@ -966,13 +964,19 @@ Latest targeted validation before publication:
 | Selected native MLIR/LLVM tests | 205 passed, 13 pre-existing failures; unchanged failure set |
 | Single-layer/full-model artifacts | Manifest, IR, readonly data and three-step references passed |
 
-These numbers are targeted results, not a claim that the entire Triton test
-matrix is green. Tests are under `python/test/flagmega`, `python/test/tle` and
-`third_party/tle/{test,unittest}`. For example:
+In the historical FlagTree monorepo, these tests lived under
+`python/test/flagmega`, `python/test/tle`, and `third_party/tle/{test,unittest}`.
+Run the codegen, runtime, and target implementation-model tests from the
+standalone FlagMega checkout with the following command.
 
 ```sh
-python -m pytest python/test/flagmega/codegen python/test/flagmega/runtime \
-  python/test/flagmega/targets/nvidia/test_implementation_model.py -q
+python -m pytest tests/codegen tests/runtime tests/targets/nvidia/test_implementation_model.py -q
+```
+
+Run the native TLE tests from the FlagTree checkout after building FlagTree.
+The paths below use the FlagTree build directory from the historical validation.
+
+```sh
 lit -v build/cmake.linux-x86_64-cpython-3.10/third_party/tle/test \
   build/cmake.linux-x86_64-cpython-3.10/test/Conversion/allocate_warp_groups.mlir
 ```

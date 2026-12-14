@@ -7,10 +7,10 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.codegen.triton import render_triton_package
-from flagmega.codegen.triton.sparse_experts.common import _axis_capacity_is_active
+from flagmega.codegen.triton.renderers.moe.sparse_common import _axis_capacity_is_active
 from flagmega.compiler import Compiler
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
 from tests.codegen.triton.kernels.sparse_experts.helpers import stage_module
 from tests.codegen.triton.kernels.sparse_experts.test_routes import route_module

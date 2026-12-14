@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TIR graph analyses and transformations."""
 
+from flagmega._module_relocations import register_shadowed_module_aliases as _register_shadowed_module_aliases
+
 from .projection_residual_norm import (
     ProjectionResidualNormMatch,
     find_projection_residual_norm_matches,
@@ -11,39 +13,39 @@ from .projection_logits_argmax import (
     find_projection_logits_argmax_matches,
 )
 from .norm_consumer import NormConsumerMatch, find_norm_consumer_matches
-from .fuse_rms_packed_dense_glu import CompleteRmsGluMatch, find_complete_rms_glu_matches, fuse_rms_packed_dense_glu
+from .rms_packed_dense_glu import CompleteRmsGluMatch, find_complete_rms_glu_matches, fuse_rms_packed_dense_glu
 from .materialize_kernel_functions import (
     MaterializeKernelPrimFunctionsPass,
     materialize_kernel_prim_functions,
 )
-from .materialize_kernel_definitions import (
+from .kernel_definitions import (
     MaterializeKernelDefinitionsPass, materialize_kernel_definitions,
 )
-from .bind_prim_function_buffers import BindPrimFunctionBuffersPass, bind_prim_function_buffers
-from .fuse_bank_qkv_weights import fuse_bank_qkv_weights
-from .canonicalize_packed_qkv_weights import (
+from .prim_function_buffers import BindPrimFunctionBuffersPass, bind_prim_function_buffers
+from .bank_qkv_weights import fuse_bank_qkv_weights
+from .packed_qkv_weights import (
     CanonicalizePackedQKVWeightsPass,
     canonicalize_packed_qkv_weights,
 )
-from .fuse_gather_reduce_norm_apply import (
+from .gather_reduce_norm_apply import (
     FuseGatherReduceNormApplyPass,
     fuse_gather_reduce_norm_apply,
 )
-from .fuse_gather_reduce_add_norm_apply import (
+from .gather_reduce_add_norm_apply import (
     FuseGatherReduceAddNormApplyPass,
     fuse_gather_reduce_add_norm_apply,
 )
 from .specialize_prim_function_layouts import (
     specialize_prim_functions_for_buffer_layouts,
 )
-from .lower_transfer_pipeline_regions import lower_transfer_pipeline_regions
-from .lower_tuple_boxing import lower_tuple_boxing
-from .materialize_execution_functions import materialize_execution_functions
-from .materialize_memory_synchronization import (
+from .transfer_pipeline_regions import lower_transfer_pipeline_regions
+from .tuple_boxing import lower_tuple_boxing
+from .execution_functions import materialize_execution_functions
+from .memory_synchronization import (
     materialize_memory_synchronization,
     memory_synchronization_from_execution_functions,
 )
-from .plan_function_memory import (
+from .function_memory import (
     FUNCTION_MEMORY_PLACEMENT_SCHEMA,
     MEMORY_SPACE_METADATA,
     plan_function_memory,
@@ -83,4 +85,6 @@ __all__ = [
     "lower_tuple_boxing",
 ]
 
-from .fuse_partial_rms_packed_dense_matmul_glu import fuse_partial_rms_packed_dense_matmul_glu
+from .partial_rms_packed_dense_matmul_glu import fuse_partial_rms_packed_dense_matmul_glu
+
+_register_shadowed_module_aliases(__name__)

@@ -1,0 +1,72 @@
+# flagmega-kernel: dense_matmul/split_n_gemv platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro load_operands(call, indent) %}
+{{ indent }}_fm_x = tl.load({{ call.source }} + ({{ call.source_offset }}), mask={{ call.source_active }}, other=0.0{% if call.eviction_policy %}, eviction_policy="evict_last"{% endif %}).to(tl.float32)
+{% for col in range(call.tile_n) %}
+{{ indent }}_fm_n = _fm_base_n + {{ col }}
+{{ indent }}_fm_w{{ col }} = tl.load({{ call.weight }} + ({{ call.weight_offset }}), mask=(_fm_n < {{ call.n }}) & (_fm_k < {{ call.k }}), other=0.0{% if call.eviction_policy %}, eviction_policy="{{ call.eviction_policy }}"{% endif %}).to(tl.float32)
+{% if call.family == "dense_matmul_glu" %}
+{{ indent }}_fm_up{{ col }} = tl.load({{ call.up_weight }} + ({{ call.up_offset }}), mask=(_fm_n < {{ call.n }}) & (_fm_k < {{ call.k }}), other=0.0).to(tl.float32)
+{% endif %}
+{% endfor %}
+{% endmacro %}
+{% for call in render_calls | default(()) %}
+{% if call.family == split_n_family | default("dense_matmul") and call.variant == "split_n_gemv" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.low_precision %}
+{% include "kernels/matmul/dense_matmul/_split_n_lowp.py.jinja" %}
+{% else %}
+    _fm_base_n = tl.program_id(0) * {{ call.tile_n }}
+{% if call.k <= call.block_k %}
+    _fm_k = tl.arange(0, {{ call.block_k }})
+{{ load_operands(call, "    ") }}
+{% for col in range(call.tile_n) %}
+    _fm_acc{{ col }} = _fm_x * _fm_w{{ col }}
+{% if call.family == "dense_matmul_glu" %}
+    _fm_acc_up{{ col }} = _fm_x * _fm_up{{ col }}
+{% endif %}
+{% endfor %}
+{% else %}
+{% for col in range(call.tile_n) %}
+    _fm_acc{{ col }} = tl.full(({{ call.block_k }},), 0.0, tl.float32)
+{% if call.family == "dense_matmul_glu" %}
+    _fm_acc_up{{ col }} = tl.full(({{ call.block_k }},), 0.0, tl.float32)
+{% endif %}
+{% endfor %}
+    for _fm_block in tl.range(0, {{ (call.k + call.block_k - 1) // call.block_k }}):
+        _fm_k = _fm_block * {{ call.block_k }} + tl.arange(0, {{ call.block_k }})
+{{ load_operands(call, "        ") }}
+{% for col in range(call.tile_n) %}
+        _fm_acc{{ col }} = tl.fma(_fm_x, _fm_w{{ col }}, _fm_acc{{ col }})
+{% if call.family == "dense_matmul_glu" %}
+        _fm_acc_up{{ col }} = tl.fma(_fm_x, _fm_up{{ col }}, _fm_acc_up{{ col }})
+{% endif %}
+{% endfor %}
+{% endif %}
+{% for col in range(call.tile_n) %}
+    _fm_n = _fm_base_n + {{ col }}
+    _fm_result{{ col }} = tl.sum(_fm_acc{{ col }}, 0)
+{% if call.family == "dense_matmul_glu" %}
+    _fm_gate{{ col }} = _fm_result{{ col }}.to({{ call.output_type }}).to(tl.float32)
+    _fm_post_up{{ col }} = tl.sum(_fm_acc_up{{ col }}, 0).to({{ call.output_type }}).to(tl.float32)
+{% if call.gate_clamp_max is not none %}
+    _fm_gate{{ col }} = tl.minimum(_fm_gate{{ col }}, {{ call.gate_clamp_max }})
+{% endif %}
+{% if call.up_clamp is not none %}
+    _fm_post_up{{ col }} = tl.clamp(_fm_post_up{{ col }}, -{{ call.up_clamp }}, {{ call.up_clamp }})
+{% endif %}
+    _fm_act{{ col }} = _fm_gate{{ col }} * tl.sigmoid(_fm_gate{{ col }})
+{% if call.round_activation %}
+    _fm_act{{ col }} = _fm_act{{ col }}.to({{ call.output_type }}).to(tl.float32)
+{% endif %}
+    _fm_result{{ col }} = _fm_act{{ col }} * _fm_post_up{{ col }}
+{% endif %}
+    tl.store({{ call.result }} + ({{ call.result_offset }}), _fm_result{{ col }}.to({{ call.output_type }}), mask=({{ call.result_active }}) & ({{ call.writer_active }}))
+{% endfor %}
+
+
+{% endif %}
+{% endif %}
+{% endfor %}

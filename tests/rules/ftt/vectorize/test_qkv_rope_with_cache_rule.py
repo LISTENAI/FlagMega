@@ -12,7 +12,7 @@ from flagmega.evaluator import (
     TorchEvaluator,
     create_paged_attention_state,
 )
-from flagmega.ir.ops.nn._paged_attention_state import (
+from flagmega.ir.ops.nn.attention._paged_attention_state import (
     PagedAttentionStateConfig, )
 from flagmega.rules import DataflowRewriter, RewriteRule
 from flagmega.rules.ftt.vectorize import VectorizeQKVRoPEWithCache

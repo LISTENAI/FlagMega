@@ -13,13 +13,17 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir import SBP, DistributedType, Node
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.ops.core import tensor_nbytes
-from flagmega.ir.ops.nn._sparse_experts import lanes, role_axes, scale_policy
-from flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
-from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
-from flagmega.ir.ops.nn.sparse_experts_dispatch import SparseExpertsDispatch
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.quantized.gated_block_scaled_matmul import GatedBlockScaledMatMul
+from flagmega.ir.ops.nn.moe.routed_bank_down import RoutedBankDown
+from flagmega.ir.ops.nn.moe.routed_bank_gate_up import RoutedBankGateUp
+from flagmega.ir.ops.nn.moe._sparse_experts import lanes, role_axes, scale_policy
+from flagmega.ir.ops.nn.moe.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine
+from flagmega.ir.ops.nn.moe.sparse_experts_dispatch import SparseExpertsDispatch
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.passes.auto_distributed.candidates import DistributedCandidate, DistributedCandidateProviderBase
+from flagmega.passes.auto_distributed.inference_providers import memory_cost_factors
 
 
 def _axis_policies(context, tensor, axis, sources=()):
@@ -52,8 +56,8 @@ def _candidate(context, definition, tensors, policies, partials=None):
         f"distribution.{context.source_call.id}.{definition.functional_name}",
         output,
         inputs,
-        context.operation_cost_model.get_latency(factors, output) if factors is not None else min(
-            tensor_nbytes(output) or 1_000_000, 2_000_000_000),
+        context.operation_cost_model.get_latency(
+            factors if factors is not None else memory_cost_factors(output, inputs), output),
         f"{definition.functional_name}-operand-sbp",
         objective_kind="analytic" if factors is not None else "heuristic",
         objective_model=context.operation_cost_model.identity
@@ -68,6 +72,39 @@ def _source_tensors(context, definition):
         parameter.name: tensor_of(context.module.node_map[parameter.read(context.source_call.inputs)].type)
         for parameter in definition.input_parameters
     }
+
+
+class RoutedBankGateUpCandidateProvider(DistributedCandidateProviderBase):
+    op_names = frozenset({RoutedBankGateUp.op_name})
+    allows_partial_inputs = False
+    is_exhaustive = True
+
+    def _enumerate_candidates(self, context):
+        definition = RoutedBankGateUp
+        # The Triton renderer requires one owner with a full chip buffer.
+        return (_candidate(context, definition, _source_tensors(context, definition), {}),)
+
+
+class RoutedBankDownCandidateProvider(DistributedCandidateProviderBase):
+    op_names = frozenset({RoutedBankDown.op_name})
+    allows_partial_inputs = False
+    is_exhaustive = True
+
+    def _enumerate_candidates(self, context):
+        definition = RoutedBankDown
+        # The Triton renderer requires one owner with a full chip buffer.
+        return (_candidate(context, definition, _source_tensors(context, definition), {}),)
+
+
+class GatedBlockScaledMatMulCandidateProvider(DistributedCandidateProviderBase):
+    op_names = frozenset({GatedBlockScaledMatMul.op_name})
+    allows_partial_inputs = False
+    is_exhaustive = True
+
+    def _enumerate_candidates(self, context):
+        definition = GatedBlockScaledMatMul
+        # The Triton renderer requires full activation and packed weight rows.
+        return (_candidate(context, definition, _source_tensors(context, definition), {}),)
 
 
 class SparseExpertsGateUpCandidateProvider(DistributedCandidateProviderBase):

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Function-boundary transformations shared by middle-end stages."""
 
+from flagmega._module_relocations import register_shadowed_module_aliases as _register_shadowed_module_aliases
+
 from .graph import (
     callee_first_functions,
     function_nodes,
@@ -9,7 +11,7 @@ from .graph import (
     static_function_invocation_counts,
     static_node_invocation_counts,
 )
-from .form_add_norm_stats import (
+from .add_norm_stats import (
     FormAddNormStatsPass,
     form_add_norm_stats,
 )
@@ -48,3 +50,5 @@ __all__ = [
     "thread_norm_stats_across_function_boundaries",
     "sink_norm_stats_boxing_across_function_boundaries",
 ]
+
+_register_shadowed_module_aliases(__name__)

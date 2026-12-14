@@ -14,6 +14,15 @@ The importer reads `config.json` for directory checkpoints and GGUF metadata for
 It resolves the model family from `architectures` and `model_type`; there is no `--arch`
 flag and no guessing from filenames.
 
+For a split Qwen4 IQ4_XS checkpoint, pass the first `.gguf` shard as `--model`.
+Keep the remaining numbered shards and the matching `ple-…-IQ4_NL.gguf` in the same directory.
+FlagMega verifies the split order from GGUF metadata and reads the packed PLE rows from the sidecar.
+The decode graph quantizes activations in 32-element Q8_1 groups for the native IQ4_XS,
+Q4_K, Q5_K, and Q6_K projections. The executable stores the weights in their GGUF encodings.
+IQ4_XS projections retain FP32 activation scales. Q5_K projections use the DS4 layout,
+which stores two independently rounded FP16 fields for the activation scale and group sum.
+The decoder activations and recurrent convolution state are FP32. The attention K/V cache is FP16.
+
 ## Supported families
 
 | Family | Importer | Config keys | Modes |
@@ -22,6 +31,7 @@ flag and no guessing from filenames.
 | Qwen3 | `qwen3` | `Qwen3ForCausalLM` / `qwen3` | decode-1, prefill |
 | Qwen3.5 dense | `qwen3.5` | `Qwen3_5ForConditionalGeneration` / `qwen3_5` | decode-1, layer 0 only |
 | Qwen3.5 / Qwen3.8 MoE | `qwen3.5_moe` | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` / `qwen3_5_moe` | decode-1, prefill |
+| Qwen4 MoE | `qwen4_moe` | `Qwen4MoeForConditionalGeneration` / `qwen4_moe` / GGUF `qwen4exp` | decode-1 |
 | GLM5 MoE | `glm5_moe` | `Glm5NextForConditionalGeneration` / `glm5_next_text` | decode-1 |
 | DFlash | `dflash` | `DFlashForCausalLM` / `dflash` | decode-1 |
 

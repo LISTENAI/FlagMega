@@ -5,7 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
+from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
 from flagmega.options import CompileOptions
 
 

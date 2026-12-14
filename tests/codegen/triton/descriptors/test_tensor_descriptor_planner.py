@@ -6,7 +6,7 @@ import pytest
 from math import prod
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.tensor_descriptor_planner import (
+from flagmega.codegen.triton.descriptors.tensor_descriptor_planner import (
     packed_distributed_tensor_map_table_request,
     packed_owner_prefix_tensor_map_table_request,
 )

@@ -5,8 +5,8 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from tests.sparse_experts.helpers import operand_types, operands
 
 B = fm.SBP.broadcast()

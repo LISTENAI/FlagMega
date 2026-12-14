@@ -9,7 +9,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from flagmega.codegen.triton.candidates.routing import StagedRoutingCandidateProvider
+from flagmega.codegen.triton.candidates.moe.staged_routing import StagedRoutingCandidateProvider
 from flagmega.compiler import Compiler
 from flagmega.errors import CodegenError, IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator

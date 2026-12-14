@@ -62,7 +62,10 @@ def _run(path, values, shape, dtype):
         GeneratedTirCallGraphModule.prepare(runtime, *args)
         GeneratedTirCallGraphModule.run_into(runtime, *args)
         torch.cuda.synchronize()
-        assert runtime.resource_report["spill_bytes"] == 0
+        resources = runtime.resource_report
+        if isinstance(resources, dict):
+            resources = (resources,)
+        assert resources and all(report["spill_bytes"] == 0 for report in resources)
         return output.cpu()
     finally:
         runtime.close()

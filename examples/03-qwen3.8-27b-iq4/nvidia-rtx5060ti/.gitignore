@@ -1,7 +1,5 @@
-__pycache__/
-**/__pycache__/
 /.local
-# Exported for local inspection only; the tracked artifacts keep one codegen
-# module and the text IR dumps to stay reviewable.
-/artifacts/generated/program_sources/
-/artifacts/ir/bufferized_tir/final.py
+**/assets/*.bin
+.flagmega-rdata-cache/
+__pycache__/
+*.pyc

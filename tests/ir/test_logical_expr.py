@@ -3,7 +3,7 @@
 """A predicate over dimensions is an expression, not stored data."""
 
 import pytest
-from flagmega.codegen.triton.dimension_expression import emit_logical
+from flagmega.codegen.triton.layout.dimension_expression import emit_logical
 from flagmega.errors import IRSchemaError
 from flagmega.ir import (
     BoolConst,

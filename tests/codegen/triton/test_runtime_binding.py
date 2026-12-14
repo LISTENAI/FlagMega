@@ -4,10 +4,10 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.call_abi import describe_function_call_abi
-from flagmega.codegen.triton.function_call import (
+from flagmega.codegen.triton.abi.call_abi import describe_function_call_abi
+from flagmega.codegen.triton.programs.function_call import (
     emit_function_call_arguments, )
-from flagmega.codegen.triton.runtime_binding import (
+from flagmega.codegen.triton.abi.runtime_binding import (
     describe_function_runtime_binding, )
 from flagmega.passes.tir import (
     bind_prim_function_buffers,
@@ -230,7 +230,7 @@ def test_nested_call_arguments_follow_callee_signature_and_storage_bases():
 
 
 def test_nested_calls_reuse_the_verified_package_binding(monkeypatch):
-    from flagmega.codegen.triton import function_call
+    from flagmega.codegen.triton.programs import function_call
 
     module = _nested_rdata_module()
     caller = describe_function_runtime_binding(module)

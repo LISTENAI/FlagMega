@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """PackedMatMul distribution relations derived from its operand layouts."""
 
-from flagmega.ir.backend import backend_for
 from itertools import combinations, product
 from math import prod
 from dataclasses import replace
@@ -13,14 +12,13 @@ from flagmega.ir import (
     is_distributable, scale_split_units,
 )
 from flagmega.ir.distributed_inference import broadcast_ir_type, tensor_of
-from flagmega.ir.ops.core import tensor_nbytes
-from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul as _ftt_PackedMatMul
-from flagmega.ir.ops.ntt.packed_matmul import PackedMatMul as _ntt_PackedMatMul
 from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
 from flagmega.passes.auto_distributed.candidates import (
     DistributedCandidate, DistributedCandidateContext,
     DistributedCandidateProviderBase,
 )
+
+from flagmega.passes.auto_distributed.inference_providers import memory_cost_factors
 
 
 class PackedMatMulCandidateProvider(DistributedCandidateProviderBase):
@@ -38,7 +36,6 @@ class PackedMatMulCandidateProvider(DistributedCandidateProviderBase):
     def _enumerate_candidates(
         self, context: DistributedCandidateContext,
     ) -> tuple[DistributedCandidate, ...]:
-        PackedMatMul = _ntt_PackedMatMul if backend_for(context.module, context.source_call) == "ntt" else _ftt_PackedMatMul
         node = context.source_call
         if len(context.available_input_types) != len(PackedMatMul.input_parameters):
             return ()
@@ -73,11 +70,8 @@ class PackedMatMulCandidateProvider(DistributedCandidateProviderBase):
             results.append(DistributedCandidate(
                 f"distribution.{node.id}.packed_matmul",
                 output, inputs,
-                (
-                    context.operation_cost_model.get_latency(factors, output)
-                    if factors is not None
-                    else min(tensor_nbytes(output) or 1_000_000, 2_000_000_000)
-                ),
+                context.operation_cost_model.get_latency(
+                    factors if factors is not None else memory_cost_factors(output, inputs), output),
                 "packed-matmul-operand-sbp",
                 objective_kind="analytic" if factors is not None else "heuristic",
                 objective_model=(

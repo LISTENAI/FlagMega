@@ -8,7 +8,7 @@ import struct
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.readonly_scalars import ReadonlyScalarAnalysis
+from flagmega.codegen.triton.layout.readonly_scalars import ReadonlyScalarAnalysis
 from flagmega.passes.constants import freeze_constant_islands
 
 

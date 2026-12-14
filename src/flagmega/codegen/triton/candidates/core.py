@@ -6,10 +6,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from flagmega.errors import CodegenError
 from flagmega.ir import Candidate, IRModule, Node
+from flagmega.ir.tir.transfer_pipeline_validation import transfer_dtype_mismatch
 from flagmega.codegen.triton.implementation import (
     TritonImplementation,
     TritonImplementationModel,
@@ -66,9 +67,15 @@ class TritonCandidateContext:
     def implementations(
         self,
         family: str,
+        *,
+        node: Node | None = None,
         **contract: object,
     ) -> tuple[TritonImplementation, ...]:
-        return self.implementation_model.find(family, **contract)
+        implementations = self.implementation_model.find(family, **contract)
+        if node is None:
+            return implementations
+        argument_types = tuple(self.module.node_map[value].type for value in node.inputs)
+        return tuple(impl for impl in implementations if transfer_dtype_mismatch(impl, argument_types) is None)
 
     def configure_implementation(
         self,
@@ -124,12 +131,17 @@ class TritonCandidateContext:
         family: str,
         candidates: tuple[Candidate, ...],
         *,
+        node: Node | None = None,
         portable_fallback: str | None = None,
     ) -> str:
+        from flagmega.codegen.triton.cost_model import CostContext
+
+        cost_context = CostContext(self.module, self.target, node, candidates) if node is not None and self.target is not None else None
         return self.implementation_model.choose_default(
             family,
             tuple(candidate.id for candidate in candidates),
             portable_fallback=portable_fallback,
+            cost_context=cost_context,
         )
 
 
@@ -187,3 +199,39 @@ __all__ = [
     "TritonCandidateProvider",
     "TritonCandidateProviderRegistry",
 ]
+
+
+def _proposal(
+    candidates: tuple[Candidate, ...],
+    default: str | None = None,
+) -> TritonCandidateProposal:
+    return TritonCandidateProposal(candidates, default or candidates[0].id)
+
+
+def _default_proposal(context, node, family, candidates):
+    if not candidates:
+        return None
+    default = context.choose_default(family, candidates, node=node, portable_fallback=candidates[0].id)
+    return TritonCandidateProposal(candidates, default)
+
+
+class _NamedFamilyCandidateProvider:
+    """Offer every owner-local implementation of the family named by the op.
+
+    Operations whose semantic name is already the kernel family need no routing
+    decision: the target's implementation model decides which variants exist,
+    and the portable ``tir.<family>.local`` is the default.
+    """
+
+    op_names = frozenset()
+    family_aliases: ClassVar[dict[str, str]] = {}
+
+    def propose(self, node, context):
+        family = self.family_aliases.get(node.op, node.op.removeprefix("nn."))
+        candidates = tuple(
+            context.configure_implementation(implementation)
+            for implementation in context.implementations(family, indexing="local"))
+        if not candidates:
+            return None
+        return TritonCandidateProposal(
+            candidates, context.choose_default(family, candidates, node=node, portable_fallback=f"tir.{family}.local"))

@@ -20,7 +20,7 @@ def test_standalone_rope_rotates_only_its_prefix(tmp_path, dtype, head, rotary):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    template = Path(flagmega.__file__).parent / "codegen/triton/kernels/rope/decode.py.jinja"
+    template = Path(flagmega.__file__).parent / "codegen/triton/kernels/attention/rope/decode.py.jinja"
     source = ("import triton\nimport triton.language as tl\nfrom triton.language.extra.cuda import libdevice\n" +
               Template(template.read_text()).render())
     path = tmp_path / "standalone.py"

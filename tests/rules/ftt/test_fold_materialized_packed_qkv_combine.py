@@ -4,7 +4,7 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.packed_qkv_combine import (
+from flagmega.passes.graph.matmul.packed_qkv_combine import (
     fold_materialized_packed_qkv_parallel_linear_combine, )
 from flagmega.passes.rewriter import DataflowPass
 from flagmega.rules.ftt import (

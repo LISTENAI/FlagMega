@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt into the existing typed PostOps rules for packed accumulator casts."""
 
-from flagmega.codegen.triton.fusion import can_fuse
+from flagmega.ir.fusion_contracts import can_fuse
 from flagmega.passes.rewriter import DataflowPass
 from flagmega.rules.neutral.pre_post_ops import pre_post_ops_rules
 from flagmega.rules.neutral.post_ops_view import post_ops_through_view_rules
@@ -26,8 +26,8 @@ def fuse_packed_accumulator_casts(module, *, predicate=None):
     return DataflowPass(
         "FusePackedAccumulatorCast",
         (
-            *pre_post_ops_rules(("ntt.packed_matmul", 'ftt.packed_matmul'), supported),
-            *post_ops_through_view_rules(("ntt.packed_matmul", 'ftt.packed_matmul'), supported, views=("distributed.sharded_view",)),
+            *pre_post_ops_rules(("ftt.packed_matmul",), supported),
+            *post_ops_through_view_rules(("ftt.packed_matmul",), supported, views=("distributed.sharded_view",)),
         ),
         rewrite_constants=False,
     ).run(module)

@@ -7,8 +7,8 @@ from flagmega import ir as fm
 from flagmega.evaluator import CheckpointWeightResolver, DictWeightResolver, TorchEvaluator
 from flagmega.importer import Qwen35MoeImporter
 from flagmega.importer.qwen3_5_moe.decoder import rms_norm
-from flagmega.ir.ops.nn._gdn_state import create_gdn_state
-from flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
+from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
 from tests.importer.qwen3_5_moe.helpers import checkpoint
 
 

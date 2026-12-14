@@ -23,7 +23,7 @@ def test_hybrid_split_k_n_uses_a_mesh_parameterized_generic_template():
         "nvidia",
         "sm90",
     )
-    assert registry.resolve(spec) == ("kernels/dense_matmul/split_k_n_packed_k_major_gemv.py.jinja")
+    assert registry.resolve(spec) == ("kernels/matmul/dense_matmul/split_k_n_packed_k_major_gemv.py.jinja")
     source = registry.render_kernel(spec, {}).source
     compile(source, "split_k_n_packed_k_major_gemv.py", "exec")
 
@@ -70,7 +70,7 @@ def test_amd_split_k_n_asserts_only_a_proven_k_run():
     generic = KernelTemplateSpec("dense_matmul", "split_k_n_packed_k_major_gemv")
     amd = KernelTemplateSpec("dense_matmul", "split_k_n_packed_k_major_gemv", "amd", "gfx1201")
     assert TritonTemplateRegistry().resolve(amd) == (
-        "kernels/dense_matmul/platforms/amd/split_k_n_packed_k_major_gemv.py.jinja")
+        "kernels/matmul/dense_matmul/platforms/amd/split_k_n_packed_k_major_gemv.py.jinja")
     hinted = _render(amd, _split_k_n_call(16))
     compile(hinted, "amd_split_k_n.py", "exec")
     assert "tl.max_contiguous(tl.multiple_of(" in hinted and "[1, 16]" in hinted

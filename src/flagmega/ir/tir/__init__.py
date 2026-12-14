@@ -70,7 +70,12 @@ from flagmega.ir.tir.transfer_pipeline_channel import TIRTransferPipelineChannel
 from flagmega.ir.tir.inplace_transfer_partition import TIRInplaceTransferPartition
 from flagmega.ir.tir.transfer_pipeline_contract import TIRTransferPipelineContract
 from flagmega.ir.tir.value_ref import ValueRef
-from flagmega.ir.tir.workspace_requirement import WorkspaceLifetime, WorkspaceRequirement
+from flagmega.ir.tir.workspace_requirement import (
+    WorkspaceLifetime,
+    WorkspaceRequirement,
+    auxiliary_workspace_memory_space,
+    register_auxiliary_workspace_memory_space,
+)
 from flagmega.ir.tir.serialization import tir_from_data, tir_to_data
 from flagmega.ir.tir.visitor import TIRRewriter, TIRVisitor, estimate_tir_cost, iter_tir_children
 from flagmega.ir.tir.verify import verify_prim_function
@@ -93,6 +98,7 @@ __all__ = [
     "PrimParameterRole", "Range", "Return", "ReturnBinding", "ScalarVar", "Sequential",
     "T", "TIRAuxiliaryConsumerContract", "TIRCost", "TIRMicroKernelSelection", "TIRNode", "TIRRewriter", "TIRSharedWorkspaceDescriptor", "TIRStmt", "TIRTransferPipelineChannel", "TIRTransferPipelineContract", "TIRValue", "TIRVisitor",
     "estimate_tir_cost", "execution_calls_of", "execution_items_of", "iter_tir_children", "make_buffer_plan", "tir_from_data", "tir_to_data",
+    "auxiliary_workspace_memory_space", "register_auxiliary_workspace_memory_space",
     "SynchronizationRange", "ValueRef", "WorkspaceLifetime", "WorkspaceRequirement", "kernel_dispatch_for_call", "kernel_dispatch_of", "kernel_execution_kind", "kernel_execution_kind_for_call", "verify_buffer_plan",
     "verify_execution_functions", "verify_prim_function", "synchronization_scope_name",
 ]

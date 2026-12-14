@@ -36,9 +36,9 @@ compiler's decisions; you can open the decision, change it, and continue from wh
 | | |
 | --- | --- |
 | **Editable at every stage** | Python IR is an executable serialization format, not a debug dump. Emit a stage, edit it, verify it, resume. `flagmega stage`, `resume`, `replay`, `diff`, `select`. |
-| **One IR, two codegen backends** | The same buffer plan and call ABI produce Triton Python (default) or C++ against FTT, a small C++20 header library modelled on nncase's NTT. Backend choice is recorded in the artifact. |
+| **One IR, two codegen backends** | The same buffer plan and call ABI produce Triton Python (default) or C++ against FTT, a small C++20 header library for static-shape vector and tensor ops (see [the third-party license](src/flagmega/codegen/cpp/ftt/THIRD-PARTY-LICENSE)). Backend choice is recorded in the artifact. |
 | **Numerical contracts are explicit** | Import profiles name their source runtime (`nncase`, vLLM levels). Rounding boundaries are preserved through fusion and lowering; relaxed transforms are labeled as relaxed. |
-| **Agent-ready by construction** | Every command has a stable JSON envelope (`flagmega.cli/v1`) and typed exit codes. `AGENTS.md`, `llms.txt`, and the `flagmega-developer` skill give an agent a short contract and a long toolchain. |
+| **Agent-ready by construction** | Every command has a stable JSON envelope (`flagmega.cli/v1`) and typed exit codes. `AGENTS.md`, `llms.txt`, and the `flagmega-developer` skill give an agent a short contract; `flagmega opt` enforces the optimization workflow in code. |
 | **Proof, not adjectives** | Examples ship measured numbers, matched baselines, and artifacts you can inspect. Where the result is a tie, it is reported as a tie. |
 
 ```mermaid
@@ -120,9 +120,10 @@ API, the IR is the edit surface, and every boundary is a file.
 
 1. Put an agent in the repository. It reads [`AGENTS.md`](AGENTS.md) — the short contract:
    commands, guardrails, and what counts as done.
-2. Optionally install the developer workflow from
-   [`skills/flagmega-developer/`](skills/flagmega-developer/SKILL.md). It adds scoped
-   optimization roles, signed revisions, profiling references, and workspace tools.
+2. For optimization, point it at
+   [`skills/flagmega-developer/`](skills/flagmega-developer/SKILL.md). The skill drives
+   `flagmega opt`, a state machine that measures SOTA, runs graph- and kernel-level loops,
+   and refuses any step or number it cannot verify.
 3. Hand it a goal, not a diff. For example:
 
 ```text
@@ -224,7 +225,7 @@ is [`docs/README.md`](docs/README.md). `llms.txt` is the compact machine-readabl
 | [`src/flagmega/`](src/flagmega/) | Python package and CLI: importers, IR, passes, targets, codegen, artifacts, runtime, serving |
 | [`tests/`](tests/) | Compiler, codegen, runtime, numerical, and CLI tests, organized by subsystem |
 | [`examples/`](examples/) | Runnable model tutorials with measured results and figure provenance |
-| [`skills/flagmega-developer/`](skills/flagmega-developer/) | Agent workflow, profiling references, and workspace tools |
+| [`skills/flagmega-developer/`](skills/flagmega-developer/) | The optimization skill: orchestrator contract, references, and expert/job prompts for `flagmega opt` |
 | [`docs/`](docs/) | The documentation set this README routes into |
 
 ## License

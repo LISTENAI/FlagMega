@@ -27,15 +27,13 @@ def ensure_registered() -> None:
     from flagmega.ir.ops import nn as _nn
     from flagmega.ir.ops import shapes as _shapes
     from flagmega.ir.ops import ftt as _ftt
-    from flagmega.ir.ops import ntt as _ntt
-    from flagmega.ir.ops import ntt as _ntt
     from flagmega.ir.ops import tensors as _tensors
     from flagmega.ir.ops import tir as _tir
 
     # Keep explicit references so static analyzers see these as intentional
     # side-effect imports rather than removable discovery machinery.
     assert (_builtin and _control and _distributed and _math and _nn and _shapes
-            and _ntt and _ftt and _tensors and _tir)
+            and _ftt and _tensors and _tir)
 
 
 ensure_registered()

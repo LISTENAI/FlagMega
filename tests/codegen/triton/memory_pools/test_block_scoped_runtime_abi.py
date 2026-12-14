@@ -4,8 +4,8 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.physical_access import emit_storage_pointer
-from flagmega.codegen.triton.runtime_binding import (
+from flagmega.codegen.triton.layout.physical_access import emit_storage_pointer
+from flagmega.codegen.triton.abi.runtime_binding import (
     describe_function_runtime_binding, )
 from flagmega.passes.tir import (
     bind_prim_function_buffers,

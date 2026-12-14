@@ -10,7 +10,7 @@ import pytest
 from flagmega import ir as fm
 from flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
 from flagmega.codegen.triton.tir_package import _kernel_source_event, _mesh_context
-from flagmega.codegen.triton.trace_config import TracePlan, digest
+from flagmega.codegen.triton.programs.trace_config import TracePlan, digest
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
 from flagmega.errors import CodegenError
 from tests.codegen.triton.distribution.test_norm_stats_execution_owners import _raw, _binding
@@ -186,7 +186,7 @@ def test_domain_precedes_unchanged_recorder_selection_and_replay_is_deterministi
 
 
 def nested_fixture(monkeypatch, mode):
-    from flagmega.codegen.triton import function_programs
+    from flagmega.codegen.triton.programs import function_programs
     # Constant lookup is a separately tested owning dependency. Real full-model
     # typed constants are also exercised by the task's nonpatched CPU probe.
     monkeypatch.setattr(function_programs, '_constant', lambda module, key: {'zero': 0}[key])
@@ -233,7 +233,7 @@ def test_reusable_owner_binds_actual_root_formal_and_static_projection(monkeypat
     'missing_formal'
 ])
 def test_reusable_unbound_dynamic_or_changed_context_rejects(monkeypatch, mode, mutation):
-    from flagmega.codegen.triton import function_programs
+    from flagmega.codegen.triton.programs import function_programs
     module, bindings, calls, descriptor, config = nested_fixture(monkeypatch, mode)
     events = descriptor['pipeline_schedule']['consumer_events']
     if mutation == 'changed_projection': events[0]['argument_expressions'] = ('tl.full((), 1, tl.int32)', )
@@ -249,7 +249,7 @@ def test_reusable_unbound_dynamic_or_changed_context_rejects(monkeypatch, mode, 
 @pytest.mark.parametrize('mode', ['ring', 'census'])
 @pytest.mark.parametrize('value', [True, False, 1, 0.0])
 def test_static_bool_state_actual_is_typed_and_not_an_integer_alias(monkeypatch, mode, value):
-    from flagmega.codegen.triton import function_programs
+    from flagmega.codegen.triton.programs import function_programs
     module, bindings, calls, descriptor, config = nested_fixture(monkeypatch, mode)
     bindings['decoder']['arguments'].append(
         {'buffer': 'advance', 'name': 'advance', 'runtime_value_kind': 'scalar', 'scalar_dtype': 'bool'})

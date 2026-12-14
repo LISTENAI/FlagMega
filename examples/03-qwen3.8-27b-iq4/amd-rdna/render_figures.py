@@ -9,7 +9,7 @@ round r and workload w, ``fm-{w}-r{r}.json`` (benchmark.py) and
    source file pin and the build identity (the audited summary);
 2. writes ``figures/sources/*.json``: the render inputs, pinned to that summary
    and bound to the skill's maintained figure templates;
-3. renders the SVGs with ``skills/flagmega-developer/scripts/render_workspace_figures.py``.
+3. renders the SVGs with ``flagmega.optimize.render.workspace``.
 
 Run it from the repository root. No value is estimated: a bar is the median of
 the measured round medians, its interval the smallest and largest round median.
@@ -23,12 +23,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from flagmega.optimize.render.workspace import template_binding
+
 EXAMPLE = Path(__file__).resolve().parent
 REPO = EXAMPLE.parents[2]
 FIGURES = EXAMPLE / 'figures'
-SKILL = REPO / 'skills' / 'flagmega-developer'
-RENDERER = SKILL / 'scripts' / 'render_workspace_figures.py'
-TEMPLATES = SKILL / 'assets' / 'workspace-figures'
 GPUS = {'gfx1201': 'Radeon AI PRO R9700 (gfx1201)', 'gfx1100': 'Radeon PRO W7900 (gfx1100)'}
 WORKLOADS = {'synthetic32': 'Synthetic32', 'chinese64': 'Chinese64'}
 LLAMA = 'llama.cpp 4413a19 (HIP)'
@@ -80,12 +79,6 @@ def collect(arch, directory, rounds):
     return runs
 
 
-def binding(template_id):
-    template = TEMPLATES / f'{template_id}.json'
-    return {'path': str(template.relative_to(REPO)), 'template_id': template_id, 'sha256': sha256(template),
-            'renderer_sha256': sha256(RENDERER)}
-
-
 def backend_source(data_path, data):
     rows, scenarios = [], []
     for arch, gpu in GPUS.items():
@@ -114,7 +107,7 @@ def backend_source(data_path, data):
                                'median of the round medians, the interval spans the smallest and largest.'),
         'provenance': [{'path': str(Path('..') / 'data' / data_path.name), 'sha256': sha256(data_path)}],
         'scenarios': scenarios, 'frameworks': ['FlagMega', LLAMA], 'rows': rows,
-        'template_binding': binding('backends'),
+        'template_binding': template_binding('backends'),
     }
 
 
@@ -129,7 +122,8 @@ def pending_source(title, kind, chart_role, label, reason, data_path):
 
 
 def render(source, output):
-    subprocess.run([sys.executable, str(RENDERER), str(source), '--output', str(output)], check=True, cwd=REPO)
+    subprocess.run([sys.executable, '-m', 'flagmega.optimize.render.workspace', str(source), '--output', str(output)],
+                   check=True, cwd=REPO)
 
 
 def main():
@@ -165,7 +159,7 @@ def main():
         arch, path = item.split('=', 1)
         report = json.loads(Path(path).read_text())
         builds[arch] = {key: report.get(key) for key in (
-            'target', 'target_backend', 'mesh', 'q8_activations', 'q8_activation_calls', 'semantic_hash',
+            'target', 'mesh', 'q8_activations', 'q8_activation_calls', 'semantic_hash',
             'generated_source_sha256', 'compiler_source_sha256', 'artifact_verified')}
     data = {
         'schema': 'flagmega.backend-measurements/v1',

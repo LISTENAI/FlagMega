@@ -26,7 +26,7 @@ from flagmega.ir.ops.core import (
     tensor_nbytes,
 )
 from flagmega.ir.ops.math.matmul import MatMul, matmul_value, normalize_output_data_type, normalize_reduction_order
-from flagmega.ir.ops.nn._norm import norm_stats_value, unpack_default_vector
+from flagmega.ir.ops.nn.norm._norm import norm_stats_value, unpack_default_vector
 from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
 from flagmega.ir.ops.ftt.add_norm_stats import AddNormStats
 from flagmega.ir.ops.ftt._matmul_promotion import promoted_projection_type

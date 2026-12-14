@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 from math import gcd, isfinite, prod
 
 from flagmega.errors import IRVerificationError
-from flagmega.ir.backend import backend_for
 from flagmega.ir.bufferization import (
     AliasInfo,
     AliasKind,
@@ -136,6 +135,24 @@ class BufferPlanner:
     def __init__(self, module: IRModule, options: BufferizationOptions, *, reuse_preferences=None,
                  allocation_session=None, completion_ends=None) -> None:
         self.module = module
+        from flagmega.ir.tir import auxiliary_workspace_memory_space, kernel_dispatch_of
+
+        existing_names = set(options.memory_space_map)
+        extra_spaces = []
+        for function in module.kernel_callable_map.values():
+            dispatch = kernel_dispatch_of(function)
+            if dispatch is None:
+                continue
+            for workspace in dispatch.workspaces:
+                name = workspace.memory_space
+                if name in existing_names:
+                    continue
+                auxiliary = auxiliary_workspace_memory_space(name)
+                if auxiliary is not None:
+                    extra_spaces.append(auxiliary)
+                    existing_names.add(name)
+        if extra_spaces:
+            options = replace(options, memory_spaces=(*options.memory_spaces, *extra_spaces))
         self.options = options
         self.reuse_preferences = reuse_preferences or {}
         self.completion_ends = completion_ends or {}
@@ -194,6 +211,7 @@ class BufferPlanner:
                 ) for root in self.bank_roots.values()
             })
         self.function_plans: dict[str, FunctionBufferPlan] = {}
+        self.persistent_workspace_spaces: dict[str, set[str]] = {}
         self.readonly_result_views: dict[str, frozenset[tuple[str, str]]] = {}
         self.rdata_offset = 0
         self._physical_serial = 0
@@ -771,6 +789,7 @@ class BufferPlanner:
                     get_item_users,
                     output_leaf_ids,
                     function_argument_leaves,
+                    function_end=function_end,
                     call_end=use_ends.get(node.id, index),
                 )
                 call_records.append(call)
@@ -798,7 +817,7 @@ class BufferPlanner:
                         for ordinal in range(leaf_offset, next_leaf_offset)
                     )
                     leaf_offset = next_leaf_offset
-                    ref_alias = self._ref_alias(node.inputs, field_type)
+                    ref_alias = self._ref_alias(node, field_type)
                     if ref_alias is not None:
                         # Ref values are physical identities, not newly
                         # allocated logical tensors.  Forwarding the binding
@@ -826,7 +845,7 @@ class BufferPlanner:
                     )
                     ids.extend(field_ids)
             elif isinstance(logical_type(node.type), RefType):
-                ref_alias = self._ref_alias(node.inputs, node.type)
+                ref_alias = self._ref_alias(node, node.type)
                 if ref_alias is None:
                     raise IRVerificationError(
                         f"Ref value {node.id!r} has no reference identity source.",
@@ -1195,7 +1214,7 @@ class BufferPlanner:
         *,
         call_end: int | None = None,
     ) -> KernelCallBufferBinding | None:
-        from flagmega.ir.tir import kernel_dispatch_for_call
+        from flagmega.ir.tir import WorkspaceLifetime, kernel_dispatch_for_call
 
         dispatch = kernel_dispatch_for_call(self.module, node)
         if dispatch is None:
@@ -1209,20 +1228,21 @@ class BufferPlanner:
                     stage=self.module.stage,
                     node_id=node.id,
                 )
+            persistent = requirement.lifetime is WorkspaceLifetime.PERSISTENT_ZEROED
+            if persistent:
+                self.persistent_workspace_spaces.setdefault(function.name, set()).add(requirement.memory_space)
             actuals = self._plan_value(
                 function,
                 node.id,
                 requirement.type,
-                index,
+                0 if persistent else index,
                 (
-                    function_end
-                    if requirement.lifetime.value == "function"
-                    else index if call_end is None else call_end
-                ),
+                    index if call_end is None else call_end
+                ) if requirement.lifetime is WorkspaceLifetime.INVOCATION else function_end,
                 set(),
                 prefix=f"{node.id}.workspace.{requirement.name}",
                 alignment=requirement.alignment,
-                role="kernel_workspace",
+                role=requirement.lifetime.buffer_role,
                 memory_space=self.function_pool_spaces[requirement.memory_space],
             )
             if len(actuals) != 1:
@@ -1261,6 +1281,7 @@ class BufferPlanner:
         output_leaf_ids,
         function_argument_leaves,
         *,
+        function_end,
         call_end=None,
     ) -> tuple[CallBufferBinding, list[BufferLifetime]]:
         callee_name = str(node.attrs["callee"])
@@ -1500,11 +1521,11 @@ class BufferPlanner:
                 for user in get_item_users.get(node.id, ())
             ]
         )
-        # NTT calls can release scratch pools after call completion. FTT
-        # structured calls retain the frame through the last use of its results.
+        # Non-loop calls release scratch after completion. Pools backing
+        # formal results stay live through the last use of those results.
         reuse_call_scratch = (
             (function.name == self.module.entry and self.concurrent_programs)
-            or (not is_loop and backend_for(self.module) == "ntt")
+            or not is_loop
         )
         memory_pools = []
         for pool in callee_plan.memory_pools:
@@ -1526,12 +1547,17 @@ class BufferPlanner:
                                    for result in formal_results)
                 pool_live_end = max(index if call_end is None else call_end,
                                     frame_live_end if holds_result else index)
+            persistent = pool.memory_space in self.persistent_workspace_spaces.get(callee_name, ())
+            if persistent:
+                # An entry-lived child must remain outside every invocation
+                # allocation in each enclosing function, even between calls.
+                self.persistent_workspace_spaces.setdefault(function.name, set()).add(pool.memory_space)
             lifetimes[pool.memory_space].append(BufferLifetime(
                 allocation,
                 pool.scope_bytes,
                 pool.alignment,
-                index,
-                pool_live_end,
+                0 if persistent else index,
+                function_end if persistent else pool_live_end,
                 "call_memory_pool",
             ))
             memory_pools.append(CallMemoryPoolBinding(
@@ -2063,12 +2089,16 @@ class BufferPlanner:
                 return "" if dispatch is None else dispatch.semantic_op
         return node.op
 
-    def _ref_alias(self, inputs, field_type):
+    def _ref_alias(self, node, field_type):
         if not isinstance(logical_type(field_type), RefType):
             return None
         candidates = [
-            input_id for input_id in inputs if isinstance(logical_type(self.module.node_map[input_id].type), RefType)
+            input_id for input_id in node.inputs if isinstance(logical_type(self.module.node_map[input_id].type), RefType)
         ]
+        if len(candidates) == 2 and self._semantic_op(node) in {
+            "nn.gdn_convolution", "nn.gdn_recurrent_core", "nn.gdn_fused_q8",
+        }:
+            candidates = [node.inputs[-1]]
         if len(candidates) > 1:
             # A loop may capture readonly parameter-bank storage alongside the
             # state it carries. Only a Ref of the same kind can be the identity

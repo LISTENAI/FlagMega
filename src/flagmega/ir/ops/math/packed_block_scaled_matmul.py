@@ -26,6 +26,7 @@ from flagmega.ir.ops.math._block_scaled import (
     normalize_output_lanes,
     verify_block_scaled_precision_inputs,
 )
+from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
 from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType, VectorType
 
@@ -169,6 +170,10 @@ class PackedBlockScaledMatMul(OpDefinition):
         )
         lanes = tuple(node.attrs.get("output_lanes", ()))
         return output.reshape(output.shape[0], output.shape[1] // prod(lanes), *lanes)
+
+    @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        return projection_cost_factors(inputs, return_type, scale_indexes=(2,), is_fp8=True, packed_k=True)
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

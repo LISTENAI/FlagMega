@@ -397,9 +397,9 @@ def _amd_gpu():
 def _q8_kernel(tmp_path, package, k):
     """The installed AMD block_fp8 helpers and the real activation prologue for K, writing fp32 rows."""
     registry = package.RdnaIQ4Registry()
-    prologue = registry.render("kernels/_amd_q8_prologue.py.jinja", {"call": SimpleNamespace(k=k, value="source")})
+    prologue = registry.render("kernels/_shared/_amd_q8_prologue.py.jinja", {"call": SimpleNamespace(k=k, value="source")})
     source = "import triton\nimport triton.language as tl\nimport triton.experimental.tle.language as tle\n"
-    source += registry.render("kernels/block_fp8/platforms/amd/simt.py.jinja", {"tn": 16, "mesh_size": 1})
+    source += registry.render("kernels/quantized/block_fp8/platforms/amd/simt.py.jinja", {"tn": 16, "mesh_size": 1})
     source += f'''
 @triton.jit
 def q8_rows_kernel(source, weight, output, N: tl.constexpr, K: tl.constexpr, ROW_BYTES: tl.constexpr):
@@ -407,7 +407,7 @@ def q8_rows_kernel(source, weight, output, N: tl.constexpr, K: tl.constexpr, ROW
     for row0 in tl.range(0, N, 16):
         row = row0 + tl.arange(0, 16)
         mask = row < N
-        _flagmega_iq4_xs_linear_local_tile(source, weight, output, row.to(tl.int64) * ROW_BYTES, row, mask, K,
+        _flagmega_amd_iq4_xs_linear_local_tile(source, weight, output, row.to(tl.int64) * ROW_BYTES, row, mask, K,
                                            q8_words, q8_scales, q8_tail_words, q8_tail_scales, q8_main_groups)
 '''
     path = tmp_path / f"q8_rows_{k}.py"
@@ -505,7 +505,7 @@ def test_prologue_split_is_a_power_of_two_main_buffer_and_tail(installed):
     registry = installed.RdnaIQ4Registry()
     for k, main, tail, chunk in ((5120, 128, 32, 128), (6144, 128, 64, 128), (17408, 512, 32, 256),
                                  (2048, 64, 1, 64), (768, 16, 8, 16)):
-        prologue = registry.render("kernels/_amd_q8_prologue.py.jinja", {"call": SimpleNamespace(k=k, value="x")})
+        prologue = registry.render("kernels/_shared/_amd_q8_prologue.py.jinja", {"call": SimpleNamespace(k=k, value="x")})
         assert f"q8_main_groups: tl.constexpr = {main}\n" in prologue
         assert f"q8_tail_scales = tle.gpu.alloc([{tail}], tl.float16" in prologue
         assert re.search(rf"{k},\s*{chunk}, {tail}, q8_main_groups\)", prologue), prologue
@@ -580,7 +580,7 @@ def test_q8_1_choice_survives_resume_and_artifact_verification(tmp_path, install
 
     module, count = _q8_ir().record_q8_1_activations(gemv._glu("IQ4_XS", 64, 5120))
     assert count == 1 and module.metadata["numerical_acceptance"]["activation_quantization"] == "q8_1_rne"
-    options = CompileOptions(target="amd-gfx1201", target_backend="ntt")
+    options = CompileOptions(target="amd-gfx1201")
     distributed = Compiler(options).compile(module, stop_after="auto-distributed").module
     checkpoint = load_module(emit_module(distributed, tmp_path / "distributed.py"))
     lowered = Compiler(options).compile(checkpoint).module

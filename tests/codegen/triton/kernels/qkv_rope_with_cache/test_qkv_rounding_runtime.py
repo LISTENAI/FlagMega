@@ -8,7 +8,7 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.evaluator import create_paged_attention_state
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
 from flagmega.runtime import load
 from flagmega.runtime.module import GeneratedTirCallGraphModule
 from tests.devices import is_nvidia_sm90

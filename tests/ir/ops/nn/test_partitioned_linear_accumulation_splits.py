@@ -9,7 +9,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.partitioned_linear import PartitionedLinear
+from flagmega.ir.ops.nn.matmul.partitioned_linear import PartitionedLinear
 from tests.devices import is_nvidia_sm90
 
 

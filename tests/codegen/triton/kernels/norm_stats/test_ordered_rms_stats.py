@@ -50,7 +50,7 @@ def _module(shape=(1, 4096), *, use_mean=False):
     return Graph(dialect="high_level", stage="imported", entry="main").build()
 
 
-def _compile(module, algorithm="fma_1024", warps=8):
+def _compile(module, algorithm="fma_1024", warps=8, *, placement=fm.Placement((1,), "x", "b")):
     base = NvidiaSm90Target().triton_implementation_model
     catalog = replace(
         base,
@@ -59,7 +59,8 @@ def _compile(module, algorithm="fma_1024", warps=8):
                     ) if item.family == "norm_stats" else item for item in base.implementations),
     )
     compiler = Compiler()
-    compiler.target = NvidiaSm90Target(triton_implementation_model=catalog)
+    target = NvidiaSm90Target(triton_implementation_model=catalog)
+    compiler.target = target.with_placement(placement) if placement is not None else target
     return compiler.compile(module).module
 
 
@@ -73,6 +74,12 @@ def test_invalid_rms_reduction_algorithm_is_rejected(tmp_path, algorithm):
 def test_ordered_rms_rejects_mean_statistics(tmp_path):
     with pytest.raises(CodegenError, match="RMS statistics only"):
         module = _compile(_module(use_mean=True))
+        write_artifact(module, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)
+
+
+def test_ordered_rms_rejects_a_split_reduction_axis(tmp_path):
+    module = _compile(_module(), placement=None)
+    with pytest.raises(CodegenError, match="requires complete reduction axes"):
         write_artifact(module, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)
 
 

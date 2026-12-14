@@ -62,6 +62,12 @@ flagmega stage auto-distributed --input "$WORK/candidates/ir/final.py" \
 flagmega resume --input "$WORK/distributed.py" --checkpoint "$CHECKPOINT" \
   --target "$TARGET" --emit-executable --output "$WORK/artifact"
 
+# Optimization run — the contract is skills/flagmega-developer/SKILL.md
+flagmega opt init --work-dir "$RUN"          # draft the task, then --answers ... --apply
+flagmega opt brief --work-dir "$RUN"         # the next action; run it every turn
+flagmega opt dispatch --work-dir "$RUN" --kind codex --gpu auto --prompt-file "$PROMPT"
+flagmega opt wait --work-dir "$RUN" --any    # block until a job finishes; never poll
+
 # Tests
 CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   python -m pytest -n 32 --dist worksteal -m 'not gpu and not multi_gpu'

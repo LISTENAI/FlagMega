@@ -118,9 +118,8 @@ def test_partial_rejects_non_block_or_extent_mismatched_split_axis(placement, sp
         _infer(query, hidden_size=128, split_count=split_count)
 
 
-@pytest.mark.parametrize("op", ["ftt.paged_attention_partial", "ntt.paged_attention_partial"])
 @pytest.mark.parametrize("axes", [(0, 1), (0, ), (1, )])
-def test_partial_rejects_a_query_held_only_by_an_exclusive_owner_group(op, axes):
+def test_partial_rejects_a_query_held_only_by_an_exclusive_owner_group(axes):
     # Every context shard computes its own state from the query. An E query
     # lives only on its owner group, so codegen would run the whole partial
     # there and leave the other shards' states unwritten.
@@ -133,5 +132,5 @@ def test_partial_rejects_a_query_held_only_by_an_exclusive_owner_group(op, axes)
     )
 
     with pytest.raises(IRSchemaError, match="every context shard"):
-        _infer(query, hidden_size=128, op=op)
-    _infer(fm.DistributedType(query.tensor, query.axis_policies, placement), hidden_size=128, op=op)
+        _infer(query, hidden_size=128)
+    _infer(fm.DistributedType(query.tensor, query.axis_policies, placement), hidden_size=128)

@@ -12,6 +12,7 @@ from flagmega.ir import (
     DistributedType,
     IRType,
     TensorType,
+    TupleType,
     boxing_crossing_chip_axes,
     is_local_shard_subview,
     sharded_view_error,
@@ -73,12 +74,16 @@ class FttDistributedReshardRealizationPolicy:
         answer rather than to the request because a proven chip-local view
         needs no peer addressing. A view cannot replace a required gather:
         its consumer would read bytes absent from the local chip instance.
+        TIR Boxing also requires materialized destination leaves.
         """
 
         realization = self._classify_realization(context)
         if (
             realization is DistributedReshardRealization.BOXING
-            and reads_unaddressable_peer_instance(context)
+            and (
+                reads_unaddressable_peer_instance(context)
+                or (context.source_type != context.target_type and _contains_partial(context.target_type))
+            )
         ):
             return DistributedReshardRealization.UNSUPPORTED
         return realization
@@ -199,6 +204,12 @@ def reads_unaddressable_peer_instance(
     return bool(boxing_crossing_chip_axes(context.source_type, context.target_type))
 
 
+def _contains_partial(value: IRType) -> bool:
+    if isinstance(value, DistributedType):
+        return value.partial is not None
+    return isinstance(value, TupleType) and any(_contains_partial(field) for field in value.fields)
+
+
 def _is_exclusive_transition(source_type: IRType, target_type: IRType) -> bool:
     if (
         isinstance(target_type, DistributedType)
@@ -244,23 +255,13 @@ __all__ = [
     "DistributedReshardSourceKind",
     "DistributedReshardUsageKind",
     "FttDistributedReshardRealizationPolicy",
-    "NttDistributedReshardRealizationPolicy",
-    "PyNttDistributedReshardRealizationPolicy",
     "PyFttDistributedReshardRealizationPolicy",
     "SameChipParameterViewReshardRealizationPolicy",
 ]
 
 
-class NttDistributedReshardRealizationPolicy(FttDistributedReshardRealizationPolicy):
-    """NTT realization uses the shared physical transfer contracts."""
-
-
-class PyNttDistributedReshardRealizationPolicy(PyFttDistributedReshardRealizationPolicy):
-    """PyNTT storage realization uses the shared physical transfer contracts."""
-
-
-class SameChipParameterViewReshardRealizationPolicy(PyNttDistributedReshardRealizationPolicy):
-    """PyNTT realization that also views a function parameter within one chip.
+class SameChipParameterViewReshardRealizationPolicy(PyFttDistributedReshardRealizationPolicy):
+    """FTT realization that also views a function parameter within one chip.
 
     A distributed function parameter is bound to canonical-global storage, so
     a same-chip reshard of it at an internal use can read the parameter's

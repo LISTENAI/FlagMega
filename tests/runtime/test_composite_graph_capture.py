@@ -10,7 +10,7 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.errors import EvaluationError, RuntimeContractError
-from flagmega.ir.ops.nn._dsa_indexer_state import DsaIndexerStateConfig, create_dsa_indexer_state
+from flagmega.ir.ops.nn.attention._dsa_indexer_state import DsaIndexerStateConfig, create_dsa_indexer_state
 from flagmega.runtime import load
 
 from .test_composite_request_phase import graph

@@ -1,0 +1,147 @@
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_quantize as _flagmega_q5_quantize
+from flagmega.codegen.triton.renderers.moe.routed_kernels import dp4a as _flagmega_dp4a
+
+
+@triton.jit
+def _flagmega_q5_load_word(weight, word_offset, active, ALIGNED: tl.constexpr):
+    if ALIGNED:
+        return tl.load(weight.to(tl.pointer_type(tl.uint32)) + word_offset, active, 0)
+    ptr = weight + 4 * word_offset
+    low = tl.load(ptr, active, 0).to(tl.uint32)
+    second = tl.load(ptr + 1, active, 0).to(tl.uint32)
+    third = tl.load(ptr + 2, active, 0).to(tl.uint32)
+    high = tl.load(ptr + 3, active, 0).to(tl.uint32)
+    return low | (second << 8) | (third << 16) | (high << 24)
+
+
+@triton.jit
+def _flagmega_q5_half(bits):
+    return bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+
+
+@triton.jit
+def _flagmega_q5_scale_min(first, second, high, group):
+    shift = (group % 4) * 8
+    scales = first >> shift
+    minima = second >> shift
+    upper = high >> shift
+    scale = tl.where(group < 4, scales & 63, (upper & 15) | ((scales >> 2) & 48))
+    minimum = tl.where(group < 4, minima & 63, ((upper >> 4) & 15) | ((minima >> 2) & 48))
+    return scale.to(tl.float32), minimum.to(tl.float32)
+
+
+@triton.jit
+def _flagmega_q5_group_values(values, BLOCKS: tl.constexpr):
+    # Four word lanes carry the same scale or sum for each K32 group.
+    return tl.max(tl.reshape(tl.broadcast_to(values, (BLOCKS, 16)), (BLOCKS, 4, 4)), 2)
+
+
+@triton.jit
+def _flagmega_q5_k_dp4a_tile(
+    source, weight, destination, weight_row, output_row, active,
+    K: tl.constexpr, TILE_N: tl.constexpr, ALIGNED: tl.constexpr,
+):
+    tl.static_assert(K > 0 and K % 256 == 0 and (TILE_N == 4 or TILE_N == 8))
+    BLOCKS: tl.constexpr = min(8, triton.next_power_of_2(K // 256))
+    STRIPES: tl.constexpr = triton.cdiv(K, BLOCKS * 256)
+    GROUPS: tl.constexpr = BLOCKS * 8
+    QUANT_GROUPS: tl.constexpr = min(GROUPS, 16)
+    quant_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 1], [1, 32], [4, 1], [1, 0])
+    dot_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 1], [2, 16], [4, 1], [1, 0])
+    smem_codes = tle.gpu.alloc((BLOCKS * 64,), tl.uint32, nv_mma_shared_layout=False)
+    smem_sums = tle.gpu.alloc((GROUPS,), tl.uint32, nv_mma_shared_layout=False)
+    packed = tle.gpu.local_ptr(smem_codes, (0,))
+    code_bytes = packed.to(tl.pointer_type(tl.uint8, 3))
+    sums = tle.gpu.local_ptr(smem_sums, (0,))
+    groups = tle.gpu.set_layout(tl.arange(0, QUANT_GROUPS), tle.gpu.SlicedEncoding(1, quant_layout))
+    index = tle.gpu.set_layout(tl.arange(0, 32), tle.gpu.SlicedEncoding(0, quant_layout))
+    block = tle.gpu.set_layout(tl.arange(0, BLOCKS), tle.gpu.SlicedEncoding(1, dot_layout))
+    lane = tle.gpu.set_layout(tl.arange(0, 16), tle.gpu.SlicedEncoding(0, dot_layout))
+    word = lane[None, :] % 4
+    even = (lane[None, :] // 4) * 2
+    odd = even + 1
+    zero = tle.gpu.set_layout(tl.zeros((BLOCKS, 16), tl.int32), dot_layout)
+
+    if STRIPES > 1:
+        rows = tl.arange(0, TILE_N)
+        results = tl.full((TILE_N,), 0.0, tl.float32)
+    for stripe in tl.range(0, STRIPES, loop_unroll_factor=1):
+        for start in tl.range(0, GROUPS, QUANT_GROUPS, loop_unroll_factor=1):
+            group = start + groups
+            k = group[:, None] * 32 + index[None, :]
+            values = tl.load(source + stripe * BLOCKS * 256 + k, stripe * BLOCKS * 256 + k < K, 0).to(tl.float32)
+            codes, scale = _flagmega_q5_quantize(values, QUANT_GROUPS * 32, True)
+            codes = codes.to(tl.int32)
+            minimum_sum = (tl.sum(codes, 1).to(tl.float32) * scale).to(tl.float16)
+            ds = scale.to(tl.float16).to(tl.uint16, bitcast=True).to(tl.uint32)
+            ds |= minimum_sum.to(tl.uint16, bitcast=True).to(tl.uint32) << 16
+            tl.store(code_bytes + k, codes.to(tl.uint8))
+            tl.store(sums + group, ds)
+        tl.debug_barrier()
+
+        codes_ptr = packed + block[:, None] * 64 + even * 8 + word
+        even_lo = tl.load(codes_ptr)
+        even_hi = tl.load(codes_ptr + 4)
+        odd_lo = tl.load(codes_ptr + 8)
+        odd_hi = tl.load(codes_ptr + 12)
+        even_ds = tl.load(sums + block[:, None] * 8 + even)
+        odd_ds = tl.load(sums + block[:, None] * 8 + odd)
+        even_scale, odd_scale = _flagmega_q5_half(even_ds), _flagmega_q5_half(odd_ds)
+        even_sum, odd_sum = _flagmega_q5_half(even_ds >> 16), _flagmega_q5_half(odd_ds >> 16)
+        block_active = active & (stripe * BLOCKS + block[:, None] < K // 256)
+        even_scale = _flagmega_q5_group_values(even_scale, BLOCKS)
+        odd_scale = _flagmega_q5_group_values(odd_scale, BLOCKS)
+        even_sum = _flagmega_q5_group_values(even_sum, BLOCKS)
+        odd_sum = _flagmega_q5_group_values(odd_sum, BLOCKS)
+        for row in tl.range(0, TILE_N, loop_unroll_factor=1):
+            # The packed super-block has 44 words. Each half warp addresses one
+            # block, and each four-lane group owns a pair of K32 dot products.
+            base = (weight_row + row * (K // 256 * 176)) // 4 + (stripe * BLOCKS + block[:, None]) * 44
+            deltas = _flagmega_q5_load_word(weight, base, block_active, ALIGNED)
+            scale_bytes = _flagmega_q5_load_word(weight, base + 1, block_active, ALIGNED)
+            min_bytes = _flagmega_q5_load_word(weight, base + 2, block_active, ALIGNED)
+            high_bytes = _flagmega_q5_load_word(weight, base + 3, block_active, ALIGNED)
+            even_sc, even_min = _flagmega_q5_scale_min(scale_bytes, min_bytes, high_bytes, even)
+            odd_sc, odd_min = _flagmega_q5_scale_min(scale_bytes, min_bytes, high_bytes, odd)
+            high_lo = _flagmega_q5_load_word(weight, base + 4 + word, block_active, ALIGNED)
+            high_hi = _flagmega_q5_load_word(weight, base + 8 + word, block_active, ALIGNED)
+            low_lo = _flagmega_q5_load_word(weight, base + 12 + even * 4 + word, block_active, ALIGNED)
+            low_hi = _flagmega_q5_load_word(weight, base + 16 + even * 4 + word, block_active, ALIGNED)
+            even_w0 = (low_lo & 0x0F0F0F0F) | (((high_lo >> even) << 4) & 0x10101010)
+            even_w1 = (low_hi & 0x0F0F0F0F) | (((high_hi >> even) << 4) & 0x10101010)
+            odd_w0 = ((low_lo >> 4) & 0x0F0F0F0F) | (((high_lo >> odd) << 4) & 0x10101010)
+            odd_w1 = ((low_hi >> 4) & 0x0F0F0F0F) | (((high_hi >> odd) << 4) & 0x10101010)
+            even_dot = _flagmega_dp4a(even_w1, even_hi, _flagmega_dp4a(even_w0, even_lo, zero))
+            odd_dot = _flagmega_dp4a(odd_w1, odd_hi, _flagmega_dp4a(odd_w0, odd_lo, zero))
+            even_dot = tl.sum(tl.reshape(even_dot, (BLOCKS, 4, 4)), 2).to(tl.float32)
+            odd_dot = tl.sum(tl.reshape(odd_dot, (BLOCKS, 4, 4)), 2).to(tl.float32)
+            deltas = _flagmega_q5_group_values(deltas, BLOCKS)
+            d = _flagmega_q5_half(deltas)
+            dmin = _flagmega_q5_half(deltas >> 16)
+            even_sc = _flagmega_q5_group_values(even_sc, BLOCKS)
+            odd_sc = _flagmega_q5_group_values(odd_sc, BLOCKS)
+            even_min = _flagmega_q5_group_values(even_min, BLOCKS)
+            odd_min = _flagmega_q5_group_values(odd_min, BLOCKS)
+            even_score = (d * even_sc) * (even_dot * even_scale) - (dmin * even_min) * even_sum
+            odd_score = (d * odd_sc) * (odd_dot * odd_scale) - (dmin * odd_min) * odd_sum
+            # Match SIMT's K128 reduction: (g0 + g2) + (g1 + g3).
+            # Reassociation in this projection can change downstream Q8 codes.
+            even_pairs = tl.sum(tl.reshape(even_score, (BLOCKS, 2, 2)), 2)
+            odd_pairs = tl.sum(tl.reshape(odd_score, (BLOCKS, 2, 2)), 2)
+            halves = tl.reshape(even_pairs + odd_pairs, (BLOCKS * 2,))
+            halves = tle.gpu.set_layout(halves, tle.gpu.BlockEncoding([BLOCKS * 2], [32], [4], [0]))
+            if STRIPES == 1:
+                result = tl.full((1,), 0.0, tl.float32)
+            else:
+                result = tl.gather(results, tl.full((1,), row, tl.int32), 0)
+            for half in tl.static_range(BLOCKS * 2):
+                result = result + tl.gather(halves, tl.full((1,), half, tl.int32), 0)
+            result = tl.sum(result, 0)
+            if STRIPES == 1:
+                tl.store(destination + output_row + row, result, active)
+            else:
+                results = tl.where(rows == row, result, results)
+        if STRIPES > 1:
+            tl.debug_barrier()
+    if STRIPES > 1:
+        tl.store(destination + output_row + rows, results, active)

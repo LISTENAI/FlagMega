@@ -5,7 +5,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import TorchEvaluator, DictWeightResolver
-from flagmega.ir.ops.nn.mla_projection import MlaProjection
+from flagmega.ir.ops.nn.attention.mla_projection import MlaProjection
 from tests.ir.ops.nn._mla_head_fixtures import graph, policies
 
 

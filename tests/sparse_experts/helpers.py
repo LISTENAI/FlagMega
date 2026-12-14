@@ -5,7 +5,7 @@
 import torch
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.sparse_experts import SparseExperts
+from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
 
 
 def operand_types(*, dtype="bfloat16", tokens=2, hidden=16, intermediate=12, experts=4, routes=2):

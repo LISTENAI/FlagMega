@@ -12,7 +12,8 @@ from flagmega.ir.execution_mesh import (
     node_execution_mesh,
     with_execution_mesh,
 )
-from flagmega.ir.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.launch_geometry import LAUNCH_GEOMETRY_SCHEMA, SCHEDULE_GEOMETRY_SCHEMA, LaunchGeometry, ScheduleGeometry
+from flagmega.ir.launch_recipe import STAGED_TASK_LAUNCH_SCHEMA, StagedTaskLaunchRecipe, TaskLaunchRecipe
 from flagmega.ir.program_execution import (
     ProgramInvocation, CallInvocation, LoopInvocation, FunctionProgramExecution, ProgramExecution,
 )
@@ -280,6 +281,12 @@ __all__ = [
     "execution_mesh",
     "node_execution_mesh",
     "with_execution_mesh",
+    "LAUNCH_GEOMETRY_SCHEMA",
+    "LaunchGeometry",
+    "SCHEDULE_GEOMETRY_SCHEMA",
+    "ScheduleGeometry",
+    "STAGED_TASK_LAUNCH_SCHEMA",
+    "StagedTaskLaunchRecipe",
     "TaskLaunchRecipe",
     "ProgramInvocation", "CallInvocation", "LoopInvocation", "FunctionProgramExecution", "ProgramExecution",
     "Region", "Yield",

@@ -202,17 +202,21 @@ def test_qwen3_decomposed_attention_preserves_qkv_output_sharding(distributed_mo
     assert isinstance(fused_type, fm.TupleType)
     query_type = fused_type.fields[0]
     assert isinstance(query_type, fm.DistributedType)
-    # Attention keeps head sharding and reduces only over the context axes.
-    # The solver can assign those roles to different physical axes.
+    # Attention keeps head sharding and reduce-scatters the output dimension over the context axes.
     partial = result.node_map["self_attention_paged_attention.partial"]
     partial_query = result.node_map[partial.inputs[0]].type
     assert isinstance(partial_query, fm.DistributedType)
     sequence_policy, head_policy, dimension_policy = partial_query.axis_policies
     assert sequence_policy == dimension_policy == fm.SBP.broadcast()
     assert isinstance(head_policy, fm.SBPSplit)
-    attention_type = result.node_map["self_attention_paged_attention"].type
+    attention = result.node_map["self_attention_paged_attention"]
+    attention_type = attention.type
     assert isinstance(attention_type, fm.DistributedType)
-    assert attention_type.axis_policies == partial_query.axis_policies
+    context_axes = set(range(partial_query.placement.rank)) - set(head_policy.hierarchy_axes)
+    assert context_axes
+    assert attention_type.axis_policies == (
+        sequence_policy, head_policy, fm.SBP.split_contiguous(tuple(sorted(context_axes)), 1),
+    )
     assert attention_type.partial is None
     partial_type = result.node_map["self_attention_paged_attention.partial"].type
     assert isinstance(partial_type, fm.TupleType)
@@ -222,11 +226,10 @@ def test_qwen3_decomposed_attention_preserves_qkv_output_sharding(distributed_mo
         fm.ReduceOp.SUM,
         fm.ReduceOp.SUM,
     )
-    context_axes = set(range(partial_query.placement.rank)) - set(head_policy.hierarchy_axes)
-    assert context_axes
     assert all(set(field.partial.axes) == context_axes for field in partial_type.fields)
-    assert not any(node.op == "distributed.sharded_view" and node.inputs == ("self_attention_paged_attention", )
-                   for node in result.nodes)
+    view, = (node for node in result.nodes if attention.id in node.inputs)
+    assert view.op == "distributed.sharded_view"
+    assert fm.get_definition(view.op).zero_copy_input_index((attention,), view.attrs, view.type) == 0
 
 
 def test_qwen3_originators_keep_logical_storage_with_distributed_views(distributed_module):

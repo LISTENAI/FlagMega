@@ -22,12 +22,22 @@ def test_every_catalog_implementation_has_a_renderer_and_resolvable_template():
         ))
 
 
-def test_nvidia_models_keep_every_standalone_phase_registration():
-    from flagmega.targets.nvidia.gdn import r004_reference_implementations
+def test_nvidia_models_keep_portable_gdn_registrations_and_drop_standalone_phases():
     from flagmega.targets.nvidia.machine import NvidiaSm89Machine, NvidiaSm90Machine
     from flagmega.targets.nvidia_sm120 import NvidiaSm120Machine
 
-    standalone = {item.id for item in r004_reference_implementations()}
-    assert not standalone.intersection(item.id for item in portable_triton_implementation_model().implementations)
-    for machine in (NvidiaSm89Machine(), NvidiaSm90Machine(), NvidiaSm120Machine()):
-        assert standalone <= {item.id for item in machine.triton_implementation_model().implementations}
+    portable = portable_triton_implementation_model()
+    gdn = {item.id for item in portable.implementations if item.family in {"gdn_convolution", "gdn_recurrent"}}
+    assert {"tir.gdn_convolution.persistent", "tir.gdn_recurrent.persistent"} <= gdn
+    models = (
+        portable,
+        NvidiaSm89Machine().triton_implementation_model(),
+        NvidiaSm90Machine().triton_implementation_model(),
+        NvidiaSm120Machine().triton_implementation_model(),
+    )
+    for model in models:
+        assert gdn <= {item.id for item in model.implementations}, model.name
+        assert not [
+            item.id for item in model.implementations
+            if {"standalone_schema", "standalone_module"}.intersection(item.contract)
+        ], model.name

@@ -5,7 +5,7 @@
 from dataclasses import replace
 import pytest
 from flagmega import ir as fm
-from flagmega.codegen.triton.fusion import fusion_rules
+from flagmega.codegen.triton.layout.fusion import fusion_rules
 from flagmega.passes.rewriter import DataflowPass
 from flagmega.rules.neutral._utility import make_node
 from tests.devices import is_nvidia_sm90

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+from functools import cache
 from math import prod
 
 from flagmega.ir import (
@@ -13,20 +14,27 @@ from flagmega.ir import (
     DType,
     IRModule,
     Node,
+    NoneType,
     SelectionPoint,
     TensorType,
+    TupleType,
     VectorType,
     get_definition,
+    logical_type,
     tensor_type,
     try_div_exactly,
 )
+from flagmega.ir.execution_mesh import ExecutionMesh, effective_execution_mesh
 from flagmega.ir.ops.tensors._k_major import (
     k_major_layout_name, )
+from flagmega.ir.tir.transfer_pipeline_validation import transfer_dtype_mismatch
 from flagmega.passes.functions import (
     absorb_bank_parameter_transforms,
     lift_parameter_constant_transforms,
 )
+from flagmega.passes.functions.lift_constant_expressions import _constant_values
 from flagmega.rules import DataflowRewriter, RewriteResult, RewriteRule
+from flagmega.rules.neutral._utility import make_node
 
 
 def _matmul_leading_rows(node: Node, module: IRModule) -> int | None:
@@ -71,7 +79,7 @@ class FttPackingPolicy:
     def propose(self, module: IRModule, target) -> IRModule:
         capability = getattr(target, "capability", None)
         prefer_logical_matmul = (capability is not None and capability.supports(("wmma", )))
-        points = self.candidate_points(module, prefer_logical_matmul=prefer_logical_matmul)
+        points = self.candidate_points(module, prefer_logical_matmul=prefer_logical_matmul, target=target)
         return target.add_default_selections(
             module,
             points,
@@ -84,9 +92,11 @@ class FttPackingPolicy:
         module: IRModule,
         *,
         prefer_logical_matmul: bool = False,
+        target=None,
     ) -> tuple[SelectionPoint, ...]:
         """Enumerate only the candidates registered by portable PyFTT rules."""
 
+        constant_values = cache(lambda: _constant_values(module))
         users: dict[str, list[Node]] = {}
         for consumer in module.nodes:
             for input_id in consumer.inputs:
@@ -117,10 +127,14 @@ class FttPackingPolicy:
             # where a logical layout exposes a tensor-core tl.dot kernel. Only
             # prefer logical when the target can do WMMA and the matmul does not
             # feed a norm-stats fused epilogue (which needs the packed layout).
+            if module.metadata.get("single_gpu_ordinary_decode") and node.metadata.get("kernel_program_kind") == "ordinary":
+                return "packing.logical"
+            if node.attrs.get("reduction_order", "relaxed") != "relaxed":
+                return packed_layout
             if not prefer_logical_matmul:
                 return packed_layout
             rows = _matmul_leading_rows(node, module)
-            if rows is None or rows <= 1 or feeds_norm(node):
+            if rows is None or rows <= 1 or (rows < 16 and feeds_norm(node)):
                 return packed_layout
             return "packing.logical"
 
@@ -136,6 +150,8 @@ class FttPackingPolicy:
                 parameters = self._vectorized_k_major_parameters(node, module)
                 assert parameters is not None
                 layout = str(parameters["layout"])
+                if not _supports_packed_projection(node, module, target, layout, constant_values):
+                    continue
                 points.append(
                     SelectionPoint(
                         id=point_id,
@@ -168,9 +184,11 @@ class FttPackingPolicy:
                         owner=node.id,
                     ))
                 continue
-            if node.op == "nn.qkv_parallel_linear" and self._can_pack_qkv(node, module):
+            if node.op == "nn.qkv_parallel_linear":
                 parameters = self._qkv_k_major_parameters(node, module)
-                assert parameters is not None
+                if (parameters is None or not self._can_pack_qkv(node, module, parameters, constant_values)
+                        or not _supports_packed_projection(node, module, target, parameters["layout"], constant_values)):
+                    continue
                 layout = str(parameters["layout"])
                 points.append(
                     SelectionPoint(
@@ -198,61 +216,23 @@ class FttPackingPolicy:
                         owner=node.id,
                     ))
                 continue
-            if node.op == "nn.dense_matmul_glu" and self._can_pack_dense_glu(node, module):
-                dense = self._dense_k_major_parameters(DType.BFLOAT16)
+            if ((node.op == "math.matmul" and self._can_pack_dense_matmul(node, module))
+                    or (node.op == "nn.dense_matmul_glu" and self._can_pack_dense_glu(node, module))):
+                dense = self._dense_k_major_parameters(module.node_map[node.inputs[1]].type.dtype)
                 assert dense is not None
-                layout = str(dense["layout"])
-                points.append(
-                    SelectionPoint(
-                        id=point_id,
-                        kind="packing",
-                        candidates=(
-                            Candidate(
-                                "packing.logical",
-                                {"layout": "logical"},
-                                {"requires_offline_pack": False},
-                            ),
-                            Candidate(
-                                f"packing.{layout}",
-                                dense,
-                                {
-                                    "requires_offline_pack": True,
-                                    "byte_count_preserving": True,
-                                    "constant_recipe": ("reshape", "permute", "reshape"),
-                                },
-                            ),
-                        ),
-                        default_candidate=f"packing.{layout}",
-                        owner=node.id,
-                    ))
-                continue
-            if node.op == "math.matmul" and self._can_pack_dense_matmul(node, module):
-                dense = self._dense_k_major_parameters(DType.BFLOAT16)
-                assert dense is not None
-                layout = str(dense["layout"])
-                points.append(
-                    SelectionPoint(
-                        id=point_id,
-                        kind="packing",
-                        candidates=(
-                            Candidate(
-                                "packing.logical",
-                                {"layout": "logical"},
-                                {"requires_offline_pack": False},
-                            ),
-                            Candidate(
-                                f"packing.{layout}",
-                                dense,
-                                {
-                                    "requires_offline_pack": True,
-                                    "byte_count_preserving": True,
-                                    "constant_recipe": ("reshape", "permute", "reshape"),
-                                },
-                            ),
-                        ),
-                        default_candidate=matmul_default(node, f"packing.{layout}"),
-                        owner=node.id,
-                    ))
+                candidates = (Candidate("packing.logical", {"layout": "logical"}, {"requires_offline_pack": False}),)
+                default = "packing.logical"
+                if (node.metadata.get("kernel_program_kind") != "ordinary"
+                        and _supports_packed_projection(node, module, target, dense["layout"], constant_values)):
+                    packed = f"packing.{dense['layout']}"
+                    candidates += (Candidate(
+                        packed, dense, {"requires_offline_pack": True, "byte_count_preserving": True,
+                                        "constant_recipe": ("reshape", "permute", "reshape")},
+                    ),)
+                    default = matmul_default(node, packed)
+                points.append(SelectionPoint(
+                    id=point_id, kind="packing", candidates=candidates, default_candidate=default, owner=node.id,
+                ))
                 continue
             if node.op not in {"math.block_scaled_matmul", "nn.matmul_glu"} or not self._can_pack(node, module):
                 continue
@@ -362,7 +342,26 @@ class FttPackingPolicy:
                     },
                 ), tuple(helpers))
 
-        packed = DataflowRewriter((RewriteRule("ftt-auto-packing", matches, rewrite), )).rewrite(module)
+        packed = DataflowRewriter((
+            RewriteRule("ftt-auto-packing", matches, rewrite),
+            RewriteRule("DecomposeLogicalQKV", _can_decompose_qkv, _decompose_logical_qkv,
+                        root_ops=("nn.qkv_parallel_linear",)),
+        )).rewrite(module)
+        vector_weights = {}
+        for node in packed.nodes:
+            if node.op != "math.vectorized_matmul":
+                continue
+            rhs = packed.node_map[node.inputs[1]]
+            if rhs.op != "tensors.pack":
+                continue
+            source = _parameter_transform_origin(rhs, packed)
+            if source.metadata.get("offline_vector_rhs"):
+                vector_weights[rhs.id] = replace(
+                    rhs,
+                    metadata={**dict(rhs.metadata), "packed_from": source.id, "packed_layout": "output_axis"},
+                )
+        if vector_weights:
+            packed = replace(packed, nodes=tuple(vector_weights.get(node.id, node) for node in packed.nodes))
         return absorb_bank_parameter_transforms(lift_parameter_constant_transforms(packed))
 
     def _pack_vectorized_matmul(
@@ -834,15 +833,17 @@ class FttPackingPolicy:
         return RewriteResult(replacement, tuple(helpers))
 
     def _can_pack_dense_matmul(self, node: Node, module: IRModule) -> bool:
-        if (bool(node.attrs.get("transpose_a", False)) or not bool(node.attrs.get("transpose_b", False))):
+        if (node.attrs.get("round_product") or bool(node.attrs.get("transpose_a", False))
+                or not bool(node.attrs.get("transpose_b", False))):
             return False
         value = module.node_map[node.inputs[1]]
         value_type = value.type
-        dense = self._dense_k_major_parameters(DType.BFLOAT16)
+        if not isinstance(value_type, TensorType) or value_type.dtype not in (DType.BFLOAT16, DType.FLOAT16):
+            return False
+        dense = self._dense_k_major_parameters(value_type.dtype)
         return dense is not None and (value.op in {"builtin.weight", "builtin.var"} and
                                       (value.op == "builtin.weight" or "function_parameter" in value.metadata)
                                       and isinstance(value_type, TensorType) and value_type.rank == 2
-                                      and value_type.dtype == DType.BFLOAT16
                                       and try_div_exactly(value_type.shape[0], int(dense["n_lane"])) is not None
                                       and try_div_exactly(value_type.shape[1], int(dense["k_lane"])) is not None)
 
@@ -881,6 +882,8 @@ class FttPackingPolicy:
         n_axis = 0 if bool(node.attrs.get("transpose_b", False)) else 1
         if tuple(node.attrs.get("rhs_axes", ())) != (n_axis, ):
             return False
+        if _parameter_transform_origin(module.node_map[node.inputs[1]], module).metadata.get("offline_vector_rhs"):
+            return False
         parameters = self._vectorized_k_major_parameters(node, module)
         return (parameters is not None and _is_offline_parameter_transform(node.inputs[1], module)
                 and prod(node.attrs.get("output_lanes", ())) == int(parameters["n_vector"]))
@@ -890,6 +893,8 @@ class FttPackingPolicy:
         node: Node,
         module: IRModule,
     ) -> dict[str, object] | None:
+        if any(node.attrs.get(f"{role}_weight_encoding") is not None for role in ("q", "k", "v")):
+            return None
         input_type = module.node_map[node.inputs[0]].type
         if not isinstance(input_type, TensorType) or not isinstance(input_type.dtype, DType):
             return None
@@ -913,17 +918,18 @@ class FttPackingPolicy:
             "k_vector": k_vector,
         }
 
-    def _can_pack_qkv(self, node: Node, module: IRModule) -> bool:
-        parameters = self._qkv_k_major_parameters(node, module)
-        if parameters is None:
-            return False
+    def _can_pack_qkv(self, node: Node, module: IRModule, parameters, constant_values) -> bool:
         n_vector = int(parameters["n_vector"])
         k_width = int(parameters["k_pack"]) * int(parameters["k_vector"])
         for input_id in node.inputs[1:4]:
             weight = module.node_map[input_id]
+            origin = _parameter_transform_origin(weight, module)
+            # The fused K-major ABI requires compiler-owned weights, including
+            # when low-precision runtime weights match the packed kernel dtype.
             if (not isinstance(weight.type, TensorType) or weight.type.rank != 2
                     or try_div_exactly(weight.type.shape[0], k_width) is None
-                    or try_div_exactly(weight.type.shape[1], n_vector) is None):
+                    or try_div_exactly(weight.type.shape[1], n_vector) is None
+                    or (origin.op == "builtin.var" and origin.id not in constant_values())):
                 return False
         for input_id in node.inputs[4:7]:
             bias = module.node_map[input_id]
@@ -933,7 +939,10 @@ class FttPackingPolicy:
         return True
 
     def _can_pack_dense_glu(self, node: Node, module: IRModule) -> bool:
-        dense = self._dense_k_major_parameters(DType.BFLOAT16)
+        dtype = module.node_map[node.inputs[1]].type.dtype
+        if dtype not in (DType.BFLOAT16, DType.FLOAT16):
+            return False
+        dense = self._dense_k_major_parameters(dtype)
         if dense is None:
             return False
         for input_id in node.inputs[1:3]:
@@ -942,7 +951,7 @@ class FttPackingPolicy:
             if (value.op not in {"builtin.weight", "builtin.var"}
                     or (value.op == "builtin.var" and "function_parameter" not in value.metadata)
                     or not isinstance(value_type, TensorType) or value_type.rank != 2
-                    or value_type.dtype != DType.BFLOAT16
+                    or value_type.dtype != dtype
                     or try_div_exactly(value_type.shape[0], int(dense["n_lane"])) is None
                     or try_div_exactly(value_type.shape[1], int(dense["k_lane"])) is None):
                 return False
@@ -982,6 +991,91 @@ class FttPackingPolicy:
             "payload_groups": self.k_pack,
             "payload_width": n_lane * vector_lane,
         }
+
+
+def _supports_packed_projection(node, module, target, layout, constant_values):
+    if effective_execution_mesh(module, node) == ExecutionMesh.dynamic():
+        return False
+    catalog = getattr(target, "triton_implementation_model", None)
+    if catalog is None:
+        return True
+    arguments = tuple(module.node_map[value].type for value in node.inputs)
+    program_kind = node.metadata.get("kernel_program_kind", module.metadata.get("kernel_program_kind"))
+    rows = _matmul_leading_rows(node, module)
+    if node.op == "nn.qkv_parallel_linear":
+        implementations = catalog.find("qkv_parallel_linear", input_kind="fused_rhs", rhs_layout="k_major")
+        weights, outputs = arguments[1:4], logical_type(node.type).fields
+        # The canonical dispatch has one homogeneous fused weight argument.
+        transfer_arguments = (arguments[0], weights[0], *arguments[4:])
+    else:
+        glu = node.op == "nn.dense_matmul_glu"
+        family = "dense_matmul_glu" if glu else "dense_matmul"
+        contract = {"fusion": "none"} if glu else {"epilogue": "none"}
+        implementations = catalog.find(family, input_kind="packed", packed_layout=layout, **contract)
+        weights, outputs = arguments[1:3] if glu else arguments[1:2], (node.type,)
+        transfer_arguments = arguments
+        # Keep the configurable packing geometry for existing BF16 rules.
+        # FP16 can only use layouts with a matching target implementation.
+        if not implementations and all(
+                getattr(value.dtype, "elem_type", value.dtype) != DType.FLOAT16 for value in weights):
+            return True
+    if any(
+            getattr(value.dtype, "elem_type", value.dtype) == DType.FLOAT16
+            and (origin := _parameter_transform_origin(module.node_map[name], module)).op == "builtin.var"
+            and origin.id not in constant_values()
+            for name, value in zip(node.inputs[1:], weights)):
+        return False
+    return any(
+        target.capability.supports(impl.requires)
+        and not impl.contract.get("requires_dynamic_mesh")
+        and (program_kind != "ordinary"
+             or not {"cooperative_grid", "grid_sync"}.intersection(impl.requires)
+             and not impl.facts.get("internal_grid_barriers"))
+        and impl.contract.get("required_local_rows", rows) == rows
+        and (rows == 1 or impl.transfer_pipeline is None
+             or impl.contract.get("supports_local_row_loop") or impl.contract.get("supports_local_row_tile"))
+        and (node.attrs.get("reduction_order", "relaxed") == "relaxed" or impl.facts.get("ordered_mma_accumulation"))
+        and impl.supports_projection_dtypes(arguments[0], weights, outputs)
+        and transfer_dtype_mismatch(impl, transfer_arguments) is None
+        for impl in implementations
+    )
+
+
+def _can_decompose_qkv(node, module):
+    return node.op == "nn.qkv_parallel_linear" and all(
+        isinstance(module.node_map[value].type, NoneType) for value in node.inputs[7:]
+    )
+
+
+def _decompose_logical_qkv(node, module):
+    lhs, *operands = (module.node_map[value] for value in node.inputs[:7])
+    weights, biases = operands[:3], operands[3:]
+    assert isinstance(node.type, TupleType)
+    helpers, outputs = [], []
+    for role, weight, bias, result in zip("qkv", weights, biases, node.type.fields, strict=True):
+        prefix = f"{node.id}.{role}"
+        transpose_b = weight.op == "tensors.permute" and tuple(weight.attrs["axes"]) == (1, 0)
+        if transpose_b:
+            weight = module.node_map[weight.inputs[0]]
+        projected = make_node("math.matmul", prefix, (lhs, weight), {
+            "transpose_b": transpose_b, "reduction_order": node.attrs.get("reduction_order", "relaxed"),
+        }, node.metadata)
+        helpers.append(projected)
+        if not isinstance(bias.type, NoneType):
+            if bias.type.dtype != lhs.type.dtype:
+                bias = make_node("tensors.cast", f"{prefix}.bias_cast", (bias,),
+                                 {"dtype": lhs.type.dtype}, node.metadata)
+                helpers.append(bias)
+            bias = make_node("tensors.broadcast_to", f"{prefix}.bias_broadcast", (bias,),
+                             {"shape": projected.type.shape}, node.metadata)
+            helpers.append(bias)
+            projected = make_node("math.add", f"{prefix}.biased", (projected, bias), {}, node.metadata)
+            helpers.append(projected)
+        if projected.type.dtype != result.dtype:
+            projected = make_node("tensors.cast", f"{prefix}.cast", (projected,), {"dtype": result.dtype}, node.metadata)
+            helpers.append(projected)
+        outputs.append(projected)
+    return RewriteResult(make_node("builtin.tuple", node.id, outputs, {}, node.metadata), tuple(helpers))
 
 
 def _product(values: tuple[int, ...]) -> int:

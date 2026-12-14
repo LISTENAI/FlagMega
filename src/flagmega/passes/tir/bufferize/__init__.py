@@ -17,7 +17,7 @@ from flagmega.passes.tir.bufferize.alias_analysis import (
     PhysicalView,
 )
 from flagmega.passes.tir.bufferize.synchronization import plan_memory_synchronization
-from flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy, NttBufferizationPolicy
+from flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 from flagmega.passes.tir.bufferize.first_fit_allocator import FirstFitBufferAllocator
 from flagmega.passes.tir.bufferize.allocation import AllocationResult, BufferAllocator, BufferLifetime
 
@@ -32,7 +32,6 @@ __all__ = [
     "AliasKind",
     "PhysicalView",
     "FttBufferizationPolicy",
-    "NttBufferizationPolicy",
     "SATAllocationResult",
     "SATBufferAllocator",
     "plan_buffers",

@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 from math import prod
 from pathlib import Path
+from types import SimpleNamespace
 from collections.abc import Mapping
 
 from flagmega.artifacts.manifest import hash_file, record_section, resolve_artifact_path
@@ -238,19 +239,25 @@ def _read_expert_pack(path):
     return bank, manifest
 
 
+def expert_pack_layer_encodings(layer_id):
+    """Encodings pinned by the existing C3 expert pack schema."""
+    return ("IQ4_XS" if layer_id == 39 else "IQ3_S",
+            "Q6_K" if layer_id in (34, 38, 39) else "IQ4_XS")
+
+
 def validate_expert_bank_tables(manifest, layer_desc, expert_offsets):
     """Verify every C3 row and both tiers using nonwrapping Python integers."""
-    from flagmega.ir.ops.nn.routed_experts import BLOCK_BYTES, ENCODING_IDS, STAGE_SLOT_BYTES, layer_formats
+    from flagmega.ir.ops.nn.moe.routed_experts import BLOCK_BYTES, ENCODING_IDS, STAGE_SLOT_BYTES
 
     try:
         _validate_expert_bank_tables(manifest, layer_desc, expert_offsets,
-                                     BLOCK_BYTES, ENCODING_IDS, STAGE_SLOT_BYTES, layer_formats)
+                                     BLOCK_BYTES, ENCODING_IDS, STAGE_SLOT_BYTES)
     except (KeyError, IndexError, TypeError, ValueError, struct.error) as error:
         raise ArtifactError(f"Malformed expert bank layout: {error}") from error
 
 
 def _validate_expert_bank_tables(manifest, layer_desc, expert_offsets,
-                                 block_bytes, encoding_ids, slot_bytes, layer_formats):
+                                 block_bytes, encoding_ids, slot_bytes):
     if len(layer_desc) != 5760 or len(expert_offsets) != 163840:
         raise ArtifactError("Expert bank tables must have the exact C3 byte sizes.")
     if (manifest["layer_desc_fields"] != ["version", "expert_bytes", "resident_begin", "resident_bytes", "cold_begin", "cold_bytes"]
@@ -305,7 +312,7 @@ def _validate_expert_bank_tables(manifest, layer_desc, expert_offsets,
     pairs = struct.iter_unpack("<2q", expert_offsets)
     for layer, row in enumerate(struct.iter_unpack("<18q", layer_desc)):
         version, size, *tiers = row[:6]
-        gate, down = layer_formats(layer)
+        gate, down = expert_pack_layer_encodings(layer)
         components = []
         keys = []
         extent = 0
@@ -623,7 +630,8 @@ def prepare_programs(module, checkpoint, buffers, destination, *, readonly_sourc
         proof = prove_output_reuse(module, readonly_source)
         programs = [{**p, "operands": [{**o, "path": str(readonly_source.path)} for o in p["operands"]]} for p in proof["programs"]]
         return _snapshot_programs(programs, readonly_source, destination, require_reflink=True)
-    if not callable(getattr(checkpoint, "source_file_digest", None)):
+    if (not getattr(checkpoint, "supports_source_layout", True)
+            or not callable(getattr(checkpoint, "source_file_digest", None))):
         return [], []
     getter = getattr(checkpoint, "tensor_byte_range", None)
     if getter is None:
@@ -811,7 +819,6 @@ def validate_source_layout(root, index, module, *, segment, verify_bytes, reuse_
         from flagmega.artifacts.materialized_source import validate_materialized_source_table
         validate_materialized_source_table(index, module)
     elif module is not None:
-        from flagmega.importer.checkpoint import TensorByteRange
         from flagmega.ir import verify_buffer_plan
         buffers = verify_buffer_plan(module).buffer_map
         recipes = {output: recipe for recipe in module.constant_recipes for output in recipe.outputs}
@@ -819,7 +826,7 @@ def validate_source_layout(root, index, module, *, segment, verify_bytes, reuse_
             buffer = buffers.get(program["buffer"])
             if buffer is None or buffer.weight_key not in recipes:
                 raise ArtifactError("Rdata source program does not name a constant recipe buffer.")
-            bindings = {operand["key"]: TensorByteRange(paths[operand["source"]], operand["offset"], operand["nbytes"])
+            bindings = {operand["key"]: SimpleNamespace(path=paths[operand["source"]], offset=operand["offset"], nbytes=operand["nbytes"])
                         for operand in program["operands"]}
             expected = build_program(buffer, recipes[buffer.weight_key].node_map, buffer.weight_key, bindings.get)
             if expected is None:

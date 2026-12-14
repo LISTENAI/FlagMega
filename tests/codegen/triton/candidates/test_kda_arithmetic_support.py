@@ -5,7 +5,7 @@
 import pytest
 from flagmega import ir as fm
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from flagmega.codegen.triton.candidates.routing import KdaCandidateProvider
+from flagmega.codegen.triton.candidates.recurrent.kda import KdaCandidateProvider
 from flagmega.errors import CodegenError
 from flagmega.targets import NvidiaSm90Target
 from flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target

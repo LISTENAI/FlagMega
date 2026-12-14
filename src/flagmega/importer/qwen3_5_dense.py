@@ -12,8 +12,10 @@ from flagmega.importer.checkpoint import checkpoint_from_path
 from flagmega.importer.qwen3_5 import Qwen35Layer0Importer, Qwen35LayerConfig, _positive_int
 from flagmega.importer.source import attach_import_source_locations
 from flagmega.ir import DType, F, Module, TupleType, VectorType, dim, effect, tensor_type, verify_module
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.decode_contract import supports_sm120_ordinary_decode
+from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
+from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
+from flagmega.model_metadata import DENSE_GDN_MODEL_TYPE
 from flagmega.passes.shape_bucket import DECLARATION_SCHEMA
 
 
@@ -40,13 +42,13 @@ def token_extent(num_tokens):
     raise ImporterError('Dense Qwen3.5 token extent must be an integer or a (minimum, maximum) range.')
 
 
-def rms_norm(value, weight, epsilon, *, name):
+def rms_norm(value, weight, epsilon, *, name, zero_bias=None):
     wide = F.tensors.cast(value, 'float32')
     scale = F.tensors.cast(weight, 'float32')
     scale = F.math.add(scale, F.builtin.splat_const(scale.type, 1.0))
     stats = F.nn.norm_stats(wide, axis=-1, use_mean=False)
-    zero = F.builtin.splat_const(scale.type, 0.0)
-    return F.nn.norm_apply(value, stats, scale, zero, axis=-1, epsilon=epsilon, use_mean=False,
+    bias = F.builtin.splat_const(scale.type, 0.0) if zero_bias is None else zero_bias
+    return F.nn.norm_apply(value, stats, scale, bias, axis=-1, epsilon=epsilon, use_mean=False,
                            round_before_scale=False, output_dtype='bfloat16', name=name)
 
 
@@ -118,7 +120,8 @@ class Qwen35DenseImporter:
 
     def __init__(self, checkpoint, *, revision=None, layers=None, block_size=256, num_blocks=16,
                  num_tokens=1, shape_bucket_segments_count=2, shape_bucket_segment=None,
-                 _mtp=False, _mtp_hidden_lanes=1, _expose_hidden=False):
+                 _mtp=False, _mtp_kv_sync=False, _mtp_hidden_lanes=1, _expose_hidden=False,
+                 _expose_gdn_trace=False, _gdn_out_of_place=False):
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.config = Qwen35DenseConfig.parse(self.checkpoint.config)
         quant = self.checkpoint.config.get("quantization_config", {})
@@ -145,8 +148,15 @@ class Qwen35DenseImporter:
         self.token_leading = (self.num_tokens if isinstance(self.num_tokens, int) else -1)
         c = self.config
         self.mtp = _mtp
+        self.mtp_kv_sync = _mtp and _mtp_kv_sync
         self.mtp_hidden_lanes = _mtp_hidden_lanes
         self.expose_hidden = _expose_hidden and not _mtp
+        self.expose_gdn_trace = _expose_gdn_trace
+        self.gdn_out_of_place = _gdn_out_of_place
+        if (_expose_gdn_trace or _gdn_out_of_place) and (_mtp or self.token_range is not None or self.num_tokens not in range(2, 7)):
+            raise ImporterError('GDN traces and separate state banks require a target verifier with 2 to 6 fixed token rows.')
+        if self.mtp_kv_sync and (self.token_range is not None or self.num_tokens not in range(1, 7)):
+            raise ImporterError('MTP KV synchronization requires 1 to 6 fixed token rows.')
         if type(_mtp_hidden_lanes) is not int or _mtp_hidden_lanes not in (1, 8) or c.hidden_size % _mtp_hidden_lanes:
             raise ImporterError('MTP hidden input lanes must be one or eight and divide hidden_size.')
         if _mtp:
@@ -201,13 +211,17 @@ class Qwen35DenseImporter:
                 return F.math.block_scaled_matmul(value, weights[key], scale, weight_block_n=128, weight_block_k=128,
                                                   weight_encoding=encoding, output_data_type=output_dtype, name=name)
 
-            def linear_attention(self, value, state, layer_id, weights, infos, name):
+            def linear_attention(self, value, state, layer_id, weights, infos, name, state_out=None):
                 p = lambda key, x=value: self.project(x, weights, infos, 'linear_attn.' + key + '.weight', name=name +
                                                       '_' + key)
                 view = F.nn.gated_delta_net_state_slice(state, layer_id, name=name + '_state_view')
-                conv = F.nn.gated_delta_net_convolution(p('in_proj_qkv'), view, weights['linear_attn.conv1d.weight'],
+                view_out = (F.nn.gated_delta_net_state_slice(state_out, layer_id, name=name + '_state_out_view')
+                            if state_out is not None else None)
+                qkv = p('in_proj_qkv')
+                conv = F.nn.gated_delta_net_convolution(qkv, view, weights['linear_attn.conv1d.weight'], view_out,
                                                         conv_kernel_size=c.conv_kernel_size, name=name + '_convolution')
-                convolved, updated = F.tensors.get_items(conv, 0, 1, name_prefix=name + '_conv')
+                convolved = F.tensors.get_item(conv, 0, name=name + '_conv_0')
+                updated = (view if view_out is not None else F.tensors.get_item(conv, 1, name=name + '_conv_1'))
                 encodings = {
                     part + '_weight_encoding': infos['linear_attn.in_proj_' + part + '.weight'].quant_type
                     for part in ('b', 'a')
@@ -216,38 +230,47 @@ class Qwen35DenseImporter:
                 recurrent = F.nn.gated_delta_net_recurrent_core(
                     updated, convolved, p('in_proj_z'), value, weights['linear_attn.in_proj_b.weight'],
                     weights['linear_attn.in_proj_a.weight'], weights['linear_attn.A_log'],
-                    weights['linear_attn.dt_bias'], weights['linear_attn.norm.weight'], num_key_heads=c.num_key_heads,
+                    weights['linear_attn.dt_bias'], weights['linear_attn.norm.weight'], view_out, num_key_heads=c.num_key_heads,
                     num_value_heads=c.num_value_heads, key_head_dim=c.key_head_dim, value_head_dim=c.value_head_dim,
                     epsilon=c.epsilon, value_head_order=importer.checkpoint.config.get('gguf', {}).get(
                         'value_head_order', 'grouped'), **encodings, name=name + '_recurrent')
-                return p('out_proj', F.tensors.get_item(recurrent, 0)), state
+                output = p('out_proj', F.tensors.get_item(recurrent, 0))
+                return output, state if state_out is None else state_out, (qkv, value) if importer.expose_gdn_trace else ()
 
-            def full_attention(self, value, state, layer_id, advance, cosine, sine, weights, infos, name):
+            def full_attention(self, value, state, layer_id, advance, cosine, sine, weights, infos, name, key_bias=None):
                 p = lambda key: self.project(value, weights, infos, 'self_attn.' + key + '_proj.weight', name=name + '_'
                                              + key)
-                # Qwen stores [query, gate] rows interleaved per head. Split the
-                # projected activations, leaving the original packed weights intact.
-                qg = F.tensors.reshape(p('q'), (leading, c.num_attention_heads, 2, c.head_dim))
-                query, gate = (F.tensors.reshape(F.tensors.slice(qg, starts=(i, ), ends=(i + 1, ), axes=(2, )),
-                                                 (leading, c.num_attention_heads, c.head_dim)) for i in (0, 1))
+                if not importer.mtp_kv_sync:
+                    # Qwen stores [query, gate] rows interleaved per head.
+                    qg = F.tensors.reshape(p('q'), (leading, c.num_attention_heads, 2, c.head_dim))
+                    query, gate = (F.tensors.reshape(F.tensors.slice(qg, starts=(i,), ends=(i + 1,), axes=(2,)),
+                                                     (leading, c.num_attention_heads, c.head_dim))
+                                   for i in (0, 1))
                 key, val = (F.tensors.reshape(p(part), (leading, c.num_key_value_heads, c.head_dim))
                             for part in ('k', 'v'))
-                query = rms_norm(query, weights['self_attn.q_norm.weight'], c.epsilon, name=name + '_q_norm')
-                key = rms_norm(key, weights['self_attn.k_norm.weight'], c.epsilon, name=name + '_k_norm')
-                query, key = (F.nn.rope(x, cosine, sine, rotary_dim=c.rotary_dim, name=name + '_' + part + '_rope')
-                              for part, x in (('q', query), ('k', key)))
-                packed_q, packed_k, packed_v = (F.tensors.pack(x, 8, axis=-1) for x in (query, key, val))
+                if not importer.mtp_kv_sync:
+                    query = rms_norm(query, weights['self_attn.q_norm.weight'], c.epsilon, name=name + '_q_norm')
+                key = rms_norm(key, weights['self_attn.k_norm.weight'], c.epsilon,
+                               name=name + '_k_norm', zero_bias=key_bias)
+                if not importer.mtp_kv_sync:
+                    query = F.nn.rope(query, cosine, sine, rotary_dim=c.rotary_dim, name=name + '_q_rope')
+                key = F.nn.rope(key, cosine, sine, rotary_dim=c.rotary_dim, name=name + '_k_rope')
+                if not importer.mtp_kv_sync:
+                    packed_q = F.tensors.pack(query, 8, axis=-1)
+                packed_k, packed_v = (F.tensors.pack(x, 8, axis=-1) for x in (key, val))
                 no_advance = F.builtin.scalar_const(tensor_type('bool', ()), False)
                 layout = ('seq', 'head', 'dim')
                 state = F.nn.update_paged_attention_kv_cache(packed_k, state, layer_id, no_advance, cache_kind='key',
                                                              layout=layout)
                 state = F.nn.update_paged_attention_kv_cache(packed_v, state, layer_id, advance, cache_kind='value',
                                                              layout=layout)
+                if importer.mtp_kv_sync:
+                    return key, state
                 attended = F.nn.paged_attention(packed_q, state, layer_id, scale=c.head_dim**-0.5, layout=layout,
                                                 hidden_size=c.query_size)
                 gated = F.math.mul(F.tensors.unpack(attended, axis=-1), F.math.sigmoid(gate))
-                output = self.project(F.tensors.reshape(gated, (leading, c.query_size)), weights, infos,
-                                      'self_attn.o_proj.weight', name=name + '_attention_output')
+                gated = F.tensors.reshape(gated, (leading, c.query_size))
+                output = self.project(gated, weights, infos, 'self_attn.o_proj.weight', name=name + '_attention_output')
                 return output, state
 
             def decoder(self, kind, infos, state_type, rotary_type, index):
@@ -263,16 +286,29 @@ class Qwen35DenseImporter:
                 hidden = parameter('hidden', tensor_type('bfloat16', (tokens, c.hidden_size)))
                 state = parameter('state', state_type)
                 layer_id = parameter('layer_id', tensor_type('int32', ()))
+                state_out = (parameter('state_out', state_type)
+                             if kind == 'linear_attention' and importer.gdn_out_of_place else None)
                 if kind == 'full_attention':
                     advance = parameter('advance_sequence', tensor_type('bool', ()))
                     cosine, sine = (parameter(k, rotary_type) for k in ('rotary_cos', 'rotary_sin'))
+                    key_bias = None
+                    if importer.mtp_kv_sync:
+                        # A literal at the call site keeps the +0 bias off the readonly pool.
+                        zero = parameter('key_bias', tensor_type('float32', ()))
+                        key_bias = F.tensors.broadcast_to(zero, shape=(1,))
                 weights = {key: parameter(key, info.storage_type) for key, info in infos.items()}
                 normalized = rms_norm(hidden, weights['input_layernorm.weight'], c.epsilon, name=name + '_input_norm')
+                trace = ()
                 if kind == 'linear_attention':
-                    attention, updated = self.linear_attention(normalized, state, layer_id, weights, infos, name)
+                    attention, updated, trace = self.linear_attention(normalized, state, layer_id, weights, infos,
+                                                                      name, state_out)
                 else:
                     attention, updated = self.full_attention(normalized, state, layer_id, advance, cosine, sine,
-                                                             weights, infos, name)
+                                                             weights, infos, name, key_bias)
+                if importer.mtp_kv_sync:
+                    self.function(name, params, (attention, updated),
+                                  attrs={'calling_convention': 'device', 'noinline': True, 'reusable': True})
+                    return name, tuple(infos), ()
                 residual = F.math.add(hidden, attention, name=name + '_attention_residual')
                 normalized = rms_norm(residual, weights['post_attention_layernorm.weight'], c.epsilon,
                                       name=name + '_post_norm')
@@ -290,13 +326,17 @@ class Qwen35DenseImporter:
                     mlp = F.math.mul(F.math.mul(gate, F.math.sigmoid(gate)), up)
                 mlp = self.project(mlp, weights, infos, 'mlp.down_proj.weight', name=name + '_mlp_down')
                 output = F.math.add(residual, mlp, name=name + '_output')
-                self.function(name, params, (output, updated),
+                self.function(name, params, (output, updated, *trace),
                               attrs={'calling_convention': 'device', 'noinline': True, 'reusable': True})
-                return name, tuple(infos)
+                return name, tuple(infos), tuple(value.type for value in trace)
 
             def forward(self):
                 ids = self.input('input_ids', tensor_type('int32', (tokens, )), id='input_ids')
                 entry_gdn = gdn = self.input('gated_delta_net_state', importer.gdn_config.ref_type, id='gdn_state')
+                entry_gdn_out = gdn_out = (
+                    self.input('gated_delta_net_state_out', importer.gdn_config.ref_type, id='gdn_state_out')
+                    if importer.gdn_out_of_place else None
+                )
                 entry_paged = paged = self.input('paged_attention_state', importer.paged_config.ref_type,
                                                  id='paged_state')
                 emb_key = importer.model_prefix + 'embed_tokens.weight'
@@ -337,9 +377,14 @@ class Qwen35DenseImporter:
                 cosine, sine = F.tensors.get_items(positions, 0, 1, name_prefix='main_rotary')
                 counts = Counter(c.layer_types[i] for i in importer.layers)
                 indices, decoders = Counter(), {}
+                traces = []
                 for layer in importer.layers:
                     kind = c.layer_types[layer]
                     shapes = c.weight_shapes(kind)
+                    if importer.mtp_kv_sync:
+                        shapes = {key: shape for key, shape in shapes.items()
+                                  if not key.startswith(('mlp.', 'post_attention_layernorm.', 'self_attn.o_proj.',
+                                                         'self_attn.q_proj.', 'self_attn.q_norm.'))}
                     prefix = f'{importer.model_prefix}layers.{layer}.'
                     infos = {key: importer.info(prefix + key, shape) for key, shape in shapes.items()}
                     signature = (kind,
@@ -347,7 +392,7 @@ class Qwen35DenseImporter:
                     state = gdn if kind == 'linear_attention' else paged
                     if signature not in decoders:
                         decoders[signature] = self.decoder(kind, infos, state.type, cosine.type, len(decoders))
-                    name, keys = decoders[signature]
+                    name, keys, trace_types = decoders[signature]
                     local_layer = indices[kind]
                     indices[kind] += 1
                     weights = {key: self.weight_at(prefix + key, shapes[key]) for key in keys}
@@ -355,17 +400,34 @@ class Qwen35DenseImporter:
                     if kind == 'full_attention':
                         advance = F.builtin.scalar_const(tensor_type('bool', ()), indices[kind] == counts[kind])
                         args.extend((advance, cosine, sine))
+                        if importer.mtp_kv_sync:
+                            args.append(F.builtin.scalar_const(tensor_type('float32', ()), 0.0))
+                    elif gdn_out is not None:
+                        args.append(gdn_out)
                     args.extend(weights[key] for key in keys)
+                    hidden_type = (tensor_type('bfloat16', (tokens, c.num_key_value_heads, c.head_dim))
+                                   if importer.mtp_kv_sync else hidden.type)
                     call = F.builtin.call(
-                        *args, callee=name, result_type=TupleType((hidden.type, state.type)), effect=effect(
+                        *args, callee=name, result_type=TupleType((hidden_type, state.type, *trace_types)), effect=effect(
                             'read_write',
                             'gated_delta_net_state' if kind == 'linear_attention' else 'paged_attention_kv_cache'),
                         name=f'layer_{layer}_call', metadata={'layer_index': layer, 'state_layer_index': local_layer})
                     hidden, updated = F.tensors.get_items(call, 0, 1, name_prefix=f'layer_{layer}')
                     if kind == 'linear_attention':
-                        gdn = updated
+                        if gdn_out is None:
+                            gdn = updated
+                        else:
+                            gdn_out = updated
+                        if trace_types:
+                            traces.extend((
+                                F.tensors.get_item(call, 2, name=f'gdn_trace_qkv_{local_layer}'),
+                                F.tensors.get_item(call, 3, name=f'gdn_trace_input_{local_layer}'),
+                            ))
                     else:
                         paged = updated
+                if importer.mtp_kv_sync:
+                    self.function('main', (ids, h_input, entry_paged), (hidden, paged))
+                    return
                 norm_key = importer.model_prefix + 'norm.weight'
                 if importer.mtp and mtp_prefix + 'shared_head_norm.weight' in importer.checkpoint.keys:
                     norm_key = mtp_prefix + 'shared_head_norm.weight'
@@ -382,15 +444,18 @@ class Qwen35DenseImporter:
                 token = F.nn.greedy_sample(logits, name='next_token')
                 if importer.mtp:
                     self.function('main', (ids, h_input, entry_paged), (logits, token, hidden, paged))
-                elif importer.expose_hidden:
-                    self.function('main', (ids, entry_gdn, entry_paged), (logits, token, hidden, gdn, paged))
                 else:
-                    self.function('main', (ids, entry_gdn, entry_paged), (logits, token, gdn, paged))
+                    parameters = (ids, entry_gdn, entry_paged)
+                    if entry_gdn_out is not None:
+                        parameters += (entry_gdn_out,)
+                    outputs = (logits, token, *((hidden,) if importer.expose_hidden else ()),
+                               gdn if gdn_out is None else gdn_out, paged, *traces)
+                    self.function('main', parameters, outputs)
 
         tokens_per_call = (self.token_range[1] if self.token_range is not None
                            else int(self.num_tokens))
         metadata = {
-            'architecture': 'Qwen3_5ForConditionalGeneration', 'model_type': 'qwen3_5', 'mode': 'decode-1',
+            'architecture': 'Qwen3_5ForConditionalGeneration', 'model_type': DENSE_GDN_MODEL_TYPE, 'mode': 'decode-1',
             'execution_phase': 'decode', 'tokens_per_call': tokens_per_call,
             'scope': 'text-decoder', 'revision': self.revision,
             'model_prefix': self.model_prefix, 'num_hidden_layers': len(self.layers), 'source_num_hidden_layers':
@@ -398,12 +463,18 @@ class Qwen35DenseImporter:
                                                                                              for i in self.layers),
             'hidden_size': c.hidden_size, 'vocab_size': c.vocab_size, 'numerical_contract': 'nncase'
         }
+        if self.gdn_out_of_place:
+            metadata['gdn_out_of_place'] = True
         if self.mtp:
             metadata.update(scope='mtp-draft', mode='mtp-1', execution_phase='mtp',
                             numerical_contract='nncase', hidden_output='post-shared-head-norm',
                             hidden_input_lanes=self.mtp_hidden_lanes)
+        if self.mtp_kv_sync:
+            metadata.update(mode='mtp-kv-sync', hidden_output='rotary-key', mtp_kv_only=True)
         if self.expose_hidden:
             metadata.update(hidden_output='post-final-norm')
+        if self.expose_gdn_trace:
+            metadata.update(gdn_trace='qkv-projection-input')
         if self.token_range is not None:
             shape_bucket = {
                 'schema': DECLARATION_SCHEMA,

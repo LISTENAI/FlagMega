@@ -9,7 +9,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.kda_gated_step import KdaGatedStep
+from flagmega.ir.ops.nn.recurrent.kda_gated_step import KdaGatedStep
 
 from tests.codegen.triton.kernels.kda_gated_recurrent_core.test_kda_gated_recurrent_runtime import (
     _module,

@@ -6,13 +6,12 @@ Unlike sinking an already selected boxing, this transformation chooses local
 additive statistics before a broadcast value view. Unordered NormStats permits
 the resulting reassociation. Ordered reductions are deliberately rejected.
 """
-from flagmega.ir.backend import backend_op
 from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir import DistributedType, SBPBroadCast, TupleType, verify_module
 from flagmega.ir.ops.core import get_definition
-from flagmega.ir.ops.nn.norm_stats import NormStats
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
 from flagmega.ir.op_fusion import has_ops
 
 
@@ -157,10 +156,10 @@ def thread_partial_norm_stats_across_function_boundaries(
                     raise IRSchemaError("Fused NormApply arithmetic must remain with its original ABI.")
                 attrs = {**dict(user.attrs), "materialized_stats_type": old_type, "has_bias": True}
                 arguments = (changed[value], *(node_map[k] for k in (user.inputs[0], user.inputs[2], user.inputs[3])))
-                prepared = get_definition(backend_op(module, "gather_reduce_norm_apply")).prepare(arguments, attrs)
+                prepared = get_definition("ftt.gather_reduce_norm_apply").prepare(arguments, attrs)
                 if prepared.result_type != user.type:
                     raise IRSchemaError("Partial-statistics apply changed the normalization result type.")
-                changed[user.id] = replace(user, op=backend_op(module, "gather_reduce_norm_apply"),
+                changed[user.id] = replace(user, op="ftt.gather_reduce_norm_apply",
                     inputs=tuple(n.id for n in arguments), attrs=prepared.attrs, effect=prepared.effect)
             elif user.id in call_ids and index == stats_parameter_index:
                 pass

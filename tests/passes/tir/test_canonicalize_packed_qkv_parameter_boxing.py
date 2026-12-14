@@ -12,7 +12,7 @@ from dataclasses import replace
 
 from flagmega import ir as fm
 from flagmega.passes.constants import freeze_constant_islands
-from flagmega.passes.tir.canonicalize_packed_qkv_weights import (
+from flagmega.passes.tir.packed_qkv_weights import (
     canonicalize_packed_qkv_weights, )
 
 from .test_canonicalize_packed_qkv_weights import (

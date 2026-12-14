@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import re
 
-from flagmega.codegen.triton.program_sources import (
+from flagmega.codegen.triton.programs.program_sources import (
     LEGACY_PROGRAM_SOURCE_LAYOUT, PROGRAM_SOURCE_LAYOUT,
 )
 from flagmega.errors import ArtifactError

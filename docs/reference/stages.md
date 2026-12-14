@@ -24,6 +24,9 @@ extension can insert a stage on a branch (marked **ext**).
 | `bind-shape-buckets` | `imported → shape_buckets_bound` | Specialize declared shape buckets. |
 | `decompose-gdn` | `shape_buckets_bound → decomposed` | Lower gated delta-net blocks. |
 | `insert-iq4-q8-preparation` **(ext)** | `decomposed → iq4_q8_prepared` | Prepare IQ4 weights / Q8 activations for the quantized path. |
+| `form-hyper-inject` **(ext)** | `decomposed → hyper_inject_formed` | Fuse gated stream updates and replace repeated concatenations with broadcasts. |
+| `form-interleaved-projection` **(ext)** | `decomposed → interleaved_projection_formed` | Fuse complementary head-interleaved views into their projection. |
+| `fuse-routed-expert-banks` | `decomposed → routed_expert_banks_fused` | Fuse complete routed projection groups where the target provides a legal lowering. |
 | `hoist-call-invariants` | `decomposed → call_invariants_hoisted` | Hoist call-invariant expressions. |
 
 ### Vectorization and packing
@@ -37,6 +40,11 @@ extension can insert a stage on a branch (marked **ext**).
 | `propagate-function-boundary-layouts` | `packed → boundary_layout_propagated` | Propagate layouts across function boundaries. |
 | `post-function-boundary-pack-propagation` | `boundary_layout_propagated → boundary_layout_cleaned` | Clean up boundaries after packing. |
 
+FP16 dense projections use K-major packing when the target has a compatible
+implementation for the execution domain and the weights can be packed offline.
+TIR verification requires matching element dtypes for every transfer source and
+its shared workspace.
+
 ### Norm statistics and attention decomposition
 
 | Stage | States | Purpose |
@@ -44,6 +52,12 @@ extension can insert a stage on a branch (marked **ext**).
 | `thread-norm-stats` | `boundary_layout_cleaned → stats_threaded` | Thread norm statistics through functions. |
 | `decompose-paged-attention` | `stats_threaded → attention_decomposed` | Decompose paged attention. |
 | `form-add-norm-stats` | `attention_decomposed → stats_combined` | Combine add + norm statistics. |
+
+Ordinary split-KV decode uses a fixed one-owner mesh and keeps softmax
+probabilities and value accumulation in FP32. Attention with an explicit
+multi-owner mesh, a persistent program kind, or an online BF16 probability
+profile uses the standard partial/combine decomposition. The stage checks these
+requirements again when resuming an edited checkpoint.
 
 ### Distribution
 
@@ -79,7 +93,7 @@ extension can insert a stage on a branch (marked **ext**).
 
 | Stage | States | Purpose |
 | --- | --- | --- |
-| `propose-tir` | `tuple_boxing_lowered → selected_tir_variants` | Propose TIR variants. |
+| `propose-tir` (alias `select-tir-variants`) | `tuple_boxing_lowered → selected_tir_variants` | Propose TIR variants. |
 | `lower-tir` | `selected_tir_variants → selected_tir` | Lower the selected graph to TIR. |
 | `canonicalize-packed-qkv-weights` | `selected_tir → canonicalized_tir` | Canonicalize packed QKV weights. |
 | `plan-tir-alignments` | `canonicalized_tir → aligned_tir` | Plan TIR alignments. |
@@ -105,7 +119,7 @@ extension can insert a stage on a branch (marked **ext**).
 | `propose-distribution` / `distribution_candidates` | Choosing a distribution before it is committed. |
 | `propose-vectorization`, `propose-packing` | Choosing a lane geometry or packed layout. |
 | `lift-constant-parameters` | Editing ordinary Python constant expressions before they freeze. |
-| `propose-tir` / `selected_tir_variants` | Choosing a TIR implementation. |
+| `propose-tir` / `selected_tir_variants` | Choosing a TIR implementation and its per-kernel launch geometry. |
 | `propose-microkernels` and `select-microkernels` | Choosing a microkernel. |
 | `bufferize` | Changing allocation policy (resume before this stage). |
 

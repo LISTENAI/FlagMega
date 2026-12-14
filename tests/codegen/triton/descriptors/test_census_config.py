@@ -4,7 +4,7 @@
 from copy import deepcopy
 from types import SimpleNamespace
 import pytest
-from flagmega.codegen.triton.trace_config import TracePlan, validate_option
+from flagmega.codegen.triton.programs.trace_config import TracePlan, validate_option
 from flagmega.errors import CodegenError
 
 
@@ -32,7 +32,7 @@ def test_census_rejects_untyped_configuration(change, message):
 
 def nested_plan(monkeypatch, *, values=(0, 1), dtype='int32', services=False):
     from flagmega import ir as fm
-    from flagmega.codegen.triton import function_programs
+    from flagmega.codegen.triton.programs import function_programs
     # Constant lookup is already owned/tested by function_programs; these typed
     # edges exercise census call-domain proof and schedule projection separately.
     monkeypatch.setattr(function_programs, '_constant', lambda module, key: {'zero': 0, 'one': 1}[key])

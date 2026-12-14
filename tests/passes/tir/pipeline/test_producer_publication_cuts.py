@@ -13,7 +13,7 @@ from . import test_interprocedural_pipeline_regions as interproc
 
 
 def pass_module():
-    return importlib.import_module('flagmega.passes.tir.lower_transfer_pipeline_regions')
+    return importlib.import_module('flagmega.passes.tir.transfer_pipeline_regions')
 
 
 def mixed_module(*, publication_range_unrelated=False, nested=False):

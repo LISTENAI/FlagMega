@@ -3,7 +3,7 @@
 
 import pytest
 
-from flagmega.codegen.triton.descriptors import coalesce_dense_weight_groups
+from flagmega.codegen.triton.descriptors.descriptors import coalesce_dense_weight_groups
 from flagmega.errors import CodegenError
 
 

@@ -7,7 +7,7 @@ from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.importer import import_qwen3_model
 from flagmega.options import CompileOptions
-from flagmega.rules.ntt.decompose_paged_attention import (
+from flagmega.rules.ftt.decompose_paged_attention import (
     PagedAttentionWork,
     head_divisible_paged_attention_split_plan,
     paged_attention_split_plan,
@@ -46,10 +46,9 @@ def _partial_split(target, num_attention_heads, num_key_value_heads=4):
         num_key_value_heads=num_key_value_heads, head_dim=8, vocab=64,
     )
     module = import_qwen3_model(checkpoint)
-    # The split hook belongs to the PyNTT targets.
-    options = CompileOptions(target=target, target_backend="ntt")
+    options = CompileOptions(target=target)
     module = Compiler(options).compile(module, stop_after="decompose-paged-attention").module
-    partials = [node for node in module.nodes if node.op == "ntt.paged_attention_partial"]
+    partials = [node for node in module.nodes if node.op == "ftt.paged_attention_partial"]
     assert partials
     return {(node.attrs["split_hierarchy_axis"], node.attrs["split_count"]) for node in partials}
 

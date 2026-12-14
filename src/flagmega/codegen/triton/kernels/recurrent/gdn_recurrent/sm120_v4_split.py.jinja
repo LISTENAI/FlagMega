@@ -1,0 +1,27 @@
+# flagmega-kernel: gdn_recurrent/sm120_v4_split
+from flagmega.codegen.triton.renderers.recurrent.gdn_sm120_kernels import _ab_gates, _normalize_qk, _gdn_state_core_kernel, _rms_silu
+
+{% for call in render_calls if call.variant == "sm120_v4_split" and call.native_phase is defined %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.native_phase == "prep" %}
+    pid = tl.program_id(0)
+    if pid < 80:
+        _normalize_qk({{ call.qkv }}, {{ call.normalized_qkv }}, pid, {{ call.qk_norm_add }},
+                      {{ call.qk_norm_epsilon }}, {{ call.round_normalized_qk }})
+    else:
+        _ab_gates({{ call.projection_input }}, {{ call.a_weight }}, {{ call.b_weight }},
+                  {{ call.dt_bias }}, {{ call.a_log }}, {{ call.beta }}, {{ call.gate }},
+                  pid - 80, False, True, True, {{ call.round_beta }})
+{% elif call.native_phase == "core" %}
+    _gdn_state_core_kernel({{ call.normalized_qkv }}, {{ call.beta }}, {{ call.gate }},
+                           {{ call.state }}, {{ call.core_scratch }}, {{ call.beta }},
+                           {{ call.z }}, {{ call.norm_weight }}, {{ call.result }},
+                           {{ call.value_tile }}, {{ num_warps }}, False, False, {{ call.epsilon }},
+                           {{ call.tiled_value_heads }}, {{ call.round_core }}, {{ call.sigmoid_only }})
+{% else %}
+    _rms_silu({{ call.core_scratch }}, {{ call.z }}, {{ call.norm_weight }}, {{ call.result }},
+              tl.program_id(0), {{ call.epsilon }}, 1, {{ call.sigmoid_only }})
+{% endif %}
+
+{% endfor %}

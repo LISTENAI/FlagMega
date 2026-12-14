@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from flagmega.codegen.triton.cost_model import shared_memory_legal_candidates
 from flagmega.errors import CodegenError, IRVerificationError
 from flagmega.ir import (
     IRModule,
@@ -47,12 +48,14 @@ class TritonMicroKernelSelectionPolicy:
             point_id = self.point_id(function.name)
             if point_id in existing:
                 continue
-            proposal = provider.propose(TIRMicroKernelContext(
+            context = TIRMicroKernelContext(
                 module,
                 function,
                 dispatch,
                 target.triton_implementation_model,
-            ))
+                target,
+            )
+            proposal = provider.propose(context)
             if proposal is None:
                 continue
             candidates = []
@@ -65,10 +68,11 @@ class TritonMicroKernelSelectionPolicy:
             if not candidates:
                 raise IRVerificationError(f"No microkernel satisfies @{function.name}'s storage alignment contract.",
                                           stage=module.stage)
+            candidates = shared_memory_legal_candidates(target, candidates)
             default = proposal.default_candidate
             if default not in {candidate.id for candidate in candidates}:
                 family = target.triton_implementation_model.implementation(candidates[0].id).family
-                default = target.triton_implementation_model.choose_default(family, tuple(c.id for c in candidates))
+                default = context.choose_default(family, candidates, function=function)
             points.append(SelectionPoint(
                 point_id,
                 "tir_microkernel",

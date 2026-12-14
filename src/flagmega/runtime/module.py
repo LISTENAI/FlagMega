@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 import os
 import re
@@ -13,9 +14,10 @@ from pathlib import Path
 from dataclasses import dataclass, replace
 from math import prod
 from threading import RLock
+from typing import Any, NamedTuple
 
 from flagmega.artifacts import read_rdata_index, verify_rdata
-from flagmega.codegen.triton.runtime_binding import (
+from flagmega.codegen.triton.abi.runtime_binding import (
     DEVICE_CONTEXT_ABI, DEVICE_CONTEXT_ARGUMENTS, DEVICE_CONTEXT_HANDLES,
 )
 from flagmega.errors import ArtifactError, EvaluationError, IRSchemaError, IRVerificationError, RuntimeContractError
@@ -30,27 +32,29 @@ from flagmega.ir import (
     tensor_type,
     verify_buffer_plan,
 )
-from flagmega.ir.ops.nn._gdn_state import (
+from flagmega.ir.ops.nn.recurrent._gdn_state import (
     GatedDeltaNetStateConfig,
     GatedDeltaNetStateKind,
 )
-from flagmega.ir.ops.nn._dsa_indexer_state import (
+from flagmega.ir.ops.nn.attention._dsa_indexer_state import (
     DsaIndexerState,
     DsaIndexerStateConfig,
     create_dsa_indexer_state,
 )
-from flagmega.ir.ops.nn._kda_state import (
+from flagmega.ir.ops.nn.recurrent._kda_state import (
     KdaState,
     KdaStateConfig,
     create_kda_state,
 )
 from flagmega.ir.types import data_type_from_data
-from flagmega.ir.ops.nn._paged_attention_state import (
+from flagmega.ir.ops.nn.attention._paged_attention_state import (
     PagedAttentionState,
     PagedAttentionStateConfig,
     create_paged_attention_state,
 )
-from flagmega.runtime.prepared import ResourceContract, prepare_jit_kernel
+from flagmega.ir.tir.kernel_dispatch import kernel_dispatch_for_call
+from flagmega.runtime import _legacy_residency as legacy_residency
+from flagmega.runtime.prepared import PreparedKernel, ResourceContract, _BASE_PREPARED_LAUNCH, prepare_jit_kernel
 from flagmega.runtime.nvidia_launch import compilation_knobs, compilation_options
 from flagmega.runtime.kernel_programs import verified_kernel_programs
 from flagmega.runtime.lifecycle import RuntimeModule, RuntimeState
@@ -67,9 +71,27 @@ from flagmega.runtime.workspace_diagnostics import (
 )
 
 
+def _target_shared_memory_capacity_bytes(target: str) -> int:
+    if target:
+        from flagmega.targets import get_target
+
+        try:
+            registered = get_target(target)
+        except ValueError:
+            registered = None
+        if registered is not None:
+            machine = getattr(registered, "machine", None)
+            capability = getattr(machine, "capability", None) or getattr(registered, "capability", None)
+            capacity = getattr(capability, "max_shared_memory_bytes", None)
+            if type(capacity) is int and capacity > 0:
+                return capacity
+    return ResourceContract.shared_memory_capacity_bytes
+
+
 def _resource_contract(codegen, target, *, requires_grid_wide_sync: bool = False,
                        device: str | None = None, diagnostic_resources=None):
     target = str(target or "")
+    shared_memory_capacity_bytes = _target_shared_memory_capacity_bytes(target)
     if diagnostic_resources is not None and target != "nvidia-sm90":
         raise ArtifactError("Diagnostic resources require the NVIDIA SM90 Triton runtime.")
     if target == "iluvatar-bi-v150":
@@ -93,7 +115,7 @@ def _resource_contract(codegen, target, *, requires_grid_wide_sync: bool = False
             # from the generic NVIDIA-compatible default of 255; see the
             # direct launch evidence in perf-iteration/ITERATION.md Trial 129.
             registers_per_thread_limit=256, register_file_capacity_per_sm=262144,
-            shared_memory_capacity_bytes=131072, warp_size=64,
+            shared_memory_capacity_bytes=shared_memory_capacity_bytes, warp_size=64,
             requires_grid_wide_sync=requires_grid_wide_sync,
             cooperative_launch_admission=False,
             available_sm_count=available_sm_count,
@@ -113,16 +135,6 @@ def _resource_contract(codegen, target, *, requires_grid_wide_sync: bool = False
             # a future kernel change) will still raise.
             spill_tolerance_bytes=128,
         )
-    if target == "nvidia-sm89":
-        # Ada (sm_89) exposes a 99 KB opt-in shared-memory limit
-        # (Sm89Capability.max_shared_memory_bytes = 101376), not Hopper's
-        # 227,328-byte ResourceContract default. Use the matching capacity so
-        # the resource check rejects a kernel whose smem would overflow Ada.
-        return ResourceContract(
-            compute_num_warps=int(codegen["num_warps"]), resident_blocks_per_sm=1,
-            requires_grid_wide_sync=requires_grid_wide_sync,
-            shared_memory_capacity_bytes=101376,
-        )
     if target.startswith("amd-"):
         # RDNA register allocation differs from ptxas; a small spill does not
         # affect correctness, so the no-spill residency gate is NVIDIA-only for
@@ -132,6 +144,7 @@ def _resource_contract(codegen, target, *, requires_grid_wide_sync: bool = False
         return ResourceContract(
             compute_num_warps=int(codegen["num_warps"]), resident_blocks_per_sm=1,
             requires_grid_wide_sync=requires_grid_wide_sync,
+            shared_memory_capacity_bytes=shared_memory_capacity_bytes,
             forbid_spills=False,
             reports_ptxas_resource_fields=False,
             # RDNA wave32 architecturally allows 256 VGPRs/lane; the 255 default
@@ -141,6 +154,7 @@ def _resource_contract(codegen, target, *, requires_grid_wide_sync: bool = False
     return ResourceContract(
         compute_num_warps=int(codegen["num_warps"]), resident_blocks_per_sm=1,
         requires_grid_wide_sync=requires_grid_wide_sync,
+        shared_memory_capacity_bytes=shared_memory_capacity_bytes,
         diagnostic_resources=diagnostic_resources,
     )
 
@@ -169,6 +183,15 @@ class GeneratedElementwiseModule(RuntimeModule):
             for node_id in function.parameters
         )
         self._output_type = logical_type(ir_module.node_map[function.outputs[0]].type)
+
+    @property
+    def prepare_arguments(self) -> tuple[Mapping[str, object], ...]:
+        """One input slot per entry parameter; the adapter owns the output."""
+        function = self.ir_module.function_map[self.ir_module.entry]
+        return tuple(
+            {"name": str(value), "buffer": str(value)}
+            for value in function.parameters
+        )
 
     @property
     def prepared(self) -> bool:
@@ -308,6 +331,12 @@ class CompositeModelState:
         }
 
 
+class _CapturedCallGraph(NamedTuple):
+    graph: object
+    bindings: tuple[object, ...]
+    stream: object
+
+
 class GeneratedTirCallGraphModule(RuntimeModule):
     """Model-neutral runtime for the flattened bufferized-TIR entry ABI."""
 
@@ -337,31 +366,18 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         if not isinstance(binding, Mapping):
             raise ArtifactError("TIR call-graph artifact has no runtime binding.")
         self.runtime_binding = binding
-        self._phase_binding = binding.get("schema") in ("r004.gdn.column-register/v4", "r004.gdn.column-register/v6")
-        self._phase_static_roots = ()
-        self._phase_stream = None
-        self._phase_next_entry = 0
-        self._phase_roots = ()
-        self._phase_call_indices = ()
-        self._phase_selector_identity = None
-        if getattr(self, "_phase_binding", False):
-            from flagmega.rules.ntt.r004_gdn_phase_bindings import verify_phase_runtime_binding
-            try:
-                verify_phase_runtime_binding(binding)
-            except IRSchemaError as error:
-                raise ArtifactError(str(error)) from error
         self.buffer_plan = verify_buffer_plan(ir_module)
         self._expert_bank = self.buffer_plan.expert_bank if ir_module.metadata.get("expert_bank") is not None else None
         if self._expert_bank is not None:
             from flagmega.codegen.triton.package_plan import plain_package_value
-            from flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+            from flagmega.codegen.triton.abi.runtime_binding import describe_function_runtime_binding
 
             expected = describe_function_runtime_binding(ir_module)
             if (plain_package_value(expected) != plain_package_value(binding)
                     or self.codegen.get("kernel_program_schema") not in {
                         "flagmega.kernel-programs/v4-functions", "flagmega.kernel-programs/v7-mesh-dag"
                     }
-                    or self._phase_binding or self.codegen.get("distributed_device_dptr")
+                    or self.codegen.get("distributed_device_dptr")
                     or self.codegen.get("device_window_storage") is not None):
                 raise ArtifactError("Expert bank requires its verified single-device function program ABI.")
             self._bank_lock = RLock()
@@ -392,6 +408,12 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         # prepared-state check exactly as it was for the single-kernel case.
         self._prepared: tuple | None = None
         self._program_dag = None
+        self._step_graphs = OrderedDict()
+        self._seen_step_graph_keys = OrderedDict()
+        self._step_graph_stream = None
+        self._step_graph_last_stream = None
+        self._step_graph_lock = RLock()
+        self._step_graph_compatible = False
         self._pool_values: dict[str, object] = {}
         self._device_window = None
         self._device_dptr = None
@@ -402,7 +424,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         arguments = tuple(binding.get("arguments", ()))
         pools = tuple(binding.get("pools", ()))
         signature = tuple(str(value) for value in binding.get("signature", ()))
-        ordered = sorted((*arguments,*pools),key=lambda value:value['root_index']) if self._phase_binding else (*arguments,*pools)
+        ordered = (*arguments, *pools)
         expected = tuple(str(value["name"]) for value in ordered)
         if signature != expected:
             raise ArtifactError(
@@ -480,7 +502,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             if str(spec["source"]) in external_names
         )
         expected_dynamic = (
-            *(binding["root_dynamic_indices"] if self._phase_binding else range(len(arguments))),
+            *range(len(arguments)),
             *(
                 descriptor_base + index
                 for index in self._dynamic_descriptor_indices
@@ -518,6 +540,18 @@ class GeneratedTirCallGraphModule(RuntimeModule):
     @property
     def external_arguments(self) -> tuple[Mapping[str, object], ...]:
         return tuple(self.runtime_binding["arguments"])
+
+    @property
+    def prepare_arguments(self) -> tuple[Mapping[str, object], ...]:
+        """The caller-owned values ``prepare`` takes positionally, in order.
+
+        The raw bufferized ABI takes every published external buffer, entry
+        outputs included: the caller owns their storage.  Convenience
+        adapters that allocate their own outputs override this with the
+        entry's inputs, so binding by the published buffers cannot pass a
+        wider argument tuple than ``prepare`` accepts.
+        """
+        return self.external_arguments
 
     def load(self, device: str = "cuda:0", *, shared_rdata=None) -> "GeneratedTirCallGraphModule":
         if getattr(self, "_expert_bank", None) is None:
@@ -560,6 +594,10 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         self._function_offset_values = materialize_function_offset_tables(
             torch, self._function_offset_specs, device=device,
         )
+        from flagmega.ir.tir import WorkspaceLifetime
+        zeroed_role = WorkspaceLifetime.PERSISTENT_ZEROED.buffer_role
+        zeroed_spaces = {value.storage for value in getattr(self.buffer_plan, "buffers", ())
+                         if value.role == zeroed_role}
         for pool in self.runtime_binding["pools"]:
             if getattr(self, "_expert_bank", None) is not None and pool.get("expert_bank") is not None:
                 continue
@@ -572,7 +610,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 if nbytes > aligned_contract['q8_storage_base']:
                     raise ArtifactError('Q8 extension overlaps original workspace')
                 nbytes=aligned_contract['q8_storage_base']+aligned_contract['q8_storage_bytes']
-            if storage == "workspace" and self.codegen.get("no_shared_trace") is True and any(k.get("compile_options",{}).get("consumer_barrier_abi")=="H003ConsumerPartial-f32-3x32/bar3-count128/v26-global-pf2" for k in self.codegen.get("kernels",())):
+            if storage == "workspace" and legacy_residency.needs_trace_workspace(self.codegen):
                 nbytes=max(nbytes,32768)
             packet_lut = storage == 'workspace' and any(c.get('parameters', {}).get('packet_mode') == 'global_lut' for c in self.runtime_binding.get('call_abi', {}).get('kernel_calls', ()))
             if packet_lut:
@@ -605,6 +643,18 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     pools[name] = self._device_window[:nbytes]
                     if torch.device(device).type == "cuda":
                         torch.cuda.current_stream(device).synchronize()
+                if storage in zeroed_spaces:
+                    views = memory_pool_view_specs(
+                        self.buffer_plan, entry=self.ir_module.entry, memory_space=storage, role=zeroed_role,
+                    )
+                    scope_bytes = int(pool.get("scope_nbytes", nbytes))
+                    scope_count = int(pool.get("scope_count", 1))
+                    scopes = pools[name][:scope_count * scope_bytes].view(scope_count, scope_bytes)
+                    for view in views:
+                        begin = view.byte_offset
+                        scopes[:, begin:begin + view.byte_size].zero_()
+                    if torch.device(device).type == "cuda":
+                        torch.cuda.current_stream(device).synchronize()
             else:
                 raise ArtifactError(
                     f"Unsupported TIR runtime pool storage {storage!r}."
@@ -629,46 +679,11 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         self._mark_loaded(device)
         return self
 
-    def bind_shared_phase_pool(self, pool):
-        """Bind one caller-owned H004 arena before prepare, with serial completion.
-
-        CUDA same-stream ordering completes the previous Y before another layer
-        may overwrite any field; no per-call copy/allocation or host sync is added.
-        """
-        from flagmega.runtime.r004_phase_pool import SharedGdnPhasePool
-        if (type(pool) is not SharedGdnPhasePool or not self._phase_binding
-                or self.runtime_binding['phase_plan']['module'] != 'r004_T_full_p5_v5'
-                or self._prepared):
-            raise RuntimeContractError('Shared phase arena is an unprepared H004-only binding.')
-        if 'phase_pool' not in self._pool_values or pool.tensor.device != self._pool_values['phase_pool'].device:
-            raise RuntimeContractError('Load H004 on the shared arena device before binding it.')
-        self._pool_values['phase_pool'] = pool.tensor
-        self._shared_phase_pool = pool
-        return self
-
     def prepare(self, *external_arguments) -> "GeneratedTirCallGraphModule":
         self._prepare_external(tuple(external_arguments))
         return self
 
-    def run_into(self, *external_arguments, stream=None, scenario=None, token_position=None) -> None:
-        if self._phase_binding:
-            shared_pool = getattr(self, '_shared_phase_pool', None)
-            if shared_pool is not None:
-                shared_pool.check_stream(stream)
-            from flagmega.rules.ntt.r004_gdn_phase_bindings import phase_variant
-            self._require_prepared()
-            if len(external_arguments)!=len(self.runtime_binding['root_dynamic_indices']):
-                raise RuntimeContractError('Phase launch requires dynamic roots [0,1,2,3,4,5,12,13].')
-            variant=(phase_variant(scenario,token_position,external_arguments[7])
-                     if len(self.runtime_binding['signature'])==16 else 'T_COMPLETE')
-            self._phase_launch_roots(external_arguments)
-            identity=getattr(stream,'cuda_stream',stream)
-            if identity is not None and self._phase_stream is not None and identity!=self._phase_stream:
-                raise RuntimeContractError('Phase pool instance is bound to one caller stream.')
-            if self._phase_call_indices:
-                raise RuntimeContractError('Previous full P5 call has not finished enqueueing Y.')
-            self._phase_call_indices=tuple(self.runtime_binding['phase_plan']['variants'][variant]['entry_indices'])
-            self._phase_next_entry=self._phase_call_indices[0]
+    def run_into(self, *external_arguments, stream=None) -> None:
         self._launch_external(tuple(external_arguments), stream=stream)
 
     def diagnostic_workspace(self, *, clone: bool = False) -> dict[str, object]:
@@ -748,6 +763,9 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             self._external_values(values_by_buffer), stream=stream
         )
 
+    def _launch_bound_eager(self, values_by_buffer: Mapping[str, object], *, stream=None) -> None:
+        self._launch_external_eager(self._external_values(values_by_buffer), stream=stream)
+
     def _external_values(
         self, values_by_buffer: Mapping[str, object]
     ) -> tuple[object, ...]:
@@ -773,17 +791,9 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         `codegen["kernels"]`, see ITERATION.md Trial 31-32) get one spec per
         list entry instead.
         """
-        if (self.ir_module.metadata.get("r004_native_model_request") is not None
-                or self.codegen.get("kernel_program_schema") in (
-                    "flagmega.kernel-programs/v9-native-model", "flagmega.kernel-programs/v10-native-model-v6", "flagmega.kernel-programs/v11-native-model-r031")):
-            from flagmega.runtime.r004_native_model import verified_model_programs
-            return verified_model_programs(self.codegen, self.kernels, self.ir_module)
-        if self.codegen.get("kernel_program_schema") == "flagmega.kernel-programs/v8-phase-serial":
-            from flagmega.codegen.triton.kernel_programs import verified_phase_programs
-            return verified_phase_programs(self.codegen, self.kernels, self.ir_module)
         if "kernel_program_schema" in self.codegen:
             if any("enable_static_shared" in spec for spec in self.codegen.get("kernels", ())):
-                from flagmega.codegen.triton.kernel_programs import verified_option_programs
+                from flagmega.codegen.triton.programs.kernel_programs import verified_option_programs
                 return verified_option_programs(self.codegen, self.kernels, self.ir_module)
             return verified_kernel_programs(self.codegen, self.kernels, self.ir_module)
         raw_kernels = self.codegen.get("kernels")
@@ -855,8 +865,8 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             self._bank_stream = stream
 
     def _prepare_arguments(self, external_arguments: tuple[object, ...]) -> None:
-        if getattr(self,'_phase_binding',False) and self._prepared is not None:
-            raise RuntimeContractError('GDN phase instance must be prepared once; create a fresh instance for rebinding.')
+        self._clear_step_graphs()
+        self._step_graph_compatible = False
         context = getattr(self, "_diagnostic_resources", None)
         if context is not None:
             context.verify_artifact(self.artifact, self.manifest, self.codegen)
@@ -888,10 +898,6 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             external_arguments
         )
         arguments = (*external_arguments, *pool_arguments)
-        if getattr(self, "_phase_binding", False):
-            from flagmega.rules.ntt.r004_gdn_phase_bindings import verify_phase_external_arguments, project_phase_roots
-            arguments=project_phase_roots(self.runtime_binding,external_arguments,pool_arguments[0])
-            verify_phase_external_arguments(self.runtime_binding, arguments, check_payload=True)
         if self._needs_device_dptr:
             if self._device_dptr is None:
                 raise RuntimeContractError(
@@ -923,6 +929,15 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 self._cross_pointer_values=pointers
         specs = getattr(self, "_bank_launch_specs", None) or self._kernel_launch_specs()
         target = self.manifest.get("target", "")
+        v2_calls = legacy_residency.four_row_calls(self.ir_module)
+        from flagmega.codegen.triton.renderers.quantized import iq4_q8_glu_wpr_renderer as wpr
+        planned_calls = self.ir_module.metadata.get('codegen_package_plan', {}).get('calls', ())
+        wpr_calls = {call["call"]: call for call in planned_calls if call.get("variant") in wpr.WPR_VARIANTS}
+        from flagmega.codegen.triton.renderers.quantized import iq4_q8_warp_row_renderer as warp_row
+        warp_row_calls = {call["call"]: call for call in planned_calls
+                          if call.get("variant") in warp_row.VARIANTS}
+        from flagmega.codegen.triton.renderers.quantized.iq4_q8_mlp_down_renderer import ALL_VARIANTS as down_variants
+        down_calls = {call["call"] for call in planned_calls if call.get("variant") in down_variants}
         with compilation_knobs(target):
             prepared = []
             for index, (kernel, spec) in enumerate(zip(self.kernels, specs, strict=True)):
@@ -946,51 +961,95 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     device=self._device,
                     diagnostic_resources=context,
                 )
+                contract = legacy_residency.residency_contract(
+                    self, spec, target, grid, contract, v2_calls,
+                )
                 declared_occupancy = spec.get("compile_options", {})
-                if declared_occupancy.get("ptx_options") == "--minnctapersm=6":
-                    recipe = spec.get("launch_recipe", {})
-                    native_four_rows = declared_occupancy.get('consumer_barrier_abi') == 'H003ConsumerPartial-f32-4x4x32/native-four-rows/v1'
-                    if native_four_rows:
-                        if (target != 'nvidia-sm120' or declared_occupancy.get('num_warps') != 4
-                                or declared_occupancy.get('num_ctas') != 1
-                                or declared_occupancy.get('maxnreg') != 80
-                                or self.ir_module.metadata.get('tokens_per_call') != 4
-                                or recipe.get('schema') != 'flagmega.independent-linear-tiles/v1'
-                                or recipe.get('tile_size') != 2
-                                or recipe.get('work_size') not in (5120, 6144, 10240, 248320)):
-                            raise ArtifactError('Invalid native four-row residency contract.')
-                        contract = replace(contract, resident_blocks_per_sm=6,
-                                           registers_per_thread_limit=80)
-                    elif (target != "nvidia-sm120"
-                        or declared_occupancy.get("consumer_barrier_abi") not in ("H003ConsumerPartial-f32-3x32/bar3-count128/v4-compact-padding", "H003ConsumerPartial-f32-3x32/bar3-count128/v5-producer64-padding2", "H003ConsumerPartial-f32-3x32/bar3-count128/v6-dual-independent", "H003ConsumerPartial-f32-3x32/bar5-count128/v7-named-transport160")
-                        or declared_occupancy.get("num_warps") != 4
-                        or declared_occupancy.get("num_ctas") != 1
-                        or recipe.get("schema") != "flagmega.r006-glu-transport-row/v1"
-                        or recipe.get("ctas_per_sm") != (recipe.get("max_ctas",0)+35)//36
-                        or recipe.get("max_ctas") not in (216,432,864,1728,3456,8640,17408)
-                        or recipe.get("capacity") not in (1, 2)):
-                        raise ArtifactError("Invalid compact six-CTA residency contract.")
-                    if not native_four_rows:
-                        contract = replace(contract, resident_blocks_per_sm=6,
-                                           registers_per_thread_limit=40,
-                                           shared_memory_capacity_bytes=101376)
+                if (target == "nvidia-sm120" and down_calls.intersection(spec.get("calls", ()))
+                        and isinstance(declared_occupancy, Mapping)
+                        and declared_occupancy.get("ptx_options", "").startswith("--minnctapersm=")):
+                    try:
+                        min_ctas = int(declared_occupancy["ptx_options"].removeprefix("--minnctapersm="))
+                    except ValueError as exc:
+                        raise ArtifactError("Invalid down-projection residency option.") from exc
+                    if min_ctas < 1:
+                        raise ArtifactError("Invalid down-projection residency option.")
+                    contract = replace(contract, resident_blocks_per_sm=min_ctas)
+                warp_row_entries = warp_row_calls.keys() & set(spec.get("calls", ()))
+                if warp_row_entries:
+                    name = next(iter(warp_row_entries))
+                    dispatch = kernel_dispatch_for_call(self.ir_module, self.ir_module.node_map[name])
+                    call = warp_row_calls[name]
+                    if dispatch is None or dispatch.microkernel.variant != call["variant"]:
+                        raise ArtifactError("Missing typed warp-row Q8 call.")
+                    from flagmega.ir.distributed_inference import tensor_of
+                    from flagmega.ir.launch_recipe import TaskLaunchRecipe
+
+                    node = self.ir_module.node_map[name]
+                    rows = tensor_of(self.ir_module.node_map[node.inputs[0]].type).shape[0].fixed_value
+                    params = dispatch.microkernel.parameters
+                    checked = warp_row.parameters(call["family"], dispatch.semantic_attrs,
+                                                  rows=rows, variant=call["variant"],
+                                                  num_warps=params["num_warps"], maxnreg=params["maxnreg"])
+                    expected = {key: checked[key] for key in (
+                        "num_warps", "num_ctas", "num_stages", "maxnreg",
+                        "enable_fp_fusion", "enable_static_shared", "ptx_options")}
+                    recipe = TaskLaunchRecipe.from_data(checked["task_mapping"])
+                    if (len(spec["calls"]) != 1 or target != "nvidia-sm120"
+                            or contract.requires_grid_wide_sync or spec.get("program_kind") != "ordinary"
+                            or tuple(grid) != recipe.grid_upper_bound or declared_occupancy != expected):
+                        raise ArtifactError("Invalid warp-row Q8 compile options.")
+                    contract = replace(contract, resident_blocks_per_sm=int(
+                        expected["ptx_options"].removeprefix("--minnctapersm=")))
+                wpr_entries = wpr_calls.keys() & set(spec.get("calls", ()))
+                if wpr_entries:
+                    from flagmega.ir.distributed_inference import tensor_of
+
+                    name = next(iter(wpr_entries))
+                    call = wpr_calls[name]
+                    node = self.ir_module.node_map[name]
+                    dispatch = kernel_dispatch_for_call(self.ir_module, node)
+                    if dispatch is None or dispatch.microkernel.variant != call["variant"]:
+                        raise ArtifactError("Missing typed warp-per-row Q8 call.")
+                    family = call["family"]
+                    rows = tensor_of(self.ir_module.node_map[node.inputs[0]].type).shape[0].fixed_value
+                    if rows not in range(1, 7) or call["variant"] != wpr.variant_for(family, rows):
+                        raise ArtifactError("Invalid token extent for warp-per-row Q8.")
+                    recipe = wpr.recipe(family, dispatch.semantic_attrs, rows=rows)
+                    expected = wpr.compile_options(family, call["variant"], rows=rows)
+                    if (len(spec["calls"]) != 1 or target != "nvidia-sm120"
+                            or contract.requires_grid_wide_sync or spec.get("program_kind") != "ordinary"
+                            or spec.get("launch_recipe") != recipe.to_data()
+                            or tuple(grid) != recipe.grid_upper_bound
+                            or declared_occupancy != expected):
+                        raise ArtifactError("Invalid warp-per-row Q8 launch or compile options.")
+                    # The frozen ptxas CTA target also bounds resources when preparing the cubin.
+                    min_ctas = int(expected["ptx_options"].removeprefix("--minnctapersm="))
+                    contract = replace(contract, resident_blocks_per_sm=min_ctas)
                 options = compilation_options(
                     contract, target,
                     floating_point_contract=self.ir_module.metadata.get("floating_point_contract"),
                 )
+                is_whole_head_gdn = False
+                for call in spec.get("calls", ()):
+                    node = self.ir_module.node_map.get(call)
+                    if getattr(node, "metadata", {}).get("lowered_from") != "nn.gdn_recurrent_core":
+                        continue
+                    if spec.get("task_owner_partition"):
+                        is_whole_head_gdn = True
+                        break
+                    if target == "nvidia-sm90":
+                        dispatch = kernel_dispatch_for_call(self.ir_module, node)
+                        if dispatch is not None and dispatch.microkernel.facts.get("phased_whole_head") is True:
+                            is_whole_head_gdn = True
+                            break
+                if is_whole_head_gdn:
+                    options["enable_fp_fusion"] = False
                 if 'maxnreg' in spec:
                     contract = replace(contract, registers_per_thread_limit=min(
                         contract.registers_per_thread_limit, spec['maxnreg']))
                     options['maxnreg'] = spec['maxnreg']
-                # R27: v26-global-pf2 transport kernel is warp-specialized (total-num-warps=8,
-                # num-warps=4). With the tle.static_shared single-CTA relaxation, it compiles
-                # without register limiting and uses 255 registers.  Raise the contract limit
-                # to match; the per-SM occupancy arithmetic uses the actual warp count (4).
-                _co = spec.get('compile_options')
-                if (isinstance(_co, Mapping) and
-                        _co.get('consumer_barrier_abi') == \
-                        'H003ConsumerPartial-f32-3x32/bar3-count128/v26-global-pf2'):
-                    contract = replace(contract, registers_per_thread_limit=256)
+                contract = legacy_residency.register_limit(spec, contract)
                 if 'enable_static_shared' in spec:
                     if type(spec['enable_static_shared']) is not bool or not str(target).startswith('nvidia-'):
                         raise ArtifactError('enable_static_shared requires a strict bool and NVIDIA target.')
@@ -998,98 +1057,11 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     if 'enable_static_shared' not in CUDAOptions.__dataclass_fields__:
                         raise ArtifactError('Backend has no enable_static_shared compilation option.')
                     options['enable_static_shared'] = spec['enable_static_shared']
-                elif getattr(self, "_phase_binding", False):
-                    raise ArtifactError('Phase entry is missing enable_static_shared.')
-                if 'compile_options' in spec:
-                    declared = spec['compile_options']
-                    allowed = {'num_warps', 'num_ctas', 'num_stages', 'maxnreg',
-                               'enable_fp_fusion', 'enable_static_shared', 'ptx_options'}
-                    if isinstance(declared, Mapping) and declared.get('cross_layer_registers') is True:
-                        allowed.add('cross_layer_registers')
-                    if isinstance(declared, Mapping) and 'consumer_barrier_abi' in declared:
-                        from flagmega.codegen.triton.iq4_q8_persistent_renderer import MULTIROW_ABI
-                        recipe = spec.get('launch_recipe', {})
-                        multirow_abi = (declared['consumer_barrier_abi'] == MULTIROW_ABI
-                            and recipe.get('identity') == 'r006_glu_persistent_v1'
-                            and type(recipe.get('token_rows')) is int and recipe['token_rows'] > 1)
-                        from flagmega.codegen.triton.iq4_q8_global_prefetch_renderer import ABI as global_prefetch_abi, PTX_OPTIONS
-                        static_global = (declared['consumer_barrier_abi'] == global_prefetch_abi
-                            and recipe.get('identity') == 'r038_glu_global_prefetch_v1'
-                            and type(recipe.get('token_rows')) is int and 2 <= recipe['token_rows'] <= 5)
-                        if static_global:
-                            from flagmega.ir.launch_recipe import StaticGlobalPrefetchLaunchRecipe
-                            StaticGlobalPrefetchLaunchRecipe.from_data(recipe)
-                            if declared.get('maxnreg') != 56 or declared.get('ptx_options') != PTX_OPTIONS:
-                                raise ArtifactError('Static global-prefetch compile options mismatch.')
-                            options['ptx_options'] = PTX_OPTIONS
-                        consumer_prefetch = recipe.get('identity') in ('r049_glu_consumer_prefetch_v1', 'r050_projection_consumer_prefetch_v1')
-                        native_four_rows = (declared['consumer_barrier_abi'] == 'H003ConsumerPartial-f32-4x4x32/native-four-rows/v1'
-                                           and declared.get('ptx_options') == '--minnctapersm=6')
-                        if native_four_rows:
-                            options['ptx_options'] = '--minnctapersm=6'
-                        if consumer_prefetch:
-                            from flagmega.ir.launch_recipe import ConsumerPrefetchRowLaunchRecipe
-                            from flagmega.codegen.triton.iq4_q8_consumer_prefetch_renderer import PTX_OPTIONS as consumer_ptx_options
-                            if recipe['identity'] == 'r050_projection_consumer_prefetch_v1':
-                                from flagmega.ir.launch_recipe import ProjectionConsumerPrefetchLaunchRecipe
-                                from flagmega.codegen.triton.iq4_q8_projection_consumer_renderer import PTX_OPTIONS as consumer_ptx_options
-                                consumer_recipe = ProjectionConsumerPrefetchLaunchRecipe.from_data(recipe)
-                            else:
-                                consumer_recipe = ConsumerPrefetchRowLaunchRecipe.from_data(recipe)
-                            if (target != 'nvidia-sm120' or declared.get('consumer_barrier_abi') != ''
-                                    or declared.get('maxnreg') != consumer_recipe.register_budget
-                                    or declared.get('num_stages') != 1
-                                    or declared.get('num_warps') != consumer_recipe.cta_warps
-                                    or declared.get('ptx_options') != consumer_ptx_options
-                                    or tuple(spec.get('grid', ())) != (consumer_recipe.max_ctas, 1, 1)
-                                    or self.ir_module.metadata.get('tokens_per_call') != consumer_recipe.token_rows):
-                                raise ArtifactError('R049 consumer prefetch compile/launch recipe mismatch.')
-                            options['ptx_options'] = consumer_ptx_options
-                        static_staging = recipe.get('identity') == 'r046_glu_staging_v1'
-                        occupancy_staging = recipe.get('identity') in ('r047_glu_occupancy_v1', 'r048_glu_larger_tiles_v1')
-                        if occupancy_staging:
-                            from flagmega.ir.launch_recipe import OccupancyStagingRowLaunchRecipe
-                            from flagmega.codegen.triton.iq4_q8_occupancy_renderer import barrier_abi, PTX_OPTIONS as occupancy_ptx_options
-                            if recipe.get('identity') == 'r048_glu_larger_tiles_v1':
-                                from flagmega.ir.launch_recipe import LargerTileStagingRowLaunchRecipe
-                                occupancy_recipe = LargerTileStagingRowLaunchRecipe.from_data(recipe)
-                                expected_barrier_abi = ''
-                            else:
-                                occupancy_recipe = OccupancyStagingRowLaunchRecipe.from_data(recipe)
-                                expected_barrier_abi = barrier_abi(occupancy_recipe.cta_warps)
-                            if (target != 'nvidia-sm120' or declared['consumer_barrier_abi'] != expected_barrier_abi
-                                    or declared.get('maxnreg') != occupancy_recipe.register_budget
-                                    or declared.get('num_stages') != occupancy_recipe.capacity
-                                    or declared.get('num_warps') != occupancy_recipe.to_data()['consumer_warps']
-                                    or declared.get('ptx_options') != occupancy_ptx_options
-                                    or tuple(spec.get('grid', ())) != (occupancy_recipe.max_ctas, 1, 1)
-                                    or self.ir_module.metadata.get('tokens_per_call') != 2):
-                                raise ArtifactError('R047 occupancy compile/launch recipe mismatch.')
-                            options['ptx_options'] = occupancy_ptx_options
-                        if static_staging:
-                            from flagmega.ir.launch_recipe import StagingRowLaunchRecipe
-                            from flagmega.codegen.triton.iq4_q8_staging_renderer import ABI as staging_abi, PTX_OPTIONS as staging_ptx_options
-                            staging_recipe = StagingRowLaunchRecipe.from_data(recipe)
-                            if (target != 'nvidia-sm120' or declared['consumer_barrier_abi'] != staging_abi
-                                    or declared.get('maxnreg') != staging_recipe.register_budget
-                                    or declared.get('num_stages') != staging_recipe.capacity
-                                    or declared.get('ptx_options') != staging_ptx_options
-                                    or tuple(spec.get('grid', ())) != (staging_recipe.max_ctas, 1, 1)
-                                    or self.ir_module.metadata.get('tokens_per_call') != 2):
-                                raise ArtifactError('R046 staging compile/launch recipe mismatch.')
-                            options['ptx_options'] = staging_ptx_options
-                        if ((declared['consumer_barrier_abi'] not in ('H003ConsumerPartial-f32-3x32/bar5-count128/v2', 'H003ConsumerPartial-f32-3x32/bar3-count128/v9-continuous-stream', 'H003ConsumerPartial-f32-3x32/bar3-count128/v26-global-pf2', 'H003ConsumerPartial-f32-3x32/bar3-count128/v10-bounded-prefetch', 'H003ConsumerPartial-f32-3x32/bar3-count128/v11-bounded-continuous', 'H003ConsumerPartial-f32-3x32/bar3-count128/v26-global-pf2', 'H003ConsumerPartial-f32-3x32/bar3-count128/v13-q8-work-queue', 'H003ConsumerPartial-f32-3x32/bar3-count128/v8-padding-prefetch', 'H003ConsumerPartial-f32-3x32/bar3-count128/v4-compact-padding', 'H003ConsumerPartial-f32-3x32/bar3-count128/v5-producer64-padding2', 'H003ConsumerPartial-f32-3x32/bar3-count128/v6-dual-independent', 'H003ConsumerPartial-f32-3x32/bar5-count128/v7-named-transport160', 'H003ConsumerPartial-f32-3x32/bar5-count128/v3-persistent-recycle') and not multirow_abi and not static_global and not static_staging and not occupancy_staging and not consumer_prefetch and not native_four_rows)
-                            or declared.get('enable_static_shared') is not True
-                            or (declared.get('num_warps') != 4 and not occupancy_staging and not consumer_prefetch) or declared.get('num_ctas') != 1):
-                            raise ArtifactError('Invalid consumer barrier ABI declaration.')
-                        allowed.add('consumer_barrier_abi')
-                    if not isinstance(declared, Mapping) or set(declared) != allowed:
-                        raise ArtifactError('Invalid checked program compile options.')
-                    for key, value in declared.items():
-                        if key in options and (type(options[key]) is not type(value) or options[key] != value):
-                            if not (key == 'ptx_options' and declared.get('consumer_barrier_abi') == 'H003ConsumerPartial-f32-3x32/bar3-count128/v26-global-pf2'):
-                                raise ArtifactError(f'Program compile option conflicts with normal prepare: {key}.')
-                        options[key] = value
+                if (target == "nvidia-sm120" and len(spec.get("calls", ())) == 1
+                        and down_calls.intersection(spec["calls"])
+                        and spec.get("compile_options", {}).get("ptx_options") == ""):
+                    options.pop("ptx_options", None)
+                legacy_residency.apply_program_compile_options(self, spec, target, options)
                 from flagmega.runtime.program_arguments import BoundProgram, project_arguments
                 bindings = spec.get("argument_bindings")
                 stream_contract=spec.get('continuous_stream_contract', {})
@@ -1117,26 +1089,16 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                         allocation_device=self._device,
                         **options,
                     )
-                if spec.get('launch_recipe', {}).get('identity') in ('r050_projection_consumer_prefetch_v1', 'r049_glu_consumer_prefetch_v1', 'r047_glu_occupancy_v1', 'r048_glu_larger_tiles_v1'):
-                    metadata = instance.compiled_kernel.metadata
-                    if metadata.ptxas_spill_store_bytes or metadata.ptxas_spill_load_bytes:
-                        raise ArtifactError('R047 occupancy requires zero ptxas spill bytes.')
-                    from flagmega.runtime.nvidia_function_config import configure_joint_shared_carveout
-                    instance.compiled_kernel._init_handles()
-                    if spec.get('launch_recipe', {}).get('identity') != 'r050_projection_consumer_prefetch_v1':
-                        configure_joint_shared_carveout((instance,), 102400, 102400)
-                if declared_occupancy.get("consumer_barrier_abi") == "H003ConsumerPartial-f32-3x32/bar3-count128/v26-global-pf2":
-                    from flagmega.runtime.nvidia_function_config import configure_joint_shared_carveout
-                    instance.compiled_kernel._init_handles()
-                    configure_joint_shared_carveout((instance,),32768,102400)
-                if getattr(self, "_phase_binding", False):
-                    if bindings is None:
-                        raise ArtifactError('Phase entry requires explicit native argument bindings.')
-                    prepared.append(_PhaseBoundProgram(instance, bindings, spec['dynamic_argument_indices'],
-                                    self.codegen['dynamic_argument_indices'], owner=self, index=index))
-                else:
-                    prepared.append(instance if bindings is None else BoundProgram(
-                        instance, bindings, spec['dynamic_argument_indices'], self.codegen['dynamic_argument_indices']))
+                legacy_residency.verify_prepared_residency(spec, instance)
+                if wpr_entries:
+                    resources = instance.resource_report
+                    compiled = instance.compiled_kernel
+                    if (resources["shared_memory_bytes"] or compiled.n_spills
+                            or getattr(compiled.metadata, "ptxas_spill_store_bytes", 0)
+                            or getattr(compiled.metadata, "ptxas_spill_load_bytes", 0)):
+                        raise ArtifactError("Warp-per-row Q8 requires zero shared memory and register spills.")
+                prepared.append(instance if bindings is None else BoundProgram(
+                    instance, bindings, spec['dynamic_argument_indices'], self.codegen['dynamic_argument_indices']))
             if getattr(self, "_expert_bank", None) is None and self.codegen.get("kernel_program_schema") in {
                 "flagmega.kernel-programs/v2-dag", "flagmega.kernel-programs/v3-dag-completion",
                 "flagmega.kernel-programs/v4-functions",
@@ -1147,33 +1109,32 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     specs, tuple(prepared), device=self._device, target=self.manifest.get("target")
                 )
             self._prepared = tuple(prepared)
-        if getattr(self, "_phase_binding", False):
-            self._phase_roots = arguments
-            if len(arguments)==16:
-                selector=arguments[12]
-                self._phase_selector_identity=(selector.data_ptr(),selector._version)
+            self._step_graph_compatible = (
+                str(target).startswith("nvidia-") and str(self._device).startswith("cuda")
+                and self._program_dag is None and not self._needs_device_dptr and len(prepared) > 1
+                and getattr(self, "_expert_bank", None) is None
+                and all(not kernel.contract.requires_grid_wide_sync
+                        and not getattr(kernel.compiled_kernel.metadata, "launch_cooperative_grid", False)
+                        and kernel._global_scratch is None for kernel in prepared)
+            )
+
         self.prepare_count += 1
         self._mark_prepared()
 
-    def _phase_launch_roots(self, dynamic):
-        from flagmega.rules.ntt.r004_gdn_phase_bindings import verify_phase_external_arguments, DYNAMIC_ROOTS
-        DYNAMIC_ROOTS=self.runtime_binding['root_dynamic_indices']
-        if len(dynamic)!=len(DYNAMIC_ROOTS) or not self._phase_roots:
-            raise RuntimeContractError('Phase launch requires the prepared eight-root dynamic projection.')
-        roots=list(self._phase_roots)
-        for index,value in zip(DYNAMIC_ROOTS,dynamic,strict=True):
-            roots[index]=value
-        verify_phase_external_arguments(self.runtime_binding,roots)
-        if len(roots)==16:
-            selector=roots[12]
-            if (selector.data_ptr(),selector._version)!=self._phase_selector_identity:
-                raise RuntimeContractError('GDN selector must retain its prepared immutable initialization epoch.')
-        return tuple(roots)
+    def _launch_external_eager(self, external_arguments: tuple[object, ...], *, stream=None) -> None:
+        # C++ and custom adapters can override the launch hook with the older signature.
+        launch = self._launch_external
+        if getattr(launch, "__func__", None) is GeneratedTirCallGraphModule._launch_external:
+            launch(external_arguments, stream=stream, capture_graph=False)
+        else:
+            super()._launch_external_eager(external_arguments, stream=stream)
 
     def _launch_external(
-        self, external_arguments: tuple[object, ...], *, stream=None
+        self, external_arguments: tuple[object, ...], *, stream=None, capture_graph=True
     ) -> None:
         if getattr(self, "_expert_bank", None) is None:
+            if capture_graph and self._step_graph_compatible and self._replay_step_graph(external_arguments, stream):
+                return
             self._enqueue_external(external_arguments, stream=stream)
             return
         with self._bank_lock:
@@ -1187,38 +1148,94 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                         value.record_stream(self._bank_stream)
                 self._enqueue_external(external_arguments, stream=self._bank_stream.cuda_stream)
 
+    def _clear_step_graphs(self):
+        if not hasattr(self, "_step_graph_lock"):
+            return
+        with self._step_graph_lock:
+            if self._step_graphs:
+                _torch().cuda.synchronize(self._device)
+                self._step_graphs.clear()
+            self._seen_step_graph_keys.clear()
+            self._step_graph_last_stream = None
+
+    def _replay_step_graph(self, arguments, stream) -> bool:
+        if os.environ.get("FLAGMEGA_DISABLE_CUDA_GRAPH") == "1" or PreparedKernel.launch is not _BASE_PREPARED_LAUNCH:
+            return False
+        torch = _torch()
+        with torch.cuda.device(self._device):
+            caller = torch.cuda.current_stream(self._device) if stream is None else stream
+            if not isinstance(caller, torch.cuda.Stream):
+                caller = torch.cuda.ExternalStream(caller, device=self._device)
+            with torch.cuda.stream(caller):
+                if torch.cuda.is_current_stream_capturing():
+                    return False
+            self._require_prepared()
+            self._validate_external_arguments(arguments)
+            key = (caller.cuda_stream, tuple(
+                (value.data_ptr(), value.dtype, tuple(value.shape), tuple(value.stride()))
+                if isinstance(value, torch.Tensor) else (type(value), repr(value))
+                for value in arguments
+            ))
+            with self._step_graph_lock:
+                previous = self._step_graph_last_stream
+                if previous is not None and caller.cuda_stream != previous.cuda_stream:
+                    # Both graphs can reuse this instance's mutable lifetime
+                    # pools. Order replay across streams before rebinding.
+                    caller.wait_stream(previous)
+                cached = self._step_graphs.get(key)
+                if cached is None:
+                    if key not in self._seen_step_graph_keys:
+                        self._enqueue_external(arguments, stream=caller.cuda_stream)
+                        self._step_graph_last_stream = caller
+                        self._seen_step_graph_keys[key] = None
+                        if len(self._seen_step_graph_keys) > 8:
+                            self._seen_step_graph_keys.popitem(last=False)
+                        return True
+                    if self._step_graph_stream is None:
+                        self._step_graph_stream = torch.cuda.Stream(device=self._device)
+                    capture = self._step_graph_stream
+                    with torch.cuda.stream(caller):
+                        descriptors = self._materialize_dynamic_tensor_descriptors(arguments)
+                    capture.wait_stream(caller)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=capture):
+                        self._enqueue_external(arguments, stream=capture.cuda_stream, dynamic_descriptors=descriptors)
+                    # Each graph owns its descriptor addresses even when another
+                    # binding replaces the corresponding descriptor cache entries.
+                    self._step_graphs[key] = _CapturedCallGraph(graph, (*arguments, *descriptors), caller)
+                    del self._seen_step_graph_keys[key]
+                else:
+                    graph = cached.graph
+                self._step_graphs.move_to_end(key)
+                if len(self._step_graphs) > 8:
+                    # Cached addresses must stay alive until their final replay completes.
+                    next(iter(self._step_graphs.values())).stream.synchronize()
+                    self._step_graphs.popitem(last=False)
+                with torch.cuda.stream(caller):
+                    graph.replay()
+                self._step_graph_last_stream = caller
+            return True
+
     def _enqueue_external(
-        self, external_arguments: tuple[object, ...], *, stream=None
+        self, external_arguments: tuple[object, ...], *, stream=None, dynamic_descriptors=None
     ) -> None:
         self._require_prepared()
         if self._prepared is None:
             raise RuntimeContractError("Artifact must be prepared before launch.")
-        if getattr(self, "_phase_binding", False):
-            roots=self._phase_launch_roots(external_arguments)
-            if stream is None:
-                stream = _torch().cuda.current_stream(self._device).cuda_stream
-            stream_identity = getattr(stream, 'cuda_stream', stream)
-            if self._phase_stream is not None and stream_identity != self._phase_stream:
-                raise RuntimeContractError('Phase pool instance is bound to one caller stream.')
-            self._phase_stream = stream_identity
-            for index in tuple(self._phase_call_indices):
-                self._prepared[index].launch(*external_arguments,stream=stream_identity)
-            return
-        elif getattr(self, "_expert_bank", None) is None:
+        if getattr(self, "_expert_bank", None) is None:
             self._validate_external_arguments(external_arguments)
-        # Pool-backed descriptors are static arguments captured by prepare.
-        # Rebinding all of them here repeats validation and tensor-view work
-        # even though launch only consumes the external-backed descriptors.
-        dynamic_descriptors = (
-            self._materialize_tensor_descriptors(
-                external_arguments,
-                descriptor_specs=tuple(
-                    self._descriptor_specs[index]
-                    for index in self._dynamic_descriptor_indices
-                ),
-            )
-            if self._dynamic_descriptor_indices else ()
-        )
+        if dynamic_descriptors is None:
+            dynamic_descriptors = self._materialize_dynamic_tensor_descriptors(external_arguments)
+            if dynamic_descriptors:
+                torch = _torch()
+                for descriptor in dynamic_descriptors:
+                    if isinstance(descriptor, torch.Tensor):
+                        # The cache can evict this device table before an eager
+                        # launch on a different stream has finished using it.
+                        caller = torch.cuda.current_stream(self._device) if stream is None else stream
+                        if not isinstance(caller, torch.cuda.Stream):
+                            caller = torch.cuda.ExternalStream(caller, device=self._device)
+                        descriptor.record_stream(caller)
         # Launched in order on the caller's stream (or the current stream,
         # when `stream` is None -- see PreparedKernel.launch). CUDA/CoreX
         # serializes kernel launches on one stream by construction: by the
@@ -1286,6 +1303,13 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         with self._bank_lock:
             # Mapped reads and captured pointers always retire before release.
             return super().close(synchronize=False)
+
+    def _materialize_dynamic_tensor_descriptors(self, external_arguments):
+        if not self._dynamic_descriptor_indices:
+            return ()
+        # Pool-backed descriptors stay bound to the prepared kernels.
+        specs = tuple(self._descriptor_specs[index] for index in self._dynamic_descriptor_indices)
+        return self._materialize_tensor_descriptors(external_arguments, descriptor_specs=specs)
 
     def _materialize_tensor_descriptors(
         self, external_arguments: tuple[object, ...], *,
@@ -1396,6 +1420,9 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         return _triton_readonly_device_pool(pool, self.codegen, self.ir_module)
 
     def _release_resources(self) -> None:
+        self._clear_step_graphs()
+        self._step_graph_compatible = False
+        self._step_graph_stream = None
         if getattr(self, "_expert_bank", None) is not None:
             if self._device is not None:
                 _torch().cuda.synchronize(self._device)
@@ -1419,19 +1446,9 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         has_device_context = (
             self._device_dptr is not None or self._device_window is not None
         )
-        if getattr(self,'_phase_binding',False) and self._phase_stream is not None and str(self._device).startswith('cuda'):
-            # This also protects close(synchronize=False): host dispatch completion
-            # does not release scratch until the final stream work has completed.
-            _torch().cuda.synchronize(_torch().device(self._device))
         self._prepared = None
         self._program_dag = None
         self._pool_values = {}
-        self._phase_static_roots = ()
-        self._phase_stream = None
-        self._phase_next_entry = 0
-        self._phase_roots = ()
-        self._phase_call_indices = ()
-        self._phase_selector_identity = None
         self._counter_values = None
         self._tensor_descriptors.clear()
         self._function_offset_values = ()
@@ -1555,6 +1572,18 @@ class GeneratedTirSingleTensorModule(GeneratedTirCallGraphModule):
         self._input_types = input_types
         self._output_name, self._output_type = _single_tensor_output(ir_module)
 
+    @property
+    def prepare_arguments(self) -> tuple[Mapping[str, object], ...]:
+        """One slot per entry tensor parameter; the adapter owns the output."""
+        function = self.buffer_plan.function_map[self.ir_module.entry]
+        return tuple(
+            {
+                "name": str(value),
+                "buffer": str(buffers[0]) if len(buffers) == 1 else str(value),
+            }
+            for value, buffers in function.parameters
+        )
+
     def create_outputs(self):
         self._require_loaded()
         return _allocate_tensor(_torch(), self._output_type, self._device)
@@ -1568,15 +1597,17 @@ class GeneratedTirSingleTensorModule(GeneratedTirCallGraphModule):
         return self
 
     def run_into(self, output, *inputs, stream=None) -> None:
+        self._run_into(output, inputs, stream=stream, capture_graph=True)
+
+    def _run_into(self, output, inputs, *, stream, capture_graph):
         self._validate_inputs(inputs)
         _validate_ir_tensor("output", output, self._output_type, self._device)
-        self._launch_bound(
-            self._entry_buffer_values(inputs, output), stream=stream
-        )
+        launch = self._launch_bound if capture_graph else self._launch_bound_eager
+        launch(self._entry_buffer_values(inputs, output), stream=stream)
 
     def run(self, *inputs, stream=None):
         output = self.create_outputs()
-        self.run_into(output, *inputs, stream=stream)
+        self._run_into(output, inputs, stream=stream, capture_graph=False)
         return output
 
     def _validate_inputs(self, inputs) -> None:
@@ -1622,6 +1653,19 @@ class GeneratedTirGatedDeltaNetModule(GeneratedTirCallGraphModule):
 
     result_kind = "tensor_state"
 
+    def run_cli_steps(self, step_inputs: Sequence[Any]) -> dict[str, Any]:
+        state = self.create_state()
+        output = self.create_outputs()
+        self.prepare(step_inputs[0], state, output=output)
+        for step_input in step_inputs:
+            self.run_into(output, step_input, state)
+        self._synchronize_device(_torch())
+        return {
+            "hidden": output.detach().cpu(),
+            "convolution_state": state.convolution.detach().cpu(),
+            "recurrent_state": state.recurrent.detach().cpu(),
+        }
+
     def create_outputs(self):
         torch = _torch()
         self._require_loaded()
@@ -1660,10 +1704,14 @@ class GeneratedTirGatedDeltaNetModule(GeneratedTirCallGraphModule):
         return self
 
     def run_into(self, output, input_ids, state: GatedDeltaNetState, *, stream=None):
+        self._run_into(output, input_ids, state, stream=stream, capture_graph=True)
+
+    def _run_into(self, output, input_ids, state, *, stream, capture_graph):
         self._validate_state(input_ids, state)
         _, output_type = _single_tensor_output(self.ir_module)
         _validate_ir_tensor("output", output, output_type, self._device)
-        self._launch_bound(
+        launch = self._launch_bound if capture_graph else self._launch_bound_eager
+        launch(
             self._entry_buffer_values(input_ids, state, output=output),
             stream=stream,
         )
@@ -1672,7 +1720,7 @@ class GeneratedTirGatedDeltaNetModule(GeneratedTirCallGraphModule):
         torch = _torch()
         _, output_type = _single_tensor_output(self.ir_module)
         output = _allocate_tensor(torch, output_type, self._device)
-        self.run_into(output, input_ids, state, stream=stream)
+        self._run_into(output, input_ids, state, stream=stream, capture_graph=False)
         return output, state
 
     def _entry_buffer_values(self, input_ids, state, *, output):
@@ -1818,10 +1866,29 @@ class _GeneratedTirPagedAttentionBase(GeneratedTirCallGraphModule):
         return values
 
 
+def _serialize_paged_cli_state(state: PagedAttentionState) -> dict[str, Any]:
+    return {
+        "kv_caches": state.kv_caches.detach().cpu(),
+        "query_start_loc": state.query_start_loc.detach().cpu(),
+        "seq_lens": state.seq_lens.detach().cpu(),
+        "slot_mapping": state.slot_mapping.detach().cpu(),
+        "block_table": state.block_table.detach().cpu(),
+    }
+
+
 class GeneratedTirPagedAttentionLayerModule(_GeneratedTirPagedAttentionBase):
     """Friendly adapter for an entry returning one tensor and updated state."""
 
     result_kind = "tensor_state"
+
+    def run_cli_steps(self, step_inputs: Sequence[Any]) -> dict[str, Any]:
+        state = self.create_state()
+        output = self.create_outputs()
+        self.prepare(step_inputs[0], state, output=output)
+        for step_input in step_inputs:
+            self.run_into(output, step_input, state)
+        self._synchronize_device(_torch())
+        return {"hidden": output.detach().cpu(), **_serialize_paged_cli_state(state)}
 
     def create_outputs(self):
         torch = _torch()
@@ -1843,6 +1910,9 @@ class GeneratedTirPagedAttentionLayerModule(_GeneratedTirPagedAttentionBase):
         return self
 
     def run_into(self, output, input_ids, state: PagedAttentionState, *, stream=None):
+        self._run_into(output, input_ids, state, stream=stream, capture_graph=True)
+
+    def _run_into(self, output, input_ids, state, *, stream, capture_graph):
         # prepare() proves content-dependent invariants such as cache capacity
         # and the physical page table.  A prepared launch may update cache
         # contents but not its structural ABI; re-running CUDA reductions to
@@ -1851,7 +1921,8 @@ class GeneratedTirPagedAttentionLayerModule(_GeneratedTirPagedAttentionBase):
         self._validate_inputs(input_ids, state, dynamic_values=False)
         output_name, output_type = _single_tensor_output(self.ir_module)
         _validate_ir_tensor("output", output, output_type, self._device)
-        self._launch_bound(
+        launch = self._launch_bound if capture_graph else self._launch_bound_eager
+        launch(
             self._entry_buffer_values(input_ids, state, {output_name: output}),
             stream=stream,
         )
@@ -1860,7 +1931,7 @@ class GeneratedTirPagedAttentionLayerModule(_GeneratedTirPagedAttentionBase):
         torch = _torch()
         output_name, output_type = _single_tensor_output(self.ir_module)
         output = _allocate_tensor(torch, output_type, self._device)
-        self.run_into(output, input_ids, state, stream=stream)
+        self._run_into(output, input_ids, state, stream=stream, capture_graph=False)
         return output, state
 
 
@@ -1875,6 +1946,24 @@ class GeneratedTirPagedAttentionModelModule(_GeneratedTirPagedAttentionBase):
         if len(items) == 1:
             return items[0]
         return None
+
+    def run_cli_steps(self, step_inputs: Sequence[Any]) -> dict[str, Any]:
+        state = self.create_state()
+        outputs = self.create_outputs()
+        logits, next_token = outputs[:2]
+        hidden_args = {"hidden": outputs[2]} if len(outputs) > 2 else {}
+        self.prepare(step_inputs[0], state, logits=logits, next_token=next_token, **hidden_args)
+        for step_input in step_inputs:
+            self.run_into(logits, next_token, step_input, state, **hidden_args)
+        self._synchronize_device(_torch())
+        result = {
+            "logits": logits.detach().cpu(),
+            "next_token": next_token.detach().cpu(),
+            **_serialize_paged_cli_state(state),
+        }
+        if hidden_args:
+            result["hidden"] = outputs[2].detach().cpu()
+        return result
 
     def create_outputs(self):
         torch = _torch()
@@ -1935,6 +2024,9 @@ class GeneratedTirPagedAttentionModelModule(_GeneratedTirPagedAttentionBase):
         hidden=None,
         stream=None,
     ) -> None:
+        self._run_into(logits, next_token, input_ids, state, hidden=hidden, stream=stream, capture_graph=True)
+
+    def _run_into(self, logits, next_token, input_ids, state, *, hidden, stream, capture_graph):
         self._validate_inputs(input_ids, state, dynamic_values=False)
         outputs = _named_tensor_outputs(self.ir_module)
         logits_name, logits_type = _output_by_dtype(outputs, DType.FLOAT32)
@@ -1946,8 +2038,10 @@ class GeneratedTirPagedAttentionModelModule(_GeneratedTirPagedAttentionBase):
         if h is not None:
             if hidden is None:
                 hidden = _allocate_tensor(_torch(), h[1], self._device)
+                capture_graph = False
             output_bindings[h[0]] = hidden
-        self._launch_bound(
+        launch = self._launch_bound if capture_graph else self._launch_bound_eager
+        launch(
             self._entry_buffer_values(
                 input_ids,
                 state,
@@ -1963,7 +2057,7 @@ class GeneratedTirPagedAttentionModelModule(_GeneratedTirPagedAttentionBase):
         _, token_type = _output_by_dtype(outputs, DType.INT32)
         logits = _allocate_tensor(torch, logits_type, self._device)
         next_token = _allocate_tensor(torch, token_type, self._device)
-        self.run_into(logits, next_token, input_ids, state, hidden=hidden, stream=stream)
+        self._run_into(logits, next_token, input_ids, state, hidden=hidden, stream=stream, capture_graph=False)
         return (logits, next_token, hidden, state) if hidden is not None else (logits, next_token, state)
 
 
@@ -2121,6 +2215,23 @@ class GeneratedTirCompositeModelModule(GeneratedTirCallGraphModule):
                  if self._dsa_config is not None else None),
         )
 
+    def run_cli_steps(self, step_inputs: Sequence[Any]) -> dict[str, Any]:
+        state = self.create_state()
+        logits, next_token = self.create_outputs()
+        self.prepare(step_inputs[0], state, logits=logits, next_token=next_token)
+        for step_input in step_inputs:
+            self.run_into(logits, next_token, step_input, state)
+        self._synchronize_device(_torch())
+        return {
+            "logits": logits.detach().cpu(),
+            "next_token": next_token.detach().cpu(),
+            "kda_states": {
+                layer: (conv.detach().cpu(), rec.detach().cpu())
+                for layer, (conv, rec) in state.tensor_states.items()
+            },
+            **_serialize_paged_cli_state(state.paged),
+        }
+
     def create_outputs(self):
         torch = _torch()
         self._require_loaded()
@@ -2145,6 +2256,9 @@ class GeneratedTirCompositeModelModule(GeneratedTirCallGraphModule):
         return self
 
     def run_into(self, logits, next_token, input_ids, state: CompositeModelState, *, stream=None, prefill=False):
+        self._run_into(logits, next_token, input_ids, state, stream=stream, prefill=prefill, capture_graph=True)
+
+    def _run_into(self, logits, next_token, input_ids, state, *, stream, prefill, capture_graph):
         # As with the paged-only adapters, prepare validates cache contents;
         # launches retain the structural ABI checks while device kernels own
         # state updates. Re-reading device scalars here synchronizes every
@@ -2154,8 +2268,10 @@ class GeneratedTirCompositeModelModule(GeneratedTirCallGraphModule):
         token_type = logical_type(self.ir_module.node_map[self._token_id].type)
         _validate_ir_tensor("logits", logits, logits_type, self._device)
         _validate_ir_tensor("next_token", next_token, token_type, self._device)
-        self._launch_bound(
-            self._entry_buffer_values(input_ids, state, logits, next_token, prefill=prefill), stream=stream
+        launch = self._launch_bound if capture_graph else self._launch_bound_eager
+        launch(
+            self._entry_buffer_values(input_ids, state, logits, next_token, prefill=prefill),
+            stream=stream,
         )
         # The generated KDA outputs are separate buffers. Carry the complete
         # state object after the launch, just like the GDN state adapter does.
@@ -2164,7 +2280,7 @@ class GeneratedTirCompositeModelModule(GeneratedTirCallGraphModule):
 
     def run(self, input_ids, state: CompositeModelState, *, stream=None, prefill=False):
         logits, next_token = self.create_outputs()
-        self.run_into(logits, next_token, input_ids, state, stream=stream, prefill=prefill)
+        self._run_into(logits, next_token, input_ids, state, stream=stream, prefill=prefill, capture_graph=False)
         return logits, next_token, state
 
     def _entry_buffer_values(self, input_ids, state, logits, next_token, *, prefill=False):
@@ -2340,6 +2456,30 @@ def _is_composite_model_entry(ir_module) -> bool:
     )
 
 
+def _is_host_staged_decode_entry(ir_module) -> bool:
+    function = ir_module.function_map[ir_module.entry]
+    params = tuple(ir_module.node_map[node].type for node in function.parameters)
+    outputs = tuple(ir_module.node_map[node].type for node in function.outputs)
+    table_count, extra = divmod(len(params) - 4, 2)
+    if table_count < 1 or extra or len(outputs) != 5 + table_count:
+        return False
+    gdn, paged, index = params[1:4]
+    logits = logical_type(outputs[0])
+    token = tensor_type(DType.INT32, (1,))
+    return (
+        logical_type(params[0]) == logical_type(outputs[1]) == token
+        and isinstance(logits, TensorType) and logits.rank == 2
+        and logits.shape[0].is_fixed and logits.shape[0].fixed_value == 1
+        and isinstance(gdn, RefType)
+        and {name for name, field in gdn.fields if isinstance(field, TensorType)} == {"convolution", "recurrent"}
+        and len(gdn.fields) == 2
+        and all(isinstance(cache, RefType) and cache.name == "paged_attention_kv_cache" for cache in (paged, index))
+        and outputs[2:5] == params[1:4]
+        and all(isinstance(logical_type(value), TensorType) for value in (*params[4:], *outputs[5:]))
+        and tuple(map(logical_type, params[5::2])) == tuple(map(logical_type, outputs[5:]))
+    )
+
+
 def create_tir_runtime(artifact, manifest, ir_module, kernel):
     """Select a user-facing runtime adapter at the artifact ABI boundary.
 
@@ -2360,6 +2500,10 @@ def tir_runtime_type(ir_module):
     was generated in. See ``runtime/cpp_module.py``.
     """
 
+    if _is_host_staged_decode_entry(ir_module):
+        from flagmega.runtime.host_staging import GeneratedHostStagedDecodeModule
+
+        return GeneratedHostStagedDecodeModule
     if ir_module.metadata.get("expert_bank") is not None:
         return GeneratedTirCallGraphModule
     function = ir_module.function_map[ir_module.entry]
@@ -2440,7 +2584,7 @@ def _triton_readonly_device_pool(pool, codegen, module):
     if contract is None:
         return pool
     if codegen.get("triton_readonly_layout") is not None:
-        from flagmega.codegen.triton.nvidia_readonly_layout import validate_layout_data
+        from flagmega.codegen.triton.layout.nvidia_readonly_layout import validate_layout_data
         validate_layout_data(codegen, module_semantic_hash=module.semantic_hash)
     from flagmega.codegen.readonly_layout import apply_readonly_layout
     return apply_readonly_layout(pool, contract, module)
@@ -2734,38 +2878,3 @@ def _typed_byte_view(storage, offset: int, nbytes: int, dtype: object, shape: tu
     if view.data_ptr() % 16:
         raise ArtifactError("Generated static buffer is not 16-byte aligned.")
     return view
-
-
-from flagmega.runtime.program_arguments import BoundProgram as _NormalBoundProgram
-
-
-class _PhaseBoundProgram(_NormalBoundProgram):
-    """Normal BoundProgram with the phase ABI/DAG guard at its launch boundary."""
-
-    def __init__(self, *args, owner, index):
-        super().__init__(*args)
-        self._phase_owner=owner
-        self._phase_index=index
-
-    def launch(self, *arguments, stream=None):
-        owner=self._phase_owner
-        owner._require_prepared()
-        roots=owner._phase_launch_roots(arguments)
-        if not owner._phase_call_indices or self._phase_index!=owner._phase_next_entry:
-            raise RuntimeContractError('Phase BoundProgram launch violates the serial dependency DAG.')
-        if stream is None:
-            stream=_torch().cuda.current_stream(owner._device).cuda_stream
-        identity=getattr(stream,'cuda_stream',stream)
-        if owner._phase_stream is not None and identity!=owner._phase_stream:
-            raise RuntimeContractError('Phase pool instance is bound to one caller stream.')
-        owner._phase_stream=identity
-        if str(owner._device).startswith('cuda'):
-            torch=_torch()
-            caller_stream=torch.cuda.ExternalStream(identity,device=owner._device)
-            for value in roots:
-                if isinstance(value,torch.Tensor):
-                    value.record_stream(caller_stream)
-        super().launch(*arguments,stream=identity)
-        remaining=owner._phase_call_indices[1:]
-        owner._phase_call_indices=remaining
-        owner._phase_next_entry=remaining[0] if remaining else None

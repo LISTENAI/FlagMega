@@ -42,7 +42,7 @@ def test_shared_entry_rejects_forged_manifest_and_source_binding(tmp_path, chang
     forged = deepcopy(package)
     spec = forged["kernels"][-1] if change == "record" else forged["kernels"][6]
     if change == "record":
-        from flagmega.codegen.triton.function_pool_abi import CALL_RECORD
+        from flagmega.codegen.triton.abi.function_pool_abi import CALL_RECORD
 
         binding = spec["argument_bindings"][kernels[-1].arg_names.index(CALL_RECORD)]
         assert binding["kind"] == "immediate" and binding["dtype"] == "int64"
@@ -106,7 +106,7 @@ def test_shared_descriptor_entry_preserves_each_call_resource(tmp_path):
 
 
 def test_entry_identity_preserves_the_position_of_device_fences():
-    from flagmega.codegen.triton.function_programs import project_function_programs
+    from flagmega.codegen.triton.programs.function_programs import project_function_programs
     from flagmega.codegen.triton.tir_package import describe_tir_package
 
     module = compile_repeated_stages(packed=True)

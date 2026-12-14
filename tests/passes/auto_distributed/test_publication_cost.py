@@ -12,6 +12,7 @@ from flagmega.passes.auto_distributed import (
     solve_search_graph,
 )
 from flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
+from flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
 from flagmega.targets import NvidiaSm90Target
 
 
@@ -38,7 +39,8 @@ def _fanout_graph(*, separate=False, reshape=False, boxing=False, invocations=1,
     registry = DistributedCandidateProviderRegistry()
     target.register_auto_distributed_candidate_providers(registry)
     policy = FttDistributedReshardRealizationPolicy() if boxing else target.distributed_reshard_realization_policy()
-    graph = build_search_graph(module, placement, registry, policy, target.distributed_reshard_cost_model())
+    graph = build_search_graph(module, placement, registry, policy, target.distributed_reshard_cost_model(),
+                               target.distributed_operation_cost_model())
     graph = replace(
         graph, buckets=tuple(
             replace(bucket, candidates=tuple(replace(candidate, operation_cost=0)
@@ -89,7 +91,20 @@ def test_assembling_independent_producers_in_a_tuple_does_not_merge_origins():
 def test_boxing_transfers_remain_per_edge():
     graph, fixed = _fanout_graph(boxing=True)
     # One input B->S Boxing and two output S->B Boxings, each 128 bytes.
-    assert solve_search_graph(graph, fixed_selections=fixed).objective == 3 * 128 * 100
+    legacy = replace(graph, reshard_cost_model=DistributedReshardCostModel())
+    assert solve_search_graph(legacy, fixed_selections=fixed).objective == 3 * 128 * 100
+
+    broad = graph.module.node_map["value"].type
+    split = next(c.return_type for c in graph.bucket_map["producer0"].candidates if c.id == fixed["producer0"])
+    boxing = fm.get_definition("distributed.boxing")
+    model = graph.operation_cost_model
+    b_to_s_latency = model.get_latency(boxing.cost_factors(
+        (fm.Node("broad", "builtin.var", (), broad),), {"new_type": split}, split), split)
+    s_to_b_latency = model.get_latency(boxing.cost_factors(
+        (fm.Node("split", "builtin.var", (), split),), {"new_type": broad}, broad), broad)
+    objective = solve_search_graph(graph, fixed_selections=fixed).objective
+    assert objective == b_to_s_latency + 2 * s_to_b_latency - model.grid_synchronization_cycles
+    assert objective > b_to_s_latency + s_to_b_latency
 
 
 def test_tuple_value_publication_and_stats_reduce_share_source_completion():
@@ -140,7 +155,6 @@ def test_tuple_value_publication_and_stats_reduce_share_source_completion():
 
 
 def test_constant_island_does_not_subtract_runtime_publication_from_offline_cost():
-    from flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
     from flagmega.passes.auto_distributed.realization import DistributedReshardSourceKind
 
     class OfflineConstantCost(DistributedReshardCostModel):

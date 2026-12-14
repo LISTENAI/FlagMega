@@ -20,6 +20,7 @@ from flagmega.codegen.cpp.build import build_cpp_package, validate_cpp_max_regis
 from flagmega.codegen.cpp.renderer import render_cpp_source_package
 
 if TYPE_CHECKING:
+    from flagmega.codegen.cpp.renderer import CppCodegenConfig
     from flagmega.diagnostics import Dumper
     from flagmega.ir import IRModule
 
@@ -49,15 +50,16 @@ def render_cpp_package_artifact(
     cpp_max_registers: int | None = None,
     cpp_operator_profile: str | None = None,
     dumper: Dumper | None = None,
+    config: CppCodegenConfig | None = None,
 ) -> dict[str, object]:
     validate_cpp_max_registers(cpp_max_registers, target=target)
     if cpp_operator_profile is not None:
         from .operator_profile import validate_option
         validate_option(cpp_operator_profile, target=target)
     destination = Path(output_dir)
-    package = (render_cpp_source_package(module, destination, dumper=dumper)
-               if cpp_operator_profile is None else render_cpp_source_package(
-                   module, destination, dumper=dumper, cpp_operator_profile=cpp_operator_profile))
+    package = render_cpp_source_package(
+        module, destination, dumper=dumper, cpp_operator_profile=cpp_operator_profile, config=config,
+    )
     provenance: dict[str, object] = {}
     library = build_cpp_package(
         destination / str(package["source"]),

@@ -7,7 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import TorchEvaluator, DictWeightResolver
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.embedding import embedding
+from flagmega.ir.ops.nn.embedding.token_embedding import embedding
 from tests.data.iq4 import packed_rows
 
 
@@ -98,8 +98,8 @@ def test_native_glu_rounding_witness():
 
 @pytest.mark.parametrize('encoding', ['IQ4_XS', 'Q4_K'])
 def test_native_recurrent_projections_round_before_gates_with_nonzero_state(encoding):
-    from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
-    from flagmega.ir.ops.nn.gdn_recurrent_core import gated_delta_net_recurrent_core
+    from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+    from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import gated_delta_net_recurrent_core
     config = GatedDeltaNetStateConfig(1, 2, 4, 8, 8, 4, 256)
     left, right = create_gdn_state(config), create_gdn_state(config)
     rng = torch.Generator().manual_seed(825)
@@ -139,7 +139,7 @@ def test_native_recurrent_projections_round_before_gates_with_nonzero_state(enco
 
 def test_fp8_glu_keeps_dynamic_quantization_and_bf16_intermediate_rounding():
     from types import SimpleNamespace
-    from flagmega.ir.ops.nn.matmul_glu import MatMulGlu
+    from flagmega.ir.ops.nn.quantized.matmul_glu import MatMulGlu
     from flagmega.ir.ops.math._block_scaled import dynamic_block_quant_dequant
     rng = torch.Generator().manual_seed(513)
     x = (torch.randn((1, 128), generator=rng) * 0.2).bfloat16()
@@ -161,7 +161,7 @@ def test_fp8_glu_keeps_dynamic_quantization_and_bf16_intermediate_rounding():
                          [{'gate_weight_encoding': 'IQ4_XS', 'up_weight_encoding': 'Q4_K'},
                           {'gate_weight_encoding': 'IQ4_XS', 'up_weight_encoding': 'IQ4_XS', 'gate_clamp_max': 1.}])
 def test_native_glu_unsupported_mixed_storage_or_clamp_rejected(attrs):
-    from flagmega.ir.ops.nn.matmul_glu import MatMulGlu
+    from flagmega.ir.ops.nn.quantized.matmul_glu import MatMulGlu
     with pytest.raises(IRSchemaError):
         MatMulGlu.normalize_attrs(dict(activation='silu', weight_block_n=128, weight_block_k=128, **attrs))
 
@@ -175,10 +175,10 @@ def test_packed_fp8_storage_cannot_claim_native_byte_encoding():
 
 @pytest.mark.parametrize('encoding', ['IQ4_XS', 'Q4_K'])
 def test_coarse_native_gdn_projects_qkv_z_and_output_from_native_bytes(encoding):
-    from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
-    from flagmega.ir.ops.nn.gated_delta_net import gated_delta_net
-    from flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
-    from flagmega.ir.ops.nn.gdn_recurrent_core import gated_delta_net_recurrent_core
+    from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+    from flagmega.ir.ops.nn.recurrent.gated_delta_net import gated_delta_net
+    from flagmega.ir.ops.nn.recurrent.gdn_convolution import gated_delta_net_convolution
+    from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import gated_delta_net_recurrent_core
     config = GatedDeltaNetStateConfig(1, 2, 4, 8, 64, 4, 256)
     left, right = create_gdn_state(config), create_gdn_state(config)
     rng = torch.Generator().manual_seed(418)

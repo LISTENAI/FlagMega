@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from flagmega.codegen.triton.pipeline_function_abi import instantiate_resources
+from flagmega.codegen.triton.abi.pipeline_function_abi import instantiate_resources
 from flagmega.codegen.triton.tir_package import describe_tir_package
 from flagmega.errors import CodegenError
 from flagmega.ir import KernelInvoke

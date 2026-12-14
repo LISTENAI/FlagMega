@@ -6,7 +6,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.softmax import Softmax
+from flagmega.ir.ops.nn.elementwise.softmax import Softmax
 from tests.ir.ops.primitive_helpers import evaluate, primitive_module
 
 

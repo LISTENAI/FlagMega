@@ -154,12 +154,11 @@ def test_every_imported_module_name_is_reserved():
     root = Path(__file__).parents[3] / "src" / "flagmega" / "codegen" / "triton"
     names = set()
     for template in root.rglob("*.jinja"):
-        for line in template.read_text().splitlines():
-            line = line.strip()
-            if match := re.fullmatch(r"import ([\w.]+)(?: as (\w+))?", line):
-                names.add(match.group(2) or match.group(1).split(".")[0])
-            elif match := re.fullmatch(r"from [\w.]+ import (.+)", line):
-                names |= {part.split(" as ")[-1].strip() for part in match.group(1).split(",")}
+        source = re.sub(r"\{\{[^}]*\}\}", "_template_value", template.read_text())
+        imports = re.findall(r"^[ \t]*((?:from [\w.]+ )?import (?:\([^)]*\)|[^\n]+))", source, re.M)
+        for statement in imports:
+            node = ast.parse(statement).body[0]
+            names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
     assert {"tl", "tle", "triton", "libdevice"} <= names
     unreserved = {name for name in names
                   if not name.startswith("_") and name == name.lower() and not _reserved_argument_name(name)}
@@ -546,7 +545,7 @@ def test_a_workspace_pool_beside_arguments_spelled_like_it_runs_and_matches_the_
 @pytest.fixture
 def renamed_pools(monkeypatch):
     """Give every runtime pool a name other than its storage's, to find code that reads the literal spelling."""
-    from flagmega.codegen.triton import runtime_binding
+    from flagmega.codegen.triton.abi import runtime_binding
 
     allocate = runtime_binding._package_argument_names
 

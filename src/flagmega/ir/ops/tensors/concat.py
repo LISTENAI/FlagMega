@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from itertools import product
 from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
@@ -75,6 +76,27 @@ class Concat(OpDefinition):
         ):
             raise IRSchemaError("Concat requires a broadcast concatenation axis and matching owners; insert Boxing.")
         return DistributedType(output, first.axis_policies, placement, first.partial, first.exclusive)
+
+    @classmethod
+    def distributed_input_type_tuples(cls, choices, attrs):
+        # The concatenation axis can have different extents, but every input
+        # must use the same owners. Join those layouts before inference.
+        layouts = []
+        for values in choices:
+            by_layout = {}
+            for value in values:
+                key = None
+                if isinstance(value, DistributedType):
+                    axis = normalize_axis(attrs["axis"], value.tensor.rank)
+                    if value.axis_policies[axis] != SBP.broadcast():
+                        continue
+                    key = (value.placement, value.axis_policies, value.partial, value.exclusive)
+                by_layout.setdefault(key, []).append(value)
+            layouts.append(by_layout)
+        if layouts:
+            for key in layouts[0]:
+                if all(key in operand for operand in layouts[1:]):
+                    yield from product(*(operand[key] for operand in layouts))
 
     @classmethod
     def evaluate(cls, node, arguments, context):

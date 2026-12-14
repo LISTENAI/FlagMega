@@ -1,0 +1,19 @@
+# flagmega-kernel: dense_matmul/warp_gemv
+{% for call in render_calls %}
+{% if call.family == "dense_matmul" and call.variant == "warp_gemv" %}
+{{ call.symbol }}__layout = tl.constexpr(tle.gpu.BlockEncoding([1, 4], [1, 32], [4, 1], [1, 0]))
+{{ call.symbol }}__rows = tl.constexpr(tle.gpu.SlicedEncoding(1, {{ call.symbol }}__layout.value))
+{{ call.symbol }}__cols = tl.constexpr(tle.gpu.SlicedEncoding(0, {{ call.symbol }}__layout.value))
+
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    row = tl.program_id(0) * {{ call.tile_n }} + tle.gpu.set_layout(tl.arange(0, {{ call.tile_n }}), {{ call.symbol }}__rows)
+    col = tle.gpu.set_layout(tl.arange(0, {{ call.block_k }}), {{ call.symbol }}__cols)
+    x = tl.load({{ call.source }} + col, mask=col < {{ call.k }}, other=0).to(tl.float32)
+    w = tl.load({{ call.weight }} + row[:, None] * {{ call.k }} + col[None, :],
+                mask=col[None, :] < {{ call.k }}, other=0).to(tl.float32)
+    products = (x[None, :] * w).to({{ call.product_dtype }}).to(tl.float32)
+    products = tle.gpu.set_layout(products, {{ call.symbol }}__layout)
+    tl.store({{ call.result }} + row, tl.sum(products, 1))
+{% endif %}
+{% endfor %}

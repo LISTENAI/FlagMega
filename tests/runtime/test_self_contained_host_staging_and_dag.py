@@ -1,0 +1,246 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Relocatable host lookup tables and device-specific DAG admission."""
+
+import ast
+from contextlib import nullcontext
+import ctypes
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from flagmega.errors import RuntimeContractError
+from flagmega.optimize.generalization_gate import (
+    LEGACY_PRE_REFACTOR_ALLOWLIST,
+    scan_source_hygiene,
+)
+from flagmega.runtime.prepared import ResourceContract
+from flagmega.runtime.program_dag import ProgramDAG
+
+
+def _artifact_cli(*args):
+    result = subprocess.run(
+        [sys.executable, "-m", "flagmega", *map(str, args), "--json"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.fixture
+def host_staged_artifact(tmp_path):
+    pytest.importorskip("gguf")
+    from tests.qwen4.gguf_fixture import build_split_checkpoint
+
+    source = tmp_path / "source_ckpt"
+    source.mkdir()
+    shards, _, _ = build_split_checkpoint(source, finite_weights=True)
+    artifact = tmp_path / "built_artifact"
+    _artifact_cli("compile", "--model", shards[0], "--full-model", "--target", "nvidia-sm90",
+                  "--emit-executable", "--no-rdata-cache", "--output", artifact)
+    _artifact_cli("artifact", "verify", artifact)
+    return source, artifact
+
+
+def _relocate(source, artifact):
+    relocated = artifact.rename(artifact.with_name("relocated_artifact"))
+    shutil.rmtree(source)
+    _artifact_cli("artifact", "verify", relocated)
+    return relocated
+
+
+def test_host_staged_artifact_packages_lookup_sources(host_staged_artifact):
+    source, artifact = host_staged_artifact
+    manifest = json.loads((artifact / "artifact.json").read_text())
+    assert manifest["host_staging"]["schema"] == "flagmega.host-staging/v1"
+    assert any(section["kind"] == "host_staging.source/v1" for section in manifest["sections"])
+    _relocate(source, artifact)
+
+
+def test_generic_host_staging_packages_sharded_bfloat16_rows(tmp_path):
+    torch = pytest.importorskip("torch")
+    safetensors = pytest.importorskip("safetensors.torch")
+    from flagmega.artifacts.host_staging import pack_host_staging, verify_host_staging
+    from flagmega.artifacts.manifest import section_map
+    from flagmega.importer.checkpoint import DirectoryCheckpoint
+    from flagmega.ir import tensor_type
+    from flagmega.runtime.host_staging import ArtifactHostLookupTable
+
+    source = tmp_path / "source_ckpt"
+    source.mkdir()
+    (source / "config.json").write_text("{}")
+    weight_map = {"first": "a.safetensors", "second": "b.safetensors"}
+    (source / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    values = torch.arange(16, dtype=torch.bfloat16).reshape(8, 2)
+    for key, rows in zip(weight_map, values.chunk(2), strict=True):
+        safetensors.save_file({key: rows}, source / weight_map[key])
+
+    reader = DirectoryCheckpoint(source)
+    first, second = (reader.tensor_byte_range(key) for key in weight_map)
+    bounds = [(1, first, 4), (2, second, 8)]
+    entry = SimpleNamespace(
+        parameters=("token", "gdn", "paged", "index", "rows", "history"),
+        outputs=("logits", "next", "gdn", "paged", "index", "history"),
+    )
+    module = SimpleNamespace(
+        entry="main", function_map={"main": entry},
+        node_map={
+            "logits": SimpleNamespace(type=tensor_type("float32", (1, 16))),
+            "rows": SimpleNamespace(type=tensor_type("bfloat16", (1, 4))),
+            "history": SimpleNamespace(type=tensor_type("float32", (1, 4))),
+        },
+        metadata={"host_staging_tables": {
+            "vocab_size": 16, "eos_token_id": 0, "ngram_size": 3, "ngram_heads": 2, "heads_per_ngram": 1,
+            "sources": [{"path": str(span.path)} for span in (second, first, second)],
+            "tables": [{
+                "multipliers": [2**63 - 1, 3, 9], "sizes": [4, 4], "offsets": [0, 4],
+                "host_dtype": "bfloat16", "host_shape": [1, 4], "row_bytes": 4,
+                "shards": [{"source": index, "offset": span.offset, "nbytes": span.nbytes, "row_end": end}
+                           for index, span, end in bounds],
+            }],
+        }},
+    )
+    artifact = tmp_path / "artifact"
+    descriptor, sections = pack_host_staging(module, DirectoryCheckpoint(source), artifact)
+    assert len(sections) == 2
+    shutil.rmtree(source)
+    verify_host_staging(artifact, descriptor, section_map(tuple(sections)))
+    table = ArtifactHostLookupTable(
+        tuple(artifact / item["path"] for item in descriptor["sources"]),
+        descriptor["tables"][0], eos=0, heads_per_ngram=1,
+    )
+    try:
+        assert torch.equal(table.gather(2, [1, 1]), values[[1, 4]].reshape(1, 4))
+        assert torch.equal(table.gather(3, [1, 0]), values[[1, 5]].reshape(1, 4))
+    finally:
+        table.close()
+
+
+def _decode_host_staged_artifact(artifact):
+    import torch
+    from flagmega.runtime import load
+
+    with load(artifact, device="cuda:0") as runtime:
+        state = runtime.create_state()
+        logits, next_token = runtime.create_outputs()
+        tokens = [torch.tensor([token], device="cuda:0", dtype=torch.int32) for token in (1, 2, 0)]
+        runtime.prepare(tokens[0], state, logits=logits, next_token=next_token)
+        results = []
+        for step, token in enumerate(tokens):
+            runtime.run_into(logits, next_token, token, state)
+            assert torch.isfinite(logits).all(), f"Nonfinite logits at decode step {step}"
+            results.append((logits.cpu(), next_token.cpu()))
+        return results
+
+
+@pytest.mark.gpu
+def test_host_staged_artifact_runs_isolated_without_source_checkpoint_or_importer(
+    host_staged_artifact, tmp_path, capsys,
+):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (9, 0):
+        pytest.skip("CUDA SM90 is required")
+
+    from flagmega import cli
+
+    source, artifact = host_staged_artifact
+    reference = tmp_path / "reference.pt"
+    torch.save(_decode_host_staged_artifact(artifact), reference)
+    relocated = _relocate(source, artifact)
+
+    script = """
+import sys
+
+class NoImporter:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "flagmega.importer" or fullname.startswith("flagmega.importer."):
+            raise ImportError("runtime must not import flagmega.importer")
+
+sys.meta_path.insert(0, NoImporter())
+
+import torch
+from tests.runtime.test_self_contained_host_staging_and_dag import _decode_host_staged_artifact
+
+expected = torch.load(sys.argv[2], weights_only=True)
+actual = _decode_host_staged_artifact(sys.argv[1])
+assert "flagmega.importer" not in sys.modules
+for (logits, token), (ref_logits, ref_token) in zip(actual, expected, strict=True):
+    assert torch.equal(logits, ref_logits)
+    assert torch.equal(token, ref_token)
+"""
+    subprocess.run([sys.executable, "-c", script, str(relocated), str(reference)], check=True)
+    input_path, output_path = tmp_path / "input.pt", tmp_path / "output.pt"
+    torch.save(torch.tensor([1], dtype=torch.int32), input_path)
+    code = cli.main(["artifact", "run", str(relocated), "--input", str(input_path),
+                     "--steps", "2", "--device", "cuda:0", "--output", str(output_path)])
+    assert code == 0, capsys.readouterr()
+    outputs = torch.load(output_path, weights_only=True)
+    assert torch.isfinite(outputs["logits"]).all()
+    assert outputs["ple_history"] and all(torch.isfinite(history).all() for history in outputs["ple_history"])
+
+
+def test_program_dag_generalized_across_nvidia_capabilities_and_device_limits(monkeypatch):
+    torch = pytest.importorskip("torch")
+    properties = SimpleNamespace(
+        major=12, minor=0, multi_processor_count=36, shared_memory_per_multiprocessor=101376,
+        max_threads_per_multiprocessor=1536, max_blocks_per_multiprocessor=24,
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda **kwargs: object())
+
+    def set_attribute(*args):
+        return 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: SimpleNamespace(cuFuncSetAttribute=set_attribute))
+
+    def build(target, ctas):
+        specs = tuple(dict(symbol=symbol, depends_on=(), stream_index=i, external_writes=(),
+                           grid=(ctas, 1, 1), requires_grid_wide_sync=True)
+                      for i, symbol in enumerate(("left", "right")))
+        prepared = tuple(
+            SimpleNamespace(compiled_kernel=SimpleNamespace(function=0x1000 + i),
+                            contract=ResourceContract(8, 1, shared_memory_capacity_bytes=101376),
+                            resource_report=dict(num_warps=8, registers_per_thread=16, shared_memory_bytes=0))
+            for i in range(len(specs))
+        )
+        return ProgramDAG(specs, prepared, device="cuda:0", target=target)
+
+    assert build("nvidia-sm120", 36).resource_report["threads"] == 512
+    properties.multi_processor_count = 170
+    assert build("nvidia-sm120", 170).resource_report["threads"] == 512
+    properties.multi_processor_count = 36
+    with pytest.raises(RuntimeContractError, match="joint SM120 residency.*threads=2048"):
+        build("nvidia-sm120", 144)
+
+    properties.major, properties.minor = 8, 9
+    assert build("nvidia-sm89", 36).resource_report["threads"] == 512
+    properties.major, properties.minor = 9, 0
+    with pytest.raises(RuntimeContractError, match="SM89 device"):
+        build("nvidia-sm89", 36)
+
+
+def test_p2_source_hygiene_and_zero_runtime_importer_imports():
+    repo = Path(__file__).resolve().parents[2]
+    runtime = repo / "src/flagmega/runtime"
+    regression_paths = {
+        "src/flagmega/ir/verify.py", "src/flagmega/runtime/module.py", "src/flagmega/runtime/qwen4.py",
+        "src/flagmega/runtime/host_staging.py", "src/flagmega/runtime/program_dag.py",
+    }
+    assert not regression_paths & LEGACY_PRE_REFACTOR_ALLOWLIST
+    assert not (runtime / "qwen4.py").exists()
+    assert not (repo / "src/flagmega/codegen/triton/kernels/recurrent/gdn_recurrent/r004_helpers_v3.py.jinja").exists()
+    for path in runtime.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = ((node.module or "",) if isinstance(node, ast.ImportFrom)
+                     else tuple(alias.name for alias in node.names) if isinstance(node, ast.Import) else ())
+            assert not any(name == "flagmega.importer" or name.startswith("flagmega.importer.") for name in names), path
+    result = scan_source_hygiene(repo)
+    assert result["ok"] and result["violations"] == []
+    strict = scan_source_hygiene(repo, strict=True)
+    assert not [item for item in strict["violations"] if item["path"] in regression_paths]

@@ -32,7 +32,7 @@ manifest，以及打包好的只读权重。
 | **每个阶段都可编辑** | Python IR 是可执行的序列化格式，不是调试 dump。产出某个阶段、编辑、`verify`、`resume`。命令：`stage`、`resume`、`replay`、`diff`、`select`。 |
 | **一套 IR，两种 codegen 后端** | 同一份 buffer plan 与调用 ABI，可生成 Triton Python（默认）或基于 FTT 的 C++。后端选择记录在 artifact 里。 |
 | **数值契约是显式的** | 导入 profile 明确标注来源运行时（`nncase`、vLLM 级别）；舍入边界在融合与下降中保持；放宽的变换会明确标注为放宽。 |
-| **为 agent 而设计** | 所有命令都有稳定的 JSON 外壳（`flagmega.cli/v1`）与分类退出码。`AGENTS.md`、`llms.txt` 和 `flagmega-developer` skill 给 agent 一份短契约和一整套工具链。 |
+| **为 agent 而设计** | 所有命令都有稳定的 JSON 外壳（`flagmega.cli/v1`）与分类退出码。`AGENTS.md`、`llms.txt` 和 `flagmega-developer` skill 给 agent 一份短契约；`flagmega opt` 用代码强制执行优化流程。 |
 | **拿数据说话** | 示例附带实测数字、匹配口径的基线和可检查的 artifact。打平的结果就写成打平。 |
 
 ```mermaid
@@ -108,8 +108,8 @@ flagmega artifact run "$WORK_DIR/artifact" --input "$WORK_DIR/input.pt" \
 FlagMega 不需要一套专门的 agent API：**CLI 就是 API，IR 就是编辑面，每个边界都是一个文件。**
 
 1. 把 agent 放进仓库，它会读 [`AGENTS.md`](AGENTS.md)——里面是命令、护栏和“什么算完成”。
-2. 可选：安装 [`skills/flagmega-developer/`](skills/flagmega-developer/SKILL.md)。它提供分角色的
-   优化流程、带签名的 revision、profiling 参考和工作区工具。
+2. 做优化时，让它读 [`skills/flagmega-developer/`](skills/flagmega-developer/SKILL.md)。这个 skill
+   驱动 `flagmega opt`：一个状态机，负责测量 SOTA、跑图级与算子级的循环，并拒绝任何无法验证的步骤或数字。
 3. 给它目标，而不是 diff：
 
 ```text
@@ -200,7 +200,7 @@ Qwen3.8 27B IQ4_XS，单张 **RTX 5060 Ti 16 GB**，默认频率，greedy 采样
 | [`src/flagmega/`](src/flagmega/) | Python 包与 CLI：导入器、IR、pass、target、codegen、artifact、runtime、serving |
 | [`tests/`](tests/) | 按子系统组织的编译、codegen、运行时、数值与 CLI 测试 |
 | [`examples/`](examples/) | 可运行的模型教程，附带实测结果与图溯源 |
-| [`skills/flagmega-developer/`](skills/flagmega-developer/) | Agent 工作流、profiling 参考与工作区工具 |
+| [`skills/flagmega-developer/`](skills/flagmega-developer/) | 优化 skill：编排者契约、参考文档，以及 `flagmega opt` 使用的专家/任务提示词 |
 | [`docs/`](docs/) | 本文档集 |
 
 ## 许可证

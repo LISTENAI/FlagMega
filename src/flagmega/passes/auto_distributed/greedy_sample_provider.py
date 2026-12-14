@@ -5,7 +5,7 @@
 from flagmega.errors import IRSchemaError
 from flagmega.ir import DistributedType, Node
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.nn.greedy_sample import GreedySample
+from flagmega.ir.ops.nn.sampling.greedy_sample import GreedySample
 from flagmega.passes.auto_distributed.candidates import (
     DistributedCandidate, DistributedCandidateProviderBase,
 )

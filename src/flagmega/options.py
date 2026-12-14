@@ -39,9 +39,6 @@ def parse_placement(value: str) -> Placement:
 @dataclass(frozen=True)
 class CompileOptions:
     target: str = "nvidia-sm90"
-    # None selects the target's default graph backend; "ftt" or "ntt" selects
-    # that backend's variant of the same target explicitly.
-    target_backend: str | None = None
     emit_every_stage: bool = False
     require_review: bool = False
     work_dir: Path | None = None
@@ -63,12 +60,17 @@ class CompileOptions:
     # (or its largest bucket); the applied bindings are recorded in the
     # artifact's ``shape_bucket_binding`` metadata.
     shape_bucket_segment: int | None = None
+    topology: str | None = None
 
     def __post_init__(self) -> None:
+        if self.topology is not None:
+            from flagmega.targets.topology import topology_preset_names
+
+            presets = topology_preset_names()
+            if not isinstance(self.topology, str) or self.topology not in ("auto", *presets):
+                raise ValueError(f"topology must be 'auto' or a registered preset ({', '.join(presets)}).")
         if self.heterogeneous_protocol is not None and (not isinstance(self.heterogeneous_protocol, str) or not self.heterogeneous_protocol.strip()):
             raise ValueError("heterogeneous_protocol must be a non-empty protocol name.")
-        if self.target_backend not in (None, "ftt", "ntt"):
-            raise ValueError("target_backend must be 'ftt' or 'ntt'.")
         if self.codegen_backend not in (None, "cpp", "triton"):
             raise ValueError("codegen_backend must be 'cpp' or 'triton'.")
         if self.bufferize_opt_level not in (None, "fast", "optimized"):

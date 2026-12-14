@@ -43,6 +43,7 @@ def test_capability_schema_round_trips_and_derives_features():
         "cooperative_grid",
         "grid_sync",
         "mma_v3",
+        "wmma",
         "ptx",
     })
     assert loaded.missing(("tma", "fp8_mma")) == ("fp8_mma", "tma")

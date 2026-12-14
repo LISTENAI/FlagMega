@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import replace
+import json
 
 import pytest
 
 from flagmega import ir as fm
-from flagmega.errors import IRSchemaError
+from flagmega.cli import main
+from flagmega.errors import CheckpointError, IRSchemaError, IRVerificationError
 
 
 def _definition():
@@ -19,6 +21,60 @@ def _definition():
         fm.T.kernel_dispatch("math.silu", arguments=("source", ), outputs=("result", ), reads=("source", ),
                              writes=("result", )),
         fm.T.return_((fm.T.return_binding(fm.T.value_ref("result", tensor), "result"), )))
+
+
+def _checkpoint_module():
+    builder = fm.IRBuilder(dialect="tir", stage="lowered_tir")
+    value = builder.var("value", fm.tensor_type("float32", (16, )))
+    builder.function("main", (value,), (value,))
+    builder.kernel_definition(_definition())
+    return builder.build(entry="main")
+
+
+def _write_data_checkpoint(checkpoint, data):
+    checkpoint.write_text(
+        "from flagmega import ir\n"
+        f"FLAGMEGA_IR_VERSION = {data['ir_version']!r}\n"
+        f"DIALECT = {data['dialect']!r}\n"
+        f"STAGE = {data['stage']!r}\n"
+        f"MODULE = ir.IRModule.from_data({data!r})\n",
+        encoding="utf-8",
+    )
+
+
+def test_verify_rejects_retired_gdn_request_metadata(tmp_path, capsys):
+    key = "r004_native_model_request"
+    module = _checkpoint_module()
+    with pytest.raises(IRVerificationError, match=key):
+        fm.verify_module(replace(module, metadata={key: None}))
+
+    data = module.to_data()
+    data["metadata"][key] = None
+    checkpoint = tmp_path / "final.py"
+    _write_data_checkpoint(checkpoint, data)
+    with pytest.raises(IRVerificationError, match=key):
+        fm.load_module(checkpoint)
+    assert main(["verify", str(checkpoint), "--json"]) == 10
+    assert key in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["semantic_attrs", "dispatch_field"])
+def test_load_rejects_retired_gdn_phase_plan(tmp_path, capsys, nested):
+    data = _checkpoint_module().to_data()
+    dispatch = data["kernel_definitions"][0]["dispatch"]
+    attrs = dispatch["semantic_attrs"] if nested else dispatch
+    attrs["phase_plan"] = {"schema": "flagmega.r004-gdn-phase-plan/v1"}
+    checkpoint = tmp_path / "final.py"
+    _write_data_checkpoint(checkpoint, data)
+    with pytest.raises(CheckpointError, match="KernelDispatch.*phase_plan"):
+        fm.load_module(checkpoint)
+    assert main(["verify", str(checkpoint), "--json"]) == 10
+    assert "phase_plan" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+def test_kernel_dispatch_rejects_retired_gdn_phase_plan_in_python_ir():
+    with pytest.raises(IRSchemaError, match="phase_plan"):
+        replace(_definition().dispatch, semantic_attrs={"phase_plan": {}})
 
 
 def test_kernel_contract_is_not_a_function_or_region():

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from flagmega.ir import IRModule, Node
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.nn._paged_attention_state import (
+from flagmega.ir.ops.nn.attention._paged_attention_state import (
     paged_attention_state_config_from_type, )
 from flagmega.ir.ops.ftt.paged_attention_partial import (
     PagedAttentionPartial, )
@@ -195,9 +195,49 @@ def _remaining_owner_extent(placements, rank: int, split_axis: int) -> int:
     return result
 
 
+def head_divisible_paged_attention_split_plan(placements, query_heads):
+    """The smallest context-split axis that keeps every query head count shardable.
+
+    Split partials cannot hold their query heads on the split axis, so the
+    heads can only be sharded over the remaining mesh axes. When the remaining
+    extent does not divide a head count, the heads are replicated and every
+    owner computes all of them (e.g. 24 heads over 16 blocks). Return the
+    smallest uniform physical-block axis (by extent, then index) whose
+    remaining extent divides every head count, or ``None`` when no axis does
+    and the caller should keep its default plan.
+    """
+
+    placements = tuple(placements)
+    query_heads = tuple(int(heads) for heads in query_heads)
+    if not query_heads or not placements:
+        return None
+    hierarchy = placements[0].hierarchy
+
+    def divides(axis):
+        remaining = 1
+        for other, extent in enumerate(hierarchy):
+            if other != axis:
+                remaining *= extent
+        return all(heads % remaining == 0 for heads in query_heads)
+
+    candidates = sorted(
+        (placements[0].hierarchy[axis], axis)
+        for axis in range(placements[0].rank)
+        if all(placement.is_physical_block_axis(axis) for placement in placements)
+        and len({placement.hierarchy[axis] for placement in placements}) == 1
+        and placements[0].hierarchy[axis] > 1
+    )
+    for extent, axis in candidates:
+        if divides(axis):
+            return axis, extent
+    return None
+
+
 def decompose_paged_attention_rule(
-    split_hierarchy_axis: int,
-    split_count: int,
+    split_hierarchy_axis: int = 0,
+    split_count: int = 1,
+    *,
+    plan_for_node=None,
 ) -> RewriteRule:
     """Use the reference split-state decomposition for causal query chunks.
 
@@ -207,8 +247,8 @@ def decompose_paged_attention_rule(
 
     if split_hierarchy_axis < 0:
         raise ValueError("split_hierarchy_axis must be non-negative.")
-    if split_count <= 1:
-        raise ValueError("split_count must be greater than one.")
+    if split_count < 1:
+        raise ValueError("split_count must be positive.")
     pattern = F.nn.is_paged_attention(
         wildcard("q"),
         wildcard("state"),
@@ -219,6 +259,8 @@ def decompose_paged_attention_rule(
 
     def rewrite(result, module: IRModule):
         source = result["call"]
+        if source.attrs.get("compute_profile", "default") != "default":
+            return source
         q = result["q"]
         state = result["state"]
         layer_id = result["layer_id"]
@@ -228,6 +270,8 @@ def decompose_paged_attention_rule(
         shape = tensor_of(source.type).shape
         if shape[seq_axis].is_fixed and shape[seq_axis].fixed_value == 0:
             return source
+        axis, count = ((split_hierarchy_axis, split_count) if plan_for_node is None
+                       else plan_for_node(source))
         metadata = decomposition_metadata(source, "DecomposePagedAttention")
         partial = make_node(
             PagedAttentionPartial.op_name,
@@ -241,9 +285,9 @@ def decompose_paged_attention_rule(
                 "hidden_size":
                 source.attrs["hidden_size"],
                 "split_hierarchy_axis":
-                split_hierarchy_axis,
+                axis,
                 "split_count":
-                split_count,
+                count,
                 **({
                     "probability_rounding": source.attrs["probability_rounding"],
                     "softmax_block_size": source.attrs["softmax_block_size"], "softmax_traversal": source.attrs.get(
@@ -272,8 +316,8 @@ def decompose_paged_attention_rule(
                 "hidden_size": source.attrs["hidden_size"],
                 "output_data_type": tensor_of(source.type).dtype,
                 "output_type": source.type,
-                "split_hierarchy_axis": split_hierarchy_axis,
-                "split_count": split_count,
+                "split_hierarchy_axis": axis,
+                "split_count": count,
             },
             metadata,
         )
@@ -290,6 +334,7 @@ def decompose_paged_attention_rule(
 __all__ = [
     "PagedAttentionWork",
     "decompose_paged_attention_rule",
+    "head_divisible_paged_attention_split_plan",
     "paged_attention_split_plan",
     "paged_attention_work",
 ]

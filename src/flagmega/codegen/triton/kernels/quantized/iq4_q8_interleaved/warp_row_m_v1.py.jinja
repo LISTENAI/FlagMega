@@ -1,0 +1,10 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+{% for call in render_calls %}
+{% if call.family == "iq4_q8_interleaved" and call.variant == "warp_row_m_v1" %}
+from {{ call.jit_module }} import {{ call.jit_entry }} as _{{ call.symbol }}_impl
+
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _{{ call.symbol }}_impl({{ call.pointers | join(', ') }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ value }}{% endfor %})
+{% endif %}
+{% endfor %}

@@ -5,7 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.rms_norm import RMSNorm
+from flagmega.ir.ops.nn.norm.rms_norm import RMSNorm
 
 
 def test_rms_norm_infers_broadcast_distributed_result():

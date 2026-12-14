@@ -52,7 +52,9 @@ Exit codes are part of the contract:
 | `resume` | Continue from a Python checkpoint. |
 | `replay` | Alias of `resume` with the same behavior. |
 | `artifact verify` | Verify an artifact directory. |
-| `artifact run` | Run an executable artifact on a device. |
+| `artifact run` | Run an executable artifact on a device; optionally dump TTGIR. |
+| `analyze` | Analyze every kernel of an artifact; collect pinned TTGIR evidence. |
+| `opt` | Drive an optimization run (task contract, loops, jobs, gates, figures). |
 
 ## Shared compiler options
 
@@ -61,24 +63,24 @@ Accepted by `stage`, `compile`, `resume`, and `replay`:
 | Option | Meaning |
 | --- | --- |
 | `--target NAME` | Target; default `nvidia-sm90`. Choices are the registered targets. |
-| `--target-backend {ftt,ntt}` | Graph backend of the target; default is the target's own (PyFTT on AMD, Iluvatar and SM90, PyNTT on SM120). A checkpoint compiled through a non-default backend records it; `resume`, `stage` and `compile --input` continue it through that backend, and a conflicting `--target-backend` is rejected. |
+| `--topology {auto,nvidia-h20-sxm,nvidia-h800-sxm,nvidia-rtx4090,nvidia-rtx5060ti,nvidia-rtx5090}` | Select an NVIDIA device topology profile. `auto` probes the first visible CUDA device and requires an exact compute capability match with the target. It uses a calibrated preset when the GPU model and SM count match, and otherwise uses the detected SM count and L2 size where available. The topology updates the default cooperative placement unless `--placement` is also provided. |
 | `--placement SPEC` | Explicit physical placement, e.g. `cyx=4x8x16/cbb`; target must support it. |
 | `--work-dir DIR` | Dump/diagnostic directory; required when dump flags are set. |
 | `--bufferize-opt-level {fast,optimized}` | Allocation policy; must be set before bufferize. |
 | `--dump-flags FLAGS` | Comma-separated `pass-ir,compile,rewrite,egraph-cost,evaluator,schedule,codegen,all`. |
 | `--emit-every-stage` | Compatibility alias that adds the compile dump flag. |
 | `--require-review` | Stop at a selection point with exit 30. |
-| `--shape-bucket-segment N` | Specialize a declared shape bucket at segment N. |
+| `--shape-bucket-segment N` | Specialize a declared shape bucket at segment N. Also accepts a symbolic `packed` checkpoint on resume. |
 | `--require-adapter-free` | Require zero runtime representation adapters after packing/distribution. |
 | `--json` | Single-line JSON output. |
 
-Codegen options on `compile`, `resume`, `replay`:
+Codegen options:
 
 | Option | Meaning |
 | --- | --- |
-| `--codegen-backend {triton,cpp}` | Executable source backend; default `triton`. |
-| `--cpp-operator-profile {...}` | Separate eager diagnostic timestamps; ordinary timing is ineligible. |
-| `--cpp-max-registers N` | Optional NVIDIA C++ register limit per thread (1–255). |
+| `--codegen-backend {triton,cpp}` | Selects the backend for backend-specific passes and proposals, and for executable source when emitted. Defaults to `triton` on `compile`, `resume`, and `replay`. On `stage`, omitting the flag leaves `codegen_backend` unset (`None`) and preserves target-defined stage defaults. |
+| `--cpp-operator-profile {...}` | Separate eager diagnostic timestamps that are ineligible for ordinary timing. Available on `compile`, `resume`, and `replay` when emitting a C++ executable. |
+| `--cpp-max-registers N` | Optional NVIDIA C++ register limit per thread (1–255). Available on `compile`, `resume`, and `replay` when emitting a C++ executable. |
 
 ## verify
 
@@ -148,12 +150,15 @@ Writes `FILE.py` and its readable companion.
 
 ```sh
 flagmega stage STAGE --input FILE.py --output FILE.py \
-  [--decisions PLAN.json] [compiler options]
+  [--decisions PLAN.json] [--codegen-backend {triton,cpp}] [compiler options]
 ```
 
 Runs exactly one stage. `STAGE` must be a registered stage name. `--decisions` applies a
 selection plan at the consuming stage. The output is a verified checkpoint at the stage's
-output state.
+output state. Omitting `--codegen-backend` leaves `codegen_backend` unset (`None`) and
+preserves the target's stage defaults, which may include backend-specific rewrites.
+For example, `nvidia-sm90` can form DSA attention with the backend unset. An explicit
+`--codegen-backend cpp` skips that rewrite on this target.
 
 ## compile
 
@@ -162,6 +167,7 @@ flagmega compile (--model PATH | --input FILE.py) --output DIR \
   [--full-model | --layer N] [--mode ...] [--num-tokens N]
   [--numerical-profile NAME] [--revision REV]
   [--checkpoint PATH] [--stop-after BOUNDARY] [--emit-executable]
+  [--dump-stages all|none|STAGE,...]
   [--checkpoint-integrity-report FILE] [--rdata-cache-dir DIR | --no-rdata-cache]
   [codegen options] [compiler options]
 ```
@@ -173,6 +179,7 @@ flagmega compile (--model PATH | --input FILE.py) --output DIR \
 | `--checkpoint PATH` | Source weights for materializing rdata when compiling edited IR. |
 | `--stop-after BOUNDARY` | A stage name, group name, or output state. Validated before running. |
 | `--emit-executable` | Emit generated kernels; otherwise the artifact is `compiler_ir`. |
+| `--dump-stages all\|none\|STAGE,...` | In an `opt` job, keep all stage boundaries, choose stage names or output states, or disable capture. |
 | `--revision REV` | Passed to the importer. |
 | `--numerical-profile` | With `--input`, must match the saved IR. |
 | `--mode` / `--num-tokens` | With `--input`, must match the saved IR. |
@@ -185,6 +192,7 @@ read-only data.
 ```sh
 flagmega resume --input FILE.py --output DIR \
   [--stop-after BOUNDARY] [--checkpoint PATH] [--emit-executable]
+  [--dump-stages all|none|STAGE,...]
   [--checkpoint-integrity-report FILE] [--rdata-cache-dir DIR | --no-rdata-cache]
   [codegen options] [compiler options]
 ```
@@ -205,12 +213,55 @@ sections. It does not re-run codegen.
 
 ```sh
 flagmega artifact run PATH --input FILE.pt [--input FILE.pt ...] \
-  --output FILE.pt [--device cuda:0] [--steps N] [--json]
+  --output FILE.pt [--device cuda:0] [--steps N] [--dump-ttgir DIR] [--json]
 ```
 
-Loads a `torch.save` tensor file, runs a stateful artifact, and saves the output dictionary.
-With one input, `--steps N` reuses it N times; with N inputs, each is one step. Other counts
-are rejected. Requires PyTorch.
+Loads `torch.save` tensor files and runs an executable artifact. Stateful artifacts save
+an output dictionary. With one input, `--steps N` reuses it N times. With N inputs,
+each is one step. Other counts are rejected. Raw stateless TIR call graphs take
+one file per external argument in ABI order, including caller-allocated result
+buffers, and save a tuple of those result buffers. Requires PyTorch.
+
+`--dump-ttgir DIR` compiles every program with Triton's IR dump enabled, writes the raw
+dumps below `DIR/raw/`, and pins them into `DIR/manifest.json` (one hashed TTGIR per program
+entry, validated against the artifact target). The envelope's `ttgir` field is that manifest.
+
+## analyze
+
+```sh
+flagmega analyze --artifact PATH [--ttgir-evidence DIR] [--pack NAME ...] \
+  [--rule NAME ...] [--format json|markdown] [--output PATH] [--skip-rdata-verify] [--json]
+flagmega analyze ttgir --artifact PATH --dump-dir DIR --output DIR [--json]
+```
+
+The subject is the executable artifact: every program in its launch graph is one operator.
+The default `kernel-v1` pack reports a program whose entire work is pointwise arithmetic or
+a reduction, and any kernel that materializes a concat or a slice. Findings are
+deterministic: each names its rule, location, structural evidence and a fingerprint derived
+from that evidence. `--pack`/`--rule` select a subset; a pack names the subject it analyzes
+(`artifact` or `ttgir`), and selecting it for the wrong subject or an unknown name exits 20.
+`--skip-rdata-verify` reads a large artifact without re-hashing its packed weights.
+
+`--ttgir-evidence DIR` reads a pinned TTGIR evidence directory and joins its findings to the
+artifact analysis: the `triton-ttgir-v1` pack warns on every program whose TTGIR contains
+`ttg.convert_layout`, where the compiler shuffles data between layouts. The evidence must
+have been collected from the same build (same `artifact.json` sha256) or the command exits
+50. The envelope gains a `ttgir` section with its own analysis document and report; with
+`--output` the JSON file holds `{"artifact": ..., "ttgir": ...}` and the Markdown file
+renders both reports. When `--pack triton-ttgir-v1` is supplied with evidence, `analysis`
+contains only the TTGIR analysis. Without an explicit pack, the command returns both
+artifact and TTGIR analyses.
+
+`analyze ttgir` collects Triton's TTGIR dumps (`TRITON_KERNEL_DUMP=1`,
+`TRITON_DUMP_DIR=...`) into a pinned evidence directory: every program entry the artifact
+launches must have a dump whose `ttg.target` matches the artifact target. Kernel
+optimization reads `ttg.convert_layout` only from this pinned evidence, never from a dump
+pasted into a prompt or issue. `opt profile capture` pins the same evidence beside the
+profile by default, together with a device graph trace of one decode step
+(`graph-trace.json`): a CUDA event pair around every prepared launch, rebased to the
+step's first launch. The trace records what actually ran and when, so the graph plan
+reasons about the shipped artifact instead of a pasted timeline. The loop cannot leave
+PROFILE without both the profile and its trace.
 
 ## schedule
 
@@ -220,6 +271,94 @@ flagmega schedule INPUT [--function NAME] [--json]
 
 Requires a `bufferized_tir` checkpoint. Prints the physical call schedule and runtime binding
 for the selected function.
+
+## flagmega opt
+
+```sh
+flagmega opt SUBCOMMAND [--work-dir DIR] [--json] ...
+```
+
+The optimization workflow keeps its event log (`state/events.jsonl`), repaired snapshot
+(`state/run.json`), frozen task contract (`task.frozen.yaml`), job directories (`jobs/`),
+and derived figures (`figures/`) in the run directory. State-changing commands record
+events or refuse with the reason.
+The [developer skill](../agents/skill.md) describes the workflow;
+[`references/workflow.md`](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/references/workflow.md)
+details every stage.
+
+`opt init` uses `--work-dir`, then `$FLAGMEGA_OPT_WORK_DIR`, then the current directory.
+For a new run, it creates `.local/optimize/` with the draft contract and directories for
+state, jobs, and derived figures. It adds `/.local` to the work directory's `.gitignore`
+and creates `artifacts/` (with a `.gitkeep`), `benchmark/` (including `benchmark/kernels/`),
+and `figures/` for curated scripts and published output. In both layouts, `init`
+adds `/artifacts/**/*.py` and `/figures/**/*.json` to the work directory's
+`.gitignore`. Publication still writes the complete bundles for local verification.
+Pass `--apply` to freeze the answered contract. If `optimize/task.yaml` or `optimize/state`
+already exists, the run stays in `optimize/`, `init` also ignores
+`/optimize/figures/**/*.json`, and it prints a one-time layout hint.
+
+Other commands use `--work-dir`, then `$FLAGMEGA_OPT_WORK_DIR`, then the project pointer
+if present or the nearest ancestor with `.local/optimize/task.yaml` or `optimize/task.yaml`.
+JSON output uses the `flagmega.optimize.cli/v1` envelope. Commands that change the run
+end with the next action.
+
+By default, `opt dispatch` uses high Codex reasoning effort (`--effort high`). A dispatched Codex job runs unsandboxed (`danger-full-access`) with the worker's access, and `FLAGMEGA_CODEX_SANDBOX` can override that mode.
+
+| Subcommand | Purpose |
+| --- | --- |
+| `init [--answers JSON\|@FILE] [--apply] [--force]` | Create the work directory layout, draft the task with its `ASK` fields, or freeze the answered contract. `--force` rewrites the draft. |
+| `brief [--hook]` | The current phase, numbers, and the one next action (`--hook`: silent without an active run). |
+| `status`, `devices` | The run state summary; GPUs, leases, and which match the task device. |
+| `measure --kind K --run V --run V ...` | Record a measurement whose value is the statistic of its runs. A verified measurement cites the succeeded job (`--job`) whose `runs.json` holds those runs. Use `--runs-document` to cite another timing JSON file by its path relative to the job directory. |
+| `start` | Pass the baseline gate and enter stage 1. |
+| `loop start\|advance --to S\|attempt --kernel K\|replan\|artifact --path P\|close` | The big loop. `artifact` verifies the artifact, checks compiler generalization, and records the digest and gate summary. |
+| `profile capture --artifact D --input F [--input F ...]`, `profile --file F --job J` | Run the tool-owned profile inside a job; record the validated document for this loop. Each `--input` binds one value the runtime's `prepare` takes, in slot order; one dict/tuple `.pt` may hold the whole bundle instead. Capture also pins TTGIR evidence for every compiled program (`--no-ttgir` opts out) and a device graph trace of one decode step, `graph-trace.json`, timed by CUDA events at every program boundary (`--no-graph` opts out). PROFILE may not advance to GRAPH_PLAN without the trace. |
+| `kernel trace --kernel K --artifact D --input F [--input F ...] [--program P]` | Inside the dispatching job, time one untimed decode step and write `kernel-trace.json` for kernel `K`'s programs (`--program` defaults to the plan's `covers`). Inputs bind like `profile capture`: one `--input` per `prepare` slot, or one dict/tuple `.pt` bundle. It records nothing itself: the job is still running, and recording needs a succeeded receipt. |
+| `kernel record --file F --job J` | Pin the trace file `kernel trace` wrote, once job `J` succeeded, and bind it to the artifact. Split-program names match a planned program prefix, such as `flagmega_main` matching `flagmega_main_program_2_gemv_0`. Every accepted kernel needs one before INTEGRATE; only the user's answer may waive it (`unblock --waive-trace K`). |
+| `analyze [--artifact D] [--ttgir-evidence D]` | Run the rule packs frozen at stage 1 over the artifact the loop would ship, write `analysis/<loop>/<subject>.{json,md}` in the run directory, and record the findings (`TTGIR` from the profile's pinned evidence unless given). |
+| `plan --file F` | Record the loop's graph plan, dispositioning every open finding as `fix` or `accept` (with a rationale). |
+| `gate --stage S [--record]`, `decide` | Evaluate a gate or the loop decision without changing the run. |
+| `dispatch --kind codex\|command ...`, `wait [--any]`, `job` | Detached jobs with GPU leases; block until one ends. |
+| `scale --max-parallel-jobs N --reason R` | Change the concurrency limit with an event-recorded reason. |
+| `worktree prepare [--slots N] [--sync-dirty]` | Prepare detached `slot-N` worktrees; optionally synchronize dirty `src/` and `tests/` paths. |
+| `migrate-layout` | Move a legacy `optimize/` run into `.local/optimize/`. |
+| `block`, `unblock`, `waive` | Ask the user and pause the clock; record the answer (optionally waiving findings with `--waive-finding FP=REASON` and accepted kernels' swimlanes with `--waive-trace K`); waive named failing checks. |
+| `verify-measurement --id I --status S` | Promote or dispute a measurement (accepted while blocked). |
+| `figures collect\|render\|publish [--clean]` | Derive figures and the dashboard from the state (`history`, `comparison`, `operator-latency`, `graph-trace`, `kernel-*`, `kernel-swimlane-*`), draw one source, or publish a clean self-contained bundle to `DIR/figures/` (`DIR/optimize/figures/` for legacy runs). Use `publish --output DIR` to override the destination, or `--no-clean` to retain pre-existing files. |
+| `artifact publish [--artifact D] [--subdir S] [--stage-checkpoint STAGE=PATH] [--supersedes-artifact-sha256 SHA256]` | Export lightweight reviewable IR/TIR checkpoints and `generated_kernels.py` (without binary weight `.bin` files, `.gitkeep`, or `__pycache__`) into `DIR/artifacts/` and pin every exported file by SHA-256 in `published.json`. The optional supersedes digest must match the same entry's prior artifact digest or its verified historical digest. Publication checks that the prior exported kernel file matches its recorded SHA-256 and the new kernel bytes, then records `supersedes_kernels_sha256` alongside the historical artifact digest. |
+| `finish --reason R`, `report --file F` | Stop at the user's request; record the final report, refresh derived and published figures, and verify embedded `figures/*.svg` links. |
+| `check --action A` | Dry-run an action against the current state. A refused action lists every missing requirement with the command that records it. |
+
+`flagmega opt gate --stage done` and `flagmega opt brief` require a current
+`artifact_sha256` that matches the measured best build. Archive checks can opt in to
+historical matching with `verify_published(..., allow_superseded=True)`. The stored
+historical kernel hash must match the current generated kernel export's SHA-256.
+
+`opt loop artifact` runs a source hygiene scan and compiles two synthetic projection
+shapes for both SM90 and SM120 on CPU. A generalization failure returns exit code
+10. The recorded generalization check is unwaivable in both optimization phases.
+
+Executable builds made with `compile`, `resume`, or `replay` in a dispatched job save the
+reached distribution proposal (`distribution_candidates`), auto-distribution output
+(`distributed`), and final `bufferized_tir` IR to `$FLAGMEGA_JOB_DIR/ir/`. These paths use
+the [compiler output states](stages.md). The manifest records the artifact digest and each
+boundary's stage, dialect, semantic hash, and relative filenames for `final.py` and its
+`.il` or `.script` companion. Later captures in the same job get their own `ir-*` directory.
+Both `opt loop artifact` and `opt analyze` report the matching manifest when available.
+Capture writes only IR and the evidence manifest.
+
+Use `--dump-stages all` on the build command to include its input and every boundary it
+reaches. Use `--dump-stages auto-distributed,bufferized_tir` to require those two
+boundaries, or `--dump-stages none` to disable capture. A resumed build can capture its
+starting checkpoint and the stages it runs from there.
+
+Stage transitions, the loop decision, and the report are also gated on evidence: a refusal is
+`optimize_evidence_missing` (exit 1) and carries the whole requirement list, so one answer tells
+the orchestrator everything it still has to record.
+
+Exit codes: 0 success, 1 refused by the state, 10 invalid task or input, 30 a decision the user
+must make, 40 a figure that failed validation, 50 artifact verification failed, 60 job or
+resource failure.
 
 ## Examples
 

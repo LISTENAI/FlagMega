@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import IRType, Node, TensorType, tensor_type
+from flagmega.ir.distributed_inference import tensor_of
+from flagmega.ir.model import DistributedType, IRType, Node, TensorType, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
 from flagmega.ir.type_pattern import is_tensor
 
@@ -31,12 +33,26 @@ class Permute(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
-        value = cls.value.type_of(inputs)
-        assert isinstance(value, TensorType)
+        source = cls.value.type_of(inputs)
+        value = tensor_of(source)
         axes = tuple(int(axis) for axis in attrs["axes"])
         if sorted(axes) != list(range(value.rank)):
             raise IRSchemaError(f"F.tensors.permute axes must be a permutation of 0..{value.rank - 1}.")
-        return tensor_type(value.dtype, tuple(value.shape[axis] for axis in axes), layout=value.layout)
+        output = tensor_type(value.dtype, tuple(value.shape[axis] for axis in axes), layout=value.layout)
+        if not isinstance(source, DistributedType):
+            return output
+        return replace(source, tensor=output, axis_policies=tuple(source.axis_policies[axis] for axis in axes))
+
+    @classmethod
+    def infer_distributed_input_types(cls, output_type, input_types, attrs):
+        if not isinstance(output_type, DistributedType):
+            return ()
+        axes = tuple(attrs["axes"])
+        inverse = tuple(axes.index(index) for index in range(len(axes)))
+        return ((replace(
+            output_type, tensor=tensor_of(input_types[0]),
+            axis_policies=tuple(output_type.axis_policies[axis] for axis in inverse),
+        ),),)
 
     @classmethod
     def evaluate(cls, node, arguments, context):

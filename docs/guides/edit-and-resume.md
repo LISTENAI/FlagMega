@@ -150,6 +150,7 @@ graph are recomputed; proofs that no longer hold fail instead of being reused.
 | `imported` | Graph structure, op attributes, types | Distribution choices (none exist yet) |
 | Before `freeze-constants` | Constant parameter expressions, weight preprocessing | Materialized TIR |
 | `distribution_candidates` | Candidate attributes, selection plans | Buffer offsets (no plan yet) |
+| `selected_tir_variants` | `launch.<node>` candidates and selection plans | The committed distribution |
 | `selected_tir` | TIR-level attributes the lowerer accepts | The buffer plan |
 | `bufferized_tir` | Nothing structural | Offsets, lifetimes, call bindings |
 

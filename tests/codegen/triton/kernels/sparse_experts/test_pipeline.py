@@ -7,8 +7,8 @@ import pytest
 
 from flagmega.compiler import Compiler
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from flagmega.targets import NvidiaSm90Target
 
 from tests.codegen.triton.kernels.sparse_experts import helpers

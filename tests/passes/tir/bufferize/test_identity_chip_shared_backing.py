@@ -6,9 +6,9 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from flagmega.codegen.triton.cooperative_access import require_chip_shared
-from flagmega.codegen.triton.distributed_abi import distributed_buffer_abi
+from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+from flagmega.codegen.triton.layout.cooperative_access import require_chip_shared
+from flagmega.codegen.triton.abi.distributed_abi import distributed_buffer_abi
 from flagmega.passes.tir.bufferize import BufferizationOptions
 
 

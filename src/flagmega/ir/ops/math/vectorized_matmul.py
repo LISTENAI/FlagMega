@@ -4,14 +4,17 @@
 
 from __future__ import annotations
 
+from math import prod
 from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import IRType, Node, TensorType, tensor_type
+from flagmega.ir.distributed_inference import all_broadcast, split_policy, tensor_of
+from flagmega.ir.model import DistributedType, IRType, Node, TensorType, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
 from flagmega.ir.ops.tensors.pack import pack_physical
 from flagmega.ir.ops.tensors.unpack import unpack_physical
+from flagmega.ir.ops.math._matmul_cost import matmul_cost_factors
+from flagmega.ir.ops.core import _local_cost_type
 from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType, VectorType
 from flagmega.ir.ops.math.matmul import matmul_value, normalize_output_data_type, normalize_reduction_order, validate_reduction_order
@@ -50,9 +53,8 @@ class VectorizedMatMul(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
-        lhs = cls.lhs.type_of(inputs)
-        rhs = cls.rhs.type_of(inputs)
-        assert isinstance(lhs, TensorType) and isinstance(rhs, TensorType)
+        lhs_type, rhs_type = cls.lhs.type_of(inputs), cls.rhs.type_of(inputs)
+        lhs, rhs = tensor_of(lhs_type), tensor_of(rhs_type)
         lhs_logical = _logical_type(lhs, tuple(attrs["lhs_axes"]))
         validate_reduction_order(attrs, lhs_logical, 0 if attrs["transpose_a"] else 1)
         rhs_logical = _logical_type(rhs, tuple(attrs["rhs_axes"]))
@@ -63,12 +65,30 @@ class VectorizedMatMul(OpDefinition):
         scalar_result = tensor_type(DType(attrs.get("output_data_type") or lhs_logical.dtype), (lm, rn), layout=lhs.layout)
         axes = tuple(int(value) for value in attrs["output_axes"])
         lanes = tuple(int(value) for value in attrs["output_lanes"])
-        if not lanes:
-            return scalar_result
-        shape = list(scalar_result.shape)
-        for axis, lane in zip(axes, lanes):
-            shape[axis] = shape[axis] // lane
-        return tensor_type(VectorType(scalar_result.dtype, lanes), shape, layout=scalar_result.layout)
+        result = scalar_result
+        if lanes:
+            shape = list(scalar_result.shape)
+            for axis, lane in zip(axes, lanes):
+                shape[axis] = shape[axis] // lane
+            result = tensor_type(VectorType(scalar_result.dtype, lanes), shape, layout=scalar_result.layout)
+        if not isinstance(lhs_type, DistributedType) and not isinstance(rhs_type, DistributedType):
+            return result
+        from flagmega.ir.distributed_type import SBP
+
+        n_axis = 0 if attrs["transpose_b"] else 1
+        if (not isinstance(lhs_type, DistributedType) or not isinstance(rhs_type, DistributedType)
+                or lhs_type.placement != rhs_type.placement or not all_broadcast(lhs_type)
+                or rhs_type.partial is not None or rhs_type.axis_policies[1 - n_axis] != SBP.broadcast()):
+            raise IRSchemaError("VectorizedMatMul distributed inputs require complete, replicated K.")
+        n_split = split_policy(rhs_type, n_axis)
+        if rhs_type.exclusive is not None or (n_split is None and rhs_type.axis_policies[n_axis] != SBP.broadcast()):
+            raise IRSchemaError("VectorizedMatMul requires a broadcast or split RHS N axis with no exclusive owner.")
+        if n_split is not None and (
+                tuple(attrs["rhs_axes"]) not in ((), (n_axis,)) or axes not in ((), (1,))
+                or getattr(rhs.dtype, "lane_count", 1) != prod(lanes)
+                or rhs.shape[n_axis] != result.shape[1]):
+            raise IRSchemaError("VectorizedMatMul requires compatible packed N output ownership.")
+        return DistributedType(result, (SBP.broadcast(), n_split or SBP.broadcast()), lhs_type.placement)
 
     @classmethod
     def evaluate(cls, node, arguments, context):
@@ -90,9 +110,23 @@ class VectorizedMatMul(OpDefinition):
         return result if not lanes else pack_physical(result, 2, lanes, tuple(node.attrs["output_axes"]))
 
     @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        lhs_type, rhs_type = (value.type for value in inputs)
+        lhs = _logical_type(_local_cost_type(lhs_type), tuple(attrs["lhs_axes"]))
+        out = _logical_type(_local_cost_type(return_type), tuple(attrs["output_axes"]))
+        m, n = (dimension.value for dimension in out.shape)
+        k = lhs.shape[0 if attrs.get("transpose_a") else 1].value
+        if None in (m, n, k):
+            return None
+        return matmul_cost_factors(
+            lhs_type=lhs_type, weight_types=(rhs_type,), scale_types=(), output_type=return_type,
+            m=m, n=n, k=k, is_fp32_strict=lhs.dtype == DType.FLOAT32,
+        )
+
+    @classmethod
     def cost(cls, node: Node) -> OpCost:
-        assert isinstance(node.type, TensorType)
-        return OpCost(flops=None, bytes_read=None, bytes_written=tensor_nbytes(node.type), notes=("vectorized-matmul",))
+        output_type = tensor_of(node.type)
+        return OpCost(flops=None, bytes_read=None, bytes_written=tensor_nbytes(output_type), notes=("vectorized-matmul",))
 
 
 def _logical_type(value: TensorType, axes: tuple[int, ...]) -> TensorType:

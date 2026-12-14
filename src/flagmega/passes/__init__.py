@@ -4,7 +4,7 @@
 
 from flagmega.passes.auto_vectorize import AutoVectorizePass
 from flagmega.passes.auto_distributed import AutoDistributedPass
-from flagmega.passes.packed_qkv_combine import (
+from flagmega.passes.graph.matmul.packed_qkv_combine import (
     fold_materialized_packed_qkv_parallel_linear_combine,
     lower_packed_qkv_parallel_linear_combine,
 )
@@ -44,7 +44,7 @@ from flagmega.passes.rewriter import (
     EGraphExtractPass,
     EGraphRulesPass,
 )
-from flagmega.passes.gated_delta_net import decompose_gated_delta_net
+from flagmega.passes.graph.recurrent.gated_delta_net import decompose_gated_delta_net
 from flagmega.passes.shape_bucket import (
     bind_shape_buckets,
     compute_segment_list,

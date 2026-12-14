@@ -8,7 +8,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.passes.tir import lower_transfer_pipeline_regions
-from flagmega.passes.tir.lower_transfer_pipeline_regions import _producer_needs_source_barriers
+from flagmega.passes.tir.transfer_pipeline_regions import _producer_needs_source_barriers
 
 from .helpers import module, pipeline_dispatch, prim_function
 from .test_interprocedural_pipeline_regions import _call, _shared_for_call

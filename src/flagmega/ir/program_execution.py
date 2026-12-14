@@ -176,7 +176,10 @@ def verify_program_execution(module):
                 or request['function'] not in declared_names
                 or not isinstance(request.get('calls'), (tuple, list)) or not request['calls']):
             fail('has invalid or duplicate scoped program definitions.')
-        if 'depends_on' in request or request.get('tasks_per_owner', 1) != 1:
+        tasks = request.get('tasks_per_owner', 1)
+        if ('depends_on' in request or type(tasks) is not int or tasks < 1
+                or (tasks > 1 and (request.get('program_kind') != 'ordinary'
+                                   or request.get('requires_grid_wide_sync', False) is not False))):
             fail('requires serial invocation order and each selected program task contract.')
         programs[request['symbol']] = request
     functions = {f.function: f for f in plan.functions}

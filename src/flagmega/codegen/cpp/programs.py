@@ -50,7 +50,7 @@ def _type_from_binding(binding, root_types, root_names):
 
 def describe_cpp_programs(module, descriptor, describe_entry):
     from .renderer import _argument_types
-    from flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+    from flagmega.codegen.triton.abi.runtime_binding import describe_function_runtime_binding
     from flagmega.ir import verify_buffer_plan
     buffer_plan = verify_buffer_plan(module)
     if descriptor['platform'] != 'nvidia':

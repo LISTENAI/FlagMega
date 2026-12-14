@@ -42,20 +42,32 @@ Because the target owns these, two targets can produce genuinely different artif
 the same imported IR. That is expected; a cross-target numerical comparison must use the
 same numerical profile and compare within each target's own contract.
 
-## Graph backend
+## Ordinary decode and roofline selection
 
-Each target lowers through one of two graph backends, PyFTT or PyNTT. A target name keeps
-its default backend: PyFTT on `amd-*`, `iluvatar-bi-v150` and `nvidia-sm90`, PyNTT on
-`nvidia-sm120`. `--target-backend {ftt,ntt}` (or `CompileOptions.target_backend`) selects
-the other backend's variant of the same target, for a model that needs it: the Qwen3.8 GDN
-layers and native IQ4_XS weights lower through PyNTT, so the AMD example compiles with
-`--target amd-gfx1201 --target-backend ntt`.
+Eligible single-chip BF16 and FP16 decode graphs use independent CTA tasks for projections,
+ordinary split-KV attention launches, and a local greedy sampler. The compiler compares the
+estimated cost of cooperative barriers with the estimated ordinary launch and traffic costs
+before choosing the execution domain. On Hopper, offline-packable BF16 projections can
+favor cooperative execution because its TMA pipelines stream weights more efficiently and
+its fused kernel avoids draining GPU waves between launches. BF16 and FP16 can use
+Tensor Core GEMM for multi-row logical projections where the target supports it.
 
-The choice is part of the checkpoint once a compiler stage has run: a checkpoint compiled
-through a non-default backend records it in `metadata["graph_backend"]`, and `resume`,
-`stage` and `compile --input` continue it through that backend without the flag. A
-`--target-backend` that differs from the checkpoint's backend (recorded, or the default when
-none is recorded) is rejected, since the stages already depend on the choice.
+Built-in NVIDIA and RDNA implementation models use topology, tile geometry, cache residency,
+registers, and shared memory to rank legal TIR candidates. Explicitly reviewed cooperative
+defaults retain their preference order. Lossy activation requantization remains available
+through explicit selection. The roofline scores guide selection and are estimates. Measure
+the selected artifact on the target device before reporting performance.
+
+## Quantized weight capabilities
+
+Triton can lower GGUF block-scaled projections and GLU through software-dequantized SIMT
+on `amd-gfx1100`. Native FP8 projection storage still requires the target's FP8 capability.
+Partitioned sparse-expert down projections also require that capability when they use
+dynamic FP8 activation quantization. BF16 and FP16 weights can use
+`activation_quantization="none"` to run on targets such as `amd-gfx1100`.
+The SM90 routed-bank gate/up and down kernels and the shared-expert SwiGLU kernel require
+NVIDIA PTX. Their candidates are available on targets that register those kernels and
+advertise the required capability.
 
 ## Placement
 
@@ -95,6 +107,40 @@ consumed by `stage --decisions`.
 `--require-review` makes a selection point raise `ReviewRequired` instead of committing. This
 is the hook for a human or agent review gate.
 
+### Per-kernel launch geometry
+
+`propose-tir` records a `launch.<node>` point when the target can prove a legal alternative
+to the kernel's reviewed execution geometry. The point is a recording surface, not a closed
+menu: an implementation or an agent may also author a candidate at the `selected_tir_variants`
+checkpoint — a `Candidate` whose `parameters["geometry"]` is `LaunchGeometry(...).to_data()`,
+bound to the selected `tir.<node>` candidate. An offered candidate is target-proven; an
+authored one is a hypothesis that the numerical gate and `artifact verify` must settle. The
+built-in roofline policy keeps the implementation's geometry unless a target-declared
+alternative improves its estimated cycles by at least 2%. An explicit geometry changes only
+the following launch knobs.
+
+- `num_warps`: a power of two in `[1, 32]`, never below the warps the candidate requires.
+- `maxnreg`: a multiple of 8 in `[8, 256]`.
+- `max_ctas`: a smaller CTA cap on the same independent-task mapping, only under a dynamic
+  execution mesh and only for a persistent program.
+
+`lower-tir` applies the selected geometry after the distribution is frozen, so it changes
+how the kernel is launched, never which data it owns. A different warp count splits a fused
+program group, because the program key includes warps. When the target offers no alternative
+the point is absent; add one at the `selected_tir_variants` checkpoint if the kernel needs it.
+
+`ScheduleGeometry` is the v2 IR representation for tile, split, warp, transport, and
+staging choices. Its optional `StagedTaskLaunchRecipe` describes a task domain and
+per-SM residency, and resolves the grid from the device's SM count. Use
+`validate_resources(capability)` to check the thread, register, and staged
+shared-memory demands. Existing `LaunchGeometry` v1 checkpoints retain their
+original fields and schema.
+
+The NVIDIA Python targets accept a `DeviceTopologyProfile` or its registered ID.
+The profile sets the default cooperative placement and distribution cost model.
+The target's ISA capability still specifies the legal instruction and resource
+limits.
+
 ## Codegen backends
 
 The backend is a property of the artifact, not of the calling process:
@@ -117,7 +163,7 @@ a correctness result, not a cross-backend performance claim.
 A new target normally means:
 
 1. A machine/capability description.
-2. A `PyFttTarget` or `PyNttTarget` subclass with `name`, `policy_version`, and codegen
+2. A `PyFttTarget` subclass with `name`, `policy_version`, and codegen
    platform/architecture.
 3. Policy objects for distribution, vectorization, packing, selection, bufferization, and
    TIR.

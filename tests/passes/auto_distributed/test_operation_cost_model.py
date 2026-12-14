@@ -153,3 +153,83 @@ def test_tuple_chip_traffic_uses_largest_executing_block_domain():
         fm.OpCostFactors(chip_global_memory_load_bytes=1),
         result,
     ) == 16
+
+
+def _wave_model(**overrides):
+    values = {
+        "physical_sm_count": 4,
+        "resident_ctas_per_sm": 1,
+        "identity": "test.wave-target-op-cost/v1",
+    }
+    values.update(overrides)
+    return DistributedOperationCostModel(**values)
+
+
+def _block_type(blocks):
+    return fm.DistributedType(
+        fm.tensor_type("float32", (1, )),
+        (fm.SBP.broadcast(), ),
+        fm.Placement((blocks, ), "y", "b"),
+    )
+
+
+@pytest.mark.parametrize("blocks,waves", (
+    (1, 1),
+    (4, 1),
+    (5, 2),
+    (8, 2),
+    (9, 3),
+))
+def test_block_work_is_quantized_into_resident_waves(blocks, waves):
+    factors = fm.OpCostFactors(cpu_cycles=10)
+
+    assert _wave_model().get_latency(factors, _block_type(blocks)) == 10 * waves
+
+
+def test_block_local_memory_scales_with_wave_count():
+    # Keep chip bandwidth out of the way: this test isolates the block-local
+    # phase, which is the part that repeats once per wave.
+    model = _wave_model(chip_global_read_bytes_per_cycle=1_000_000)
+    factors = fm.OpCostFactors(block_local_memory_load_bytes=40)
+
+    assert model.get_latency(factors, _block_type(4)) == 40
+    assert model.get_latency(factors, _block_type(8)) == 80
+
+
+def test_chip_global_traffic_is_aggregate_across_waves():
+    factors = fm.OpCostFactors(chip_global_memory_load_bytes=4)
+
+    # Eight blocks each move four bytes; the device moves 32 bytes in total
+    # whether the blocks run in one wave or two.
+    assert _wave_model().get_latency(factors, _block_type(8)) == 32
+
+
+def test_resident_ctas_per_sm_reduce_wave_count():
+    factors = fm.OpCostFactors(cpu_cycles=10)
+
+    assert _wave_model(resident_ctas_per_sm=2).get_latency(factors, _block_type(8)) == 10
+
+
+def test_wave_launch_cycles_are_serialized_per_wave():
+    factors = fm.OpCostFactors(cpu_cycles=10)
+
+    assert _wave_model(wave_launch_cycles=3).get_latency(factors, _block_type(5)) == 26
+
+
+def test_zero_physical_sm_count_disables_wave_quantization():
+    factors = fm.OpCostFactors(cpu_cycles=10)
+
+    assert _wave_model(physical_sm_count=0).get_latency(factors, _block_type(9)) == 10
+
+
+@pytest.mark.parametrize("overrides", (
+    {"physical_sm_count": -1},
+    {"physical_sm_count": True},
+    {"physical_sm_count": 1.5},
+    {"resident_ctas_per_sm": 0},
+    {"resident_ctas_per_sm": False},
+    {"wave_launch_cycles": -1},
+))
+def test_wave_geometry_rejects_invalid_values(overrides):
+    with pytest.raises(ValueError):
+        _wave_model(**overrides)

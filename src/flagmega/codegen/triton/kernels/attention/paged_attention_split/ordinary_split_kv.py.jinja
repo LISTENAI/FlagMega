@@ -1,0 +1,62 @@
+# flagmega-kernel: paged_attention_split/ordinary_split_kv platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "paged_attention_split" and call.variant == "ordinary_split_kv" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.whole_head_phase == "partials" %}
+    _fm_task = tl.program_id(0)
+    _fm_head = _fm_task // {{ call.splits }}
+    _fm_part = _fm_task % {{ call.splits }}
+    _fm_d = tl.arange(0, {{ call.padded_dim }})
+    _fm_d_active = _fm_d < {{ call.head_dim }}
+    _fm_query = tl.load({{ call.query }} + ({{ call.query_offset }}), _fm_d_active, 0).to(tl.float32)
+    _fm_context = tl.load({{ call.slot_mapping }}).to(tl.int32) + 1
+    _fm_begin = _fm_context * _fm_part // {{ call.splits }}
+    _fm_end = _fm_context * (_fm_part + 1) // {{ call.splits }}
+    _fm_kv_head = _fm_head // {{ call.heads_per_kv }}
+    # Keep softmax mass and the unnormalized value sum in FP32 until combine.
+    _fm_max = -float("inf")
+    _fm_sum = 0.0
+    _fm_acc = tl.zeros(({{ call.padded_dim }},), tl.float32)
+    for _fm_tile in tl.range(_fm_begin, _fm_end, {{ call.token_tile }}):
+        _fm_t = _fm_tile + tl.arange(0, {{ call.token_tile }})
+        _fm_valid = _fm_t < _fm_end
+        _fm_page = tl.load({{ call.block_table }} + _fm_t // {{ call.block_size }}, _fm_valid, 0)
+        _fm_page = tl.minimum(tl.maximum(_fm_page, 0), {{ call.num_blocks - 1 }}).to(tl.int64)
+        _fm_row = ((_fm_page * {{ call.num_layers }} + ({{ call.layer_id }})) * 2 * {{ call.block_size }}
+                   + _fm_t % {{ call.block_size }}) * {{ call.kv_heads }} + _fm_kv_head
+        _fm_address = _fm_row[:, None] * {{ call.head_dim }} + _fm_d[None, :]
+        _fm_mask = _fm_valid[:, None] & _fm_d_active[None, :]
+        _fm_key = tl.load({{ call.kv_cache }} + _fm_address, _fm_mask, 0).to(tl.float32)
+        _fm_value = tl.load({{ call.kv_cache }} + _fm_address + {{ call.block_size * call.kv_heads * call.head_dim }},
+                            _fm_mask, 0).to(tl.float32)
+        _fm_score = tl.sum(_fm_key * _fm_query[None, :], 1) * {{ call.scale }}
+        _fm_score = tl.where(_fm_valid, _fm_score, -float("inf"))
+        _fm_next_max = tl.maximum(_fm_max, tl.max(_fm_score, 0))
+        _fm_rescale = tl.exp(_fm_max - _fm_next_max)
+        _fm_exp = tl.exp(_fm_score - _fm_next_max)
+        _fm_sum = _fm_sum * _fm_rescale + tl.sum(_fm_exp, 0)
+        _fm_acc = _fm_acc * _fm_rescale + tl.sum(_fm_exp[:, None] * _fm_value, 0)
+        _fm_max = _fm_next_max
+    tl.store({{ call.partial_max }} + _fm_task, _fm_max)
+    tl.store({{ call.partial_sum }} + _fm_task, _fm_sum)
+    tl.store({{ call.partial_acc }} + _fm_task * {{ call.head_dim }} + _fm_d, _fm_acc, _fm_d_active)
+{% else %}
+    _fm_task = tl.program_id(0)
+    _fm_head = _fm_task // {{ call.d_chunks }}
+    _fm_d = (_fm_task % {{ call.d_chunks }}) * {{ call.d_chunk }} + tl.arange(0, {{ call.d_chunk }})
+    _fm_part = tl.arange(0, {{ call.padded_splits }})
+    _fm_index = _fm_head * {{ call.splits }} + _fm_part
+    _fm_valid = _fm_part < {{ call.splits }}
+    _fm_maxima = tl.load({{ call.partial_max }} + _fm_index, _fm_valid, -float("inf"))
+    _fm_mass = tl.load({{ call.partial_sum }} + _fm_index, _fm_valid, 0.0)
+    _fm_scale = tl.exp(_fm_maxima - tl.max(_fm_maxima, 0))
+    _fm_value = tl.load({{ call.partial_acc }} + _fm_index[:, None] * {{ call.head_dim }} + _fm_d[None, :],
+                       _fm_valid[:, None] & (_fm_d[None, :] < {{ call.head_dim }}), 0.0)
+    _fm_out = tl.sum(_fm_value * _fm_scale[:, None], 0) / tl.sum(_fm_mass * _fm_scale, 0)
+    tl.store({{ call.result }} + ({{ call.result_offset }}), _fm_out.to({{ call.output_type }}), _fm_d < {{ call.head_dim }})
+{% endif %}
+{% endif %}
+{% endfor %}

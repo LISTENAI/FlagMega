@@ -23,7 +23,7 @@ from flagmega.evaluator.numpy_backend import (
     iter_numpy_materialized_constant_assets,
 )
 from flagmega.ir.ops.math._block_scaled import block_scaled_linear, dynamic_block_quant_dequant
-from flagmega.ir.ops.nn._gdn_state import (
+from flagmega.ir.ops.nn.recurrent._gdn_state import (
     GatedDeltaNetState,
     GatedDeltaNetStateConfig,
     GatedDeltaNetStateDimKind,
@@ -31,22 +31,22 @@ from flagmega.ir.ops.nn._gdn_state import (
     create_gdn_state,
     gdn_state_config,
 )
-from flagmega.ir.ops.nn._kda_state import (
+from flagmega.ir.ops.nn.recurrent._kda_state import (
     KdaState,
     KdaStateConfig,
     create_kda_state,
 )
-from flagmega.ir.ops.nn._paged_attention_state import (
+from flagmega.ir.ops.nn.attention._paged_attention_state import (
     PagedAttentionState,
     PagedAttentionStateConfig,
     create_paged_attention_state,
 )
-from flagmega.ir.ops.nn.embedding import embedding
-from flagmega.ir.ops.nn.gated_delta_net import gated_delta_net
-from flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
-from flagmega.ir.ops.nn.gdn_recurrent_core import gated_delta_net_recurrent_core
-from flagmega.ir.ops.nn.rms_norm import rms_norm
-from flagmega.ir.ops.nn.qwen3_paged_attention import qwen3_paged_attention
+from flagmega.ir.ops.nn.embedding.token_embedding import embedding
+from flagmega.ir.ops.nn.recurrent.gated_delta_net import gated_delta_net
+from flagmega.ir.ops.nn.recurrent.gdn_convolution import gated_delta_net_convolution
+from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import gated_delta_net_recurrent_core
+from flagmega.ir.ops.nn.norm.rms_norm import rms_norm
+from flagmega.ir.ops.nn.attention.qwen3_paged_attention import qwen3_paged_attention
 
 __all__ = [
     "CheckpointWeightResolver",

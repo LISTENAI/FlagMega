@@ -71,7 +71,9 @@ def test_actual_projection_uses_sm90_quantization(tmp_path, family, packed, vari
 def test_complete_finite_bf16_amax_domain_matches_sm90_instructions(tmp_path):
     _require_sm90()
     source = "import triton\nimport triton.language as tl\n" + TritonTemplateRegistry().render(
-        "kernels/_activation_quantization.py.jinja", {}) + '''
+        "kernels/_shared/_activation_quantization.py.jinja",
+        {"platform": "nvidia", "target_architecture": "sm90"},
+    ) + '''
 @triton.jit
 def domain(X, Q, S):
     group = tl.program_id(0)

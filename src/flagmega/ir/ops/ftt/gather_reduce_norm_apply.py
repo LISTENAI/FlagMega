@@ -21,7 +21,7 @@ from flagmega.ir.ops.core import (
     tensor_elements,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn.norm_apply import NormApply
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
 from flagmega.ir.type_pattern import is_tensor
 
 

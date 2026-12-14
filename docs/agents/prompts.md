@@ -149,8 +149,9 @@ Deliverable: a list of concrete defects with file:line, and a yes/no on merge.
 For an optimization task, prepend:
 
 ```text
-Use the flagmega-developer skill workflow. Keep WORK_DIR/dashboard.md as the single
-management record; open a revision with a plan and tracking; keep every attempt.
+Use the flagmega-developer skill. Start with `flagmega opt init` and ask me for every ASK
+field before freezing the contract. Then follow `flagmega opt brief` every turn: dispatch
+long work with `flagmega opt dispatch`, wait with `flagmega opt wait --any`, and never poll.
 ```
 
 See [Developer skill](skill.md) for what that workflow adds.

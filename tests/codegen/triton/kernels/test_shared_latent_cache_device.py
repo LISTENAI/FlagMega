@@ -8,7 +8,7 @@ from flagmega.options import CompileOptions
 from flagmega.artifacts import write_artifact
 from flagmega.runtime import load
 from flagmega.runtime.module import GeneratedTirCallGraphModule as Run
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
+from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
 from tests.ir.ops.nn.test_update_paged_attention_kv_cache_pair import state_arguments
 from tests.ir.ops.nn._shared_latent_cache_fixtures import SharedModule, physical
 from tests.devices import is_nvidia_sm90

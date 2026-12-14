@@ -59,7 +59,7 @@ class Q8Consumer(Q8Contract):
     @classmethod
     def normalize_attrs(cls, attributes):
         a = super().normalize_attrs(attributes)
-        if a['weight_encoding'] != 'IQ4_XS' or a['logical_k'] not in (5120,6144,17408) or a['padded_k'] != a['logical_k']:
+        if a['weight_encoding'] != 'IQ4_XS' or a['logical_k'] % 256 or a['padded_k'] != a['logical_k']:
             raise IRSchemaError('Q8 consumer requires frozen IQ4_XS full K.')
         for k in ('logical_n','weight_block_n','weight_block_k'):
             if type(a[k]) is not int or a[k] <= 0: raise IRSchemaError(f'Invalid Q8 {k}.')
@@ -68,7 +68,13 @@ class Q8Consumer(Q8Contract):
         if cls.op_name != 'nn.iq4_xs_q8_1_interleaved_projection':
             if any(type(l) is not int or l <= 0 for l in lanes) or a['logical_n'] % prod(lanes):
                 raise IRSchemaError('Invalid Q8 output lanes.')
-        else: lanes = tuple(tuple(l) for l in lanes)
+        else:
+            feature_shape = a["feature_shape"]
+            if (not isinstance(feature_shape, (list, tuple)) or len(feature_shape) != 2
+                    or not all(type(v) is int for v in feature_shape)):
+                raise IRSchemaError("Q8 interleaved feature_shape requires two integers (heads, width).")
+            a["feature_shape"] = tuple(feature_shape)
+            lanes = tuple(tuple(l) for l in lanes)
         a['output_lanes'] = lanes
         return a
 
@@ -89,9 +95,12 @@ class Q8Consumer(Q8Contract):
                 raise IRSchemaError('Q8 placeholder scale shape/type disagrees with logical N/K.')
         dtype = DType(a['output_data_type']); lanes=a['output_lanes']
         if cls.op_name == 'nn.iq4_xs_q8_1_interleaved_projection':
-            if (a['feature_shape'],a['field_count'],lanes,n,dtype) != ((24,256),2,((8,),(8,)),12288,DType.BFLOAT16):
-                raise IRSchemaError('Q8 interleaved needs two original BF16<8> whole-head fields.')
-            output = TupleType(tuple(tensor_type(VectorType(dtype,(8,)),(rows,24,32)) for _ in range(2)))
+            heads, width = a["feature_shape"]
+            if (heads < 1 or width < 8 or width % 8
+                    or (a["field_count"], lanes, n, dtype) != (2, ((8,), (8,)), 2 * heads * width, DType.BFLOAT16)):
+                raise IRSchemaError("Q8 interleaved needs two BF16 vec8 whole-head fields.")
+            field = tensor_type(VectorType(dtype, (8,)), (rows, heads, width // 8))
+            output = TupleType((field, field))
         else:
             if cls.op_name == 'nn.iq4_xs_q8_1_glu' and dtype != DType.BFLOAT16:
                 raise IRSchemaError('Q8 GLU output must retain BF16.')

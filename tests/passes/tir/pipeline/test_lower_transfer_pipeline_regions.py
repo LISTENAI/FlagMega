@@ -16,7 +16,7 @@ def test_retired_private_frames_require_complete_writes_before_the_first_read():
     from flagmega.ir.bufferization import MemorySharingScope
     from flagmega.ir.memory_effect import MemoryAccessMode, MemoryAccessScope, MemoryEffect
     from flagmega.passes.tir.bufferize.synchronization import _Access
-    from flagmega.passes.tir.lower_transfer_pipeline_regions import _verify_publication_accesses
+    from flagmega.passes.tir.transfer_pipeline_regions import _verify_publication_accesses
 
     def access(mode, start=0, size=512, *, physical='private-frame', scope=MemorySharingScope.BLOCK):
         return _Access('read' if mode == MemoryAccessMode.READ else 'write', 'value', 'block_local_data', physical,

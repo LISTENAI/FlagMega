@@ -36,8 +36,8 @@ one multi-row forward; commit_rows(n) keeps exactly its first n input rows.
 The returned correction/bonus is pending and has not yet entered target state.
 Draft synchronization uses accepted main hidden states, not rejected features.
 """
-    if type(k) is not int or not 1 <= k <= 4:
-        raise RuntimeContractError('MTP draft k must be an integer from one to four.')
+    if type(k) is not int or not 1 <= k <= 5:
+        raise RuntimeContractError('MTP draft k must be an integer from one to five.')
     if type(pending_token) is not int or pending_token < 0:
         raise RuntimeContractError('Pending token must be a nonnegative integer.')
     if not getattr(target, 'supports_batched_prefix_commit', False):

@@ -14,13 +14,14 @@ dependencies = [
     "jinja2>=3.1",
     "numpy>=1.26",
     "ortools==9.10.4067",
+    "pyyaml>=6",
 ]
 
 [project.optional-dependencies]
 safetensors = ["safetensors"]
 gguf = ["gguf"]
 chat = ["transformers"]
-test = ["pytest", "pytest-xdist>=3.2", "safetensors"]
+test = ["pytest", "pytest-xdist>=3.2", "safetensors", "gguf"]
 
 [project.scripts]
 flagmega = "flagmega.cli:main"
@@ -40,10 +41,11 @@ namespaces = false
 [tool.setuptools.package-data]
 flagmega = [
     "codegen/triton/**/*.jinja",
-    "codegen/triton/*.cu",
+    "codegen/triton/**/*.cu",
     "codegen/cpp/templates/**/*.jinja",
     "codegen/cpp/ftt/include/**/*.h",
-    "codegen/cpp/ftt/NTT-LICENSE",
+    "codegen/cpp/ftt/THIRD-PARTY-LICENSE",
+    "optimize/assets/**/*",
 ]
 
 [tool.pytest.ini_options]

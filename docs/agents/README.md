@@ -31,10 +31,12 @@ flagmega artifact verify "$ARTIFACT"
 
 ### 2. With the developer skill
 
-[`skills/flagmega-developer/`](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/SKILL.md) adds a structured
-optimization workflow: eight scoped roles, signed revisions, profiling references, and
-workspace tools. Install it into your agent's skill directory (for Codex, the default is
-`$CODEX_HOME/skills` or `~/.codex/skills`), or point the agent at the file directly.
+[`skills/flagmega-developer/`](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/SKILL.md) adds an
+optimization workflow that code enforces: `flagmega opt` holds the run's state, refuses
+illegal steps, and binds every result to a verified artifact, while the skill tells the
+orchestrating agent how to drive it and which expert and job prompts to dispatch. Claude Code
+picks up the project skill and hooks from the checkout; for Codex, copy it into
+`$CODEX_HOME/skills` (usually `~/.codex/skills`), or point the agent at the file directly.
 
 Use the skill when the task is *optimization*, not just compilation. For a single compile,
 the shell level is enough.
@@ -126,5 +128,5 @@ Steps 3–4 are optional. Steps 5–6 are not.
 ## Next
 
 - [Prompt library](prompts.md) — copy-paste goals for common jobs.
-- [Developer skill](skill.md) — the eight-role workflow.
+- [Developer skill](skill.md) — the `flagmega opt` optimization workflow.
 - [`AGENTS.md`](https://github.com/flagos-ai/FlagMega/blob/main/AGENTS.md) — the file your agent should read first.

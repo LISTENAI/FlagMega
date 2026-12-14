@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from math import prod
 from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
@@ -12,6 +13,8 @@ from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.model import DistributedType, IRType, Node
 from flagmega.ir.ops.core import (
     OpCost,
+    OpCostFactors,
+    _local_cost_type,
     attribute_parameter,
     input_parameter,
     op_definition,
@@ -71,10 +74,23 @@ class VectorizedUnary(SameTypePointwiseOp):
     def cost(cls, node: Node) -> OpCost:
         tensor = tensor_of(node.type)
         elements = tensor_elements(tensor)
-        if elements is not None:
-            elements *= tensor.dtype.lane_count
         size = tensor_nbytes(tensor)
         return OpCost(flops=None if elements is None else elements * 4, bytes_read=size, bytes_written=size)
+
+    @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        tensor = _local_cost_type(return_type)
+        size = tensor_nbytes(tensor)
+        if size is None:
+            return None
+        outer_elements = prod(dimension.fixed_value for dimension in tensor.shape)
+        # All supported vectorized unary operations use a transcendental instruction.
+        return OpCostFactors(
+            cpu_cycles=outer_elements * 8,
+            elementwise_operations=tensor_elements(tensor) * 4,
+            block_local_memory_load_bytes=size,
+            block_local_memory_store_bytes=size,
+        )
 
 
 __all__ = ["VectorizedUnary"]

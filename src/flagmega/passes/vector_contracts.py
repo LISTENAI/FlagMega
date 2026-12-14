@@ -18,10 +18,13 @@ NATIVE_VECTOR_COMPUTE_OPS = frozenset({
     "nn.norm_apply",
     "nn.norm_stats",
     "nn.mhc_post",
+    "nn.hyper_inject",
     "nn.qkv_rope_with_cache",
     "nn.update_paged_attention_kv_cache_pair",
     "nn.mla_projection",
     "nn.dsa_paged_attention",
+    "nn.dsa_paged_attention_gated",
+    "nn.rms_norm_rope",
     "nn.sparse_experts_gate_up",
     "nn.sparse_experts_combine",
     "ftt.add_norm_stats",
@@ -29,7 +32,7 @@ NATIVE_VECTOR_COMPUTE_OPS = frozenset({
     "ftt.matmul_norm_stats",
     "ftt.packed_matmul",
     "ftt.vectorized_cast",
-    "ftt.vectorized_rope", 'ntt.add_norm_stats', 'ntt.matmul_norm_stats', 'ntt.packed_matmul', 'ntt.vectorized_add_norm_stats', 'ntt.vectorized_cast', 'ntt.vectorized_rope'})
+    "ftt.vectorized_rope"})
 
 
 def vectorization_root(node: Node) -> str | None:

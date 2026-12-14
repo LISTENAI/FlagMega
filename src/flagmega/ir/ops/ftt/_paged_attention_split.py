@@ -248,8 +248,8 @@ def _layout_axes(layout: Sequence[str]) -> tuple[int, int]:
 def _require_split_count(axis: int, count: int) -> None:
     if isinstance(axis, bool) or not isinstance(axis, int) or axis < 0:
         raise IRSchemaError("Paged-attention split_hierarchy_axis must be a non-negative integer.")
-    if isinstance(count, bool) or not isinstance(count, int) or count <= 1:
-        raise IRSchemaError("Paged-attention split_count must be greater than one.")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise IRSchemaError("Paged-attention split_count must be positive.")
 
 
 def _require_hidden_size(

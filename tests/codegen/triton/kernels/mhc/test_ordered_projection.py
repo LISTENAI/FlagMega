@@ -21,7 +21,7 @@ from tests.ir.ops.nn.test_mhc_ordered_projection import module, scalar_reference
 def test_device_projection_matches_independent_scalar_fmaf(tmp_path, hc, hidden, splits, warps):
     _skip_without_sm90(torch)
     import triton.experimental.tle.language as tle
-    projection = TritonTemplateRegistry().render("kernels/mhc_pre/_stream_projection.py.jinja", {})
+    projection = TritonTemplateRegistry().render("kernels/residual/mhc_pre/_stream_projection.py.jinja", {})
     source = """import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle

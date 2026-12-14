@@ -33,12 +33,14 @@ def _result(a,context,dtype):
     return context.torch.from_numpy(np.asarray(a).copy()).to(getattr(context.torch,dtype))
 
 def evaluate_prepare(node,value,context):
-    a=node.attrs;x=_array(value).astype(np.float32).reshape(-1)
-    x=np.pad(x,(0,a['padded_k']-a['logical_k'])).reshape(-1,32)
-    out=np.zeros((1,a['group_count'],36),np.uint8)
+    a=node.attrs
+    x=_array(value).astype(np.float32)
+    rows=x.shape[0]
+    groups=np.pad(x,((0,0),(0,a['padded_k']-a['logical_k']))).reshape(rows,a['group_count'],32)
+    out=np.zeros((rows,a['group_count'],36),np.uint8)
     reciprocal=getattr(context,'iq4_q8_rcp_approx_ftz',None)
     c=np.array([0x3c010204],np.uint32).view(np.float32)[0]
-    for g,raw in enumerate(x):
+    for raw,record in zip(groups.reshape(-1,32),out.reshape(-1,36),strict=True):
         z=np.array([_ftz(v) for v in raw],np.float32)
         if not np.isfinite(z).all(): raise EvaluationError('Q8 finite input domain required.')
         maximum=np.max(np.abs(z));d=_ftz(np.float32(maximum*c))
@@ -54,7 +56,7 @@ def evaluate_prepare(node,value,context):
         high=_ftz(np.float32(d*np.float32(sum(q))))
         header=np.array([d,high],dtype='<f2')
         if not np.isfinite(header).all(): raise EvaluationError('Unsupported Q8 half-header domain.')
-        out[0,g,:4]=header.view(np.uint8);out[0,g,4:]=np.array(q,np.int8).view(np.uint8)
+        record[:4]=header.view(np.uint8);record[4:]=np.array(q,np.int8).view(np.uint8)
     return _result(out,context,'uint8')
 
 def _dot(q8,weight,k):
@@ -82,13 +84,19 @@ def _dot(q8,weight,k):
 
 def evaluate_consumer(node,arguments,context):
     a=node.attrs;q=_array(arguments[0]);k=a['logical_k']
-    gate=_dot(q,_array(arguments[1]),k)
+    rows=q.shape[0]
+    weight=_array(arguments[1])
+    gate=np.stack([_dot(records,weight,k) for records in q])
     if node.op=='nn.iq4_xs_q8_1_glu':
         silu=getattr(context,'iq4_q8_silu',None)
         if silu is None: raise EvaluationError('Q8 GLU requires frozen ex2.approx/div.full SiLU oracle.')
-        gate=np.float32(silu(gate)*_dot(q,_array(arguments[3]),k))
+        up_weight=_array(arguments[3])
+        gate=np.stack([np.float32(silu(value)*_dot(records,up_weight,k))
+                       for value,records in zip(gate,q,strict=True)])
     if node.op=='nn.iq4_xs_q8_1_interleaved_projection':
-        fields=gate.reshape(1,24,2,256)
-        return tuple(_result(fields[:,:,i,:].reshape(1,24,32,8),context,'bfloat16') for i in range(2))
+        heads, width = a["feature_shape"]
+        fields = gate.reshape(rows, heads, 2, width)
+        return tuple(_result(fields[:, :, i, :].reshape(rows, heads, width // 8, 8), context, "bfloat16")
+                     for i in range(2))
     lanes=tuple(a['output_lanes'])
-    return _result(gate.reshape(1,a['logical_n']//int(np.prod(lanes)),*lanes),context,a['output_data_type'])
+    return _result(gate.reshape(rows,a['logical_n']//int(np.prod(lanes)),*lanes),context,a['output_data_type'])

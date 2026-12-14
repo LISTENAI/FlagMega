@@ -5,7 +5,7 @@
 from dataclasses import dataclass
 
 from flagmega.ir import DType, Node
-from flagmega.ir.ops.nn._norm import normalize_axis
+from flagmega.ir.ops.nn.norm._norm import normalize_axis
 from flagmega.pattern_match import F, is_alt, wildcard
 
 

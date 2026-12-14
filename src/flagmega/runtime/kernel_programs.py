@@ -5,19 +5,19 @@
 from collections.abc import Mapping
 from pathlib import PurePath
 
-from flagmega.codegen.triton.kernel_programs import (
+from flagmega.codegen.triton.programs.kernel_programs import (
     KERNEL_PROGRAM_DAG_SCHEMA, KERNEL_PROGRAM_SCHEMA, KERNEL_PROGRAM_DAG_COMPLETION_SCHEMA,
     KERNEL_PROGRAM_MESH_SCHEMA,
     KERNEL_PROGRAM_MESH_DAG_SCHEMA,
 )
 from flagmega.codegen.triton.package_plan import plain_package_value
-from flagmega.codegen.triton.function_programs import KERNEL_PROGRAM_FUNCTION_SCHEMA
+from flagmega.codegen.triton.programs.function_programs import KERNEL_PROGRAM_FUNCTION_SCHEMA
 from flagmega.errors import ArtifactError
 
 
 def _verify_source_program_literals(codegen, raw, kernels):
     from flagmega.artifacts.program_sources import program_source_records
-    from flagmega.codegen.triton.program_sources import PROGRAM_SOURCE_LAYOUT
+    from flagmega.codegen.triton.programs.program_sources import PROGRAM_SOURCE_LAYOUT
 
     records = program_source_records(codegen)
     scoped = codegen.get("program_source_layout") == PROGRAM_SOURCE_LAYOUT
@@ -55,7 +55,7 @@ def _verify_source_program_literals(codegen, raw, kernels):
 
 
 def verified_kernel_programs(codegen, kernels, module):
-    from flagmega.codegen.triton.structured_programs import KERNEL_PROGRAM_STRUCTURED_SCHEMA
+    from flagmega.codegen.triton.programs.structured_programs import KERNEL_PROGRAM_STRUCTURED_SCHEMA
     if codegen.get('kernel_program_schema') == KERNEL_PROGRAM_STRUCTURED_SCHEMA:
         return _verified_structured_programs(codegen, kernels, module)
     mesh_dag = codegen.get('kernel_program_schema') == KERNEL_PROGRAM_MESH_DAG_SCHEMA
@@ -100,7 +100,7 @@ def verified_kernel_programs(codegen, kernels, module):
             if entries.setdefault(entry, kernel) is not kernel:
                 raise ArtifactError("Repeated GPU calls must resolve the same shared entry definition.")
     if dag:
-        from flagmega.codegen.triton.program_dependencies import verify_program_dependencies
+        from flagmega.codegen.triton.programs.program_dependencies import verify_program_dependencies
         external_writes, device_completion = verify_program_dependencies(
             module, requests, codegen["runtime_binding"], with_device_completion=True)
     for spec, request in zip(raw, requests, strict=True):
@@ -165,7 +165,7 @@ def verified_kernel_programs(codegen, kernels, module):
 def _verified_structured_programs(codegen, kernels, module):
     """Rebuild invocations and every physical binding from authoritative TIR."""
     from flagmega.codegen.triton.tir_package import describe_tir_package
-    from flagmega.codegen.triton.structured_programs import KERNEL_PROGRAM_STRUCTURED_SCHEMA
+    from flagmega.codegen.triton.programs.structured_programs import KERNEL_PROGRAM_STRUCTURED_SCHEMA
     expected = describe_tir_package(module)
     raw = codegen.get('kernels')
     execution = codegen.get('program_execution')

@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Materialized distributed reshard operation."""
 
-from typing import Mapping, Sequence
 from math import prod
+from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.model import DistributedType, IRType, Node, TensorType, TupleType
 from flagmega.ir.ops.core import OpCost, OpCostFactors, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_elements, tensor_nbytes
-from flagmega.ir.distributed_type import local_tensor_type
+from flagmega.ir.distributed_inference import broadcast_ir_type
+from flagmega.ir.distributed_type import (
+    SBPSplit, boxing_crossing_chip_axes, is_local_shard_subview, local_tensor_type,
+)
+from flagmega.ir.local_shard import chip_active_element_bounds
 from flagmega.ir.type_pattern import is_ir_type
 
 
@@ -62,21 +66,129 @@ class Boxing(OpDefinition):
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):
         source = cls.value.type_of(inputs)
-        if not (isinstance(source, DistributedType) and isinstance(return_type, DistributedType)
-                and source.partial is not None and return_type.partial is None
-                and source.placement == return_type.placement):
-            return None
-        local = local_tensor_type(return_type)
+        return _boxing_factors(source, return_type)
+
+
+def _boxing_factors(source, target):
+    if source == target:
+        return OpCostFactors()
+    if not isinstance(source, (TensorType, DistributedType)) or not isinstance(target, (TensorType, DistributedType)):
+        return None
+    if isinstance(target, DistributedType) and target.partial is not None:
+        return None
+    if isinstance(target, TensorType) and isinstance(source, DistributedType):
+        return _boxing_factors(source, broadcast_ir_type(target, source.placement))
+    source_bounds = _chip_local_byte_bounds(source)
+    target_bytes = chip_local_bytes(target)
+    if source_bounds is None or target_bytes is None:
+        return None
+    smallest_source_bytes, source_bytes = source_bounds
+
+    def copy(*, synchronize=False):
+        return OpCostFactors(
+            chip_aggregate_memory_load_bytes=target_bytes,
+            chip_aggregate_memory_store_bytes=target_bytes,
+            grid_synchronizations=int(synchronize),
+        )
+
+    if isinstance(source, TensorType):
+        return copy()
+
+    placement = source.placement
+    crossing = boxing_crossing_chip_axes(source, target)
+    chip_group = prod(placement.hierarchy[axis] for axis in crossing)
+    reduced = () if source.partial is None else source.partial.axes
+    if reduced:
+        block_fan_in = prod(placement.hierarchy[axis] for axis in reduced if placement.is_physical_block_axis(axis))
+        chip_fan_in = prod(placement.hierarchy[axis] for axis in reduced if axis in crossing)
+        local = local_tensor_type(target)
         size, count = tensor_nbytes(local), tensor_elements(local)
         if size is None or count is None:
             return None
-        fan_in = prod(source.placement.hierarchy[axis] for axis in source.partial.axes)
+        if not crossing:
+            return OpCostFactors(
+                elementwise_operations=count * (block_fan_in - 1),
+                chip_global_memory_load_bytes=size * block_fan_in,
+                chip_global_memory_store_bytes=size,
+                grid_synchronizations=1,
+            )
+        target_split_axes = _split_axes(target)
+        scatter_axes = tuple(axis for axis in reduced if axis in crossing and axis in target_split_axes)
+        scatter = prod(placement.hierarchy[axis] for axis in scatter_axes)
+        all_reduce = chip_fan_in // scatter
+        remote = ((2 * (all_reduce - 1) * source_bytes) // all_reduce
+                  + (scatter - 1) * target_bytes)
+        gather = prod(placement.hierarchy[axis] for axis in crossing if axis not in reduced)
+        remote += (gather - 1) * target_bytes // gather
         return OpCostFactors(
-            elementwise_operations=count * (fan_in - 1),
-            chip_global_memory_load_bytes=size * fan_in,
-            chip_global_memory_store_bytes=size,
+            elementwise_operations=count * (block_fan_in * chip_fan_in - 1),
+            chip_aggregate_memory_load_bytes=source_bytes * block_fan_in,
+            chip_aggregate_memory_store_bytes=target_bytes,
             grid_synchronizations=1,
+            inter_chip_load_bytes=remote,
+            inter_chip_store_bytes=remote,
+            inter_chip_synchronizations=1,
         )
+
+    source_split = _split_axes(source)
+    target_split = _split_axes(target)
+    if not crossing:
+        local = (not source_split and source.exclusive is None and source.partial is None
+                 and target.exclusive is None
+                 and source.placement == target.placement) or is_local_shard_subview(source, target)
+        return copy(synchronize=not local)
+
+    if source.exclusive is not None and set(source.exclusive.axes).intersection(crossing):
+        receive = send = target_bytes
+    elif source_split and not target_split and target.exclusive is None:
+        # In a ring all-gather the busiest link sends everything missing on
+        # its receiver, which can own fewer active elements than its peers.
+        receive = send = target_bytes - smallest_source_bytes
+    else:
+        receive = (chip_group - 1) * target_bytes // chip_group
+        send = (chip_group - 1) * source_bytes // chip_group
+    return OpCostFactors(
+        chip_aggregate_memory_load_bytes=source_bytes,
+        chip_aggregate_memory_store_bytes=target_bytes,
+        grid_synchronizations=1,
+        inter_chip_load_bytes=receive,
+        inter_chip_store_bytes=send,
+        inter_chip_synchronizations=1,
+    )
+
+
+def _split_axes(value):
+    return {axis for policy in value.axis_policies if isinstance(policy, SBPSplit)
+            for axis in policy.hierarchy_axes}
+
+
+def _chip_local_byte_bounds(value: IRType) -> tuple[int, int] | None:
+    if isinstance(value, DistributedType):
+        bounds = chip_active_element_bounds(value)
+        if bounds is not None:
+            smallest, largest = bounds
+            itemsize = value.tensor.dtype.itemsize
+            return smallest * itemsize, largest * itemsize
+    elif isinstance(value, TensorType):
+        size = tensor_nbytes(value)
+        if size is not None:
+            return size, size
+    return None
+
+
+def chip_local_bytes(value: IRType) -> int | None:
+    bounds = _chip_local_byte_bounds(value)
+    return None if bounds is None else bounds[1]
+
+
+def chip_local_elements(value: IRType) -> int | None:
+    if isinstance(value, TensorType):
+        return tensor_elements(value)
+    if isinstance(value, DistributedType):
+        bounds = chip_active_element_bounds(value)
+        if bounds is not None:
+            return bounds[1] * getattr(value.tensor.dtype, "lane_count", 1)
+    return None
 
 
 def _same_logical_type(lhs: IRType, rhs: IRType) -> bool:

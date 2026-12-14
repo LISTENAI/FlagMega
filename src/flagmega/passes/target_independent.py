@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 from flagmega.ir import IRModule, verify_module
-from flagmega.passes.gated_delta_net import decompose_gated_delta_net
-from flagmega.passes.interleaved_projection import form_interleaved_projection
+from flagmega.passes.graph.recurrent.gated_delta_net import decompose_gated_delta_net
+from flagmega.passes.graph.matmul.interleaved_projection import form_interleaved_projection
 from flagmega.passes.rewriter import DataflowPass
 from flagmega.rules.neutral import (
     decompose_layer_norm_rule,

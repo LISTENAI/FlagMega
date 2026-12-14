@@ -11,6 +11,7 @@ from typing import Mapping
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
+from flagmega.codegen.categories import KERNEL_FAMILY_CATEGORIES
 from flagmega.errors import CodegenError
 from flagmega.ir import IRModule
 
@@ -58,7 +59,9 @@ class TritonTemplateRegistry:
     """Resolve per-kernel implementations with deterministic specialization fallback."""
 
     def __init__(self, root: str | Path | None = None) -> None:
-        self.root = Path(root) if root is not None else Path(__file__).parent
+        self._default_root = (Path(__file__).parent).resolve()
+        self.root = Path(root) if root is not None else self._default_root
+        self._is_custom_root = self.root.resolve() != self._default_root
         self.environment = Environment(
             loader=FileSystemLoader(str(self.root)),
             undefined=StrictUndefined,
@@ -68,7 +71,10 @@ class TritonTemplateRegistry:
             keep_trailing_newline=True,
             autoescape=False,
         )
-        self.environment.globals["require_codegen"] = _require_codegen
+        from .programs.pipeline_geometry import phase_alignment, PREFETCH_PROGRESS_SLOTS
+
+        self.environment.globals.update(require_codegen=_require_codegen, phase_alignment=phase_alignment,
+                                        prefetch_slots=PREFETCH_PROGRESS_SLOTS)
 
     def counter_slots(self, platform: str, architecture: str) -> int:
         """int64 device counters each call of ``counter_families`` may use.
@@ -98,16 +104,17 @@ class TritonTemplateRegistry:
             spec.platform,
             spec.architecture,
         )
-        base = f"kernels/{spec.kernel}"
-        values: list[str] = []
-        if spec.platform is not None and spec.architecture is not None:
-            values.append(
-                f"{base}/platforms/{spec.platform}/{spec.architecture}/{spec.variant}.py.jinja"
-            )
+        category = KERNEL_FAMILY_CATEGORIES.get(spec.kernel)
+        bases = [f"kernels/{category}/{spec.kernel}"] if category is not None else []
+        if self._is_custom_root:
+            bases.append(f"kernels/{spec.kernel}")
+        prefixes: list[str] = []
+        if spec.architecture is not None:
+            prefixes.append(f"platforms/{spec.platform}/{spec.architecture}/")
         if spec.platform is not None:
-            values.append(f"{base}/platforms/{spec.platform}/{spec.variant}.py.jinja")
-        values.append(f"{base}/{spec.variant}.py.jinja")
-        return tuple(values)
+            prefixes.append(f"platforms/{spec.platform}/")
+        prefixes.append("")
+        return tuple(f"{base}/{prefix}{spec.variant}.py.jinja" for prefix in prefixes for base in bases)
 
     def resolve(self, spec: KernelTemplateSpec) -> str:
         candidates = self.candidates(spec)

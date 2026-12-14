@@ -3,7 +3,7 @@
 """reference VectorizeSparseExpertsPropagation: absorb hidden-axis output Pack."""
 
 from flagmega.ir import TensorType, VectorType
-from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
+from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine
 from flagmega.ir.ops.tensors.pack import normalize_axes
 from flagmega.pattern_match import F
 from flagmega.rules import RewriteResult, RewriteRule

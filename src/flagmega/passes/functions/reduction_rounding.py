@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Keep BF16 reduction boundaries in the reduction and materialization owners."""
 
-from flagmega.ir.backend import backend_for
 from dataclasses import replace
 from math import prod
 
@@ -10,8 +9,6 @@ from flagmega.ir import DType, DistributedType, Node, SBP, TensorType, VectorTyp
 from flagmega.ir.axis import normalize_axis
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.distributed_type import local_tensor_type
-from flagmega.ir.ops.ftt.vectorized_cast import cast_vector_axes as _ftt_cast_vector_axes
-from flagmega.ir.ops.ntt.vectorized_cast import cast_vector_axes as _ntt_cast_vector_axes
 from flagmega.ir.ops.ftt.vectorized_cast import cast_vector_axes
 from flagmega.ir.ops.tensors.bitcast import Bitcast
 from flagmega.passes.functions.remove_unused import remove_unused_functions
@@ -40,7 +37,6 @@ def _scalarized_bf16(kind):
 
 def _widening_path(node, nodes):
     """Find an exact BF16->FP32 widening with final-axis component order."""
-    cast_vector_axes = _ntt_cast_vector_axes if backend_for(node=node) == "ntt" else _ftt_cast_vector_axes
     if node.op == "tensors.cast" and _scalar_kind(node.type) == DType.FLOAT32:
         source = nodes[node.inputs[0]]
         if _scalar_kind(source.type) == DType.BFLOAT16:
@@ -49,7 +45,7 @@ def _widening_path(node, nodes):
     if node.op != "tensors.bitcast" or _scalar_kind(node.type) != DType.FLOAT32:
         return None
     cast = nodes[node.inputs[0]]
-    if cast.op not in {'ftt.vectorized_cast', 'ntt.vectorized_cast'}:
+    if cast.op != 'ftt.vectorized_cast':
         return None
     source = nodes[cast.inputs[0]]
     original, widened = tensor_of(source.type), tensor_of(cast.type)

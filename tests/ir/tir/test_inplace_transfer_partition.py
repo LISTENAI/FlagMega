@@ -10,7 +10,7 @@ from flagmega import ir as fm
 from flagmega.codegen.triton.microkernels.materialization import validate_transfer_pipeline
 from flagmega.errors import IRSchemaError, IRVerificationError
 from flagmega.passes.tir.plan_storage_alignments import implementation_alignments
-from flagmega.codegen.triton.call_abi import _transfer_pipeline_abi
+from flagmega.codegen.triton.abi.call_abi import _transfer_pipeline_abi
 from flagmega.codegen.triton.microkernels.materialization import materialize_shared_workspace_buffers
 
 

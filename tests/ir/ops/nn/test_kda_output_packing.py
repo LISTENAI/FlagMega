@@ -10,8 +10,8 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.kda import KdaRecurrentCore
-from flagmega.ir.ops.nn.kda_gated_recurrent_core import KdaGatedRecurrentCore
+from flagmega.ir.ops.nn.recurrent.kda import KdaRecurrentCore
+from flagmega.ir.ops.nn.recurrent.kda_gated_recurrent_core import KdaGatedRecurrentCore
 from tests.ir.ops.primitive_helpers import primitive_module
 from tests.ir.ops.nn.test_kda_gated_recurrent_core import _inputs, _operand_types
 

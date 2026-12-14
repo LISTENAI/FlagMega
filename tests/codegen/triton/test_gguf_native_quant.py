@@ -49,7 +49,7 @@ def kernels(tmp_path):
     root = Path(triton_codegen.__file__).resolve().parent
     env = Environment(loader=FileSystemLoader(root))
     source = "import triton\nimport triton.language as tl\n"
-    for template in ("block_fp8/simt", "matmul_glu/simt", "embedding/decode", "gdn_recurrent/_helpers"):
+    for template in ("quantized/block_fp8/simt", "quantized/matmul_glu/simt", "embedding/embedding/decode", "recurrent/gdn_recurrent/_helpers"):
         source += env.get_template(f"kernels/{template}.py.jinja").render(tn=8, mesh_size=1) + "\n"
     source += '''
 @triton.jit

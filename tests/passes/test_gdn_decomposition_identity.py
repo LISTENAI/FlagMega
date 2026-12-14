@@ -3,7 +3,7 @@
 """A semantic decomposition preserves graphs with no applicable operator."""
 
 from flagmega import ir as fm
-from flagmega.passes.gated_delta_net import decompose_gated_delta_net
+from flagmega.passes.graph.recurrent.gated_delta_net import decompose_gated_delta_net
 
 
 def test_gdn_decomposition_preserves_an_unrelated_weight_graph():

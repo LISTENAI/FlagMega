@@ -633,6 +633,7 @@ def _verify_function_abis(module: IRModule, plan: BufferPlan) -> None:
                 raise IRVerificationError(
                     f"Kernel call {call.call!r} has duplicate workspace bindings."
                 )
+            workspace_roles = {req.name: req.lifetime.buffer_role for req in dispatch.workspaces}
             for parameter, (formal, actual_id) in zip(primitive.workspaces, call.workspaces):
                 actual = buffers.get(actual_id)
                 if (
@@ -641,7 +642,7 @@ def _verify_function_abis(module: IRModule, plan: BufferPlan) -> None:
                     or actual.function != function.name
                     or actual.source_node != call.call
                     or actual.storage != parameter.memory_space
-                    or actual.role != "kernel_workspace"
+                    or actual.role != workspace_roles.get(formal, "kernel_workspace")
                     or actual.mem_span.buffer.memory_space != parameter.memory_space
                 ):
                     raise IRVerificationError(

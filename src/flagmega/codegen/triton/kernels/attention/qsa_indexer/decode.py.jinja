@@ -1,0 +1,202 @@
+# flagmega-kernel: qsa_indexer/decode
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "qsa_indexer" and call.variant in ("decode", "decode_phased") %}
+{% if call.can_rank %}
+{% set bind_layout = platform == "nvidia" and use_tle %}
+{% set bind_score_layout = bind_layout and call.ratio_tile == call.head_tile %}
+{% if bind_layout %}
+{{ call.symbol }}__emit_layout = tl.constexpr(tle.gpu.BlockEncoding([1], [32], [{{ num_warps }}], [0]))
+{% endif %}
+{% if bind_score_layout %}
+{% if target_architecture == "sm90" and num_warps == 8 and call.ratio == 4 and call.heads == 4 and call.dim == 128 %}
+# Keep the SM90 reduction tree within each group.
+{{ call.symbol }}__score_layout = tl.constexpr(tle.gpu.BlockEncoding(
+    [1, 1, 2], [1, 1, 32], [2, 2, 2], [2, 1, 0]))
+{% else %}
+{% set threads_d = [32, [1, call.dim_tile // 8] | max] | min %}
+{% set threads_s = [call.score_tile, 32 // threads_d] | min %}
+{% set threads_h = 32 // (threads_d * threads_s) %}
+{% set warps_h = [num_warps, [1, call.head_tile // threads_h] | max] | min %}
+{% set warps_s = [num_warps // warps_h, [1, call.score_tile // threads_s] | max] | min %}
+{% set warps_d = num_warps // (warps_h * warps_s) %}
+{% set size_s = [1, call.score_tile // (threads_s * warps_s)] | max %}
+{% set size_h = [1, call.head_tile // (threads_h * warps_h)] | max %}
+{% set size_d = [1, call.dim_tile // (threads_d * warps_d)] | max %}
+{{ call.symbol }}__score_layout = tl.constexpr(tle.gpu.BlockEncoding(
+    [{{ size_s }}, {{ size_h }}, {{ size_d }}],
+    [{{ threads_s }}, {{ threads_h }}, {{ threads_d }}],
+    [{{ warps_s }}, {{ warps_h }}, {{ warps_d }}], [2, 0, 1]))
+{% endif %}
+{{ call.symbol }}__key_layout = tl.constexpr(tle.gpu.SlicedEncoding(1, {{ call.symbol }}__score_layout.value))
+{{ call.symbol }}__key_group_layout = tl.constexpr(tle.gpu.SlicedEncoding(1, {{ call.symbol }}__key_layout.value))
+{{ call.symbol }}__key_dim_layout = tl.constexpr(tle.gpu.SlicedEncoding(0, {{ call.symbol }}__key_layout.value))
+{{ call.symbol }}__query_layout = tl.constexpr(tle.gpu.SlicedEncoding(0, {{ call.symbol }}__score_layout.value))
+{{ call.symbol }}__query_head_layout = tl.constexpr(tle.gpu.SlicedEncoding(1, {{ call.symbol }}__query_layout.value))
+{{ call.symbol }}__query_dim_layout = tl.constexpr(tle.gpu.SlicedEncoding(0, {{ call.symbol }}__query_layout.value))
+{{ call.symbol }}__page_layout = tl.constexpr(tle.gpu.SlicedEncoding(2, {{ call.symbol }}__score_layout.value))
+{{ call.symbol }}__score_index_layout = tl.constexpr(tle.gpu.SlicedEncoding(1, {{ call.symbol }}__page_layout.value))
+{{ call.symbol }}__page_token_layout = tl.constexpr(tle.gpu.SlicedEncoding(0, {{ call.symbol }}__page_layout.value))
+{% endif %}
+@triton.jit(noinline=True)
+def {{ call.symbol }}__score(query_ptr, cache, table, layer, norm, rank_keys, n_groups, block_index, block_count):
+    token = tl.arange(0, {{ call.ratio_tile }})
+    d = tl.arange(0, {{ call.dim_tile }})
+    h = tl.arange(0, {{ call.head_tile }})
+{% if bind_score_layout %}
+    token = tle.gpu.set_layout(token, {{ call.symbol }}__page_token_layout)
+    query_d = tle.gpu.set_layout(d, {{ call.symbol }}__query_dim_layout)
+    d = tle.gpu.set_layout(d, {{ call.symbol }}__key_dim_layout)
+    h = tle.gpu.set_layout(h, {{ call.symbol }}__query_head_layout)
+{% else %}
+    query_d = d
+{% endif %}
+    roped = d < {{ call.rotary_half * 2 }}
+    partner = tl.where(roped, (d + {{ call.rotary_half }}) % {{ call.rotary_half * 2 }}, d)
+    scale = 1.0 + tl.load(norm + d, mask=d < {{ call.dim }}, other=0.).to(tl.float32)
+    partner_scale = 1.0 + tl.load(norm + partner, mask=d < {{ call.dim }}, other=0.).to(tl.float32)
+{% if call.variant == "decode_phased" %}
+    exponent = -(d % {{ call.rotary_half }}).to(tl.float64) / {{ call.rotary_half }}
+    inv_freq = libdevice.pow(tl.full((), {{ call.theta }}, tl.float64), exponent).to(tl.float32)
+{% else %}
+    inv_freq = tl.exp2(-{{ call.log2_theta }} * (d % {{ call.rotary_half }}) / {{ call.rotary_half }})
+{% endif %}
+    query = tl.load(query_ptr + h[:, None] * {{ call.dim }} + query_d[None, :],
+                    mask=(h[:, None] < {{ call.heads }}) & (query_d[None, :] < {{ call.dim }}),
+                    other=0.).to(tl.float32)
+    group_offsets = tl.arange(0, {{ call.score_tile }})
+{% if bind_score_layout %}
+    scale = tle.gpu.set_layout(scale, {{ call.symbol }}__key_dim_layout)
+    partner_scale = tle.gpu.set_layout(partner_scale, {{ call.symbol }}__key_dim_layout)
+    query = tle.gpu.set_layout(query, {{ call.symbol }}__query_layout)
+    page_groups = tle.gpu.set_layout(group_offsets, {{ call.symbol }}__score_index_layout)
+    key_groups = tle.gpu.set_layout(group_offsets, {{ call.symbol }}__key_group_layout)
+{% else %}
+    page_groups = group_offsets
+    key_groups = group_offsets
+{% endif %}
+    for start in tl.range(block_index, n_groups, block_count * {{ call.score_tile }}):
+        groups = start + page_groups * block_count
+        first = groups * {{ call.ratio }}
+        positions = first[:, None] + token[None, :]
+        valid_token = (groups[:, None] < n_groups) & (token[None, :] < {{ call.ratio }})
+        page = tl.load(table + positions // {{ call.page_size }},
+                       mask=valid_token, other=0).to(tl.int64)
+{% if bind_score_layout %}
+        page = tle.gpu.set_layout(page, {{ call.symbol }}__page_layout)
+{% endif %}
+        base = (page * {{ call.cache_strides[0] }} + layer * {{ call.cache_strides[1] }}
+                + (positions % {{ call.page_size }}) * {{ call.cache_strides[3] }})
+        valid = valid_token[:, :, None] & (d[None, None, :] < {{ call.dim }})
+        keys = tl.load(cache + base[:, :, None] + d[None, None, :], mask=valid, other=0.)
+        partners = tl.load(cache + base[:, :, None] + partner[None, None, :], mask=valid, other=0.)
+{% if bind_score_layout %}
+        keys = tle.gpu.set_layout(keys, {{ call.symbol }}__score_layout)
+        partners = tle.gpu.set_layout(partners, {{ call.symbol }}__score_layout)
+{% endif %}
+        keys = keys.to(tl.float32)
+        partners = partners.to(tl.float32)
+        pooled = (tl.sum(keys, axis=1) / {{ call.ratio }}).to(tl.bfloat16).to(tl.float32)
+        paired = (tl.sum(partners, axis=1) / {{ call.ratio }}).to(tl.bfloat16).to(tl.float32)
+        rms = tl.rsqrt(tl.sum(pooled * pooled, axis=1) / {{ call.dim }} + {{ call.epsilon }})
+        key = (pooled * rms[:, None] * scale[None, :]).to(tl.bfloat16).to(tl.float32)
+        paired = (paired * rms[:, None] * partner_scale[None, :]).to(tl.bfloat16).to(tl.float32)
+        key_start = (start + key_groups * block_count) * {{ call.ratio }}
+        angle = key_start[:, None].to(tl.float32) * inv_freq[None, :]
+        signed_pair = tl.where(d[None, :] < {{ call.rotary_half }}, -paired, paired)
+{% if call.variant == "decode_phased" and platform | default("") == "nvidia" %}
+        rotated = tl.inline_asm_elementwise(
+            "{ .reg .f32 c, s; mul.rn.f32 c, $1, $2; mul.rn.f32 s, $3, $4; add.rn.f32 $0, c, s; }",
+            constraints="=f,f,f,f,f", args=[key, libdevice.cos(angle), signed_pair, libdevice.sin(angle)],
+            dtype=tl.float32, is_pure=True, pack=1)
+{% else %}
+        rotated = key * libdevice.cos(angle) + signed_pair * libdevice.sin(angle)
+{% endif %}
+        key = tl.where(roped[None, :], rotated, key).to(tl.bfloat16).to(tl.float32)
+        projected_key = key[:, None, :]
+        scores = tl.sum(query[None, :, :] * projected_key, axis=2)
+        score = tl.sum(tl.maximum(scores, 0.), axis=1) * {{ call.scale }}
+        # Nonnegative IEEE scores sort as unsigned bits. Lower group IDs
+        # win ties. A valid group always outranks the zero padding code.
+        high = score.to(tl.uint32, bitcast=True).to(tl.uint64) << 32
+        code = high | ({{ call.group_tile }} - groups).to(tl.uint64)
+        tl.store(rank_keys + groups, code, mask=groups < n_groups)
+
+
+@triton.jit(noinline=True)
+def {{ call.symbol }}__merge(rank_keys, n_groups):
+    groups = tl.arange(0, {{ call.group_tile }})
+    ranked = tl.load(rank_keys + groups, mask=groups < n_groups, other=0)
+    ranked = tl.sort(ranked, descending=True)
+    tl.store(rank_keys + groups, ranked, mask=groups < {{ call.budget // call.ratio }})
+
+
+@triton.jit(noinline=True)
+def {{ call.symbol }}__emit(rank_keys, result, length, n_groups):
+    groups = tl.arange(0, {{ call.winner_tile }})
+{% if bind_layout %}
+    groups = tle.gpu.set_layout(groups, {{ call.symbol }}__emit_layout)
+{% endif %}
+    valid_group = groups < {{ call.budget // call.ratio }}
+    ranked = tl.load(rank_keys + groups, mask=valid_group, other=0)
+{% if bind_layout %}
+    ranked = tle.gpu.set_layout(ranked, {{ call.symbol }}__emit_layout)
+{% endif %}
+    winner = {{ call.group_tile }} - ranked.to(tl.uint32).to(tl.int32)
+    for tok in tl.static_range({{ call.ratio }}):
+        tl.store(result + groups * {{ call.ratio }} + tok, winner * {{ call.ratio }} + tok, mask=valid_group)
+{% if call.ratio > 1 %}
+    token = tl.arange(0, {{ call.ratio_tile }})
+    tail = n_groups * {{ call.ratio }} + token
+    tl.store(result + {{ call.budget }} + token, tl.where(tail < length, tail, -1),
+             mask=token < {{ call.ratio - 1 }})
+{% endif %}
+
+
+{% endif %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    length = tl.load({{ call.position }}).to(tl.int32) + 1
+{% if call.can_rank %}
+    n_groups = length // {{ call.ratio }}
+{% if call.qsa_phase | default("") == "score" %}
+    if n_groups * {{ call.ratio }} > {{ call.budget }}:
+        {{ call.symbol }}__score({{ call.query }}, {{ call.cache }}, {{ call.table }}, {{ call.layer }},
+                                 {{ call.norm }}, {{ call.rank_keys }}, n_groups, tl.program_id(0), {{ call.score_tasks }})
+{% elif call.qsa_phase | default("") == "merge" %}
+    if n_groups * {{ call.ratio }} > {{ call.budget }}:
+        {{ call.symbol }}__merge({{ call.rank_keys }}, n_groups)
+        tl.debug_barrier()
+        if {{ call.writer_active }}:
+            {{ call.symbol }}__emit({{ call.rank_keys }}, {{ call.result }}, length, n_groups)
+    else:
+{% else %}
+    # All consumers read the same chip-local slot mapping. Both rendezvous
+    # are uniform across the mesh, including CTAs with no score work.
+    if n_groups * {{ call.ratio }} > {{ call.budget }}:
+{% if distributed_entry %}
+        block_count = tl.num_programs(0) * tl.num_programs(1) * tl.num_programs(2)
+{% else %}
+        block_count = 1
+{% endif %}
+        {{ call.symbol }}__score({{ call.query }}, {{ call.cache }}, {{ call.table }}, {{ call.layer }},
+                             {{ call.norm }}, {{ call.rank_keys }}, n_groups, tl.cast(block_index, tl.int32), block_count)
+{{ entry.stage_barrier() | indent(4, true) }}
+        if block_index == 0:
+            {{ call.symbol }}__merge({{ call.rank_keys }}, n_groups)
+{{ entry.stage_barrier() | indent(4, true) }}
+        # A block-private result needs a local copy for every consumer.
+        if {{ call.writer_active }}:
+            {{ call.symbol }}__emit({{ call.rank_keys }}, {{ call.result }}, length, n_groups)
+    else:
+{% endif %}
+{% endif %}
+{% if call.qsa_phase | default("") != "score" %}
+{{ "    " if not call.can_rank else "        " }}if {{ call.writer_active }}:
+{{ "    " if not call.can_rank else "        " }}    output = tl.arange(0, {{ call.output_tile }})
+{{ "    " if not call.can_rank else "        " }}    tl.store({{ call.result }} + output, tl.where(output < length, output, -1),
+{{ "    " if not call.can_rank else "        " }}             mask=output < {{ call.width }})
+{% endif %}
+{% endif %}
+{% endfor %}

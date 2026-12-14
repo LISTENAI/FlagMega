@@ -5,8 +5,6 @@
 from dataclasses import dataclass, replace
 
 from flagmega.ir import Node, get_definition
-from flagmega.rules.ftt.lower_add_norm_stats import lower_add_norm_stats_rule as _ftt_lower_add_norm_stats_rule
-from flagmega.rules.ntt.lower_add_norm_stats import lower_add_norm_stats_rule as _ntt_lower_add_norm_stats_rule
 from flagmega.rules.ftt.lower_add_norm_stats import lower_add_norm_stats_rule
 
 
@@ -35,10 +33,10 @@ def candidate_fusions(graph):
     rule = lower_add_norm_stats_rule()
     result = []
     for consumer in graph.module.nodes:
-        if consumer.op not in {'ftt.add_norm_stats', 'ntt.add_norm_stats'}:
+        if consumer.op != 'ftt.add_norm_stats':
             continue
         producer = nodes[consumer.inputs[0]]
-        if (producer.op not in {'ntt.packed_matmul', 'ftt.packed_matmul'} or producer.id in exported
+        if (producer.op != 'ftt.packed_matmul' or producer.id in exported
                 or producer.id in graph.constant_ids or consumer.id in graph.constant_ids
                 or users.get(producer.id) != [consumer.id]):
             continue
@@ -63,7 +61,7 @@ def candidate_fusions(graph):
                                          type=cc.return_type, attrs=cc.target_attrs or consumer.attrs)
                 region = replace(graph.module, nodes=(*operands, typed_producer, typed_consumer))
                 fused = rule.apply(typed_consumer, region)
-                if not isinstance(fused, Node) or fused.op not in {'ftt.matmul_norm_stats', 'ntt.matmul_norm_stats'}:
+                if not isinstance(fused, Node) or fused.op != 'ftt.matmul_norm_stats':
                     continue
                 definition = get_definition(fused.op)
                 factors = definition.cost_factors(tuple(region.node_map[n] for n in fused.inputs),
@@ -92,10 +90,8 @@ def _expert_candidate_fusions(graph, users, exported):
     from flagmega.errors import IRSchemaError
     from flagmega.ir import DistributedType
     from flagmega.ir.op_fusion import has_ops
-    from flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp as _ftt_DispatchedExpertsGateUp, SparseExpertsDownCombine as _ftt_SparseExpertsDownCombine
-    from flagmega.ir.ops.ntt.sparse_experts import DispatchedExpertsGateUp as _ntt_DispatchedExpertsGateUp, SparseExpertsDownCombine as _ntt_SparseExpertsDownCombine
     from flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp, SparseExpertsDownCombine
-    from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsWeightedSum
+    from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsWeightedSum
 
     nodes = graph.module.node_map
     pairs = {"nn.sparse_experts_gate_up": "nn.sparse_experts_dispatch",

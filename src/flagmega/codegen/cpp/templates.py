@@ -17,6 +17,7 @@ from typing import Mapping
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError, pass_context
 
+from flagmega.codegen.categories import KERNEL_FAMILY_CATEGORIES
 from flagmega.codegen.cpp.expressions import cpp_scalar_type, translate
 from flagmega.errors import CodegenError
 from flagmega.codegen.cpp.fusion import elementwise_program, ordered_casts
@@ -49,9 +50,9 @@ class CppTemplateRegistry:
     """Resolve per-kernel C++ implementations with the Triton fallback rules."""
 
     def __init__(self, root: str | Path | None = None) -> None:
-        self.root = (
-            Path(root) if root is not None else Path(__file__).parent / "templates"
-        )
+        self._default_root = (Path(__file__).parent / "templates").resolve()
+        self.root = Path(root) if root is not None else self._default_root
+        self._is_custom_root = self.root.resolve() != self._default_root
         self.environment = Environment(
             loader=FileSystemLoader(str(self.root)),
             undefined=StrictUndefined,
@@ -79,16 +80,17 @@ class CppTemplateRegistry:
             spec.platform,
             spec.architecture,
         )
-        base = f"kernels/{spec.kernel}"
-        values: list[str] = []
-        if spec.platform is not None and spec.architecture is not None:
-            values.append(
-                f"{base}/platforms/{spec.platform}/{spec.architecture}/{spec.variant}.cpp.jinja"
-            )
+        category = KERNEL_FAMILY_CATEGORIES.get(spec.kernel)
+        bases = [f"kernels/{category}/{spec.kernel}"] if category is not None else []
+        if self._is_custom_root:
+            bases.append(f"kernels/{spec.kernel}")
+        prefixes: list[str] = []
+        if spec.architecture is not None:
+            prefixes.append(f"platforms/{spec.platform}/{spec.architecture}/")
         if spec.platform is not None:
-            values.append(f"{base}/platforms/{spec.platform}/{spec.variant}.cpp.jinja")
-        values.append(f"{base}/{spec.variant}.cpp.jinja")
-        return tuple(values)
+            prefixes.append(f"platforms/{spec.platform}/")
+        prefixes.append("")
+        return tuple(f"{base}/{prefix}{spec.variant}.cpp.jinja" for prefix in prefixes for base in bases)
 
     def available(self, spec: CppKernelTemplateSpec) -> bool:
         return any(

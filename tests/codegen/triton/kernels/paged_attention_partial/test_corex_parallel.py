@@ -80,7 +80,7 @@ def attention_kernels(tmp_path_factory, request):
     if not torch.cuda.is_available() or not getattr(torch, "corex", False):
         pytest.skip("An Iluvatar COREX GPU is required")
     registry = TritonTemplateRegistry()
-    portable = registry.render("kernels/paged_attention_partial/decode.py.jinja",
+    portable = registry.render("kernels/attention/paged_attention_partial/decode.py.jinja",
                                {"paged_attention_partial_variant": "decode_t16"})
     source = "import triton\nimport triton.language as tl\nimport triton.experimental.tle.language as tle\n"
     source += "FLAGMEGA_GRID_MESH = tl.constexpr(tle.device_mesh({'block': [('block_y', 4), ('block_x', 4)]}))\n"

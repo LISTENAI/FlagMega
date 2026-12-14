@@ -87,7 +87,15 @@ PIPELINE_GROUPS = (
             "normalization_decomposed",
             "shape_buckets_bound",
             "decomposed",
+            "dense_routing_formed",
             "iq4_q8_prepared",
+            "dsa_attention_formed",
+            "hyper_inject_formed",
+            "interleaved_projection_formed",
+            "dense_linear_formed",
+            "routed_expert_banks_fused",
+            "hc_pre_formed",
+            "shared_expert_and_inject_fused",
         }),
         "call_invariants_hoisted",
         (
@@ -96,13 +104,15 @@ PIPELINE_GROUPS = (
             # AutoDistributed). Static imports pass through unchanged.
             PipelinePass("BindShapeBuckets", "bind-shape-buckets"),
             PipelinePass("DecomposeComplexOps", "decompose-gdn"),
+            PipelinePass("FormDenseRouting", "form-dense-routing"),
+            PipelinePass("FormParallelPle", "form-parallel-ple"),
             TargetPipelineExtension("IQ4Q8Preparation", "register_iq4_q8_preparation_passes"),
             PipelinePass("HoistCallInvariantExpressions", "hoist-call-invariants"),
         ),
     ),
     PipelineGroup(
         "AutoVectorizePass",
-        frozenset({"decomposed", "call_invariants_hoisted", "vectorization_candidates"}),
+        frozenset({"decomposed", "hc_pre_formed", "call_invariants_hoisted", "vectorization_candidates"}),
         "vectorized",
         (
             PipelinePass("AutoVectorize", "propose-vectorization"),

@@ -29,6 +29,8 @@ class Sm90Capability:
     supports_grid_sync: bool = True
     supports_mma_v3: bool = True
 
+    supports_wmma: bool = True
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "compute_capability", tuple(self.compute_capability))
         if (len(self.compute_capability) != 2
@@ -54,6 +56,7 @@ class Sm90Capability:
                 "supports_warp_specialize",
                 "supports_grid_sync",
                 "supports_mma_v3",
+                "supports_wmma",
         ):
             if not isinstance(getattr(self, name), bool):
                 raise IRSchemaError(f"Sm90Capability {name} must be bool.")
@@ -74,6 +77,7 @@ class Sm90Capability:
             (self.supports_warp_specialize, "warp_specialize"),
             (self.supports_grid_sync, "grid_sync"),
             (self.supports_mma_v3, "mma_v3"),
+            (self.supports_wmma, "wmma"),
         ):
             if enabled:
                 values.add(name)
@@ -102,6 +106,7 @@ class Sm90Capability:
             "supports_warp_specialize": self.supports_warp_specialize,
             "supports_grid_sync": self.supports_grid_sync,
             "supports_mma_v3": self.supports_mma_v3,
+            "supports_wmma": self.supports_wmma,
         }
 
     @classmethod
@@ -122,6 +127,7 @@ class Sm90Capability:
             supports_warp_specialize=data["supports_warp_specialize"],
             supports_grid_sync=data["supports_grid_sync"],
             supports_mma_v3=data["supports_mma_v3"],
+            supports_wmma=data.get("supports_wmma", True),
         )
 
 
@@ -147,6 +153,8 @@ class Sm89Capability:
     supports_grid_sync: bool = True
     supports_mma_v3: bool = False  # wgmma is Hopper-only
 
+    supports_wmma: bool = True
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "compute_capability", tuple(self.compute_capability))
         if (
@@ -161,7 +169,7 @@ class Sm89Capability:
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise IRSchemaError(f"Sm89Capability {name} must be positive.")
         for name in ("supports_fp8_mma", "supports_async_copy", "supports_cooperative_grid",
-                     "supports_tma", "supports_warp_specialize", "supports_grid_sync", "supports_mma_v3"):
+                     "supports_tma", "supports_warp_specialize", "supports_grid_sync", "supports_mma_v3", "supports_wmma"):
             if not isinstance(getattr(self, name), bool):
                 raise IRSchemaError(f"Sm89Capability {name} must be bool.")
 
@@ -176,6 +184,7 @@ class Sm89Capability:
             (self.supports_warp_specialize, "warp_specialize"),
             (self.supports_grid_sync, "grid_sync"),
             (self.supports_mma_v3, "mma_v3"),
+            (self.supports_wmma, "wmma"),
         ):
             if enabled:
                 values.add(name)
@@ -203,6 +212,7 @@ class Sm89Capability:
             "supports_warp_specialize": self.supports_warp_specialize,
             "supports_grid_sync": self.supports_grid_sync,
             "supports_mma_v3": self.supports_mma_v3,
+            "supports_wmma": self.supports_wmma,
         }
 
     @classmethod

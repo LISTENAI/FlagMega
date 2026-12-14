@@ -73,7 +73,7 @@ def test_normal_partial_mesh_handoff_preserves_one_chip_backing(tmp_path, dtype,
 
 
 def test_each_consumer_owner_reads_its_coordinate_in_the_same_chip_component():
-    from flagmega.codegen.triton.distributed_abi import distributed_buffer_abi
+    from flagmega.codegen.triton.abi.distributed_abi import distributed_buffer_abi
     module = Compiler().compile(partial_mesh_graph()).module
     view = fm.verify_buffer_plan(module).buffer_map['repartitioned']
     for chip in range(4):

@@ -352,7 +352,12 @@ def bind_shape_buckets(
         if value_type is node.type:
             nodes.append(node)
         else:
-            nodes.append(replace(node, type=value_type))
+            attrs = node.attrs
+            if node.op == "tensors.broadcast_to":
+                tensor = value_type.tensor if isinstance(value_type, DistributedType) else value_type
+                shape = tuple(extent.fixed_value if extent.is_fixed else extent for extent in tensor.shape)
+                attrs = {**attrs, "shape": shape}
+            nodes.append(replace(node, type=value_type, attrs=attrs))
             changed = True
     if changed:
         module = replace(module, nodes=tuple(nodes))

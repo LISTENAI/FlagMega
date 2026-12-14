@@ -3,7 +3,6 @@
 """Expose private numeric casts behind value-preserving coordinate views."""
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.backend import backend_op
 from flagmega.ir import DType, VectorType, get_definition
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.ops.tensors.pack import normalize_axes
@@ -23,7 +22,7 @@ def _with_element(dtype, element):
 
 def commute_cast_view_rules():
     return tuple(_rule(view, cast) for view in ("distributed.sharded_view", "tensors.bitcast")
-                 for cast in ("tensors.cast", "ntt.vectorized_cast", 'ftt.vectorized_cast'))
+                 for cast in ("tensors.cast", 'ftt.vectorized_cast'))
 
 
 def _rule(view_op, cast_op):
@@ -48,7 +47,7 @@ def _rule(view_op, cast_op):
         try:
             if view_op == "distributed.sharded_view":
                 inverse_attrs = ({"new_type": source_type.dtype, "vectorize_axes": cast.attrs["vectorize_axes"]}
-                                 if cast_op in {'ntt.vectorized_cast', 'ftt.vectorized_cast'} else {"dtype": source_type.dtype})
+                                 if cast_op == 'ftt.vectorized_cast' else {"dtype": source_type.dtype})
                 input_type = get_definition(cast_op).prepare((view,), inverse_attrs).result_type
                 source_view = (value if value.type == input_type else make_node(
                     view_op, identity, (value,), {"new_type": input_type}, {"formed_by": "CommuteCastView"}))
@@ -59,7 +58,7 @@ def _rule(view_op, cast_op):
                 # commutes with a numeric conversion here.
                 if _element(cast_type.dtype) != _element(result_type.dtype):
                     return view
-                if cast_op in {'ntt.vectorized_cast', 'ftt.vectorized_cast'} and set(normalize_axes(
+                if cast_op == 'ftt.vectorized_cast' and set(normalize_axes(
                     cast.attrs["vectorize_axes"], cast_type.rank)) != {cast_type.rank - 1}:
                     return view
                 narrow_dtype = _with_element(result_type.dtype, _element(source_type.dtype))
@@ -70,7 +69,7 @@ def _rule(view_op, cast_op):
                 metadata = {key: item for key, item in metadata.items()
                             if key not in {"selected_vectorization", "selected_vector_axes", "selected_vector_lanes"}}
                 if isinstance(result_type.dtype, VectorType):
-                    replacement = make_node(cast_op if cast_op != "tensors.cast" else backend_op(module, "vectorized_cast"), view.id, (source_view,), {
+                    replacement = make_node(cast_op if cast_op != "tensors.cast" else "ftt.vectorized_cast", view.id, (source_view,), {
                         "new_type": result_type.dtype, "vectorize_axes": (result_type.rank - 1,),
                         **rounding_attrs(cast.attrs),
                     }, metadata)

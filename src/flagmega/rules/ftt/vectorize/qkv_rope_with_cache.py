@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from flagmega.errors import IRSchemaError
 from flagmega.ir import DType, IRModule, Node, TensorType, TupleType, VectorType
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.nn._norm import normalize_axis
-from flagmega.ir.ops.nn._paged_attention_state import (
+from flagmega.ir.ops.nn.norm._norm import normalize_axis
+from flagmega.ir.ops.nn.attention._paged_attention_state import (
     paged_attention_state_config_from_type, )
 from flagmega.ir.ops.tensors.pack import Pack
 from flagmega.rules import RewriteResult
@@ -96,13 +96,15 @@ class VectorizeQKVRoPEWithCache:
 
 
 def _try_plan(node: Node, module: IRModule) -> _PackingPlan | None:
+    if node.attrs.get("norm_compute_profile", "default") != "default" or "query_output_lanes" in node.attrs:
+        return None
     if node.op != "nn.qkv_rope_with_cache" or len(node.inputs) != 12:
         return None
     qkv = module.node_map[node.inputs[0]]
     if qkv.op != "builtin.tuple" or len(qkv.inputs) != 3:
         return None
     fields = tuple(module.node_map[value].type for value in qkv.inputs)
-    if any(not isinstance(value, TensorType) or isinstance(value.dtype, VectorType) or value.dtype != DType.BFLOAT16
+    if any(not isinstance(value, TensorType) or isinstance(value.dtype, VectorType) or value.dtype not in {DType.BFLOAT16, DType.FLOAT16}
            for value in fields):
         return None
     try:

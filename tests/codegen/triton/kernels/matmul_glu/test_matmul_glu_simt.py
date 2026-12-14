@@ -17,7 +17,7 @@ def test_simt_fallback_has_a_complete_parameter_and_template_contract():
     assert implementation.requires == ("fp8", )
     registry = TritonTemplateRegistry()
     spec = KernelTemplateSpec("matmul_glu", "simt", "nvidia", "sm90")
-    assert registry.resolve(spec) == "kernels/matmul_glu/simt.py.jinja"
+    assert registry.resolve(spec) == "kernels/quantized/matmul_glu/simt.py.jinja"
     source = registry.render_kernel(spec, {"tn": 16}).source
     compile(source, "matmul_glu_simt.py", "exec")
     assert "tl.dot" not in source

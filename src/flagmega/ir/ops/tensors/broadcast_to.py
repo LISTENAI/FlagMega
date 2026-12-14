@@ -3,6 +3,7 @@
 """Explicit broadcasting keeps elementwise operand ABIs unambiguous."""
 
 from flagmega.errors import IRSchemaError
+from flagmega.ir.dim_expr import Dimension
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.model import DistributedType, SBP, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
@@ -23,16 +24,20 @@ class BroadcastTo(OpDefinition):
     def normalize_attrs(cls, attributes):
         attrs = super().normalize_attrs(attributes)
         shape = attrs["shape"]
-        if not isinstance(shape,
-                          (tuple, list)) or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in shape):
-            raise IRSchemaError("BroadcastTo shape must contain nonnegative integers.")
+        if not isinstance(shape, (tuple, list)) or any(
+                not (type(extent) is int and extent >= 0
+                     or isinstance(extent, Dimension) and extent.minimum is not None and extent.minimum >= 0)
+                for extent in shape):
+            raise IRSchemaError("BroadcastTo shape must contain nonnegative dimensions.")
+        shape = tuple(extent.fixed_value if isinstance(extent, Dimension) and extent.is_fixed else extent
+                      for extent in shape)
         lanes = attrs["output_lanes"]
         if lanes is not None:
             if not isinstance(lanes, (tuple, list)) or any(
                     isinstance(lane, bool) or not isinstance(lane, int) or lane <= 0 for lane in lanes):
                 raise IRSchemaError("BroadcastTo output_lanes must contain positive integers.")
             lanes = tuple(lanes)
-        return {"shape": tuple(shape), "output_lanes": lanes}
+        return {"shape": shape, "output_lanes": lanes}
 
     @classmethod
     def ir_attrs(cls, attrs):
@@ -67,8 +72,9 @@ class BroadcastTo(OpDefinition):
         tensor = tensor_of(node.type)
         lanes = getattr(tensor.dtype, "lanes", ())
         source = tensor_of(context.types[cls.value.read(node.inputs)])
-        return value.reshape(_input_physical_shape(value.shape, source, tensor)).expand(
-            (*node.attrs["shape"], *lanes)).contiguous()
+        shape = tuple(dim.fixed_value if dim.is_fixed else dim.evaluate(context.dimension_bindings)
+                      for dim in tensor.shape)
+        return value.reshape(_input_physical_shape(value.shape, source, tensor)).expand((*shape, *lanes)).contiguous()
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):
@@ -76,13 +82,14 @@ class BroadcastTo(OpDefinition):
         tensor = tensor_of(node.type)
         source = tensor_of(context.types[cls.value.read(node.inputs)])
         value = cls.value.read(arguments)
+        shape = tuple(dim.fixed_value for dim in tensor.shape)
         return context.as_contiguous(
             np.broadcast_to(value.reshape(_input_physical_shape(value.shape, source, tensor)),
-                            (*node.attrs["shape"], *getattr(tensor.dtype, "lanes", ()))))
+                            (*shape, *getattr(tensor.dtype, "lanes", ()))))
 
     @classmethod
     def cost(cls, node):
-        return OpCost(bytes_written=tensor_nbytes(node.type), notes=("broadcast", ))
+        return OpCost(bytes_written=tensor_nbytes(tensor_of(node.type)), notes=("broadcast", ))
 
 
 def _input_physical_shape(shape, source, result):

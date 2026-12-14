@@ -3,7 +3,7 @@
 
 import pytest
 
-from flagmega.ir.ops.nn.delta_rule_coefficients import delta_rule_coefficients
+from flagmega.ir.ops.nn.recurrent.delta_rule_coefficients import delta_rule_coefficients
 from tests.codegen.triton.kernels.delta_rule_coefficients.helpers import execute_coefficients
 from tests.devices import is_nvidia_sm90
 

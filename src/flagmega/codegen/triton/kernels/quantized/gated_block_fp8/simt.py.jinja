@@ -1,0 +1,68 @@
+# flagmega-kernel: gated_block_fp8/simt platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% if platform | default("") == "nvidia" %}
+{% set iq4_calls = render_calls | selectattr("family", "equalto", "gated_block_fp8") | selectattr("iq4_xs_dp4a", "defined") | list %}
+{% if iq4_calls | rejectattr("iq4_xs_dp4a_v2", "defined") | list %}
+{% include "kernels/quantized/block_fp8/_iq4_xs_dp4a.py.jinja" %}
+{% endif %}
+{% if iq4_calls | selectattr("iq4_xs_dp4a_v2", "defined") | list %}
+{% include "kernels/quantized/block_fp8/_iq4_xs_dp4a_v2.py.jinja" %}
+{% endif %}
+{% endif %}
+{% set gated_iq4 = true %}
+{% set tn = 16 %}
+{% set warps = num_warps | default(4) %}
+{% set use_iq4_tle = platform | default("") == "nvidia" and use_tle | default(false) and warps >= 4 and warps % 4 == 0 %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+{% include "kernels/quantized/block_fp8/_iq4_xs_simt.py.jinja" %}
+
+{% for call in render_calls if call.family == "gated_block_fp8" %}
+{{ entry.kernel_decorator(call, prefer_inline=call.iq4_xs_dp4a_v2 | default(false)) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.iq4_xs_dp4a_v2 | default(false) %}
+{% do require_codegen(tasks_per_owner | default(1) == call.logical_n // call.dp4a_tile_n,
+                      "Gated IQ4_XS row tasks require disjoint rows in all four output segments.") %}
+{% if call.iq4_int8_dp4a | default(false) %}
+    _flagmega_iq4_xs_dp4a_v2(
+        {{ call.value }}, {{ call.weight }}, {{ call.result }}, {{ call.gate }},
+        _flagmega_task_index.to(tl.int32) * {{ call.dp4a_tile_n }},
+        {{ call.logical_n }}, {{ call.k }}, {{ call.dp4a_tile_n }}, {{ call.dp4a_warps }},
+        {{ call.iq4_weight_alignment }}, {{ call.iq4_wide_source }}, True, "{{ call.iq4_weight_cache }}",
+        {{ call.iq4_exact_div }}, {{ call.iq4_round_to_even }},
+    )
+{% else %}
+    _flagmega_iq4_v2_fp32_simt(
+        {{ call.value }}, {{ call.weight }}, {{ call.result }}, {{ call.gate }},
+        _flagmega_task_index.to(tl.int32) * {{ call.dp4a_tile_n }},
+        {{ call.logical_n }}, {{ call.k }}, {{ call.dp4a_tile_n }}, {{ call.dp4a_warps }},
+        {{ call.iq4_weight_alignment }}, {{ call.iq4_wide_source }}, True, "{{ call.iq4_weight_cache }}",
+        {{ call.iq4_magic_float }},
+    )
+{% endif %}
+{% elif call.iq4_xs_dp4a | default(false) %}
+{% do require_codegen(tasks_per_owner | default(1) == call.logical_n // call.dp4a_tile_n,
+                      "Gated IQ4_XS DP4A requires disjoint rows in all four output segments.") %}
+    _flagmega_iq4_xs_dp4a_tile(
+        {{ call.value }}, {{ call.weight }}, {{ call.result }}, {{ call.gate }},
+        _flagmega_task_index.to(tl.int32) * {{ call.dp4a_tile_n }},
+        {{ call.logical_n }}, {{ call.k }}, {{ call.dp4a_tile_n }}, {{ call.iq4_aligned_words }}, True,
+    )
+{% else %}
+    if {{ call.writer_active }}:
+        for token in tl.range(0, {{ call.local_m }}):
+            for start in tl.range(0, {{ call.logical_n }}, {{ call.tile_n }}):
+{% if use_iq4_tle and call.tile_n <= 16 %}
+                row = start + tle.gpu.set_layout(tl.arange(0, {{ call.tile_n }}), _flagmega_iq4_row_layout)
+{% else %}
+                row = start + tl.arange(0, {{ call.tile_n }})
+{% endif %}
+                _flagmega_iq4_xs_gated_linear_local_tile(
+                    {{ call.value }} + token * {{ call.k }}, {{ call.weight }},
+                    {{ call.result }} + token * {{ call.logical_n * call.n_gates }},
+                    row * {{ call.row_bytes }}, row, {{ call.gate }} + token * {{ call.n_gates }},
+                    {{ call.logical_n }}, row < {{ call.logical_n }}, {{ call.k }}, True, True, TN={{ call.tile_n }},
+                )
+{% endif %}
+
+{% endfor %}

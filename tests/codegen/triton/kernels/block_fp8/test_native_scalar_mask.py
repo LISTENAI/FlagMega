@@ -13,7 +13,7 @@ def test_native_template_uses_descriptor_scalar_mask_for_all_lanes(encoding, lan
     call, = prepare_kernel_calls((raw_projection(encoding, lanes), ), function_name='main')
     call.update(symbol='native_projection', signature='value, weight, result')
     source = TritonTemplateRegistry().render(
-        'kernels/block_fp8/_function.py.jinja',
+        'kernels/quantized/block_fp8/_function.py.jinja',
         dict(render_calls=[call], block_fp8_variant='simt', mesh_hierarchy=[1], distributed_entry=False))
     assert f"n_mask = {call['n_mask']}" in source
     assert f"n_mask = local_n_offsets < ({call['active_n']})" not in source

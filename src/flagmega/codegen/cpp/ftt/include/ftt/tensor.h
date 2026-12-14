@@ -6,7 +6,7 @@
 
 // Tensor views over caller-owned memory.
 //
-// NTT's `basic_tensor` owns or views storage and carries an `IsView` flag.
+// FTT's `basic_tensor` owns or views storage and carries an `IsView` flag.
 // FlagMega kernels never allocate: every buffer comes from the artifact's
 // workspace / block_local_data / global arguments, with offsets already fixed
 // by the buffer plan.  So FTT provides views only -- construction from a raw

@@ -13,7 +13,7 @@ from flagmega.runtime import load
 from flagmega.runtime.module import GeneratedTirCallGraphModule
 from flagmega.targets import NvidiaSm90Target
 
-from tests.codegen.triton.kernels.dense_matmul.test_packed_mma_runtime import CanonicalTarget
+from tests.codegen.triton.kernels.dense_matmul.test_packed_mma_runtime import CanonicalTarget, compile_packed_projection
 from tests.devices import is_nvidia_sm90
 
 
@@ -65,9 +65,9 @@ def test_packed_threaded_fma_preserves_fp32_dot_order(tmp_path, m, k, n, warps):
         preferences={**base.preferences, "dense_matmul": (identity, *base.preferences["dense_matmul"])})
     compiler = Compiler()
     compiler.target = CanonicalTarget(triton_implementation_model=model)
-    result = compiler.compile(
-        Graph(dialect="high_level", stage="imported", entry="main", metadata={"floating_point_contract":
-                                                                              "strict"}).build()).module
+    graph = Graph(dialect="high_level", stage="imported", entry="main",
+                  metadata={"floating_point_contract": "strict"}).build()
+    result = compile_packed_projection(compiler, graph)
     artifact = write_artifact(result, tmp_path / "artifact", target="nvidia-sm90",
                               checkpoint=DirectoryCheckpoint(checkpoint), emit_executable=True)
     source = (artifact / "generated_kernels.py").read_text()

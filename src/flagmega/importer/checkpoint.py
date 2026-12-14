@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import json
+import re
 import struct
 import hashlib
 from dataclasses import dataclass
@@ -142,6 +143,26 @@ class Checkpoint(Protocol):
         ...
 
 
+def _file_identity(stat) -> tuple[int, ...]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _source_digest(source, cache):
+    before = _file_identity(source.stat())
+    cached = cache.get(source)
+    if cached is not None and cached[0] == before:
+        return cached[1]
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        while chunk := stream.read(8 * 1024 * 1024):
+            digest.update(chunk)
+    if _file_identity(source.stat()) != before:
+        raise ImporterError(f"Checkpoint source {source} changed during its digest.")
+    value = digest.hexdigest()
+    cache[source] = (before, value)
+    return value
+
+
 class DirectoryCheckpoint:
     """A metadata-first checkpoint reader that never instantiates a model."""
 
@@ -194,7 +215,7 @@ class DirectoryCheckpoint:
 
     @staticmethod
     def _source_identity(stat) -> tuple[int, ...]:
-        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return _file_identity(stat)
 
     def verified_source_digest(self, path: str | Path) -> str | None:
         """Return an existing digest proof for this unchanged version, without payload I/O.
@@ -214,20 +235,14 @@ class DirectoryCheckpoint:
         """Digest one source file once, or reuse an unchanged audited identity."""
         source = Path(path).resolve()
         if source not in set(self._resolved_shards.values()):
-            raise ImporterError(f"Digest source {source} is not a resolved checkpoint shard.")
-        before = self._source_identity(source.stat())
-        cached = self._source_digests.get(source)
-        if cached is not None and cached[0] == before:
-            return cached[1]
-        digest = hashlib.sha256()
-        with source.open("rb") as stream:
-            while chunk := stream.read(8 * 1024 * 1024):
-                digest.update(chunk)
-        if self._source_identity(source.stat()) != before:
-            raise ImporterError(f"Checkpoint source {source} changed during its digest.")
-        value = digest.hexdigest()
-        self._source_digests[source] = (before, value)
-        return value
+            # A host lookup can name an indexed shard by byte range before any
+            # tensor in it has been resolved by the checkpoint reader.
+            for name in dict.fromkeys(self._weight_map.values()):
+                if self._resolve_shard(name, require_exists=False) == source and self._resolve_shard(name) == source:
+                    break
+            else:
+                raise ImporterError(f"Digest source {source} is not a resolved checkpoint shard.")
+        return _source_digest(source, self._source_digests)
 
     @property
     def config(self) -> Mapping[str, Any]:
@@ -547,7 +562,10 @@ class GGUFCheckpoint:
     model importers can consume the same semantic graph.
     """
 
+    # GGUF already packs its readonly weights from native byte ranges.
+    supports_source_layout = False
     _QWEN_PREFIX = "model.language_model."
+    _SPLIT_NAME = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf")
     _QUANTIZED = frozenset({
         "Q4_0",
         "Q4_1",
@@ -586,19 +604,80 @@ class GGUFCheckpoint:
         except ImportError as error:
             raise ImporterError("GGUF checkpoints require the optional 'gguf' package; "
                                 "install it with `python -m pip install gguf`.") from error
-        try:
-            self._reader = GGUFReader(self.path)
-        except Exception as error:
-            raise ImporterError(f"Failed to read GGUF checkpoint {self.path}: {error}") from error
-        if self._reader.endianess != GGUFEndian.LITTLE:
-            raise ImporterError("Native GGUF kernels require a little-endian checkpoint.")
-        self._raw = {tensor.name: tensor for tensor in self._reader.tensors}
+        def read(file):
+            try:
+                reader = GGUFReader(file)
+            except Exception as error:
+                raise ImporterError(f"Failed to read GGUF checkpoint {file}: {error}") from error
+            if reader.endianess != GGUFEndian.LITTLE:
+                raise ImporterError(f"Native GGUF kernels require a little-endian checkpoint: {file}.")
+            return reader
+
+        match = self._SPLIT_NAME.fullmatch(self.path.name)
+        if match:
+            stem, ordinal, count = match.groups()
+            files = tuple(self.path.with_name(f"{stem}-{i:05d}-of-{count}.gguf")
+                          for i in range(1, int(count) + 1))
+            if not 1 <= int(ordinal) <= len(files):
+                raise ImporterError(f"Invalid GGUF split filename: {self.path}.")
+            self.path = files[0]
+        else:
+            stem, files = self.path.stem, (self.path,)
+        self._reader = read(self.path)
+        self._readers = {self.path: self._reader}
+        self._source_digests: dict[Path, tuple[tuple[int, ...], str]] = {}
+        self._raw = {}
+        self._tensor_files = {}
+        arch = self._metadata("general.architecture")
+
+        def add(file, reader):
+            for tensor in reader.tensors:
+                if tensor.name in self._raw:
+                    raise ImporterError(f"Duplicate GGUF tensor {tensor.name!r} in {file}.")
+                self._raw[tensor.name] = tensor
+                self._tensor_files[tensor.name] = file
+
+        if self._metadata("split.count", 1) != len(files):
+            raise ImporterError(f"GGUF split.count does not match the shard filenames: {self.path}.")
+        for index, file in enumerate(files):
+            reader = self._reader if index == 0 else read(file)
+            self._readers[file] = reader
+            if match and (self._reader_metadata(reader, "split.no") != index
+                          or self._reader_metadata(reader, "split.count") != len(files)):
+                raise ImporterError(f"Invalid GGUF split metadata at {file}; expected split.no={index}.")
+            add(file, reader)
+        backbone_count = len(self._raw)
+        count = self._metadata("split.tensors.count")
+        if arch == "qwen4exp" and self._metadata("qwen4exp.ple.layers"):
+            table = "per_layer_token_embd.weight"
+            if table not in self._raw:
+                suffix = "-IQ4_XS"
+                sidecar = self.path.with_name(f"ple-{stem.removesuffix(suffix)}-IQ4_NL.gguf")
+                reader = read(sidecar)
+                if [tensor.name for tensor in reader.tensors] != [table]:
+                    raise ImporterError(f"Qwen4 PLE sidecar must contain only {table!r}: {sidecar}.")
+                self._readers[sidecar] = reader
+                add(sidecar, reader)
+        self._digest_sources = frozenset(file.resolve() for file in self._readers)
+        if count is not None and count not in {backbone_count, len(self._raw)}:
+            raise ImporterError(f"GGUF split tensor count is {backbone_count}, expected {count}: {self.path}.")
         if not self._raw:
             raise ImporterError(f"GGUF checkpoint {self.path} contains no tensors.")
         self._aliases = self._build_aliases()
+        self._row_slices: dict[str, slice] = {}
+        if arch == "qwen4exp":
+            for key, name in tuple(self._aliases.items()):
+                if key.endswith(".in_proj_ba.weight"):
+                    rows = int(self._raw[name].shape[1])
+                    if not rows or rows % 2:
+                        raise ImporterError(f"Qwen4 beta/alpha projection {name!r} must have two equal row groups.")
+                    for part, rowslice in (("b", slice(0, rows // 2)), ("a", slice(rows // 2, rows))):
+                        alias = key.removesuffix("ba.weight") + part + ".weight"
+                        self._aliases[alias] = name
+                        self._row_slices[alias] = rowslice
         self._virtual_scales: dict[str, str] = {}
         for canonical, raw in self._aliases.items():
-            if not canonical.endswith(".weight") or canonical.endswith("embed_tokens.weight"):
+            if arch == "qwen4exp" or not canonical.endswith(".weight") or canonical.endswith("embed_tokens.weight"):
                 continue
             raw_tensor = self._raw.get(raw)
             if raw_tensor is not None and str(raw_tensor.tensor_type.name) in self._QUANTIZED:
@@ -632,11 +711,14 @@ class GGUFCheckpoint:
             raise ImporterError(f"GGUF tensor {key!r} is missing.")
         raw_type = str(tensor.tensor_type.name)
         shape = tuple(int(value) for value in reversed(tuple(tensor.shape)))
-        if key.endswith("linear_attn.conv1d.weight") and len(shape) == 2:
+        if key.endswith(("linear_attn.conv1d.weight", ".ple.conv1d.weight")) and len(shape) == 2:
             # GGUF writes this [out_channels, kernel] tensor with reversed
             # dimensions.  The importer contract is HF's [out, 1, kernel].
             shape = (shape[0], 1, shape[1])
         physical_shape = tuple(int(value) for value in tensor.data.shape)
+        if (rows := self._row_slices.get(key)) is not None:
+            shape = (rows.stop - rows.start, *shape[1:])
+            physical_shape = (shape[0], *physical_shape[1:])
         if raw_type in self._QUANTIZED:
             # Logical dimensions describe decoded matrix elements; storage
             # is explicitly packed UINT8, never an FP8 or dense weight tensor.
@@ -658,7 +740,7 @@ class GGUFCheckpoint:
             key,
             dtype,
             shape,
-            self.path.name,
+            self._tensor_files[raw_key].name,
             quant_type=raw_type if raw_type in self._QUANTIZED else None,
             physical_shape=physical_shape,
         )
@@ -688,7 +770,11 @@ class GGUFCheckpoint:
         # only values currently materialized by the compiler-side loader.
         import numpy as np
         values = np.asarray(tensor.data)
+        if key in self._row_slices:
+            values = values[self._row_slices[key]]
         if str(tensor.tensor_type.name) == "BF16":
+            if values.dtype == np.uint8:
+                values = values.view("<u2")
             values = (values.astype(np.uint32) << 16).view(np.float32)
         if key in self._aliases and self._config["model_type"] != "qwen3":
             # GGML stores the actual decay coefficient and RMS multiplier;
@@ -698,7 +784,8 @@ class GGUFCheckpoint:
                 if not np.all(values < 0):
                     raise ImporterError(f"GGUF SSM decay {key!r} must be strictly negative.")
                 values = np.log(-values)
-            elif key.endswith("norm.weight") and not key.endswith("linear_attn.norm.weight"):
+            elif (key.endswith(("norm.weight", ".ple.norm_key.weight", ".ple.norm_query.weight",
+                                ".ple.norm_conv.weight")) and not key.endswith("linear_attn.norm.weight")):
                 values = values - 1.0
         # Scalar metadata is the only GGUF payload materialized by the loader;
         # copy the read-only memmap before handing it to PyTorch so callers do
@@ -717,8 +804,20 @@ class GGUFCheckpoint:
         info = self.tensor_info(key)
         if info.quant_type is None:
             return None
-        tensor = self._raw[self._aliases.get(key, key)]
-        return TensorByteRange(self.path, int(tensor.data_offset), int(tensor.n_bytes), info.quant_type)
+        raw = self._aliases.get(key, key)
+        tensor = self._raw[raw]
+        offset, size = int(tensor.data_offset), int(tensor.n_bytes)
+        if (rows := self._row_slices.get(key)) is not None:
+            row_bytes = size // tensor.data.shape[0]
+            offset += rows.start * row_bytes
+            size = (rows.stop - rows.start) * row_bytes
+        return TensorByteRange(self._tensor_files[raw], offset, size, info.quant_type)
+
+    def source_file_digest(self, path: str | Path) -> str:
+        source = Path(path).resolve()
+        if source not in self._digest_sources:
+            raise ImporterError(f"Digest source {source} is not a resolved checkpoint shard.")
+        return _source_digest(source, self._source_digests)
 
     def cache_identity(self, keys: Iterable[str]) -> Mapping[str, Any]:
         stat = self.path.stat()
@@ -732,7 +831,7 @@ class GGUFCheckpoint:
                 "quant_type": info.quant_type,
                 "physical_shape": None if info.physical_shape is None else list(info.physical_shape),
             })
-        return {
+        identity = {
             "schema": "flagmega.gguf-checkpoint-cache-identity/v2",
             "path": str(self.path),
             "device": stat.st_dev,
@@ -741,9 +840,20 @@ class GGUFCheckpoint:
             "mtime_ns": stat.st_mtime_ns,
             "tensors": tensors,
         }
+        if len(self._readers) > 1:
+            identity["shards"] = [
+                {"path": str(path), "device": shard.st_dev, "inode": shard.st_ino,
+                 "size": shard.st_size, "mtime_ns": shard.st_mtime_ns}
+                for path in self._readers for shard in (path.stat(),)
+            ]
+        return identity
 
     def _metadata(self, key: str, default: Any = None) -> Any:
-        field = self._reader.get_field(key)
+        return self._reader_metadata(self._reader, key, default)
+
+    @staticmethod
+    def _reader_metadata(reader, key: str, default: Any = None) -> Any:
+        field = reader.get_field(key)
         if field is None:
             return default
         try:
@@ -757,8 +867,13 @@ class GGUFCheckpoint:
             return self._build_qwen3_config()
         if arch == "dflash":
             return self._build_dflash_config()
+        if arch == "qwen4exp":
+            from flagmega.importer.qwen4_moe.gguf import config_from_gguf
+            return config_from_gguf(self)
         if arch not in {"qwen35", "qwen3next"}:
-            raise ImporterError(f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen3next or dflash.")
+            raise ImporterError(
+                f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen3next, qwen4exp or dflash."
+            )
         hidden = _gguf_positive_int(self._metadata(f"{arch}.embedding_length"), "embedding_length")
         intermediate = _gguf_positive_int(self._metadata(f"{arch}.feed_forward_length"), "feed_forward_length")
         layers = _gguf_positive_int(self._metadata(f"{arch}.block_count"), "block_count")
@@ -915,6 +1030,9 @@ class GGUFCheckpoint:
 
     def _build_aliases(self) -> dict[str, str]:
         aliases: dict[str, str] = {}
+        if self._metadata("general.architecture") == "qwen4exp":
+            from flagmega.importer.qwen4_moe.gguf import tensor_aliases
+            return tensor_aliases(self._raw, self._QWEN_PREFIX, self._metadata("qwen4exp.ple.layers", ()))
         if self._metadata("general.architecture") == "dflash":
             return aliases  # DFlash norms are GGML multipliers, not Qwen zero-centred HF weights.
         prefix = "model." if self._metadata("general.architecture") == "qwen3" else self._QWEN_PREFIX

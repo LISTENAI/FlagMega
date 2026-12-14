@@ -1,106 +1,117 @@
 # Developer skill
 
-`skills/flagmega-developer/` is an agent workflow for **optimization**, not a wrapper around
-the CLI. It adds scoped roles, signed revisions, profiling references, and workspace tools on
-top of the compiler's stage boundaries. Use it when the task is "make this model faster and
-prove it"; use the plain CLI when the task is "compile this model".
+`skills/flagmega-developer/` turns "make this model faster and prove it" into
+a workflow that code enforces. The workflow itself is the `flagmega opt`
+subcommand: an append-only state machine that refuses illegal steps, binds
+every candidate to a verified artifact, and moves the best result only on a
+gain outside the noise band. The skill tells an orchestrating agent how to
+drive it, and ships the prompts for the experts and the jobs it dispatches.
+Use it when the task is optimization; use the plain CLI when the task is
+"compile this model".
 
 ## What it is
 
 | Piece | Contents |
 | --- | --- |
-| `SKILL.md` | The entry point: workflow, checklist, index, lessons. |
-| `references/agents/` | Eight role definitions: orchestrator, graph expert/optimizer/profiler, kernel expert/optimizer/profiler, reviewer. |
-| `references/kernel-trace-method.md` | How to capture and map kernel spans. |
-| `references/workspace-layout.md` | The workspace, revision, and signature contract. |
-| `assets/workspace-templates/` | Deliverables and figure templates. |
-| `assets/revision-templates/` | Plan and tracking templates. |
-| `assets/report-templates/` | Agent reports, optimization traces, trace entries. |
-| `assets/kernel-swimlane/`, `assets/workspace-figures/` | Canonical figure schemas and examples. |
-| `scripts/workspace.py`, `scripts/dashboard.py`, `scripts/validate_trace.py` | Workspace management, dashboard rendering, trace validation. |
-| `scripts/render_kernel_swimlane.py`, `scripts/render_workspace_figures.py` | Figure rendering from pinned sources. |
+| `SKILL.md` | The orchestrator's contract: every turn, the two phases, measurements, figures. |
+| `references/workflow.md` | Phases, the big-loop stages, plans, jobs, gates, waivers, stopping. |
+| `references/roles.md` | Who writes what, and the `result.json` every codex job returns. |
+| `references/measurement.md` | Boundaries, runs, statistics, the noise band, disputes. |
+| `references/sota.md` | Finding, measuring, and pinning SOTA (vLLM, SGLang, TRT-LLM, llama.cpp, Strata). |
+| `references/figures.md` | The collector, the packaged templates, the dashboard. |
+| `references/kernel-trace-method.md` | The tool-recorded kernel swimlane, its INTEGRATE gate, and how to read it. |
+| `assets/prompts/` | Graph expert, kernel expert, executor, collector, verifier. |
+| `assets/examples/plan.json` | A plan the state machine accepts. |
+
+The CLI half lives in the package (`src/flagmega/optimize/`), so it is tested
+with the rest of the compiler; `tests/optimize/test_skill.py` checks that every
+command the skill prints parses and that the example plan is accepted.
+
+## Roles
+
+| Role | Model | Produces |
+| --- | --- | --- |
+| Orchestrator | the session's model | Dispatches, questions to the user, progress reports |
+| Graph expert | Opus 5.5, effort xhigh | The loop's plan: SOTA fusions mapped onto the IR, kernel units, per-op SOTA pins |
+| Kernel expert | Opus 5.5, effort xhigh | One kernel's approach, bound, measurement, and executor prompt |
+| Executor | `codex exec`, `gpt-6.2-sol`, effort xhigh | Code and timing runs, in a leased job |
+| Collector | `codex exec` | `flagmega opt figures collect` output and what changed |
+| Verifier | asynchronous job | A verdict on one measurement |
+
+Experts write plans, not numbers. Only a dispatched job on the task device
+produces a number, and only `flagmega opt measure` records it.
+
+## The run
+
+1. **Contract.** `flagmega opt init` drafts `optimize/task.yaml`; the user
+   answers every `ASK` (checkpoint, device, metric boundary, target), and
+   `flagmega opt init --answers ... --apply` freezes it.
+2. **Baseline.** `flagmega opt measure --kind baseline`, then `flagmega opt start`.
+3. **Stage 1 — match SOTA.** Measure the SOTA end-to-end reference. Each big
+   loop profiles, plans (the graph expert maps SOTA's fused operators onto the
+   IR), runs one small loop per kernel to 95% of its SOTA counterpart,
+   integrates, verifies the artifact, and measures. The gate is per operator
+   and end to end; if it does not pass, the run stops and asks the user.
+4. **Stage 2 — free optimization.** Any legal graph or kernel change. The run
+   stops at the task's target, after three no-gain loops, on budget, or when
+   the user says so.
+
+Every stage boundary is a command the state machine checks; see
+[`references/workflow.md`](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/references/workflow.md).
+
+## Staying on the workflow
+
+Long runs drift: the orchestrator forgets the flow or polls a job instead of
+waiting for it. The project's committed Claude Code hooks
+(`.claude/settings.json`, implemented by the stdlib-only
+`src/flagmega/optimize/hook.py`) keep it on track while a run is active:
+
+| Hook | Does |
+| --- | --- |
+| `SessionStart` (startup, resume, clear, compact), `UserPromptSubmit` | Injects the contract and `flagmega opt brief` — the next action — into context |
+| `PreToolUse` (Bash, Write, Edit, MultiEdit, NotebookEdit) | Refuses polling while jobs run, a direct `codex exec`, and any write to the run state |
+| `Stop` | Refuses to end a turn while jobs run with nothing waiting on them |
+
+Every hook fails open: without an active run, or on any error, it does nothing.
+`FLAGMEGA_OPT_WORK_DIR` names the run explicitly when the session's working
+directory is elsewhere. Other agents get the same contract from `SKILL.md` and
+`flagmega opt brief`; the hooks only make it hard to ignore.
 
 ## Install
 
-Copy or symlink the directory into your agent's skills directory. For Codex, the default is
-`$CODEX_HOME/skills` (usually `~/.codex/skills`):
+Claude Code picks up the project skill and hooks from the checkout. For Codex,
+copy the directory into the skills directory (`$CODEX_HOME/skills`, usually
+`~/.codex/skills`):
 
 ```sh
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
 cp -R skills/flagmega-developer "${CODEX_HOME:-$HOME/.codex}/skills/"
 ```
 
-For a project-scoped Claude Code skill, use the project's skills directory:
-
-```sh
-mkdir -p .claude/skills
-cp -R skills/flagmega-developer .claude/skills/
-```
-
-Agents that do not support skills can read
-[`SKILL.md`](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/SKILL.md) directly; it is self-contained.
-
-## The eight roles
-
-| Role | Owns |
-| --- | --- |
-| **Orchestrator** | The flow, the dashboard, assignments, leases, gates, and transitions. |
-| **Graph expert** | Whether a legal, useful graph transformation exists, and its expected effect. |
-| **Graph optimizer** | Implements and evaluates graph revisions. |
-| **Kernel expert** | Whether a kernel-level change is worth doing, and its theoretical bound. |
-| **Kernel optimizer** | Implements and evaluates kernel revisions. |
-| **Graph profiler** | Captures kernel spans and builds the graph/operator evidence chain. |
-| **Kernel profiler** | Runs NCU and produces the kernel-level evidence. |
-| **Reviewer** | Independently verifies acceptance and seals the snapshot. |
-
-The orchestrator writes `WORK_DIR/dashboard.md`; only the orchestrator writes it. Every
-revision has a versioned plan, append-only tracking, and authentic scoped signatures. A
-numerical pass, a completed build, or a theoretical bound cannot establish a milestone on
-its own.
-
-## The cycle
-
-1. **Freeze** objective, reference, workload, environment, and acceptance; measure a baseline.
-2. **Open** a milestone/revision with a plan and tracking; profile, analyze, finalize the plan.
-3. **Implement and evaluate** the revision; retain every attempt and its evidence.
-4. **Freeze** the declared primary result and its actual acceptance state. A new hypothesis
-   starts a new revision, even if the previous one is still pending.
-
-A clear, measured win with complete acceptance closes the milestone. A tie or a regression is
-kept; it is not deleted.
-
-## Evidence rules
-
-- Figures are inputs to decisions, not decoration. `graph-trace.svg` shows captured start/end
-  times for every executed kernel invocation, mapped back to its TIR source/callsite.
-  `operator-latency.svg` derives its ranking from the same trace and identity map.
-- A whole decode interval cannot supply inner-operator durations.
-- Missing data stays pending; it is never zero or synthetic.
-- `artifacts/` has exactly two directories: `generated/` for the latest actual codegen and
-  `ir/` for the latest genuine IR dumps. Everything else lives under `.local/`.
-- Performance history gets one point per revision and one per completed milestone; trials and
-  repeated measurements stay in the evidence packet.
+Agents without skill support can read
+[`SKILL.md`](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/SKILL.md)
+directly; it is self-contained.
 
 ## When to use it
 
 | Task | Use the skill? |
 | --- | --- |
 | Compile a model, run it, verify it | No — the CLI and [First model](../start/first-model.md) are enough. |
-| Decide whether a kernel change is worth it | Yes — the expert/optimizer/profiler split is the point. |
-| Produce a defensible performance report | Yes — the revision and evidence rules prevent cherry-picking. |
+| Make a model faster on a named card and prove it | Yes. |
+| Match or beat a reference implementation | Yes — stage 1 is exactly that. |
 | Add a target or a pass | No — use [Compiler contracts](../internals/compiler-contracts.md) and `CONTRIBUTING.md`. |
 
 ## Guardrails
 
 The skill inherits the [agent guardrails](README.md#guardrails). In addition:
 
-- Do not claim a milestone from a plan, a build, or a bound.
-- Do not reuse evidence across a changed plan, source, artifact, or workload.
-- Do not render a figure without a pinned source.
-- Do not let the reviewer and the optimizer be the same signature.
+- A plan, a build, or a bound is not a result; only a recorded measurement is.
+- A gain inside the noise band is a tie, and is reported as one.
+- A number from another device is a different result, not a comparison.
+- Figures come from `flagmega opt figures collect`, never from a hand-written source.
 
 ## Next
 
-- [`SKILL.md`](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/SKILL.md) — the full workflow.
-- [Workspace layout](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/references/workspace-layout.md) — revisions and signatures.
+- [`SKILL.md`](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/SKILL.md) — the orchestrator's contract.
+- [CLI reference: `flagmega opt`](../reference/cli.md#flagmega-opt) — every subcommand.
 - [Benchmarking](../guides/benchmarking.md) — the measurement contract the skill assumes.

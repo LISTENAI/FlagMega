@@ -7,7 +7,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.embedding import Embedding, embedding
+from flagmega.ir.ops.nn.embedding.token_embedding import Embedding, embedding
 
 torch = pytest.importorskip("torch")
 

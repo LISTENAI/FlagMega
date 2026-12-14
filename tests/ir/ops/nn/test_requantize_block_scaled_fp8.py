@@ -11,7 +11,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError, IRVerificationError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator, materialize_constant_assets
-from flagmega.ir.ops.nn.requantize_block_scaled_fp8 import RequantizeBlockScaledFP8
+from flagmega.ir.ops.nn.quantized.requantize_block_scaled_fp8 import RequantizeBlockScaledFP8
 from flagmega.passes import freeze_constant_islands
 
 

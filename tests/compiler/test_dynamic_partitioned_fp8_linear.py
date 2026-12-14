@@ -56,7 +56,7 @@ def test_dynamic_fp8_recipe_covers_whole_part_token_row_tiles(tmp_path, kind, to
 @pytest.mark.parametrize('wrong_mapping', [{'work_size': 6}, {'tile_size': 64}])
 def test_dynamic_fp8_rejects_scalar_flattening_across_partition_tails(wrong_mapping):
     from copy import deepcopy
-    from flagmega.codegen.triton.partitioned_block_scaled_linear_renderer import partitioned_block_scaled_linear_call
+    from flagmega.codegen.triton.renderers.quantized.partitioned_block_scaled_linear_renderer import partitioned_block_scaled_linear_call
     from flagmega.errors import CodegenError
     module = Compiler().compile(dynamic_fp8_projection_graph(tokens=1, n=83, k=4096, parts=4)).module
     raw, = deepcopy(describe_tir_package(module)['render_calls'])

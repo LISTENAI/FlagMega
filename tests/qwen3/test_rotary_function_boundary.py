@@ -7,7 +7,7 @@ import torch
 
 from flagmega.evaluator import TorchEvaluator, CheckpointWeightResolver, create_paged_attention_state
 from flagmega.importer import Qwen3ModelImporter
-from flagmega.ir.ops.nn.rotary_embedding import RotaryEmbedding
+from flagmega.ir.ops.nn.attention.rotary_embedding import RotaryEmbedding
 from flagmega.passes.functions.graph import function_nodes
 from .helpers import full_checkpoint
 

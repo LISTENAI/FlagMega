@@ -42,7 +42,6 @@ from flagmega.passes.auto_distributed.qkv_rope_with_cache_provider import (
 from flagmega.passes.auto_distributed.realization import (
     DistributedReshardRealizationPolicy,
     FttDistributedReshardRealizationPolicy,
-    NttDistributedReshardRealizationPolicy,
 )
 from flagmega.passes.auto_distributed.rope_provider import RoPECandidateProvider
 from flagmega.passes.auto_distributed.sparse_experts_providers import (
@@ -50,6 +49,9 @@ from flagmega.passes.auto_distributed.sparse_experts_providers import (
     SparseExpertsCombineCandidateProvider,
     SparseExpertsDispatchCandidateProvider,
     SparseExpertsDownCandidateProvider,
+    GatedBlockScaledMatMulCandidateProvider,
+    RoutedBankDownCandidateProvider,
+    RoutedBankGateUpCandidateProvider,
     SparseExpertsGateUpCandidateProvider,
 )
 from flagmega.passes.auto_distributed.split_candidates import (
@@ -70,7 +72,6 @@ _DISTRIBUTION_ADAPTER_OPS = frozenset({
 
 
 class FttDistributionPolicy:
-    backend = "ftt"
     """FTT providers and realization over target-supplied physical meshes."""
 
     def __init__(
@@ -88,7 +89,7 @@ class FttDistributionPolicy:
         )
         self._reshard_realization_policy = (
             reshard_realization_policy
-            or (NttDistributedReshardRealizationPolicy() if self.backend == "ntt" else FttDistributedReshardRealizationPolicy())
+            or FttDistributedReshardRealizationPolicy()
         )
 
     @property
@@ -99,7 +100,7 @@ class FttDistributionPolicy:
             for value in self._placements
         )
         return (
-            f"{self.backend}-auto-distributed/v11("
+            "ftt-auto-distributed/v11("
             f"placements={placements},"
             f"split={self._split_candidate_provider.identity})"
         )
@@ -116,6 +117,9 @@ class FttDistributionPolicy:
         registry.add(MatMulCandidateProvider())
         registry.add(PackedMatMulCandidateProvider())
         registry.add(MatMulGluCandidateProvider())
+        registry.add(GatedBlockScaledMatMulCandidateProvider())
+        registry.add(RoutedBankGateUpCandidateProvider())
+        registry.add(RoutedBankDownCandidateProvider())
         registry.add(SparseExpertsGateUpCandidateProvider())
         registry.add(SparseExpertsDownCandidateProvider())
         registry.add(PartitionedSparseExpertsDownCandidateProvider())
@@ -140,6 +144,11 @@ class FttDistributionPolicy:
         registry.add(
             TypeInferenceCandidateProvider(
                 frozenset({
+                    "nn.vectorized_rms_norm",
+                    "tensors.cast",
+                    "tensors.pad",
+                    "tensors.permute",
+                    "tensors.slice_to_shape",
                     "math.div",
                     "math.exp",
                     "math.sigmoid",
@@ -150,13 +159,24 @@ class FttDistributionPolicy:
                     "nn.kda_convolution",
                     "nn.kda_input_projection",
                     "nn.interleaved_projection",
+                    "nn.hyper_inject",
+                    "nn.hc_pre_norm",
+                    "nn.hc_pre_down_gate",
+                    "nn.hc_pre_collapse",
                     "nn.partitioned_linear",
                     "nn.partitioned_block_scaled_linear",
                     "nn.kda_recurrent_core",
                     "nn.kda_gated_recurrent_core",
                     "nn.kda_gated_step",
+                    "nn.qsa_indexer",
+                    "nn.ple_gate",
+                    "nn.ple_short_conv",
+                    "nn.ple_grouped_gate",
+                    "nn.ple_gated_norm",
                     "nn.dsa_indexer",
                     "nn.dsa_paged_attention",
+                    "nn.dsa_paged_attention_gated",
+                    "nn.rms_norm_rope",
                     "nn.mla_projection",
                     "nn.staged_routing",
                     "nn.delta_rule_coefficients",
@@ -169,6 +189,7 @@ class FttDistributionPolicy:
                     "nn.l2_normalization",
                     "nn.gdn_state_slice",
                     "nn.rms_norm",
+                    "ftt.paged_attention_split",
                     "nn.update_paged_attention_kv_cache",
                     "nn.update_paged_attention_kv_cache_pair",
                     "ftt.vectorized_cast",
@@ -180,23 +201,18 @@ class FttDistributionPolicy:
                     "tensors.top_k",
                     "tensors.pack",
                     "tensors.reshape",
-                    "tensors.unpack", 'ntt.vectorized_cast'})))
-        from flagmega.ir.ops.nn.routed_experts import ROUTED_STAGES
+                    "tensors.unpack"})))
+        from flagmega.ir.ops.nn.moe.routed_experts import ROUTED_STAGES
         registry.add(BroadcastCandidateProvider(frozenset(ROUTED_STAGES)))
         registry.add(BroadcastCandidateProvider(frozenset({
-            "math.vectorized_matmul",
             "nn.fp32_router_logits",
             # The mHC stages contract the hidden axis inside the Sinkhorn
             # normalization and reject any non-broadcast operand in their own
             # inference, so replication is the only legal layout today.
             "nn.mhc_post",
+            "nn.gated_residual_inject",
             "nn.mhc_pre",
             "nn.rotary_embedding",
-            "nn.vectorized_rms_norm",
-            "tensors.cast",
-            "tensors.pad",
-            "tensors.permute",
-            "tensors.slice_to_shape",
         })))
 
     def reshard_realization_policy(self) -> DistributedReshardRealizationPolicy:
@@ -256,6 +272,7 @@ def lower_vectorization_contracts(module: IRModule) -> IRModule:
     # constructed directly and carry no vectorization provenance.
     pending = [
         node.id for node in module.nodes if node.op in native_vector_ops
+        or (node.op == "math.block_scaled_matmul" and node.attrs.get("weight_encoding") is not None)
         or vectorization_root(node) in native_vector_roots
         or node.id in native_vector_roots and node.metadata.get("vectorized_from") is not None
         or (
@@ -575,7 +592,7 @@ def lower_vectorization_contracts(module: IRModule) -> IRModule:
             parent = module.node_map[node.inputs[0]]
             candidate = (metadata.get("vectorization_candidate") if parent.op in {
                 "ftt.add_norm_stats",
-                "ftt.matmul_norm_stats", 'ntt.add_norm_stats', 'ntt.matmul_norm_stats'} and int(node.attrs.get("index", -1)) == 0 else None)
+                "ftt.matmul_norm_stats"} and int(node.attrs.get("index", -1)) == 0 else None)
             if candidate is not None:
                 metadata.update({
                     "selected_vectorization": str(candidate),
@@ -743,6 +760,17 @@ def lower_vectorization_contracts(module: IRModule) -> IRModule:
             attrs=definition.ir_attrs(normalized_attrs),
             metadata={**metadata, "prepared_from_vectorization": True},
         )
+        if node.op == "tensors.slice_to_shape" and tensor_of(prepared.type).shape != tensor_of(node.type).shape:
+            # A distributed operand can retain its physical padding when the
+            # vectorized compute is reconstructed. Keep the logical crop.
+            uncropped = replace(prepared, id=f"{prepared.id}.uncropped.compute")
+            while uncropped.id in node_ids or uncropped.id in prepared_by_id:
+                uncropped = replace(uncropped, id=f"{uncropped.id}.view")
+            nodes.append(uncropped)
+            prepared_by_id[uncropped.id] = uncropped
+            crop = get_definition(node.op).prepare((uncropped,), node.attrs)
+            prepared = replace(node, inputs=(uncropped.id,), type=crop.result_type, attrs=crop.attrs,
+                               effect=crop.effect, metadata={"introduced_by": "LowerVectorizationContracts"})
         nodes.append(prepared)
         prepared_by_id[prepared.id] = prepared
     live = {node.id for node in nodes}
@@ -906,8 +934,4 @@ def _peel_vector_operand(
     )
 
 
-class NttDistributionPolicy(FttDistributionPolicy):
-    backend = "ntt"
-
-
-__all__ = ["FttDistributionPolicy", "NttDistributionPolicy", "lower_vectorization_contracts"]
+__all__ = ["FttDistributionPolicy", "lower_vectorization_contracts"]

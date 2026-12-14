@@ -1,0 +1,32 @@
+# flagmega-kernel: ple_gated_norm/decode
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro gated_norm(call) %}
+    d = tl.arange(0, {{ call.tile }})
+    active = d < {{ call.width }}
+    batch = group // {{ call.groups }}
+    gate = tl.load({{ call.gate }} + group)
+    value = tl.load({{ call.value }} + batch * {{ call.width }} + d, mask=active, other=0.)
+    scale_group = group{% if call.conv_scale_broadcast %} % {{ call.groups }}{% endif %}
+
+    scale = tl.load({{ call.conv_scale }} + scale_group * {{ call.width }} + d, mask=active, other=0.)
+    gated = gate * value
+    norm = tl.rsqrt(tl.sum(gated * gated, 0) / {{ call.width }} + {{ call.epsilon }})
+    offset = group * {{ call.width }} + d
+    tl.store({{ call.result_0 }} + offset, gated, mask=active)
+    tl.store({{ call.result_1 }} + offset, (gated * norm) * scale, mask=active)
+{%- endmacro %}
+{% for call in render_calls %}
+{% if call.family == "ple_gated_norm" and call.variant == "decode" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.independent %}
+    group = tl.program_id(0)
+{{ gated_norm(call) }}
+{% else %}
+    if {{ call.writer_active }}:
+        for group in tl.range(0, {{ call.tasks }}):
+{{ gated_norm(call) | indent(8, true) }}
+{% endif %}
+{% endif %}
+{% endfor %}

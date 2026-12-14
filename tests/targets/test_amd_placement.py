@@ -7,10 +7,10 @@ from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.importer import import_qwen3_model
 from flagmega.options import CompileOptions, parse_placement
-from flagmega.targets.amd_gfx1100 import AmdGfx1100Target, AmdGfx1100TargetNtt
-from flagmega.targets.amd_gfx1201 import AmdGfx1201Target, AmdGfx1201TargetNtt
+from flagmega.targets.amd_gfx1100 import AmdGfx1100Target
+from flagmega.targets.amd_gfx1201 import AmdGfx1201Target
 
-RDNA_TARGETS = [AmdGfx1100Target, AmdGfx1201Target, AmdGfx1100TargetNtt, AmdGfx1201TargetNtt]
+RDNA_TARGETS = [AmdGfx1100Target, AmdGfx1201Target]
 
 pytest.importorskip("torch")
 
@@ -44,11 +44,10 @@ def test_rdna_with_placement_only_changes_the_mesh(target_type):
         base.with_placement("yx=8x24/bb")
 
 
-@pytest.mark.parametrize("backend", [None, "ntt"])
-def test_cli_placement_reaches_the_rdna_target(backend):
-    options = CompileOptions(target="amd-gfx1100", target_backend=backend, placement=parse_placement("yx=8x24/bb"))
+def test_cli_placement_reaches_the_rdna_target():
+    options = CompileOptions(target="amd-gfx1100", placement=parse_placement("yx=8x24/bb"))
     assert Compiler(options).target.options.placements == (WIDE, )
-    assert Compiler(CompileOptions(target="amd-gfx1100", target_backend=backend)).target.options.placements == (
+    assert Compiler(CompileOptions(target="amd-gfx1100")).target.options.placements == (
         DEFAULT, )
 
 
@@ -62,9 +61,9 @@ def test_rdna_split_plan_on_the_wide_mesh_keeps_heads_sharded():
         head_dim=8,
         vocab=64,
     )
-    options = CompileOptions(target="amd-gfx1100", target_backend="ntt", placement=parse_placement("yx=8x24/bb"))
+    options = CompileOptions(target="amd-gfx1100", placement=parse_placement("yx=8x24/bb"))
     module = Compiler(options).compile(import_qwen3_model(checkpoint), stop_after="decompose-paged-attention").module
-    partials = [node for node in module.nodes if node.op == "ntt.paged_attention_partial"]
+    partials = [node for node in module.nodes if node.op == "ftt.paged_attention_partial"]
     assert partials
     # 24 heads divide the x extent 24, so the default y context split already keeps them sharded.
     assert {(node.attrs["split_hierarchy_axis"], node.attrs["split_count"]) for node in partials} == {(0, 8)}

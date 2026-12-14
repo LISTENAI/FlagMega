@@ -35,7 +35,7 @@ def test_portable_elementwise_candidates_have_real_generic_templates(op, variant
     assert candidate.facts["portable_triton"] is True
     assert "requires" not in candidate.facts
     assert TritonTemplateRegistry().resolve(KernelTemplateSpec("elementwise", variant, "nvidia",
-                                                               "sm90")) == f"kernels/elementwise/{variant}.py.jinja"
+                                                               "sm90")) == f"kernels/elementwise/elementwise/{variant}.py.jinja"
 
 
 def test_lowering_rejects_unreviewed_op_instead_of_fabricating_generic_kernel():

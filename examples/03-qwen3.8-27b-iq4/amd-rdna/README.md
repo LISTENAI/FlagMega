@@ -20,7 +20,7 @@ greedy sampling. Weights stay packed IQ4_XS from the IR to GPU memory.
   `llama_performance.py`.
 - Three interleaved FlagMega / llama.cpp rounds of three repeats per workload
   (alternating which runs first); the table gives the median of the round medians.
-  Every run is in [`figures/data/backend-comparison.json`](figures/data/backend-comparison.json).
+  The local `figures/data/backend-comparison.json` records every run.
   ROCm 7.2.4, PyTorch 2.10.0+rocm7.2.4, FlagTree revision from
   [`ci/flagtree-ref.txt`](../../../ci/flagtree-ref.txt), measured 2026-12-05. rocm-smi
   reports performance level `auto` on both cards; these records were read on 2026-12-06,
@@ -186,9 +186,7 @@ python "$EXAMPLE/measure_rounds.py" --arch $ARCH --artifact "$TRIALS/$ARCH/artif
 
 ```
 
-`compile.py` runs the `flagmega` CLI with `--target amd-$ARCH --target-backend ntt`:
-the GDN layers and native IQ4_XS weights lower through the PyNTT graph backend,
-while the AMD targets default to PyFTT. `benchmark.py` reports ms/token, GB/s and
+`compile.py` runs the `flagmega` CLI with `--target amd-$ARCH`. `benchmark.py` reports ms/token, GB/s and
 whether the tokens are accepted against llama.cpp. Run GPU jobs one at a time, on
 an otherwise idle GPU, and alternate the FlagMega / llama.cpp order between rounds.
 On a multi-GPU host, check the `HIP_VISIBLE_DEVICES` index against the PCI bus,

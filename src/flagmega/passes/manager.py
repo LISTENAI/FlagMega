@@ -116,7 +116,7 @@ class PassManager:
         self._analyses.register(provider)
         return self
 
-    def run(self, module: IRModule) -> PassResult:
+    def run(self, module: IRModule, *, after_pass: Callable[[IRModule], None] | None = None) -> PassResult:
         if not self._frozen:
             self._close_egraph_group()
         self._frozen = True
@@ -150,6 +150,8 @@ class PassManager:
                         with pass_context(context):
                             current = verify_module(module_pass.run(current))
                     elapsed_ms = (time.perf_counter() - started) * 1000.0
+                    if after_pass is not None:
+                        after_pass(current)
                     after = pass_dumper.dump_module(current, "After", category=DumpFlags.PASS_IR)
                 executed.append(module_pass.name)
                 removed = self._analyses.finish_pass(

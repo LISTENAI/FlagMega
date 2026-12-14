@@ -2,11 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepared direct C-launcher wrapper for FlagTree Triton kernels.
 
-This is a Python-native restructuring of the prepared-launch contract used by
-``../nncase/pyntt/pyntt/runtime/triton.py`` at nncase commit 2823f485.  It does
-not require a fork-only ``JITFunction.prepare`` method: compilation happens
-once through the local JIT API, then steady-state launches call the compiled
-C launcher directly.
+The wrapper compiles once through the local JIT API. Steady-state launches
+call the compiled C launcher directly.
 """
 
 from __future__ import annotations
@@ -213,6 +210,9 @@ class PreparedKernel:
         finally:
             if token is not None:
                 _allocation._allocator.reset(token)
+
+
+_BASE_PREPARED_LAUNCH = PreparedKernel.launch
 
 
 def _compiled_pointer_alignments(compiled, arguments):

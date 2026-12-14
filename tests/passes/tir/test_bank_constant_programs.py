@@ -5,7 +5,7 @@
 from flagmega import ir as fm
 from flagmega.ir.ops.core import construction_scope
 from flagmega.passes.functions.absorb_bank_transforms import absorb_bank_parameter_transforms
-from flagmega.passes.tir.fuse_bank_qkv_weights import fuse_bank_qkv_weights
+from flagmega.passes.tir.bank_qkv_weights import fuse_bank_qkv_weights
 
 
 def _module(*, dynamic_scale=False, shared=False, different_row=False):

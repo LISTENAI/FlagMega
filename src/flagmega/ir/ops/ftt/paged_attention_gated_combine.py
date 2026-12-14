@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 
+from flagmega.ir.ops.ftt.paged_attention_combine import combine_cost_factors
 from flagmega.errors import IRSchemaError
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.memory_effect import MemoryEffect
@@ -52,6 +53,10 @@ class PagedAttentionGatedCombine(OpDefinition):
         value = PagedAttentionCombine.evaluate(node, arguments[:3], context)
         gate = cls.gate.read(arguments)
         return (value * gate.float().sigmoid().to(gate.dtype)).to(value.dtype)
+
+    @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        return combine_cost_factors(inputs, attrs, return_type)
 
     @classmethod
     def cost(cls, node):

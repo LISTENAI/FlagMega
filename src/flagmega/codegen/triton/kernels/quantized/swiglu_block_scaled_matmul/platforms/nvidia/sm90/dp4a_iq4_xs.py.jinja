@@ -1,0 +1,15 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: swiglu_block_scaled_matmul/dp4a_iq4_xs platform=nvidia architecture=sm90
+from flagmega.codegen.triton.renderers.quantized.swiglu_block_scaled_matmul import iq4_swiglu_rows
+
+{% for call in render_calls if call.family == "swiglu_block_scaled_matmul" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% set activation, gate, up, result = call.pointers %}
+    row = tl.program_id(0) * {{ call.tile }}
+    weight_offset = row * {{ (call.k // 256) * 136 }}
+    iq4_swiglu_rows({{ activation }}, {{ gate }} + weight_offset, {{ up }} + weight_offset, {{ result }} + row,
+                    {{ call.k }}, {{ call.tile }}, {{ call.warps }},
+                    {{ call.gate_alignment }}, {{ call.up_alignment }}, {{ call.wide_source }},
+                    {{ call.exact_div }})
+{% endfor %}

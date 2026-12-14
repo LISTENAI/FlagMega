@@ -1,0 +1,86 @@
+{% set use_iq4_tle = use_iq4_tle | default(false) %}
+{% if use_iq4_tle %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_dequantize_1d_128 as _flagmega_ggml_q8_1_dequantize_1d_128
+
+{# Match the four-warp SIMT reduction order used by IQ4_XS DP4A v2. #}
+_flagmega_iq4_tile_layout = tl.constexpr(tle.gpu.BlockEncoding([1, 1], [16, 2], [{{ (num_warps | default(4)) // 4 }}, 4], [0, 1]))
+_flagmega_iq4_row_layout = tl.constexpr(tle.gpu.SlicedEncoding(1, _flagmega_iq4_tile_layout.value))
+_flagmega_iq4_k_layout = tl.constexpr(tle.gpu.SlicedEncoding(0, _flagmega_iq4_tile_layout.value))
+{% endif %}
+
+@triton.jit
+def _flagmega_iq4_xs_{% if gated_iq4 | default(false) %}gated_{% endif %}linear_local_tile(
+    source, weight, destination, weight_row_offsets_input, destination_offsets_input,
+    {% if gated_iq4 | default(false) %}gate, N: tl.constexpr, {% endif %}n_mask_input, K: tl.constexpr, Q8_1: tl.constexpr = False, Q8_1_FP32: tl.constexpr = False,
+    TN: tl.constexpr = {{ tn | default(16) }},
+):
+    """IQ4_XS GEMV over packed GGML bytes; storage stays quantized."""
+    weight_row_offsets = weight_row_offsets_input
+    destination_offsets = destination_offsets_input
+    n_mask = n_mask_input
+    weight_u8 = weight.to(tl.pointer_type(tl.uint8))
+    weight_f16 = weight.to(tl.pointer_type(tl.float16))
+    weight_u16 = weight.to(tl.pointer_type(tl.uint16))
+    accumulator = tl.zeros((TN,), tl.float32)
+    k_offsets = tl.arange(0, 128)
+{% if use_iq4_tle %}
+    if TN <= 16:
+        weight_row_offsets = tle.gpu.set_layout(weight_row_offsets, _flagmega_iq4_row_layout)
+        destination_offsets = tle.gpu.set_layout(destination_offsets, _flagmega_iq4_row_layout)
+        n_mask = tle.gpu.set_layout(n_mask, _flagmega_iq4_row_layout)
+        accumulator = tle.gpu.set_layout(accumulator, _flagmega_iq4_row_layout)
+        k_offsets = tle.gpu.set_layout(k_offsets, _flagmega_iq4_k_layout)
+{% endif %}
+    for k_start in tl.range(0, K, 128):
+        k = k_start + k_offsets
+        k_mask = k < K
+        block = k // 256
+        inside = k % 256
+        group = inside // 32
+        lane = inside % 32
+        byte_index = lane % 16
+        nibble = lane // 16
+        block_base = weight_row_offsets[:, None] + block[None, :] * 136
+        active = n_mask[:, None] & k_mask[None, :]
+        scale_l = tl.load(weight_u8 + block_base + 4 + group[None, :] // 2, mask=active, other=0)
+        scale_h = tl.load(weight_u16 + (block_base + 2) // 2, mask=active, other=0)
+        delta = tl.load(weight_f16 + block_base // 2, mask=active, other=0.0).to(tl.float32)
+        packed = tl.load(weight_u8 + block_base + 8 + group[None, :] * 16 + byte_index[None, :], mask=active, other=0)
+        source_value = tl.load(source + k, mask=k_mask, other=0.0).to(tl.float32)
+{% if use_iq4_tle %}
+        if TN <= 16:
+            scale_l = tle.gpu.set_layout(scale_l, _flagmega_iq4_tile_layout)
+            scale_h = tle.gpu.set_layout(scale_h, _flagmega_iq4_tile_layout)
+            delta = tle.gpu.set_layout(delta, _flagmega_iq4_tile_layout)
+            packed = tle.gpu.set_layout(packed, _flagmega_iq4_tile_layout)
+            source_value = tle.gpu.set_layout(source_value, _flagmega_iq4_k_layout)
+{% endif %}
+        scale_code = ((scale_l >> ((group[None, :] % 2) * 4)) & 0xF) | (((scale_h >> (group[None, :] * 2)) & 0x3) * 16)
+        scale = scale_code.to(tl.float32) - 32.0
+        code = tl.where(nibble[None, :] == 0, packed & 0xF, packed >> 4)
+        code_value = tl.where(code == 0, -127.0, tl.where(code == 1, -104.0, tl.where(code == 2, -83.0, tl.where(code == 3, -65.0, tl.where(code == 4, -49.0, tl.where(code == 5, -35.0, tl.where(code == 6, -22.0, tl.where(code == 7, -10.0, tl.where(code == 8, 1.0, tl.where(code == 9, 13.0, tl.where(code == 10, 25.0, tl.where(code == 11, 38.0, tl.where(code == 12, 53.0, tl.where(code == 13, 69.0, tl.where(code == 14, 89.0, 113.0)))))))))))))))
+        if Q8_1:
+{% if use_iq4_tle %}
+            if TN <= 16:
+                source_value = _flagmega_ggml_q8_1_dequantize_1d_128(source_value, group % 4, Q8_1_FP32)
+            else:
+                source_value = _flagmega_ggml_q8_1_dequantize(source_value, 128, Q8_1_FP32)
+{% else %}
+            source_value = _flagmega_ggml_q8_1_dequantize(source_value, 128, Q8_1_FP32)
+{% endif %}
+        accumulator += tl.sum(delta * scale * code_value * source_value[None, :], axis=1)
+{% if gated_iq4 | default(false) %}
+    for quadrant in tl.static_range(4):
+        coefficient = tl.load(gate + quadrant)
+{% if platform | default("") == "nvidia" %}
+        gated = tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, $2;", "=f,f,f",
+            [accumulator, coefficient], dtype=tl.float32, is_pure=True, pack=1,
+        )
+{% else %}
+        gated = accumulator * coefficient
+{% endif %}
+        tl.store(destination + quadrant * N + destination_offsets, gated, mask=n_mask)
+{% else %}
+    tl.store(destination + destination_offsets, accumulator.to(destination.dtype.element_ty), mask=n_mask)
+{% endif %}

@@ -9,7 +9,7 @@ from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig, create_paged_attention_state
 from flagmega.ir.fusion import Fusion
 from flagmega.ir.ops.core import get_definition
-from flagmega.codegen.triton.fusion import fusion_rules
+from flagmega.codegen.triton.layout.fusion import fusion_rules
 from flagmega.passes.rewriter import DataflowPass
 from flagmega.passes.shape_references import rebind_shape_only_view_users as rebind
 

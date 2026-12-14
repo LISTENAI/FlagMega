@@ -1,0 +1,11 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+from flagmega.codegen.triton.renderers.norm.norm_q8_sm120 import norm_apply_sm120_fast as _norm_apply_fast
+
+{% for call in render_calls if call.family == "norm_apply" and call.variant == "sm120_fast" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _norm_apply_fast({{ call.value }}, {{ call.stats }}, {{ call.scale }}, {{ call.bias }}, {{ call.bf16 }},
+                     {{ call.parameters.hidden_size }}, {{ call.epsilon }},
+                     {{ call.parameters.vec }}, {{ call.parameters.num_warps }})
+
+{% endfor %}

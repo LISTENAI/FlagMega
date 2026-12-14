@@ -1,0 +1,57 @@
+{
+  "entries": {
+    ".": {
+      "artifact_path": "/root/repos/FlagMega/examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/.local/cache/ftt-republish/decode1",
+      "artifact_sha256": "4a4a460425ce049c6d2721c88117b78f984b97bc3957cfcd0e274130a8fed1e4",
+      "files": {
+        "generated/generated_kernels.py": "ebea8b87bd05a37aa3189fdc1de77525f4f4d0fcd54a4a0bd38bbdc0931278cc",
+        "ir/bufferized_tir/final.script": "3d63d15ee653e1d9c3aed23a2b2849272cb7dea6b8e9a37b13760775161222b1",
+        "ir/unused_functions_removed/final.il": "78a8133b6f9c7a0af86df45af4f1fbbbbfd50013057d0521bac1a462ab33d747",
+        "ir/unused_functions_removed/final.py": "785eae4d6a6686983750f91c9fd78b60e1809423f92db9be931c42dd3b47511a"
+      },
+      "supersedes_artifact_sha256": "d7252bd4b9da816b1dc43873876389a1f218453f2ec37fd807e2c7716d620882",
+      "supersedes_kernels_sha256": "ebea8b87bd05a37aa3189fdc1de77525f4f4d0fcd54a4a0bd38bbdc0931278cc",
+      "target": "nvidia-sm120"
+    },
+    "mtp/draft_kv_t6": {
+      "artifact_path": "/root/repos/FlagMega/examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/.local/cache/ftt-republish/draft_kv_t6",
+      "artifact_sha256": "9c7106e0c352f69707daa4055be9130866bd97c0fdb099ca87a8ce45758aa21b",
+      "files": {
+        "mtp/draft_kv_t6/generated/generated_kernels.py": "0a0cc678ec6ce8b1f72e64ba6d054a300379945da95dc86259c690265fa24743",
+        "mtp/draft_kv_t6/ir/bufferized_tir/final.script": "d1fbef22b2609c3165db551d2b66045318029d0a0e0bb392d2b7020fcee0fcff",
+        "mtp/draft_kv_t6/ir/unused_functions_removed/final.il": "3dba519c5aaf6f7c8331ead89a36211c2be42b1ae01a6b4a98bfef53db4e023a",
+        "mtp/draft_kv_t6/ir/unused_functions_removed/final.py": "07c18bfb0fcbd01666775402638101a726b5b06b8efacc1cd195ca27666623fb"
+      },
+      "supersedes_artifact_sha256": "7992f53da54a1d1ac7b5964fcefe99ac4d51545de4e0b52202a2519b13e19106",
+      "supersedes_kernels_sha256": "0a0cc678ec6ce8b1f72e64ba6d054a300379945da95dc86259c690265fa24743",
+      "target": "nvidia-sm120"
+    },
+    "mtp/draft_mtp1": {
+      "artifact_path": "/root/repos/FlagMega/examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/.local/cache/ftt-republish/draft_mtp1",
+      "artifact_sha256": "d90a9dd4b2190c0de47a07e4d4cdd6d236b1d1d1e64f26b696ac8328569a5ba4",
+      "files": {
+        "mtp/draft_mtp1/generated/generated_kernels.py": "c111cfd3ec35aaaeed61b254409a8cff193e3e1f834f3441d8e4877d990b42a8",
+        "mtp/draft_mtp1/ir/bufferized_tir/final.script": "be5fc5048069778910cb7954fbd349a8bdfb9ecf02bc60fe63ea877e18c33de4",
+        "mtp/draft_mtp1/ir/unused_functions_removed/final.il": "6ec11f7b8c7b183a3c7997e38cc606eacd568df90ab974796ef7b61de98acd87",
+        "mtp/draft_mtp1/ir/unused_functions_removed/final.py": "de68e91d6a738711f24060ad3792723ba715af1b2597178b42337ac2447fff08"
+      },
+      "supersedes_artifact_sha256": "2f65a83601354f02adcb6c7765d0f0153334bf8c8f058be2049353568874137a",
+      "supersedes_kernels_sha256": "c111cfd3ec35aaaeed61b254409a8cff193e3e1f834f3441d8e4877d990b42a8",
+      "target": "nvidia-sm120"
+    },
+    "mtp/verify_t6": {
+      "artifact_path": "/root/repos/FlagMega/examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/.local/cache/ftt-republish/verify_t6",
+      "artifact_sha256": "8b57a12374a6686c75f891054d1b985fc7fefd5ce9e03824903d27f2f40af6df",
+      "files": {
+        "mtp/verify_t6/generated/generated_kernels.py": "79dee9ca78dce9cea460be40b9bf6353892009d21b0eb3d3e98cb690b1e58473",
+        "mtp/verify_t6/ir/bufferized_tir/final.script": "481cb04580735ff7f68bdc730d463fb0cac51d76bb71fbcfa2b3c777f2df14cd",
+        "mtp/verify_t6/ir/unused_functions_removed/final.il": "118f786b882a04b4f9c748b32d16d00497955446afb8424c6af347661e20b555",
+        "mtp/verify_t6/ir/unused_functions_removed/final.py": "e2e4883f5cc30b63e85b3938fe7049c47353d7d2e756ee300b38249e44b68644"
+      },
+      "supersedes_artifact_sha256": "3f45bc30fc7134e0159ad4657df908fda0b66652359c6f904eebda052a951bc9",
+      "supersedes_kernels_sha256": "79dee9ca78dce9cea460be40b9bf6353892009d21b0eb3d3e98cb690b1e58473",
+      "target": "nvidia-sm120"
+    }
+  },
+  "schema": "flagmega.optimize.published-artifacts/v1"
+}

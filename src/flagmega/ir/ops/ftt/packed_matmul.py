@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from math import prod
 
+from flagmega.ir.ops.distributed.boxing import chip_local_bytes
 from flagmega.errors import IRSchemaError
 from flagmega.ir.distributed_inference import placement_of, tensor_of
 from flagmega.ir.distributed_type import SBP, SBPPartial, SBPSplit, scale_split_units
@@ -260,16 +261,30 @@ class PackedMatMul(OpDefinition):
         chip_store = 0
         all_reduce_cycles = 0
         grid_synchronizations = 0
-        if (bool(attrs["fused_reduce"]) and isinstance(lhs_type, DistributedType)
+        remote = inter_chip_sync = 0
+        if (bool(attrs.get("fused_reduce", False)) and isinstance(lhs_type, DistributedType)
                 and isinstance(lhs_type.axis_policies[-1], SBPSplit)):
             chip_load = output_bytes * 2
             chip_store = output_bytes
             all_reduce_cycles = prod(dimension.fixed_value for dimension in output.shape)
             grid_synchronizations = 3
+            chip_fan_in = prod(lhs_type.placement.hierarchy[axis]
+                              for axis in lhs_type.axis_policies[-1].hierarchy_axes
+                              if lhs_type.placement.hierarchy_levels[axis] in {"c", "d"})
+            if chip_fan_in > 1:
+                local_chip_bytes = chip_local_bytes(return_type)
+                if local_chip_bytes is None:
+                    return None
+                remote = 2 * (chip_fan_in - 1) * local_chip_bytes // chip_fan_in
+                inter_chip_sync = 1
 
         return OpCostFactors(
             cpu_cycles=addend_cycles + all_reduce_cycles,
-            simt_fma_operations=padded_m * padded_n * padded_k,
+            simt_fma_operations=padded_m * padded_n * padded_k if m <= 1 else 0,
+            tensor_core_mac_operations=padded_m * padded_n * padded_k if m > 1 else 0,
+            inter_chip_load_bytes=remote,
+            inter_chip_store_bytes=remote,
+            inter_chip_synchronizations=inter_chip_sync,
             block_local_memory_load_bytes=(_fixed_tensor_nbytes(lhs) + _fixed_tensor_nbytes(rhs) + addend_bytes),
             block_local_memory_store_bytes=output_bytes,
             chip_global_memory_load_bytes=chip_load,

@@ -8,11 +8,11 @@ from .core import (
     TIRMicroKernelProvider,
     TIRMicroKernelProviderRegistry,
 )
-from .packed_qkv import PackedQKVMicroKernelProvider
-from .attention_primitives import AttentionPrimitiveMicroKernelProvider
-from .paged_attention_split import PagedAttentionSplitMicroKernelProvider
-from .qkv_rope_with_cache import QKVRoPEWithCacheMicroKernelProvider
-from .gather_reduce_norm_apply import GatherReduceNormApplyMicroKernelProvider
+from .matmul.packed_qkv import PackedQKVMicroKernelProvider
+from .attention.attention_primitives import AttentionPrimitiveMicroKernelProvider
+from .attention.paged_attention_split import PagedAttentionSplitMicroKernelProvider
+from .attention.qkv_rope_with_cache import QKVRoPEWithCacheMicroKernelProvider
+from .norm.gather_reduce_norm_apply import GatherReduceNormApplyMicroKernelProvider
 from .selection import TritonMicroKernelSelectionPolicy
 
 

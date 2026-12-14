@@ -13,8 +13,8 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from flagmega.codegen.triton.tensor_descriptor_planner import (
+from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+from flagmega.codegen.triton.descriptors.tensor_descriptor_planner import (
     packed_distributed_tensor_map_table_request, )
 from flagmega.errors import CodegenError
 from flagmega.passes.tir.bufferize.planner import BufferizationOptions

@@ -118,7 +118,7 @@ def test_two_projection_loops_share_device_definitions_and_have_distinct_frames(
 
 def test_dynamic_algorithm_internal_grid_wait_is_still_rejected():
     from copy import deepcopy
-    from flagmega.codegen.triton.structured_programs import describe_structured_programs
+    from flagmega.codegen.triton.programs.structured_programs import describe_structured_programs
     from flagmega.errors import CodegenError
     module = compile_structured_projection_loop(trips=1)
     descriptor = deepcopy(describe_tir_package(module))
@@ -130,7 +130,7 @@ def test_dynamic_algorithm_internal_grid_wait_is_still_rejected():
 
 def test_peer_consumer_requires_a_device_barrier_after_the_producer():
     from flagmega.errors import IRVerificationError
-    from flagmega.passes.tir.lower_transfer_pipeline_regions import (
+    from flagmega.passes.tir.transfer_pipeline_regions import (
         program_host_functions,
         verify_program_publication,
     )

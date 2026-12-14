@@ -96,7 +96,7 @@ def test_native_quantized_template_masks_in_the_scalar_output_domain(encoding):
             "n_mask": "(((local_n_offsets) // 8) < (5))", "value": "value", "weight": "weight", "result": "result",
             "weight_row_offset": "local_n_offsets * 136", "destination_offset": "local_n_offsets", "k": 256}
     source = TritonTemplateRegistry().render(
-        "kernels/block_fp8/_function.py.jinja", {
+        "kernels/quantized/block_fp8/_function.py.jinja", {
             "render_calls": [call], "block_fp8_variant": "simt", "distributed_entry": False, "mesh_hierarchy": (8, 16),
             "mesh_axis_names": ("block_y", "block_x")
         })

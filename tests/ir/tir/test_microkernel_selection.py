@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.kernel_dispatch import selected_kernel_node
+from flagmega.codegen.triton.programs.kernel_dispatch import selected_kernel_node
 from flagmega.errors import CodegenError, IRSchemaError
 from flagmega.ir.tir.serialization import tir_from_data, tir_to_data
 

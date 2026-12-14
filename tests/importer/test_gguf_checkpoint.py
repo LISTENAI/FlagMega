@@ -159,3 +159,57 @@ def test_dense_gguf_imports_all_layers_with_exact_packed_storage(checkpoint, tmp
     assert index['entries']
     logits = next(n for n in imported.nodes if n.id == 'logits')
     assert logits.type.dtype == DType.FLOAT32
+
+    from flagmega.importer.qwen3_5_dense import Qwen35DenseImporter
+
+    traced = Qwen35DenseImporter(source, num_tokens=6, _expose_hidden=True, _expose_gdn_trace=True).import_module()
+    outputs = next(f.outputs for f in traced.functions if f.name == "main")
+    for layer in range(3):
+        for name, width in (("qkv", 768), ("input", 256)):
+            output = f"gdn_trace_{name}_{layer}"
+            assert output in outputs
+            assert tuple(d.fixed_value for d in traced.node_map[output].type.shape) == (6, width)
+
+
+def test_mtp_kv_sync_imports_only_the_shifted_attention_path(tmp_path):
+    from flagmega.importer.qwen3_5_mtp import Qwen35MTPImporter
+
+    path = tmp_path / "nextn.gguf"
+    writer = gguf.GGUFWriter(path, arch="qwen35")
+    for key, value in {
+        "embedding_length": 256, "feed_forward_length": 512, "block_count": 2,
+        "ssm.inner_size": 256, "ssm.group_count": 2, "ssm.time_step_rank": 2, "ssm.conv_kernel": 4,
+        "attention.head_count": 4, "attention.head_count_kv": 2, "attention.key_length": 64,
+        "rope.dimension_count": 16, "nextn_predict_layers": 1,
+    }.items():
+        writer.add_uint32("qwen35." + key, value)
+    for key, (rows, width) in (
+        ("token_embd.weight", (256, 256)), ("blk.0.attn_qkv.weight", (768, 256)),
+        ("blk.1.nextn.eh_proj.weight", (256, 512)),
+        ("blk.1.attn_q.weight", (512, 256)), ("blk.1.attn_k.weight", (128, 256)),
+        ("blk.1.attn_v.weight", (128, 256)),
+    ):
+        writer.add_tensor(key, np.zeros((rows, width // 256 * 136), dtype=np.uint8),
+                          raw_dtype=gguf.GGMLQuantizationType.IQ4_XS)
+    for key, width in (
+        ("nextn.enorm", 256), ("nextn.hnorm", 256), ("attn_norm", 256),
+        ("attn_q_norm", 64), ("attn_k_norm", 64),
+    ):
+        writer.add_tensor(f"blk.1.{key}.weight", np.ones(width, dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    for rows in range(1, 7):
+        module = Qwen35MTPImporter(path, num_tokens=rows, kv_sync=True).import_module()
+        assert module.metadata["mode"] == "mtp-kv-sync"
+        main = next(f for f in module.functions if f.name == "main")
+        assert main.parameters == ("input_ids", "hidden_input", "paged_state")
+        assert len(main.outputs) == 2
+        assert module.node_map[main.outputs[0]].type.shape[0].fixed_value == rows
+        assert sum(n.op == "nn.paged_attention" for n in module.nodes) == 0
+        assert sum(n.op == "nn.update_paged_attention_kv_cache" for n in module.nodes) == 2
+        assert not any("self_attn.q_proj." in n.attrs.get("key", "")
+                       or "self_attn.q_norm." in n.attrs.get("key", "") for n in module.nodes)
+        assert not {"logits", "next_token", "final_norm"} & module.node_map.keys()

@@ -1,0 +1,30 @@
+{
+  "source": "Local H800 run, 2026-12-13",
+  "workload": {
+    "model": "Qwen4 IQ4_XS two-layer GGUF fixture v1",
+    "weight_seed": 2026,
+    "prompt_token": 17,
+    "warmup_tokens": 128,
+    "timed_tokens": 100,
+    "metric": "synchronized greedy decode ms/token"
+  },
+  "gpu": "NVIDIA H800",
+  "driver": "580.173.02",
+  "pytorch": "2.10.0+cu128",
+  "cuda": "12.8",
+  "flagtree_revision": "5bb7231e99cebab38d7fe418efdb61084caef0ea",
+  "flagtree_build": "Local editable build with compiler patches (git patch-id 08dc395bcfa344ffdc14bdee8b0e6e15f8fe4048)",
+  "flagmega_revision": "fbea4e5cf9111155ceb0f239a6a3afecc4efc186",
+  "artifact_semantic_hash": "8b58e1e754d85ebb60c09bb826b09a707078d72043743ca286d365c065be51e3",
+  "application_clocks_mhz": [
+    1980,
+    2619
+  ],
+  "samples_ms_per_token": [
+    2.7356238500215113,
+    2.7512208704138175,
+    2.7687842602608725,
+    2.7957837196299806,
+    2.7567452000221238
+  ]
+}

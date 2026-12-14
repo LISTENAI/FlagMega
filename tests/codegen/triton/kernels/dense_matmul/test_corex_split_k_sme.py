@@ -9,9 +9,9 @@ from math import prod
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from flagmega.codegen.triton.corex_sme_abi import attach_flat_sme_calls
-from flagmega.codegen.triton.physical_access import (
+from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+from flagmega.codegen.triton.abi.corex_sme_abi import attach_flat_sme_calls
+from flagmega.codegen.triton.layout.physical_access import (
     emit_buffer_pointer,
     emit_local_scalar_offset,
 )

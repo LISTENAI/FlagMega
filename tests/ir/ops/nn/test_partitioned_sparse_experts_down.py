@@ -18,7 +18,7 @@ class PartitionedProjection(fm.Module):
 
     def __init__(self, *, packed=False, lanes=(), rounded=False, mode="dynamic_fp8_ue8m0", partitions=4, tokens=1,
                  routes=2, hidden=16, reduction=128, block=128, combine=False, experts=3, consumer_lanes=(),
-                 scalar_consumer=False, large=False, constants=False):
+                 scalar_consumer=False, large=False, constants=False, weight_dtype="float8_e4m3fn"):
         super().__init__(dialect="nn", stage="imported", entry="main")
         self.packed, self.lanes, self.rounded, self.mode = packed, lanes, rounded, mode
         self.partitions, self.tokens, self.routes = partitions, tokens, routes
@@ -26,6 +26,7 @@ class PartitionedProjection(fm.Module):
         self.combine, self.experts = combine, experts
         self.consumer_lanes, self.scalar_consumer, self.large = consumer_lanes, scalar_consumer, large
         self.constants = constants
+        self.weight_dtype = weight_dtype
 
     def forward(self):
         p, t, r, n, k = self.partitions, self.tokens, self.routes, self.hidden, self.reduction
@@ -34,7 +35,7 @@ class PartitionedProjection(fm.Module):
         types = {
             "activations": activation, "router_expert_ids": fm.tensor_type("int32", (t, r)), "down_input_scale":
             fm.tensor_type("float32",
-                           (self.experts, 1)), "down_weight": fm.tensor_type("float8_e4m3fn", (self.experts, p, n, k)),
+                           (self.experts, 1)), "down_weight": fm.tensor_type(self.weight_dtype, (self.experts, p, n, k)),
             "down_proj_scale": fm.tensor_type("float32", (self.experts, p, -(-n // self.block), -(-k // self.block)))
         }
         inputs, parameters = {}, []
@@ -89,7 +90,7 @@ def operands(graph):
     value[..., 0] = 129.
     if graph.packed:
         value = value.reshape(t, r, p, k // 4, 2, 2)
-    weight = torch.zeros((graph.experts, p, n, k), dtype=torch.float8_e4m3fn)
+    weight = torch.zeros((graph.experts, p, n, k), dtype=getattr(torch, graph.weight_dtype))
     weight[..., 0] = 1.
     scale = torch.full((graph.experts, p, -(-n // graph.block), -(-k // graph.block)), 1.00390625)
     # Distinct partition scales expose any accidental P/route/N reordering.
@@ -116,6 +117,25 @@ def test_partitions_keep_wide_projections_and_declared_rounding(tmp_path, packed
     torch.testing.assert_close(result.reshape(4, 1, 2, 16), expected, atol=0, rtol=0)
     loaded = fm.load_module(fm.emit_module(module, tmp_path / "module.py"))
     assert loaded.semantic_hash == module.semantic_hash
+
+
+@pytest.mark.parametrize(("weight_dtype", "mode"), [
+    ("bfloat16", "dynamic_fp8"), ("bfloat16", "none"), ("float16", "none"),
+])
+def test_activation_rounding_is_independent_of_weight_dtype(weight_dtype, mode):
+    graph = PartitionedProjection(weight_dtype=weight_dtype, mode=mode)
+    values = operands(graph)
+    # Set the FP8 scale to exactly 1 and project only the 129, which rounds to 128.
+    values["activations"][..., 1] = 448
+    result, = TorchEvaluator(DictWeightResolver({})).run(graph.build(), values)
+    selected = 128 if mode == "dynamic_fp8" else 129
+    expected = selected * values["down_proj_scale"][0, :, 0, 0]
+    torch.testing.assert_close(result, expected[:, None, None, None].expand_as(result), atol=0, rtol=0)
+
+
+def test_fp8_weights_reject_unquantized_activations():
+    with pytest.raises(IRSchemaError, match="FP8 weights"):
+        PartitionedProjection(mode="none").build()
 
 
 @pytest.mark.parametrize("lanes", ((), (2, 2)))

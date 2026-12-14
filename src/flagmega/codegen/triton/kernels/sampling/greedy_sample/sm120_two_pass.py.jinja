@@ -1,0 +1,29 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+{% include "kernels/sampling/greedy_sample/_reduce.py.jinja" %}
+{% for call in render_calls if call.variant == "sm120_two_pass" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.native_phase == "partials" %}
+    block = tl.program_id(0)
+{% if call.batch > 1 %}
+    row = tl.program_id(1)
+{% endif %}
+    index = block * {{ call.tile }} + tl.arange(0, {{ call.tile }})
+    valid = index < {{ call.vocab_size }}
+    logits = tl.load({{ call.logits }}{% if call.batch > 1 %} + row * {{ call.vocab_size }}{% endif %} + index, mask=valid, other=-float("inf"))
+    best, token = tl.reduce((logits, tl.where(valid, index, {{ call.vocab_size }})), 0, _flagmega_argmax_combine)
+    tl.store({{ call.partial_max }}{% if call.batch > 1 %} + row * {{ call.partials }}{% endif %} + block, best)
+    tl.store({{ call.partial_index }}{% if call.batch > 1 %} + row * {{ call.partials }}{% endif %} + block, token)
+{% else %}
+{% if call.batch > 1 %}
+    row = tl.program_id(0)
+{% endif %}
+    block = tl.arange(0, {{ call.finalize_tile }})
+    valid = block < {{ call.partials }}
+    values = tl.load({{ call.partial_max }}{% if call.batch > 1 %} + row * {{ call.partials }}{% endif %} + block, mask=valid, other=-float("inf"))
+    tokens = tl.load({{ call.partial_index }}{% if call.batch > 1 %} + row * {{ call.partials }}{% endif %} + block, mask=valid, other={{ call.vocab_size }})
+    _, token = tl.reduce((values, tokens), 0, _flagmega_argmax_combine)
+    tl.store({{ call.result }}{% if call.batch > 1 %} + row{% endif %}, token)
+{% endif %}
+{% endfor %}

@@ -6,7 +6,7 @@ import ast
 from types import SimpleNamespace as NS
 
 from jinja2 import ChoiceLoader, DictLoader
-from flagmega.codegen.triton import function_programs
+from flagmega.codegen.triton.programs import function_programs
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
 
 

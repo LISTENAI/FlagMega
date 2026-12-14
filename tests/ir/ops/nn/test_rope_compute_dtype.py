@@ -7,7 +7,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.rope import RoPE
+from flagmega.ir.ops.nn.attention.rope import RoPE
 from flagmega.ir.ops.ftt.vectorized_rope import VectorizedRoPE
 from tests.ir.ops.primitive_helpers import evaluate, primitive_module
 

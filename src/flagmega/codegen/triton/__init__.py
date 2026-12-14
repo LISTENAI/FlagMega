@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Triton package renderer."""
 
-from flagmega.codegen.triton.distributed_abi import (
+from flagmega.codegen.triton.abi.distributed_abi import (
     DistributedBufferABI,
     KernelExecutionKind,
     distributed_buffer_abi,
     kernel_execution_kind,
 )
-from flagmega.codegen.triton.call_abi import (
+from flagmega.codegen.triton.abi.call_abi import (
     CALL_ABI_SCHEMA,
     FUNCTION_CALL_ABI_SCHEMA,
     LOCAL_BUFFER_ABI_SCHEMA,
@@ -16,18 +16,18 @@ from flagmega.codegen.triton.call_abi import (
     describe_kernel_call_abis,
     describe_local_buffer_abi,
 )
-from flagmega.codegen.triton.function_schedule import (
+from flagmega.codegen.triton.programs.function_schedule import (
     FUNCTION_SCHEDULE_SCHEMA,
     describe_function_schedule,
 )
-from flagmega.codegen.triton.runtime_binding import (
+from flagmega.codegen.triton.abi.runtime_binding import (
     FUNCTION_RUNTIME_BINDING_SCHEMA,
     describe_function_runtime_binding,
 )
-from flagmega.codegen.triton.function_call import (
+from flagmega.codegen.triton.programs.function_call import (
     emit_function_call_arguments,
 )
-from flagmega.codegen.triton.physical_access import (
+from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
     emit_buffer_pointer,
     emit_global_scalar_offset,

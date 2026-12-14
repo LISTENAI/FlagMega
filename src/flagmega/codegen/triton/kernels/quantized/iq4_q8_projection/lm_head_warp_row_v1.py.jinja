@@ -1,0 +1,9 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+from flagmega.codegen.triton.renderers.quantized.iq4_q8_lm_head import iq4_q8_lm_head_warp_row as _lm_head_warp_row
+{% for call in render_calls %}
+{% if call.family == "iq4_q8_projection" and call.variant == "lm_head_warp_row_v1" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _lm_head_warp_row({{ call.pointers | join(', ') }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ value | tojson }}{% endfor %})
+{% endif %}
+{% endfor %}

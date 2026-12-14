@@ -10,8 +10,8 @@ from flagmega.ir.model import DistributedType, Node, TupleType
 from flagmega.ir.ops.core import (OpDefinition, OpCost, OpCostFactors, attribute_parameter, input_parameter,
                                            op_definition, tensor_elements, tensor_nbytes)
 from flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
-from flagmega.ir.ops.nn._norm import normalize_axis
-from flagmega.ir.ops.nn.norm_stats import NormStats
+from flagmega.ir.ops.nn.norm._norm import normalize_axis
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
 from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType, VectorType
 

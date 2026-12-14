@@ -1,0 +1,31 @@
+# flagmega-kernel: gdn_fused_q8/sm120_2launch_q8
+from flagmega.codegen.triton.renderers.recurrent.gdn_sm120_kernels import _gdn_prep_fused_q8_kernel, _gdn_state_core_q8_kernel
+
+{% for call in render_calls if call.family == "gdn_fused_q8" and call.native_phase is defined %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.native_phase == "program_6_prep_fused" %}
+    _gdn_prep_fused_q8_kernel(
+        {{ call.conv_state }}, {{ call.qkv }}, {{ call.conv_weight }}, {{ call.normalized_qkv }},
+        {{ call.projection_input }}, {{ call.a_weight }}, {{ call.b_weight }}, {{ call.dt_bias }},
+        {{ call.a_log }}, {{ call.beta }}, {{ call.gate }}, {{ call.done }},
+        1, {{ call.round_products }}, {{ call.round_before_activation }}, {{ call.current_first }},
+        {{ call.qk_norm_add }}, {{ call.qk_norm_epsilon }}, True, False, True, True, {{ call.round_beta }},
+        ROWS={{ call.rows }}, history_out={{ call.conv_state_out }},
+        PREP_NUM_WARPS={{ num_warps }}, CONV_HEADS_PER_CTA={{ call.prep_conv_heads_per_cta }}{% if (call.conv_channels, call.hidden_k, call.num_key_heads, call.num_value_heads, call.key_dim, call.conv_kernel_size) != (10240, 5120, 16, 48, 128, 4) %},
+        CONV_CHANNELS={{ call.conv_channels }}, HIDDEN_K={{ call.hidden_k }},
+        NUM_KEY_HEADS={{ call.num_key_heads }}, NUM_VALUE_HEADS={{ call.num_value_heads }},
+        KEY_DIM={{ call.key_dim }}, CONV_KERNEL_SIZE={{ call.conv_kernel_size }}{% endif %})
+{% elif call.native_phase == "program_6_core_fused" %}
+    _gdn_state_core_q8_kernel(
+        {{ call.normalized_qkv }}, {{ call.beta }}, {{ call.gate }}, {{ call.rec_state }},
+        {{ call.core_scratch }}, {{ call.done }}, {{ call.z }}, {{ call.norm_weight }}, {{ call.result }},
+        {{ call.value_tile }}, {{ num_warps }}, True, {{ call.epsilon }},
+        {{ call.tiled_value_heads }}, {{ call.round_core }}, {{ call.sigmoid_only }},
+        ROWS={{ call.rows }}, UNROLL_M={{ call.unroll_m }}, HEAD_CONTIGUOUS={{ call.head_contiguous }},
+        state_out={{ call.rec_state_out }}{% if (call.num_key_heads, call.num_value_heads, call.key_dim, call.value_dim, call.conv_channels) != (16, 48, 128, 128, 10240) %}, NUM_KEY_HEADS={{ call.num_key_heads }},
+        NUM_VALUE_HEADS={{ call.num_value_heads }}, KEY_DIM={{ call.key_dim }}, VALUE_DIM={{ call.value_dim }},
+        CONV_CHANNELS={{ call.conv_channels }}{% endif %})
+{% endif %}
+
+{% endfor %}

@@ -10,7 +10,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine, SparseExpertsWeightedSum
+from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine, SparseExpertsWeightedSum
 from flagmega.passes.target_independent import decompose_complex_ops
 from flagmega.passes.tir.lower_sparse_experts import lower_sparse_experts
 from tests.sparse_experts.helpers import build_module, operands, values_for

@@ -25,6 +25,7 @@ from flagmega.ir.ops.math._block_scaled import (
     verify_block_scaled_precision_inputs,
 )
 from flagmega.ir.ops.math._quantized import matrix_width, verify_native_scale_type
+from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
 from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType, VectorType
 
@@ -39,6 +40,9 @@ class BlockScaledMatMul(OpDefinition):
     """Project from FP8 storage with explicit operand quantization/rounding.
 
     ``activation_quantization='none'`` preserves the original activation.
+    Packed GGUF weights support ``activation_quantization='ggml_q8_1'`` for Q8_1 with FP16
+    scales, ``'ggml_q8_1_fp32'`` for FP32 activation scales and group sums, and
+    ``'ggml_q8_1_ds4'`` for independently rounded FP16 scales and sums in Q4_K/Q5_K.
     ``weight_dequant_dtype`` optionally rounds FP32(code * block_scale) to
     F16/BF16 before multiplication, independently of the stored FP8 dtype.
     Defaults retain dynamic activation quantization and unrounded weights.
@@ -150,6 +154,14 @@ class BlockScaledMatMul(OpDefinition):
         )
         lanes = tuple(node.attrs.get("output_lanes", ()))
         return output.reshape(output.shape[0], output.shape[1] // prod(lanes), *lanes)
+
+    @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        encoding = attrs.get("weight_encoding")
+        return projection_cost_factors(
+            inputs, return_type, scale_indexes=(2,), is_dp4a=encoding is not None,
+            is_fp8=encoding is None and tensor_of(inputs[1].type).dtype in ("float8_e4m3fn", "float8_e5m2"),
+        )
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

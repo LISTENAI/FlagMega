@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.passes.tir.fuse_rms_packed_dense_glu import (
+from flagmega.passes.tir.rms_packed_dense_glu import (
     find_complete_rms_glu_matches,
     fuse_rms_packed_dense_glu,
 )
@@ -141,7 +141,7 @@ def test_real_planner_publishes_complete_raw_and_retains_live_residual(compiled_
 def test_encoder_rejects_invalid_explicit_rms_abi(compiled_fused, mutation):
     from copy import deepcopy
     from flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_glu_call
-    from flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+    from flagmega.codegen.triton.abi.runtime_binding import describe_function_runtime_binding
     from flagmega.errors import CodegenError
     binding = describe_function_runtime_binding(compiled_fused)
     raw = deepcopy(next(c for c in binding['call_abi']['kernel_calls'] if c['family'] == 'dense_matmul_glu'))

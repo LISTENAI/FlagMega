@@ -140,3 +140,21 @@ def test_explicit_interface_cannot_be_reinterpreted_on_another_mesh():
         options=replace(NvidiaSm90Target().options, placements=(fm.Placement((4, 4), "yx", "bb"), )))
     with pytest.raises(IRVerificationError, match="active placement"):
         AutoDistributedPass.run(module, target)
+
+
+def test_call_checkpoint_preserves_mixed_broadcast_placements(tmp_path):
+    tensor = fm.tensor_type("float32", (16,))
+    types = tuple(
+        fm.DistributedType(tensor, (fm.SBP.broadcast(),), fm.Placement((owners,), "b", "b"))
+        for owners in (1, 4)
+    )
+    builder = fm.IRBuilder(dialect="ftt", stage="distributed")
+    params = tuple(builder.var(f"param_{i}", ty) for i, ty in enumerate(types))
+    args = tuple(builder.var(f"arg_{i}", ty) for i, ty in enumerate(types))
+    builder.function("pair", params, params)
+    with construction_scope(builder):
+        result = fm.F.builtin.call(*args, result_type=fm.TupleType(types), callee="pair")
+    builder.function("main", args, (result,))
+    source = fm.verify_module(builder.build(entry="main"))
+    restored = fm.load_module(fm.emit_module(source, tmp_path / "mixed.py"))
+    assert restored.semantic_hash == source.semantic_hash

@@ -9,7 +9,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.partitioned_linear import PartitionedLinear
+from flagmega.ir.ops.nn.matmul.partitioned_linear import PartitionedLinear
 
 
 def graph(*, k=2048, n=80, parts=4, lanes=(), input_lanes=(), placement=None, k_policy=None, n_policy=None,

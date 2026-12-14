@@ -6,7 +6,7 @@ import torch
 from ..auto_distributed.helpers import qwen3_packed_module
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.packed_qwen3_paged_attention import unpack_split_k_qkv_weight
+from flagmega.ir.ops.nn.attention.packed_qwen3_paged_attention import unpack_split_k_qkv_weight
 
 
 def test_imported_qkv_uses_portable_pyftt_pack_without_target_asset_abi():

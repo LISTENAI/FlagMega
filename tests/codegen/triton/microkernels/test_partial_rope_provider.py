@@ -3,7 +3,7 @@
 
 import pytest
 
-from flagmega.codegen.triton.microkernels.attention_primitives import _validate_semantic_contract
+from flagmega.codegen.triton.microkernels.attention.attention_primitives import _validate_semantic_contract
 from flagmega.errors import CodegenError
 
 

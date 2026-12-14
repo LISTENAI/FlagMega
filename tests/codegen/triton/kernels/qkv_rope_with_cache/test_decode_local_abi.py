@@ -343,7 +343,7 @@ def test_sequence_advance_waits_for_all_cache_position_readers(tmp_path):
     raw['facts'] = {'internal_grid_barriers': 1}
     call = prepare_kernel_calls((raw, ), function_name='position_probe')[0]
     source_code = TritonTemplateRegistry().render(
-        'kernels/qkv_rope_with_cache/decode.py.jinja', {
+        'kernels/attention/qkv_rope_with_cache/decode.py.jinja', {
             'render_calls': [call], 'distributed_entry': True, 'mesh_hierarchy': (2, 2), 'mesh_axis_names':
             ('block_y', 'block_x')
         })

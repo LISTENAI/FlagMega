@@ -7,11 +7,11 @@ from dataclasses import replace
 from flagmega.errors import IRSchemaError
 from flagmega.ir.model import DistributedType, Node
 from flagmega.ir.ops.core import OpDefinition, attribute_parameter, input_parameter, op_definition
-from flagmega.ir.ops.nn._sparse_experts import EXPERT_SCALE, ROUTER_IDS, floating_tensor, python_dtype_call
-from flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsWeightedSum, combine_type
-from flagmega.ir.ops.nn.sparse_experts_dispatch import SparseExpertsDispatch
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown, evaluate_down
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp, evaluate_gate_up
+from flagmega.ir.ops.nn.moe._sparse_experts import EXPERT_SCALE, ROUTER_IDS, floating_tensor, python_dtype_call
+from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsWeightedSum, combine_type
+from flagmega.ir.ops.nn.moe.sparse_experts_dispatch import SparseExpertsDispatch
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown, evaluate_down
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp, evaluate_gate_up
 
 
 def stage(definition, inputs, attrs):
@@ -133,7 +133,7 @@ class SparseExpertsDownCombine(OpDefinition):
         inputs = tuple(Node(n, "builtin.var", (), context.types[n]) for n in node.inputs)
         down, _ = cls.combine_inputs(inputs, node.attrs)
         projections = evaluate_down(values, inputs[0].type, down.type, down.attrs, context)
-        from flagmega.ir.ops.nn.sparse_experts_combine import evaluate_combine
+        from flagmega.ir.ops.nn.moe.sparse_experts_combine import evaluate_combine
         return evaluate_combine(projections, values["router_expert_weights"], down.type, node.type, node.attrs, context)
 
     @classmethod

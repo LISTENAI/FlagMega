@@ -13,8 +13,8 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.errors import RuntimeContractError
 from flagmega.ir.distributed_storage import DistributedBufferStorageKind
-from flagmega.ir.ops.nn._kda_state import create_kda_state
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.ops.nn.recurrent._kda_state import create_kda_state
+from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
 from flagmega.options import CompileOptions
 from flagmega.runtime import load
 from flagmega.runtime.module import GeneratedTirCallGraphModule, GeneratedTirCompositeModelModule

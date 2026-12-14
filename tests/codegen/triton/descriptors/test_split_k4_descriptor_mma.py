@@ -6,7 +6,7 @@ from copy import deepcopy
 import pytest
 
 from flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_call
-from flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+from flagmega.codegen.triton.abi.runtime_binding import describe_function_runtime_binding
 from flagmega.errors import CodegenError
 
 ORDER = "split_k4_k32_mma_k16_pairtree"

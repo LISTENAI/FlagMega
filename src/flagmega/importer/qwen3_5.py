@@ -24,7 +24,7 @@ from flagmega.ir import (
     verify_module,
 )
 from flagmega.ir.functional import construction_scope
-from flagmega.ir.ops.nn._gdn_state import gdn_state_config
+from flagmega.ir.ops.nn.recurrent._gdn_state import gdn_state_config
 
 
 @dataclass(frozen=True)

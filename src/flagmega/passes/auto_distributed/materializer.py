@@ -21,6 +21,7 @@ from flagmega.ir import (
 )
 from flagmega.ir.entry_abi import redirect_entry_abi
 from flagmega.ir.region import is_region
+from flagmega.passes.auto_distributed.call_boundaries import call_output_boundary_id
 from flagmega.passes.auto_distributed.reshard import DistributedReshardPlan
 from flagmega.passes.auto_distributed.realization import (
     DistributedReshardRealization,
@@ -140,15 +141,17 @@ class DistributedMaterializer:
                         self.result.graph.placement,
                     )
                 )
+                boundary = parameter if parameter is not None else function_boundary_id(function.name)
+                plans = self.result.selected_reshards
+                plan = plans.get((output_id, call_output_boundary_id(calls[0].id), output_index)) if calls else None
+                if plan is None:
+                    plan = plans.get((output_id, boundary, output_index))
                 realized_id = self._require_type(
                     source,
                     target_type,
                     function.name,
                     output_index,
-                    self.result.selected_reshards.get(
-                        (output_id, parameter if parameter is not None else function_boundary_id(function.name),
-                         output_index)
-                    ),
+                    plan,
                     (
                         DistributedReshardUsageKind.PROGRAM_OUTPUT
                         if function.name == self.module.entry
@@ -392,6 +395,29 @@ def _type_summary(value: IRType) -> str:
     return type(value).__name__
 
 
+def _candidate_layouts(point: SelectionPoint):
+    return tuple(
+        (
+            candidate.id,
+            candidate.parameters.get("return_type"),
+            candidate.parameters.get("target_op"),
+            candidate.parameters.get("placement"),
+        )
+        for candidate in point.candidates
+    )
+
+
+def distribution_selection_buckets(graph):
+    """Return the decisions that must survive proposal and application."""
+    return (
+        bucket for bucket in graph.buckets
+        if bucket.executable and (len(bucket.candidates) > 1 or (
+            len(bucket.candidates) == 1
+            and graph.module.node_map[bucket.node_id].metadata.get("record_distribution_selection") is True
+        ))
+    )
+
+
 def distribution_selection_state(
     result: SearchResult,
     *,
@@ -405,9 +431,8 @@ def distribution_selection_state(
     prior_records = dict(proposal_records or {})
     points: list[SelectionPoint] = []
     records: list[SelectionRecord] = []
-    for bucket in result.graph.buckets:
-        if not bucket.executable or len(bucket.candidates) <= 1:
-            continue
+    for bucket in distribution_selection_buckets(result.graph):
+        source = result.graph.module.node_map[bucket.node_id]
         selected = result.selected[bucket.node_id]
         point_id = f"distribution.{bucket.node_id}"
         generated = SelectionPoint(
@@ -420,8 +445,10 @@ def distribution_selection_state(
                         "return_type": _type_summary(candidate.return_type),
                         "reason": candidate.reason,
                         "target_op": candidate.target_op
-                        or result.graph.module.node_map[bucket.node_id].op,
-                        "placement": str(result.graph.placement),
+                        or source.op,
+                        "placement": str(candidate.return_type.placement
+                                         if isinstance(candidate.return_type, DistributedType)
+                                         else result.graph.placement),
                     },
                     {
                         "objective": {
@@ -441,8 +468,8 @@ def distribution_selection_state(
         if (
             point.kind != "distribution"
             or point.owner != bucket.node_id
-            or tuple(candidate.id for candidate in point.candidates)
-            != tuple(candidate.id for candidate in generated.candidates)
+            or not any(candidate.id == point.default_candidate for candidate in generated.candidates)
+            or _candidate_layouts(point) != _candidate_layouts(generated)
         ):
             raise IRVerificationError(
                 f"AutoDistributed proposal {point_id!r} no longer matches the "
@@ -470,7 +497,7 @@ def distribution_selection_state(
                 stage=result.graph.module.stage,
                 node_id=bucket.node_id,
             )
-        points.append(point)
+        points.append(replace(generated, default_candidate=point.default_candidate))
         records.append(record)
     return tuple(points), tuple(records)
 

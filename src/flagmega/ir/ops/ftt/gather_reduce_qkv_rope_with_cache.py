@@ -31,13 +31,13 @@ from flagmega.ir.ops.core import (
     tensor_elements,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn.qkv_rope_with_cache import (
+from flagmega.ir.ops.nn.attention.qkv_rope_with_cache import (
     QKVRoPEWithCache,
     _logical_attention_value,
 )
-from flagmega.ir.ops.nn.norm_stats import NormStats
-from flagmega.ir.ops.nn._norm import norm_stats_value, normalize_axis
-from flagmega.ir.ops.nn._paged_attention_state import paged_attention_state_config_from_type
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
+from flagmega.ir.ops.nn.norm._norm import norm_stats_value, normalize_axis
+from flagmega.ir.ops.nn.attention._paged_attention_state import paged_attention_state_config_from_type
 from flagmega.ir.ops.tensors.reshape import Reshape
 from flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import (
     can_materialize_packed_qkv, )

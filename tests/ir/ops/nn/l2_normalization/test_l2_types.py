@@ -5,7 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.l2_normalization import L2Normalization
+from flagmega.ir.ops.nn.norm.l2_normalization import L2Normalization
 from tests.ir.ops.primitive_helpers import primitive_module
 
 

@@ -25,7 +25,8 @@ def _args(*extra):
     ))
 
 
-def test_cli_rdata_cache_defaults_to_artifact_parent_filesystem():
+def test_cli_rdata_cache_defaults_to_artifact_parent_filesystem(monkeypatch):
+    monkeypatch.delenv("FLAGMEGA_OPT_RDATA_CACHE_DIR", raising=False)
     assert cli._rdata_cache_dir(_args(), _Checkpoint()) == Path("build/artifacts/.flagmega-rdata-cache")
 
 

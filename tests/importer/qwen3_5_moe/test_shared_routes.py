@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega.importer import import_model
-from flagmega.ir.ops.nn.sparse_experts import SparseExperts
+from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
 from flagmega.passes.target_independent import decompose_complex_ops
 from tests.importer.qwen3_5_moe.helpers import checkpoint, configuration
 
@@ -41,8 +41,8 @@ def test_shared_group_preserves_the_dense_branch_numerical_contract(profile):
     import torch
     from flagmega.evaluator import TorchEvaluator, CheckpointWeightResolver
     from flagmega.importer import Qwen35MoeImporter, apply_numerical_profile
-    from flagmega.ir.ops.nn._gdn_state import create_gdn_state
-    from flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+    from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
+    from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
 
     source = checkpoint(with_values=True)
     importer = Qwen35MoeImporter(source)

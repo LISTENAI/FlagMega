@@ -7,7 +7,7 @@ from itertools import product
 import pytest
 
 from flagmega.ir import DistributedType, Placement, SBP, SBPBroadCast, tensor_type
-from flagmega.ir.ops.nn.dsa_indexer import _dsa_broadcast_choices
+from flagmega.ir.ops.nn.attention.dsa_indexer import _dsa_broadcast_choices
 
 
 class CountedChoices:

@@ -9,7 +9,7 @@ import torch
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.paged_attention import PagedAttention
+from flagmega.ir.ops.nn.attention.paged_attention import PagedAttention
 from flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state, TorchEvaluator, DictWeightResolver
 from tests.ir.ops.primitive_helpers import primitive_module
 

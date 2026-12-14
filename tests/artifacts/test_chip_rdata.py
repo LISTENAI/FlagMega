@@ -10,9 +10,9 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.artifacts import pack_rdata, verify_rdata
-from flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from flagmega.codegen.triton.distributed_abi import distributed_buffer_abi
-from flagmega.codegen.triton.physical_access import emit_owner_base
+from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+from flagmega.codegen.triton.abi.distributed_abi import distributed_buffer_abi
+from flagmega.codegen.triton.layout.physical_access import emit_owner_base
 from flagmega.importer import MemoryCheckpoint, TensorInfo
 from flagmega.passes.tir.bufferize.planner import BufferizationOptions
 from flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy

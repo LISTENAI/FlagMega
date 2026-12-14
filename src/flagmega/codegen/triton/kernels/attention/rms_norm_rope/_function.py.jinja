@@ -1,0 +1,45 @@
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "rms_norm_rope" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    head = _flagmega_task_index
+    layout: tl.constexpr = tle.gpu.BlockEncoding([1], [32], [{{ num_warps }}], [0])
+    dim = tle.gpu.set_layout(tl.arange(0, {{ call.padded_head_dim }}), layout)
+    valid = dim < {{ call.head_dim }}
+    value = tl.load({{ call.value }} + head * {{ call.value_strides[-2] }} + dim * {{ call.value_strides[-1] }},
+                    valid, 0).to(tl.float32)
+    squares = value * value
+{% if call.compute_profile == "ggml_f32_v1" %}
+    variance = (tl.sum(squares.to(tl.float64)) / {{ call.head_dim }}).to(tl.float32)
+    inverse = tl.div_rn(1.0, tl.sqrt_rn(variance + {{ call.epsilon }}))
+{% else %}
+    variance = tl.sum(squares) / {{ call.head_dim }}
+    inverse = tl.rsqrt(variance + {{ call.epsilon }})
+{% endif %}
+    weight = tl.load({{ call.weight }} + dim * {{ call.weight_stride }}, valid, 0).to(tl.float32)
+    norm = value * inverse
+{% if call.round_before_scale %}
+    norm = norm.to({{ call.value }}.dtype.element_ty).to(tl.float32)
+{% endif %}
+    norm *= weight + {{ call.weight_bias }}
+{% if call.bias %}
+    norm += tl.load({{ call.bias }} + dim * {{ call.bias_stride }}, valid, 0).to(tl.float32)
+{% endif %}
+    norm = norm.to({{ call.result }}.dtype.element_ty).to(tl.float32)
+    scratch = tle.gpu.alloc(({{ call.padded_head_dim }},), tl.float32, nv_mma_shared_layout=False)
+    scratch_base = tle.gpu.local_ptr(scratch, (0,))
+    tl.store(scratch_base + dim, norm)
+    tl.debug_barrier()
+    rotary = dim < {{ call.rotary_dim }}
+    first_half = dim < {{ call.rotary_dim // 2 }}
+    partner_dim = tl.where(first_half, dim + {{ call.rotary_dim // 2 }}, dim - {{ call.rotary_dim // 2 }})
+    partner = tl.load(scratch_base + partner_dim, rotary, 0)
+    cos = tl.load({{ call.cos }} + head * {{ call.cos_head_stride }} + dim * {{ call.cos_dim_stride }}, rotary, 0)
+    sin = tl.load({{ call.sin }} + head * {{ call.sin_head_stride }} + dim * {{ call.sin_dim_stride }}, rotary, 0)
+    rotated = norm * cos.to(tl.float32) + tl.where(first_half, -partner, partner) * sin.to(tl.float32)
+    tl.store({{ call.result }} + head * {{ call.result_strides[-2] }} + dim * {{ call.result_strides[-1] }},
+             tl.where(rotary, rotated, norm), valid)
+{% endif %}
+{% endfor %}

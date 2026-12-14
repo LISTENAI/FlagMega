@@ -6,18 +6,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from itertools import product
-from math import prod
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir import (
-    DistributedType,
     IRType,
     Node,
-    RefType,
-    TensorType,
-    TupleType,
     get_definition,
-    local_tensor_type,
 )
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.passes.auto_distributed.candidates import (
@@ -30,6 +24,7 @@ from flagmega.passes.auto_distributed.candidate_identity import (
 )
 from flagmega.passes.auto_distributed.inference_providers import (
     TypeInferenceCandidateProvider,
+    memory_cost_factors,
 )
 
 
@@ -37,13 +32,13 @@ class PagedAttentionPartialCandidateProvider(TypeInferenceCandidateProvider):
     """Infer partial-state candidates from available query layouts."""
 
     def __init__(self) -> None:
-        super().__init__(frozenset({"ftt.paged_attention_partial", 'ntt.paged_attention_partial'}))
+        super().__init__(frozenset({"ftt.paged_attention_partial"}))
 
 
 class PagedAttentionCombineCandidateProvider(DistributedCandidateProviderBase):
     """Enumerate legal materialization/reduce-scatter output contracts."""
 
-    op_names = frozenset({"ftt.paged_attention_combine", "ftt.paged_attention_gated_combine", 'ntt.paged_attention_combine', 'ntt.paged_attention_gated_combine'})
+    op_names = frozenset({"ftt.paged_attention_combine", "ftt.paged_attention_gated_combine"})
     allows_partial_inputs = True
     is_exhaustive = True
 
@@ -52,7 +47,7 @@ class PagedAttentionCombineCandidateProvider(DistributedCandidateProviderBase):
         context: DistributedCandidateContext,
     ) -> tuple[DistributedCandidate, ...]:
         node = context.source_call
-        gated = node.op in {'ftt.paged_attention_gated_combine', 'ntt.paged_attention_gated_combine'}
+        gated = node.op == 'ftt.paged_attention_gated_combine'
         if len(context.available_input_types) != (4 if gated else 3):
             return ()
         expected = node.attrs.get("output_type")
@@ -92,6 +87,8 @@ class PagedAttentionCombineCandidateProvider(DistributedCandidateProviderBase):
                     continue
                 seen.add(relation)
                 attrs = definition.ir_attrs(normalized)
+                factors = definition.cost_factors(typed_inputs, attrs, output_type)
+                model = context.operation_cost_model
                 candidates.append(DistributedCandidate(
                     distributed_candidate_id(
                         node.id,
@@ -101,11 +98,12 @@ class PagedAttentionCombineCandidateProvider(DistributedCandidateProviderBase):
                     ),
                     output_type,
                     tuple(input_types),
-                    min(sum(_local_bytes(value) for value in input_types), 2_000_000_000),
+                    model.get_latency(factors if factors is not None else memory_cost_factors(output_type, input_types),
+                                      output_type),
                     "paged-attention-combine-sbp",
                     target_op=node.op,
-                    objective_kind="analytic",
-                    objective_model="flagmega.paged-attention-combine-distribution/v1",
+                    objective_kind="analytic" if factors is not None else "heuristic",
+                    objective_model=model.identity,
                     objective_evidence=(
                         "matching-p-max-p-sum-p-sum-states",
                         "output-type-rebuild",
@@ -124,20 +122,6 @@ class PagedAttentionCombineCandidateProvider(DistributedCandidateProviderBase):
             **dict(context.source_call.attrs),
             "output_type": return_type,
         }))
-
-
-def _local_bytes(value: IRType) -> int:
-    if isinstance(value, RefType):
-        return 0
-    if isinstance(value, TupleType):
-        return sum(_local_bytes(field) for field in value.fields)
-    tensor = local_tensor_type(value) if isinstance(value, DistributedType) else value
-    if not isinstance(tensor, TensorType):
-        return 0
-    if any(not dimension.is_fixed for dimension in tensor.shape):
-        return 1 << 20
-    elements = prod(dimension.fixed_value for dimension in tensor.shape)
-    return elements * tensor.dtype.itemsize
 
 
 __all__ = [

@@ -199,7 +199,7 @@ def test_formation_rejects_other_reduction_contracts(change):
 ])
 def test_candidate_selects_only_direct_local16_without_new_shared(variant, tile, shared, cooperative):
     from types import SimpleNamespace
-    from flagmega.codegen.triton.candidates.vectorized_add_norm_stats import VectorizedAddNormStatsCandidateProvider
+    from flagmega.codegen.triton.candidates.norm.vectorized_add_norm_stats import VectorizedAddNormStatsCandidateProvider
     args, attrs = operands(True, True)
     p = fm.get_definition("ftt.vectorized_add_norm_stats").prepare(args, attrs)
     node = fm.Node("paired", "ftt.vectorized_add_norm_stats", tuple(n.id for n in args), p.result_type, p.effect,

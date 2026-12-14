@@ -32,6 +32,7 @@ class TensorDescriptorCache:
     _table_entry_fields = frozenset({
         "offset_bytes", "shape", "strides", "source_shape_axes",
     })
+    _table_entry_view_fields = _table_entry_fields | {"source", "block_shape", "swizzle_mode"}
     _host_dtype = {
         "uint8": 0,
         "uint16": 1,
@@ -114,11 +115,12 @@ class TensorDescriptorCache:
                             f"Tensor-map table {name!r} entry {entry_index} "
                             "must be a mapping."
                         )
-                    _require_exact_fields(
-                        entry,
-                        cls._table_entry_fields,
-                        f"tensor-map table {name!r} entry {entry_index}",
-                    )
+                    expected_entry = cls._table_entry_view_fields if "source" in entry else cls._table_entry_fields
+                    _require_exact_fields(entry, expected_entry, f"tensor-map table {name!r} entry {entry_index}")
+                    if "source" in entry and available is not None and entry["source"] not in available:
+                        raise RuntimeContractError(
+                            f"Tensor-map table {name!r} references unbound entry source {entry['source']!r}."
+                        )
             names.append(name)
         return tuple(names)
 
@@ -151,7 +153,7 @@ class TensorDescriptorCache:
             elif kind == "single":
                 result.append(self._materialize_single(slot, storage, spec))
             else:
-                result.append(self._materialize_table(slot, storage, spec))
+                result.append(self._materialize_table(slot, storage, spec, sources))
         return tuple(result)
 
     def _materialize_device(self, slot, storage, spec):
@@ -204,7 +206,7 @@ class TensorDescriptorCache:
         self._entries[slot] = (signature, descriptor)
         return descriptor
 
-    def _materialize_table(self, slot, storage, spec):
+    def _materialize_table(self, slot, storage, spec, sources=None):
         dtype = str(spec["dtype"])
         block_shape = tuple(int(value) for value in spec["block_shape"])
         padding = str(spec["padding"])
@@ -230,29 +232,33 @@ class TensorDescriptorCache:
         prepared = []
         signatures = []
         for index, entry in enumerate(entries):
-            _require_exact_fields(
-                entry, self._table_entry_fields, f"tensor-map table {slot} entry {index}"
-            )
             entry_slot = f"{slot}[{index}]"
+            entry_storage, entry_block, entry_swizzle = storage, block_shape, swizzle
+            if "source" in entry:
+                entry_storage = sources[entry["source"]]
+                entry_block = tuple(int(value) for value in entry["block_shape"])
+                entry_swizzle = int(entry["swizzle_mode"])
+                if not 0 <= entry_swizzle <= 3 or entry_storage.device != storage.device:
+                    raise RuntimeContractError(f"Tensor-map table {entry_slot} has invalid device or swizzle.")
             shape = self._resolve_shape(
                 entry_slot,
-                storage,
+                entry_storage,
                 tuple(int(value) for value in entry["shape"]),
                 tuple(tuple(int(axis) for axis in axes) for axes in entry["source_shape_axes"]),
             )
             strides = tuple(int(value) for value in entry["strides"])
             base, signature = self._prepare_base(
                 entry_slot,
-                storage,
+                entry_storage,
                 offset_bytes=int(entry["offset_bytes"]),
                 dtype=dtype,
                 shape=shape,
                 strides=strides,
-                block_shape=block_shape,
+                block_shape=entry_block,
                 padding=padding,
             )
-            prepared.append((base, shape, strides))
-            signatures.append(signature)
+            prepared.append((base, shape, strides, entry_block, entry_swizzle))
+            signatures.append((signature, entry_swizzle))
 
         signature = (
             "table", dtype, block_shape, padding, swizzle, entry_size,
@@ -276,14 +282,14 @@ class TensorDescriptorCache:
         driver_utils = triton.runtime.driver.active.utils
         payload = bytearray()
         item_size = _dtype_item_size(dtype)
-        for index, (base, shape, strides) in enumerate(prepared):
+        for index, (base, shape, strides, entry_block, entry_swizzle) in enumerate(prepared):
             encoded = encode_tma_descriptor_for_driver(
                 driver_utils,
                 int(base.data_ptr()),
-                swizzle,
+                entry_swizzle,
                 item_size,
                 host_dtype,
-                block_shape,
+                entry_block,
                 shape,
                 strides,
                 1 if padding == "nan" else 0,

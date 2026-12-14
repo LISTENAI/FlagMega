@@ -32,7 +32,7 @@ def grouped_compiler(groups, tile=16, accumulator='vector', row_order='group_maj
 
 
 def test_existing_selection_without_K_groups_keeps_default_contract(tmp_path):
-    from flagmega.targets.nvidia.partitioned_block_scaled_linear import (
+    from flagmega.targets.nvidia.ops.quantized.partitioned_block_scaled_linear import (
         partitioned_block_scaled_linear_implementations, )
     implementation, = partitioned_block_scaled_linear_implementations()
     assert 'k_blocks_per_mma' not in implementation.parameters

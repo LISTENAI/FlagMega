@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from flagmega.codegen.triton.implementation import TritonImplementationModel
-from flagmega.codegen.triton.kernel_dispatch import selected_kernel_nodes
+from flagmega.codegen.triton.programs.kernel_dispatch import selected_kernel_nodes
 from flagmega.errors import IRSchemaError, IRVerificationError
 from flagmega.ir import (
     IRModule,
@@ -25,7 +25,6 @@ from flagmega.passes.tir import (
 )
 from flagmega.passes.tir.bufferize import plan_memory_synchronization
 from flagmega.targets.ftt_options import FttTargetOptions
-from flagmega.targets.ntt_options import NttTargetOptions
 from flagmega.targets.nvidia.capability import Sm90Capability
 from flagmega.targets.nvidia.package import sm90_codegen_package_plan
 
@@ -98,7 +97,7 @@ def verify_sm90_module(
         options_snapshot = module.metadata.get("target_options")
         try:
             snapshot_options = (
-                (NttTargetOptions if isinstance(target_options, NttTargetOptions) else FttTargetOptions).from_data(options_snapshot)
+                FttTargetOptions.from_data(options_snapshot)
                 if isinstance(options_snapshot, Mapping)
                 else None
             )
@@ -122,7 +121,7 @@ def verify_sm90_module(
         try:
             # Class-agnostic: parse the snapshot with the active capability's own
             # schema (Sm90Capability for NV, AmdCapability for RDNA) so this
-            # verifier can serve any NttTargetMachine, not just SM90.
+            # verifier can serve any FttTargetMachine, not just SM90.
             snapshot_capability = (
                 type(capability).from_data(snapshot)
                 if isinstance(snapshot, Mapping)
@@ -334,7 +333,7 @@ def verify_sm90_module(
 
 def _pipeline_execution_functions(module: IRModule) -> frozenset[str]:
     if module.metadata.get('kernel_program_execution') is not None:
-        from flagmega.passes.tir.lower_transfer_pipeline_regions import _pipeline_execution_functions as native_domains
+        from flagmega.passes.tir.transfer_pipeline_regions import _pipeline_execution_functions as native_domains
         return native_domains(module)
     result = {
         function.name

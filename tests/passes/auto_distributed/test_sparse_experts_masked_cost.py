@@ -7,8 +7,8 @@ from math import prod
 
 import pytest
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
 
 from tests.sparse_experts.helpers import operand_types, operands

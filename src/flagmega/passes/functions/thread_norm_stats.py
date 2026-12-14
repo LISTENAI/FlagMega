@@ -15,8 +15,8 @@ from dataclasses import dataclass, replace
 from flagmega.errors import IRVerificationError
 from flagmega.ir import Function, IRModule, Node, PURE, TupleType, verify_module
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.nn._norm import normalize_axis
-from flagmega.ir.ops.nn.norm_stats import NormStats
+from flagmega.ir.ops.nn.norm._norm import normalize_axis
+from flagmega.ir.ops.nn.norm.norm_stats import NormStats
 from flagmega.passes.functions.graph import function_nodes
 
 

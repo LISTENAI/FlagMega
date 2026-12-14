@@ -16,7 +16,7 @@ import struct
 import errno
 import re
 from threading import Condition, Event, Lock
-from typing import Mapping
+from typing import Mapping, TYPE_CHECKING
 from itertools import product
 
 try:
@@ -25,7 +25,6 @@ except ImportError:  # Range-copy assembly is also available without Unix ioctls
     fcntl = None
 
 from flagmega.errors import ArtifactError
-from flagmega.importer.checkpoint import Checkpoint, TensorByteRange
 from flagmega.evaluator import (
     iter_numpy_materialized_constant_assets,
 )
@@ -48,6 +47,10 @@ from flagmega.artifacts.source_layout import (
 from flagmega.artifacts.source_verification import (
     file_identity, remember_snapshot_digest, verified_source_digest,
 )
+
+
+if TYPE_CHECKING:
+    from flagmega.importer.checkpoint import Checkpoint, TensorByteRange
 
 
 RDATA_INDEX_SCHEMA = "flagmega.rdata-index/v4"
@@ -237,6 +240,8 @@ def _pack_rdata_uncached(
     )
     recipe_outputs = frozenset(recipe_output_order)
     requested_outputs = recipe_outputs & set(by_key)
+    from flagmega.importer.checkpoint import TensorByteRange
+
     direct_ranges: dict[str, TensorByteRange] = {}
     tensor_byte_range = getattr(checkpoint, "tensor_byte_range", None)
     if tensor_byte_range is not None and readonly_source is None:
@@ -698,7 +703,8 @@ def _rdata_cache_key_data(module: IRModule, checkpoint: Checkpoint) -> dict | No
         "schema": RDATA_CACHE_SCHEMA,
         "materializer": RDATA_MATERIALIZER_ABI,
         **({"source_layout": SOURCE_LAYOUT_DIGEST}
-           if callable(getattr(checkpoint, "source_file_digest", None)) else {}),
+           if getattr(checkpoint, "supports_source_layout", True)
+           and callable(getattr(checkpoint, "source_file_digest", None)) else {}),
         "alignment": plan.alignment,
         "nbytes": plan.rdata_bytes,
         "chip_count": launch_chip_count(module),

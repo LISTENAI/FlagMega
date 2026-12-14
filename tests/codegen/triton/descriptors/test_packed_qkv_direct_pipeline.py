@@ -8,7 +8,7 @@ from functools import lru_cache
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.microkernels.packed_qkv import _applicable
+from flagmega.codegen.triton.microkernels.matmul.packed_qkv import _applicable
 from flagmega.codegen.triton.tir_package import describe_tir_package
 from flagmega.targets import NvidiaSm90Target
 

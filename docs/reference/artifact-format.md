@@ -16,6 +16,7 @@ artifact/
 ├── assets/
 │   ├── rdata.bin
 │   ├── rdata.index.json
+│   ├── host_tables/              # optional host lookup snapshots
 │   └── <source snapshots>
 ├── generated_kernels.py          # triton backend
 └── ...                           # program sources, C++ source + library
@@ -43,6 +44,7 @@ artifact contains the C++ source and a compiled shared library, both recorded as
 | `selections` | Chosen candidates and rationales. |
 | `metadata` | Import mode, token extent, numerical contract, and stage metadata. |
 | `rdata` | Packed image descriptor: index, image, size, digest kind. |
+| `host_staging` | Optional `flagmega.host-staging/v1` descriptor for host n-gram lookups. |
 | `codegen` | Backend descriptor: source, program sources, library, optional trace. |
 | `codegen_backend` | `triton` or `cpp`, stated even for `compiler_ir`. |
 | `expert_bank` | Optional SM120 expert-bank descriptor. |
@@ -59,6 +61,7 @@ artifact contains the C++ source and a compiled shared library, both recorded as
 | `rdata.index/v1` | `assets/rdata.index.json`. |
 | `rdata.image/v1` … `v3` | `assets/rdata.bin`, depending on the index/digest scheme. |
 | `rdata.source/v1` | Source snapshots used by a byte-address layout. |
+| `host_staging.source/v1` | Source snapshots read by host-staged decode. |
 | program-source kinds | Embedded kernel/program sources. |
 | `flagmega.triton-readonly-layout/v1` | Optional readonly layout descriptor. |
 | `diagnostic.trace-*` | Optional trace config/dictionary. |
@@ -82,6 +85,14 @@ Older formats remain readable. New writes choose the strongest applicable form. 
 image keeps v3; multi-chip images use the chunked form; directory checkpoints that can be
 expressed as byte-address maps use v5.
 
+## Host-staged decode
+
+The `host_staging` descriptor records the token hashing parameters, row storage types,
+table shard byte ranges, and entry ABI positions for lookup rows and history. Source paths
+are relative to the artifact and must agree with the source sections in the manifest.
+Artifact verification and runtime loading check the source digests. Older host-staged
+artifacts without this descriptor still require their original checkpoint at runtime.
+
 ## Verification behavior
 
 `flagmega artifact verify PATH`:
@@ -96,8 +107,7 @@ manifest or a section.
 
 ## What is not in the manifest
 
-- The original checkpoint path is not a runtime dependency. Artifacts contain their own
-  snapshots and packed data.
+- New executable artifacts bundle the snapshots and packed data required at runtime.
 - Compiler decisions that were not selected are not stored. The proposal is gone; the choice
   and its rationale remain.
 - Generated source is a section, not an editable source of truth. Edit the IR and regenerate.

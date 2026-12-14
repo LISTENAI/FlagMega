@@ -39,7 +39,7 @@ Pinned FlagTree revision: see `ci/flagtree-ref.txt`
 
 - [Agent guide](https://github.com/flagos-ai/FlagMega/blob/main/docs/agents/README.md): CLI contract, integration levels, guardrails.
 - [Prompt library](https://github.com/flagos-ai/FlagMega/blob/main/docs/agents/prompts.md): copy-paste goals for compile, override, debug, target, benchmark, review.
-- [Developer skill](https://github.com/flagos-ai/FlagMega/blob/main/docs/agents/skill.md): eight-role optimization workflow.
+- [Developer skill](https://github.com/flagos-ai/FlagMega/blob/main/docs/agents/skill.md): the `flagmega opt` optimization workflow, roles, and hooks.
 - [SKILL.md](https://github.com/flagos-ai/FlagMega/blob/main/skills/flagmega-developer/SKILL.md): the skill entry point.
 
 ## Reference

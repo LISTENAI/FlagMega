@@ -154,7 +154,7 @@ def test_renderer_materializes_private_stats_with_one_grid_barrier(
         "internal_grid_barriers": 1,
     }
     source = TritonTemplateRegistry().render(
-        "kernels/gather_reduce_add_norm_apply/sum.py.jinja",
+        "kernels/norm/gather_reduce_add_norm_apply/sum.py.jinja",
         {
             "render_calls": (call, ),
             "distributed_entry": True,

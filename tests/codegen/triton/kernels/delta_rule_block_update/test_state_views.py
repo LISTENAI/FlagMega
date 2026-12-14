@@ -7,7 +7,7 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.errors import IRVerificationError
-from flagmega.ir.ops.nn.delta_rule_block_update import delta_rule_block_update
+from flagmega.ir.ops.nn.recurrent.delta_rule_block_update import delta_rule_block_update
 from flagmega.ir.ops.tensors.pack import pack_physical
 from flagmega.ir.ops.tensors.unpack import unpack_physical
 from flagmega.runtime import load

@@ -77,6 +77,27 @@ def test_joint_admission_keeps_register_and_shared_allocation_quantization():
     assert report["shared_bytes"] == 256 + 512 + 2 * 1024
 
 
+@pytest.mark.parametrize("grid_sync", [False, True])
+def test_joint_admission_for_two_warp_program_after_cooperative_prefix(grid_sync):
+    specs = [
+        dict(symbol="prefix", depends_on=(), stream_index=0, grid=(128, 1, 1), requires_grid_wide_sync=True),
+        dict(symbol="projection", depends_on=("prefix", ), stream_index=1, grid=(256, 1, 1),
+             requires_grid_wide_sync=grid_sync),
+    ]
+    kernels = [prepared(32, 0, 4), prepared(65, 257, 2)]
+    if grid_sync:
+        with pytest.raises(RuntimeContractError, match="complete four-warp groups"):
+            verify_joint_resources(specs, kernels, 132)
+    else:
+        assert verify_joint_resources(specs, kernels, 132) == {
+            "registers": 72 * 64,
+            "shared_bytes": 512 + 1024,
+            "threads": 128,
+            "blocks": 1,
+            "streams": 2,
+        }
+
+
 def brute_antichain(ancestors, weights):
     symbols = tuple(ancestors)
     best = 0

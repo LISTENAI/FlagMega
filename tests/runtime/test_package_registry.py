@@ -57,3 +57,22 @@ def test_artifact_loader_uses_registered_package_adapter_without_loading_device(
     runtime = load(root)
     assert isinstance(runtime, GeneratedTirSingleTensorModule)
     assert runtime.ir_module.semantic_hash == module.semantic_hash
+
+
+def test_single_tensor_prepare_arguments_cover_entry_inputs_not_its_output(tmp_path):
+    module = Compiler().compile(_make_add_module()).module
+    root = write_artifact(
+        module,
+        tmp_path / "artifact",
+        target="nvidia-sm90",
+        emit_executable=True,
+    )
+
+    runtime = load(root)
+    slots = runtime.prepare_arguments
+    published = {str(argument["buffer"]) for argument in runtime.external_arguments}
+    # prepare(lhs, rhs) allocates the result, so the published buffers are wider.
+    assert len(slots) == len(runtime.buffer_plan.function_map[runtime.ir_module.entry].parameters)
+    assert len(slots) == 2
+    assert len(runtime.external_arguments) == 3
+    assert {str(slot["buffer"]) for slot in slots} < published

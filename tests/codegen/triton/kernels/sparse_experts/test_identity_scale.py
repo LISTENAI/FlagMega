@@ -10,8 +10,8 @@ import pytest
 from flagmega.codegen.triton import render_triton_package
 from flagmega.compiler import Compiler
 from flagmega.passes.constants import freeze_constant_islands
-from flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from tests.codegen.triton.kernels.sparse_experts import helpers
 from tests.codegen.triton.kernels.sparse_experts.test_constant_scales import constant_scales_module
 from tests.devices import is_nvidia_sm90

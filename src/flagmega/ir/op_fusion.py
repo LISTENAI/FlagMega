@@ -128,7 +128,7 @@ def _inverse_fusion_types(body, output_type):
                     kind = get_definition(node.op).infer_call_type(
                         (_type_node(requested),), {"dtype": data_type_to_data(tensor_of(original_input).dtype)})
                     inverse = ((kind,),)
-                elif node.op in {'ntt.vectorized_cast', 'ftt.vectorized_cast'}:
+                elif node.op == 'ftt.vectorized_cast':
                     kind = get_definition(node.op).infer_call_type(
                         (_type_node(requested),), {**node.attrs,
                         "new_type": data_type_to_data(tensor_of(original_input).dtype)})
@@ -308,7 +308,8 @@ def install_op_fusion(definition):
             return None
         arithmetic = {
             key: getattr(metric, key)
-            for key in ("cpu_cycles", "elementwise_operations", "simt_fma_operations")
+            for key in ("cpu_cycles", "elementwise_operations", "simt_fma_operations",
+                        "tensor_core_mac_operations", "dp4a_mac_operations")
         }
         bodies = [(attrs["pre_ops"][parameter.name], parameter.type_of(inputs))
                   for parameter in cls.input_parameters

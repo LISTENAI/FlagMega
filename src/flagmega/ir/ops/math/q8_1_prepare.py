@@ -1,7 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-from flagmega.ir.model import DType, Effect, EffectKind, DistributedType, tensor_type
-from flagmega.ir.distributed_inference import tensor_of, all_broadcast, broadcast_ir_type
+from flagmega.ir.model import DType, Effect, EffectKind, tensor_type
+from flagmega.ir.distributed_inference import tensor_of
+from flagmega.ir.ops.math._q8_prepare import q8_prepare_cost, q8_prepare_inputs, q8_prepare_output
 from flagmega.ir.memory_effect import MemoryEffect
 from flagmega.ir.ops.core import input_parameter, op_definition
 from flagmega.ir.ops.math._iq4_q8 import Q8Contract, bind_q8_attributes
@@ -22,10 +23,16 @@ class Q8_1Prepare(Q8Contract):
         if tensor_of(t) != tensor_type(DType(a['source_dtype']),(rows,a['logical_k'])):
             raise IRSchemaError('Q8 preparation requires original ready scalar [T,K] dtype.')
         output=tensor_type(DType.UINT8,(rows,a['group_count'],36))
-        if isinstance(t,DistributedType):
-            if not all_broadcast(t): raise IRSchemaError('Q8 source must have complete K.')
-            return broadcast_ir_type(output,t.placement)
-        return output
+        return q8_prepare_output(t, output, 1, 32, 32)
+
+    @classmethod
+    def infer_distributed_input_types(cls, output_type, input_types, attrs):
+        return q8_prepare_inputs(output_type, input_types[0], 1, 32)
+
+    @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        return q8_prepare_cost(inputs, return_type)
+
     @classmethod
     def infer_effect(cls,inputs,a):
         return Effect(EffectKind.READ_WRITE,'q8-activation:'+a['source_version_key'])

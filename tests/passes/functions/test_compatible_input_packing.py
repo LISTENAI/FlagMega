@@ -86,7 +86,7 @@ def test_conflicting_physical_result_bindings_are_rejected():
     from types import SimpleNamespace
 
     from flagmega.errors import IRVerificationError
-    from flagmega.passes.tir.materialize_execution_functions import _nested_call
+    from flagmega.passes.tir.execution_functions import _nested_call
 
     record = SimpleNamespace(arguments=(), results=(("result", "first"), ("result", "second")))
     with pytest.raises(IRVerificationError, match="binds physical result.*different caller buffers"):

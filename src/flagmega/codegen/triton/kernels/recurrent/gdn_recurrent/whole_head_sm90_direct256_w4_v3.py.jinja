@@ -1,0 +1,19 @@
+# flagmega-kernel: gdn_recurrent/whole_head_sm90_direct256_w4_v3
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_direct import whole_head_sm90_direct_v3 as _flagmega_gdn_direct_v3
+
+{% for call in render_calls %}
+{% if call.family == "gdn_recurrent" and call.variant == "whole_head_sm90_direct256_w4_v3" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    _flagmega_gdn_direct_v3(
+        {{ call.qkv }}, {{ call.z }}, {{ call.projection_input }}, {{ call.b_weight }}, {{ call.a_weight }},
+        {{ call.a_log }}, {{ call.dt_bias }}, {{ call.norm_weight }}, {{ call.recurrent }}, {{ call.result }},
+        {{ call.core_scratch }}, {{ call.partial_ss }}, {{ call.head_arrival_counter }},
+        _flagmega_task_index, {{ call.qk_norm_epsilon }}, {{ call.epsilon }}, {{ call.direct_grid }}, {{ call.direct_warps }},
+        KEY_HEADS={{ call.key_heads }}, VALUE_HEADS={{ call.value_heads }},
+        KEY_DIM={{ call.key_dim }}, VALUE_DIM={{ call.value_dim }}, PROJ_K={{ call.projection_k }},
+    )
+{% endif %}
+{% endfor %}

@@ -85,7 +85,7 @@ def test_peer_completion_cannot_claim_noncooperative_residency(tmp_path):
 @pytest.mark.parametrize("case,removed", [("completed", True), ("new_writer", False), ("unknown_range", False),
                                           ("explicit", False)])
 def test_completion_elision_requires_global_coverage_of_every_range(case, removed):
-    from flagmega.codegen.triton.program_dependencies import elide_completed_device_barriers
+    from flagmega.codegen.triton.programs.program_dependencies import elide_completed_device_barriers
 
     programs = (dict(symbol="producer", depends_on=()), dict(symbol="peer", depends_on=("producer", )),
                 dict(symbol="new", depends_on=("peer", )), dict(symbol="reader", depends_on=("new", )))

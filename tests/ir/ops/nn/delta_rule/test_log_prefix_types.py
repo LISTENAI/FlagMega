@@ -5,7 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.delta_rule_log_prefix import DeltaRuleLogPrefix
+from flagmega.ir.ops.nn.recurrent.delta_rule_log_prefix import DeltaRuleLogPrefix
 from tests.ir.ops.primitive_helpers import primitive_module
 
 

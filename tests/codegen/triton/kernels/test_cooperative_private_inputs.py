@@ -9,7 +9,7 @@ import pytest
 from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.codegen.triton import render_triton_package
-from flagmega.codegen.triton.cooperative_access import require_owner_input
+from flagmega.codegen.triton.layout.cooperative_access import require_owner_input
 from flagmega.compiler import Compiler
 from flagmega.errors import CodegenError
 from flagmega.options import CompileOptions

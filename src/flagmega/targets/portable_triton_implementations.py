@@ -14,7 +14,7 @@ they genuinely only make sense on NVIDIA hardware.
 
 from dataclasses import replace
 
-from flagmega.codegen.triton.delta_rule_implementations import delta_rule_implementations
+from flagmega.codegen.triton.renderers.recurrent.delta_rule_implementations import delta_rule_implementations
 from flagmega.codegen.triton.implementation import (
     TritonImplementation,
     TritonImplementationModel,
@@ -42,18 +42,17 @@ from flagmega.ir.tir import (
     TIRTransferPipelineChannel,
     TIRTransferPipelineContract,
 )
-from flagmega.targets.nvidia.gdn import (
+from flagmega.targets.nvidia.ops.recurrent.gdn import (
     gdn_large_key_implementations, gdn_state_pipeline_implementations,
     gdn_scalar_head_gate_implementations,
-    r004_reference_implementations,
 )
-from flagmega.targets.nvidia.mhc import mhc_contiguous_tf32_implementations
-from flagmega.targets.nvidia.mla import mla_projection_implementations
-from flagmega.targets.nvidia.kda_input_projection import kda_input_projection_implementations
-from flagmega.targets.nvidia.partitioned_linear import partitioned_linear_implementations
-from flagmega.targets.nvidia.partitioned_block_scaled_linear import partitioned_block_scaled_linear_implementations
+from flagmega.targets.nvidia.ops.residual.mhc import mhc_contiguous_tf32_implementations
+from flagmega.targets.nvidia.ops.attention.mla import mla_projection_implementations
+from flagmega.targets.nvidia.ops.recurrent.kda_input_projection import kda_input_projection_implementations
+from flagmega.targets.nvidia.ops.matmul.partitioned_linear import partitioned_linear_implementations
+from flagmega.targets.nvidia.ops.quantized.partitioned_block_scaled_linear import partitioned_block_scaled_linear_implementations
 from flagmega.targets.nvidia.shared_layout import align_shared_workspaces
-from flagmega.targets.nvidia.sparse_experts import sparse_experts_wgmma_implementations
+from flagmega.targets.nvidia.ops.moe.sparse_experts import sparse_experts_wgmma_implementations
 
 
 def _implementation(
@@ -104,21 +103,7 @@ def _implementation(
     )
 
 
-class _StandaloneAwareImplementationModel(TritonImplementationModel):
-    """Keep standalone definitions out of every ordinary provider enumeration."""
-
-    def find(self, family: str, **contract: object):
-        return tuple(
-            implementation for implementation in super().find(family, **contract)
-            if implementation.contract.get("standalone_schema") is None
-            or all(contract.get(key) == implementation.contract[key]
-                   for key in ("standalone_schema", "standalone_module"))
-        )
-
-
-def portable_triton_implementation_model(
-    *, include_standalone: bool = False, backend: str = "ftt",
-) -> TritonImplementationModel:
+def portable_triton_implementation_model() -> TritonImplementationModel:
     """Describe implemented SM90 variants without putting machine knobs in rules."""
 
     cooperative = ("cooperative_grid",)
@@ -126,9 +111,6 @@ def portable_triton_implementation_model(
         *gdn_state_pipeline_implementations(),
         *gdn_large_key_implementations(),
         *gdn_scalar_head_gate_implementations(),
-        # Native standalone phase plans belong to the NVIDIA model. Some
-        # historical phase variants have no generic per-call Triton template.
-        *(r004_reference_implementations() if include_standalone else ()),
         *delta_rule_implementations(),
         *portable_tensor_transform_implementations(),
         *portable_gather_implementations(),
@@ -230,11 +212,40 @@ def portable_triton_implementation_model(
             facts={"portable_triton": True},
         ),
         _implementation(
+            "tir.gated_block_fp8.simt", "gated_block_fp8", "simt", {"tile_n": 16},
+            facts={"portable_triton": True},
+        ),
+        *(
+            _implementation(f"tir.{family}.local", family, "local", {"elements_per_program": 512},
+                            facts={"portable_triton": True, "internal_grid_barriers": 0,
+                                   "launch_geometry": {"num_warps": (4, 8)}})
+            for family in ("hc_pre_norm", "hc_pre_down_gate", "hc_pre_collapse")
+        ),
+        _implementation(
+            "tir.hc_pre_collapse.local_t256", "hc_pre_collapse", "local", {"elements_per_program": 256},
+            facts={"portable_triton": True, "internal_grid_barriers": 0, "launch_geometry": {"num_warps": (2, 4)}},
+        ),
+        _implementation(
+            "tir.hc_pre_collapse.local_t1024", "hc_pre_collapse", "local", {"elements_per_program": 1024},
+            facts={"portable_triton": True, "internal_grid_barriers": 0, "launch_geometry": {"num_warps": (4, 8)}},
+        ),
+        _implementation(
+            "tir.hyper_inject.local", "hyper_inject", "local", {"elements_per_program": 256},
+            facts={"portable_triton": True},
+        ),
+        _implementation(
             "tir.block_fp8.simt",
             "block_fp8",
             "simt",
             {"tile_n": 16},
+            contract={"weight_storage": "fp8"},
             requires=("fp8", ),
+        ),
+        _implementation(
+            "tir.block_fp8.gguf_simt", "block_fp8", "simt", {"tile_n": 16},
+            contract={"weight_storage": "gguf"},
+            requires=(),
+            facts={"portable_triton": True},
         ),
         _implementation(
             "tir.interleaved_projection.simt",
@@ -250,21 +261,19 @@ def portable_triton_implementation_model(
             {"tile_n": 16},
             requires=("fp8_mma", ),
         ),
-        # Native GGUF weights (IQ4_XS, Q4_K) take the SIMT template's packed
-        # dequant path, which never quantizes activations, so no fp8 is needed.
-        _implementation(
-            "tir.block_fp8.native_simt",
-            "block_fp8",
-            "simt",
-            {"tile_n": 16},
-            contract={"weight_encoding": "gguf_native"},
-        ),
         _implementation(
             "tir.matmul_glu.simt",
             "matmul_glu",
             "simt",
             {"tile_n": 16},
+            contract={"weight_storage": "fp8"},
             requires=("fp8", ),
+        ),
+        _implementation(
+            "tir.matmul_glu.gguf_simt", "matmul_glu", "simt", {"tile_n": 16},
+            contract={"weight_storage": "gguf"},
+            requires=(),
+            facts={"portable_triton": True},
         ),
         _implementation(
             "tir.matmul_glu.mma",
@@ -272,13 +281,6 @@ def portable_triton_implementation_model(
             "mma",
             {"tile_n": 16},
             requires=("fp8_mma", ),
-        ),
-        _implementation(
-            "tir.matmul_glu.native_simt",
-            "matmul_glu",
-            "simt",
-            {"tile_n": 16},
-            contract={"weight_encoding": "gguf_native"},
         ),
         _implementation(
             "tir.greedy_sample.distributed_argmax",
@@ -611,16 +613,6 @@ def portable_triton_implementation_model(
                 "portable_triton": True,
             },
         ),
-        # Prefill (M>1) bf16 WMMA GEMM via tl.dot. Catalog + renderer
-        # (_dense_matmul_mma_call) + template (mma.py.jinja) + provider gate
-        # (supports_local_row_tile) are wired. It stays dormant until a
-        # logical+canonical matmul DISTRIBUTION candidate is offered: the default
-        # matmul distribution is split-K (output_reduction_split, packed), which
-        # is incompatible with this candidate's logical/canonical contract, so
-        # propose-tir never offers it today. Wiring that GEMM-shaped distribution
-        # path (plus an M>1 cost-model preference) completes automatic selection;
-        # until then the standalone amd-rdna tutorial kernel (prefill_wmma.py)
-        # is the proven ~10-30x microkernel.
         _implementation(
             "tir.dense_matmul.mma",
             "dense_matmul",
@@ -632,6 +624,22 @@ def portable_triton_implementation_model(
                 "input_kind": "logical",
                 "epilogue": "none",
                 "vectorization_kind": "output_axis",
+                "distribution_kind": "canonical",
+            },
+            requires=("wmma", ),
+            facts={"portable_triton": True},
+        ),
+        _implementation(
+            "tir.dense_matmul.mma_scalar",
+            "dense_matmul",
+            "mma",
+            {"block_k": 32, "tile_n": 128},
+            contract={
+                "supports_local_row_loop": False,
+                "supports_local_row_tile": True,
+                "input_kind": "logical",
+                "epilogue": "none",
+                "vectorization_kind": "scalar",
                 "distribution_kind": "canonical",
             },
             requires=("wmma", ),
@@ -835,6 +843,7 @@ def portable_triton_implementation_model(
                 "packed_layout": "k_major_n8_k16",
                 "required_input_dtype": "bfloat16",
                 "required_output_dtype": "bfloat16",
+                "required_weight_dtype": "bfloat16",
                 "requires_unpartitioned_reduction": True,
                 "supports_masked_tiles": True,
             },
@@ -941,7 +950,7 @@ def portable_triton_implementation_model(
             "packed_k_major_gemv_norm_stats",
             {"block_k": 16, "tile_n": 8},
             contract={
-                **({"supports_local_row_loop": True} if backend == "ftt" else {}),
+                "supports_local_row_loop": True,
                 "input_kind": "packed",
                 "epilogue": "residual_norm_stats",
                 "vectorization_kind": "output_axis",
@@ -2025,12 +2034,14 @@ def portable_triton_implementation_model(
                         source_argument_indices=(1, ),
                         shared_workspace_indices=(0, ),
                         source_alignment_bytes=16,
+                        source_field_path=("kv_caches",),
                     ),
                     TIRTransferPipelineChannel(
                         "value",
                         source_argument_indices=(1, ),
                         shared_workspace_indices=(1, ),
                         source_alignment_bytes=16,
+                        source_field_path=("kv_caches",),
                     ),
                 ),
                 capacity=2,
@@ -2093,9 +2104,9 @@ def portable_triton_implementation_model(
         and implementation.contract.get("semantic_op") != "math.div"
         and implementation.id.removesuffix(".scalar") + ".typed" not in identities
     )
-    from .nvidia.sparse_experts import sparse_experts_pipeline_implementations
+    from .nvidia.ops.moe.sparse_experts import sparse_experts_pipeline_implementations
     implementations += sparse_experts_pipeline_implementations()
-    from .nvidia.packed_qkv import packed_qkv_n_tiled_implementations, packed_qkv_ordered_implementations
+    from .nvidia.ops.matmul.packed_qkv import packed_qkv_n_tiled_implementations, packed_qkv_ordered_implementations
     implementations += packed_qkv_n_tiled_implementations(next(
         value for value in implementations if value.id == "tir.qkv_parallel_linear.packed_partial_mma_smem_pipeline"))
     implementations += packed_qkv_ordered_implementations(next(
@@ -2105,7 +2116,7 @@ def portable_triton_implementation_model(
     staged = next(value for value in implementations if value.id == (
         "tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats_lhs8192"
     ))
-    from .nvidia.dense_lhs_staging import dense_lhs_staging_implementations
+    from .nvidia.ops.matmul.dense_lhs_staging import dense_lhs_staging_implementations
     implementations += dense_lhs_staging_implementations(next(
         value for value in implementations if value.id == (
             "tir.dense_matmul.packed_tensor_descriptor_smem_pipeline_gemv")), staged.shared_workspaces[1])
@@ -2116,6 +2127,35 @@ def portable_triton_implementation_model(
         requires=(*staged.requires, "async_copy"),
     ),)
     attention_preferences = portable_attention_preferences()
+    implementations = (*implementations, *(
+        _implementation(
+            f"tir.dense_matmul_glu.split_n_gemv_tn{tile}_bk{block}_w{warps}",
+            "dense_matmul_glu", "split_n_gemv",
+            {"tile_n": tile, "block_k": block, "compute_num_warps": warps, "exact_num_warps": warps},
+            contract={"input_kind": "logical", "fusion": "none", "supports_task_launch_recipe": True,
+                      "requires_dynamic_mesh": True},
+            facts={"portable_triton": True, "internal_grid_barriers": 0},
+        )
+        for tile in (4, 8) for block in (256, 512) for warps in (4, 8)
+    ), _implementation(
+        "tir.paged_attention_split.ordinary_split_kv", "paged_attention_split", "ordinary_split_kv",
+        {"num_warps": 4, "token_tile": 16, "d_chunk": 64},
+        contract={"mode": "decode", "single_owner_ordinary": True},
+        facts={"portable_triton": True, "internal_grid_barriers": 0, "phased_whole_head": True},
+    ))
+    explicit_variants = {
+        "tir.dense_matmul.tensor_descriptor_gemv",
+        "tir.dense_matmul.tensor_descriptor_smem_pipeline_aux_gemv",
+        "tir.dense_matmul.tensor_descriptor_smem_pipeline_gemv",
+        "tir.dense_matmul.split_k_n_packed_tensor_descriptor_table_smem_pipeline_gemv",
+    }
+    implementations = tuple(
+        replace(impl, facts={**impl.facts, "explicit_only": True})
+        if (impl.id in explicit_variants or "lhs8192" in impl.id
+            or (impl.family == "qkv_parallel_linear" and ("_n_tiled" in impl.id or "_direct_" in impl.id))
+            or impl.id.startswith("tir.gdn_recurrent.state_smem_pipeline"))
+        else impl for impl in implementations
+    )
     preferences = {
         "mla_projection": ("tir.mla_projection.mma",),
         "delta_rule_gates": ("tir.delta_rule_gates.local",),
@@ -2129,9 +2169,9 @@ def portable_triton_implementation_model(
         **attention_preferences,
         **portable_local_reduction_preferences(),
         **portable_normalization_preferences(),
-        "block_fp8": ("tir.block_fp8.mma", "tir.block_fp8.simt", "tir.block_fp8.native_simt"),
+        "block_fp8": ("tir.block_fp8.mma", "tir.block_fp8.gguf_simt", "tir.block_fp8.simt"),
         "interleaved_projection": ("tir.interleaved_projection.simt",),
-        "matmul_glu": ("tir.matmul_glu.mma", "tir.matmul_glu.simt", "tir.matmul_glu.native_simt"),
+        "matmul_glu": ("tir.matmul_glu.mma", "tir.matmul_glu.gguf_simt", "tir.matmul_glu.simt"),
         "greedy_sample": ("tir.greedy_sample.distributed_argmax",),
         "rms_norm": ("tir.rms_norm.local",),
         "norm_stats": (
@@ -2190,6 +2230,8 @@ def portable_triton_implementation_model(
             "tir.dense_matmul.tensor_descriptor_smem_pipeline_gemv",
             "tir.dense_matmul.tensor_descriptor_smem_pipeline_aux_gemv",
             "tir.dense_matmul.scalar_gemv",
+            "tir.dense_matmul.mma",
+            "tir.dense_matmul.mma_scalar",
         ),
         "dense_matmul_glu": (
             "tir.dense_matmul_glu."
@@ -2244,7 +2286,7 @@ def portable_triton_implementation_model(
             "packed_k_major_gemv", "packed_tensor_descriptor_smem_pipeline_gemv"}
         else implementation for implementation in implementations
     )
-    return _StandaloneAwareImplementationModel(implementations, preferences, "nvidia-sm90/v45")
+    return TritonImplementationModel(implementations, preferences, "nvidia-sm90/v45")
 
 
 # Block-scaled FP8 MMA variants that have kernel templates only on some
@@ -2294,6 +2336,7 @@ def without_untemplated_fp8_mma(model: TritonImplementationModel, platform: str,
         model,
         implementations=tuple(value for value in model.implementations if value.id not in dropped),
         preferences={family: ids for family, ids in preferences.items() if ids},
+        _cost_model_preferences=None,
     )
 
 

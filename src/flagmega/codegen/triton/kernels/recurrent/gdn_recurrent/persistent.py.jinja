@@ -1,0 +1,7 @@
+# flagmega-kernel: gdn_recurrent/persistent
+{% if gdn_helper_variant | default("persistent") == "persistent" %}
+{% include "kernels/recurrent/gdn_recurrent/_helpers.py.jinja" %}
+{% endif %}
+{% if render_calls is defined %}
+{% include gdn_function_template | default("kernels/recurrent/gdn_recurrent/_function.py.jinja") %}
+{% endif %}

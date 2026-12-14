@@ -198,7 +198,6 @@ def test_legacy_policy_name_remains_a_pyftt_compatibility_alias():
 
 def test_same_chip_parameter_views_only_on_rdna():
     from flagmega.passes.auto_distributed.realization import (
-        PyNttDistributedReshardRealizationPolicy,
         SameChipParameterViewReshardRealizationPolicy,
     )
     from flagmega.targets import get_target
@@ -214,8 +213,8 @@ def test_same_chip_parameter_views_only_on_rdna():
             owned, target, DistributedReshardSourceKind.FUNCTION_PARAMETER, usage))
 
     # A decode layer's hidden parameter restored before its norm: copied by
-    # the PyNTT policy, read in place by the same-chip parameter view.
-    default, viewing = PyNttDistributedReshardRealizationPolicy(), SameChipParameterViewReshardRealizationPolicy()
+    # the portable FTT policy, read in place by the same-chip parameter view.
+    default, viewing = PyFttDistributedReshardRealizationPolicy(), SameChipParameterViewReshardRealizationPolicy()
     for target in (gathered, row_slice):
         assert classify(default, target) == DistributedReshardRealization.BOXING
         assert classify(viewing, target) == DistributedReshardRealization.SHARDED_VIEW
@@ -230,9 +229,6 @@ def test_same_chip_parameter_views_only_on_rdna():
         DistributedReshardUsageKind.INTERNAL)) != DistributedReshardRealization.SHARDED_VIEW
 
     for name in ("amd-gfx1100", "amd-gfx1201"):
-        # The PyNTT RDNA targets view same-chip parameters; the default PyFTT
-        # RDNA targets keep their own realization.
-        assert isinstance(get_target(name, "ntt").distributed_reshard_realization_policy(),
+        assert isinstance(get_target(name).distributed_reshard_realization_policy(),
                           SameChipParameterViewReshardRealizationPolicy)
-        assert type(get_target(name).distributed_reshard_realization_policy()) is PyFttDistributedReshardRealizationPolicy
-    assert type(get_target("nvidia-sm120").distributed_reshard_realization_policy()) is PyNttDistributedReshardRealizationPolicy
+    assert type(get_target("nvidia-sm120").distributed_reshard_realization_policy()) is PyFttDistributedReshardRealizationPolicy

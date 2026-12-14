@@ -5,7 +5,7 @@ from dataclasses import replace
 from importlib import import_module
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.call_abi import describe_function_call_abi
+from flagmega.codegen.triton.abi.call_abi import describe_function_call_abi
 from flagmega.passes.tir import (
     bind_prim_function_buffers,
     materialize_kernel_prim_functions,
@@ -110,7 +110,7 @@ def test_reusable_device_function_keeps_its_bufferized_local_call_contract():
 
 
 def test_repeated_call_analysis_reuses_bounded_immutable_buffer_abi_cache():
-    call_abi_module = import_module("flagmega.codegen.triton.call_abi")
+    call_abi_module = import_module("flagmega.codegen.triton.abi.call_abi")
     module = _bufferized_nested_module()
     call_abi_module._describe_local_buffer_abi_base.cache_clear()
 

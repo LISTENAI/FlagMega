@@ -1,0 +1,102 @@
+from flagmega.codegen.triton.renderers.moe.routed_kernels import dp4a as _flagmega_dp4a
+
+
+@triton.jit
+def _flagmega_q6_k_shuffle(word, lane):
+    return tl.inline_asm_elementwise(
+        "shfl.sync.idx.b32 $0, $1, $2, 31, -1;",
+        "=r,r,r", [word, lane], dtype=tl.uint32, is_pure=False, pack=1,
+    )
+
+
+@triton.jit
+def _flagmega_q6_k_pair_word(weight, offset, active, ALIGNED_WORDS: tl.constexpr):
+    if ALIGNED_WORDS:
+        return tl.load(weight.to(tl.pointer_type(tl.uint32)) + offset // 4, active, 0)
+    low = tl.load(weight + offset, active, 0).to(tl.uint32)
+    low |= tl.load(weight + offset + 1, active, 0).to(tl.uint32) << 8
+    high = tl.load(weight + offset + 2, active, 0).to(tl.uint32)
+    high |= tl.load(weight + offset + 3, active, 0).to(tl.uint32) << 8
+    return low | (high << 16)
+
+
+@triton.jit
+def _flagmega_q6_k_second_block_words(left, right, lane):
+    # Byte 210 falls in the high half of pair word 52 (lane 20 of w1).
+    # Read adjacent words across lane 31 and the 32-word segment boundary.
+    word = tl.where(lane < 20, right, left)
+    next_word = tl.where(lane == 20, right, word)
+    low = _flagmega_q6_k_shuffle(word, (lane + 20) & 31)
+    high = _flagmega_q6_k_shuffle(next_word, (lane + 21) & 31)
+    return (low >> 16) | (high << 16)
+
+
+@triton.jit
+def _flagmega_q6_k_q8_half_dot(low_words, header_words, lane, x, bias, q8_scale, HALF: tl.constexpr):
+    low = _flagmega_q6_k_shuffle(low_words, 16 * HALF + (lane & 15))
+    high = _flagmega_q6_k_shuffle(header_words, 8 * HALF + (lane & 7))
+    scale_word = _flagmega_q6_k_shuffle(header_words, 16 + 2 * HALF + (lane >> 4))
+    low = (low >> ((lane >> 4) * 4)) & 0x0f0f0f0f
+    high = ((high >> ((lane >> 3) * 2)) & 0x03030303) << 4
+    scale = (scale_word >> (((lane >> 2) & 3) * 8)).to(tl.int8).to(tl.int32)
+    dot = _flagmega_dp4a((low | high).to(tl.int32), x, bias)
+    return (dot * scale).to(tl.float32) * q8_scale
+
+
+@triton.jit
+def _flagmega_q6_k_q8_block_dot(w0, w1, lane, x0, x1, b0, b1, d0, d1, acc):
+    delta = _flagmega_q6_k_shuffle(w1, 20).to(tl.uint16)
+    delta = delta.to(tl.float16, bitcast=True).to(tl.float32)
+    lo = _flagmega_q6_k_q8_half_dot(w0, w1, lane, x0, b0, d0, 0)
+    hi = _flagmega_q6_k_q8_half_dot(w0, w1, lane, x1, b1, d1, 1)
+    return tl.fma(lo + hi, delta, acc)
+
+
+@triton.jit
+def _flagmega_q6_k_dp4a_q8_tile(
+    source, weight, destination, row_start, active_n,
+    K: tl.constexpr, TILE_N: tl.constexpr, NUM_WARPS: tl.constexpr, ALIGNED_WORDS: tl.constexpr,
+):
+    """Coalesced K512 pair loads with a full warp owning each output row."""
+    tl.static_assert(K % 512 == 0 and TILE_N % NUM_WARPS == 0)
+    layout: tl.constexpr = tle.gpu.BlockEncoding([1, 1], [1, 32], [NUM_WARPS, 1], [1, 0])
+    row_layout: tl.constexpr = tle.gpu.SlicedEncoding(1, layout)
+    lane_layout: tl.constexpr = tle.gpu.SlicedEncoding(0, layout)
+    lane = tle.gpu.set_layout(tl.arange(0, 32), lane_layout)
+    lanes = tl.broadcast_to(lane[None, :], (TILE_N, 32))
+    row = row_start + tle.gpu.set_layout(tl.arange(0, TILE_N), row_layout)
+    active = row < active_n
+    base = row[:, None] * (K // 512 * 420) + lane[None, :] * 4
+    codes = source.to(tl.pointer_type(tl.int32))
+    scales = (source + K).to(tl.pointer_type(tl.float32))
+    acc = tle.gpu.set_layout(tl.zeros((TILE_N, 32), tl.float32), layout)
+    for pair in tl.range(0, K // 512):
+        x0 = tl.load(codes + pair * 128 + lane)
+        x1 = tl.load(codes + pair * 128 + 32 + lane)
+        x2 = tl.load(codes + pair * 128 + 64 + lane)
+        x3 = tl.load(codes + pair * 128 + 96 + lane)
+        d0 = tl.load(scales + pair * 16 + (lane >> 3))
+        d1 = tl.load(scales + pair * 16 + 4 + (lane >> 3))
+        d2 = tl.load(scales + pair * 16 + 8 + (lane >> 3))
+        d3 = tl.load(scales + pair * 16 + 12 + (lane >> 3))
+        bias = tl.full((32,), -522133280, tl.int32)  # Four signed -32 bytes (0xe0e0e0e0).
+        zero = tl.full((32,), 0, tl.int32)
+        b0 = _flagmega_dp4a(bias, x0, zero)
+        b1 = _flagmega_dp4a(bias, x1, zero)
+        b2 = _flagmega_dp4a(bias, x2, zero)
+        b3 = _flagmega_dp4a(bias, x3, zero)
+        offset = base + pair * 420
+        w0 = _flagmega_q6_k_pair_word(weight, offset, active[:, None], ALIGNED_WORDS)
+        w1 = _flagmega_q6_k_pair_word(weight, offset + 128, active[:, None], ALIGNED_WORDS)
+        w2 = _flagmega_q6_k_pair_word(weight, offset + 256, active[:, None], ALIGNED_WORDS)
+        w3 = _flagmega_q6_k_pair_word(weight, offset + 384, active[:, None] & (lane[None, :] < 9), ALIGNED_WORDS)
+        acc = _flagmega_q6_k_q8_block_dot(
+            w0, w1, lanes, x0[None, :], x1[None, :], b0[None, :], b1[None, :], d0[None, :], d1[None, :], acc,
+        )
+        second_low = _flagmega_q6_k_second_block_words(w1, w2, lanes)
+        second_header = _flagmega_q6_k_second_block_words(w2, w3, lanes)
+        acc = _flagmega_q6_k_q8_block_dot(
+            second_low, second_header, lanes,
+            x2[None, :], x3[None, :], b2[None, :], b3[None, :], d2[None, :], d3[None, :], acc,
+        )
+    tl.store(destination + row, tl.sum(acc, axis=1), active)

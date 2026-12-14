@@ -5,3 +5,8 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+/.claude/flagmega-opt.json
+
+# Generated optimization publications under examples
+/examples/**/artifacts/**/*.py
+/examples/**/figures/**/*.json

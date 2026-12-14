@@ -6,20 +6,24 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from flagmega.ir.ops.distributed.boxing import chip_local_bytes
 from flagmega.errors import IRSchemaError
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import IRType, Node
+from flagmega.ir.model import DistributedType, IRType, Node
 from flagmega.ir.ops.core import (
     CostKind,
     OpCost,
+    OpCostFactors,
     OpDefinition,
+    _local_cost_type,
     attribute_parameter,
     input_parameter,
     op_definition,
+    tensor_elements,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn._attention_layout import normalize_attention_layout
+from flagmega.ir.ops.nn.attention._attention_layout import normalize_attention_layout
 from flagmega.ir.ops.ftt._paged_attention_split import (
     create_combine_output_type,
     pack_dim_from_scalar,
@@ -54,14 +58,14 @@ class PagedAttentionCombine(OpDefinition):
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
         attrs = super().normalize_attrs(attributes)
         hidden_size = attrs["hidden_size"]
-        axis = attrs["split_hierarchy_axis"]
+        axis = attrs.get("split_hierarchy_axis", 0)
         count = attrs["split_count"]
         if (isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size <= 0):
             raise IRSchemaError("PagedAttentionCombine hidden_size must be a positive integer.")
         if isinstance(axis, bool) or not isinstance(axis, int) or axis < 0:
             raise IRSchemaError("PagedAttentionCombine split_hierarchy_axis must be non-negative.")
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 1:
-            raise IRSchemaError("PagedAttentionCombine split_count must exceed one.")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise IRSchemaError("PagedAttentionCombine split_count must be positive.")
         output_dtype = data_type(attrs["output_data_type"])
         if not isinstance(output_dtype, (DType, VectorType)):
             raise IRSchemaError("PagedAttentionCombine output_data_type must be scalar or vector.")
@@ -110,6 +114,10 @@ class PagedAttentionCombine(OpDefinition):
         return pack_dim_from_scalar(output, dtype, tuple(node.attrs["layout"]).index("dim"))
 
     @classmethod
+    def cost_factors(cls, inputs, attrs, return_type):
+        return combine_cost_factors(inputs, attrs, return_type)
+
+    @classmethod
     def cost(cls, node: Node) -> OpCost:
         output_bytes = tensor_nbytes(tensor_of(node.type))
         return OpCost(
@@ -121,6 +129,42 @@ class PagedAttentionCombine(OpDefinition):
             model="flagmega.paged-attention-combine/v1",
             notes=("online-softmax-state-materialization", ),
         )
+
+
+def combine_cost_factors(inputs, attrs, return_type):
+    output = _local_cost_type(return_type)
+    out_elements = tensor_elements(output)
+    local_max_bytes = tensor_nbytes(_local_cost_type(inputs[0].type))
+    local_sum_bytes = tensor_nbytes(_local_cost_type(inputs[1].type))
+    local_out_bytes = tensor_nbytes(output)
+    if None in (local_max_bytes, local_sum_bytes, out_elements, local_out_bytes):
+        return None
+    fan_in = attrs["split_count"]
+    axis = attrs.get("split_hierarchy_axis", 0)
+    # Each writer reduces only the accumulator elements in its output shard.
+    reads = (local_max_bytes + local_sum_bytes + out_elements * DType.FLOAT32.itemsize) * fan_in
+    elementwise = out_elements * fan_in * 6
+    if len(inputs) == 4:
+        reads += local_out_bytes
+        elementwise += 4 * out_elements
+    state = inputs[2].type
+    peer_chips = (isinstance(state, DistributedType)
+                  and state.placement.hierarchy_levels[axis] in {"c", "d"} and fan_in > 1)
+    remote = 0
+    if peer_chips:
+        state_bytes = tuple(chip_local_bytes(node.type) for node in inputs[:3])
+        if None in state_bytes:
+            return None
+        remote = (fan_in - 1) * sum(state_bytes) // fan_in
+    return OpCostFactors(
+        elementwise_operations=elementwise,
+        chip_global_memory_load_bytes=reads,
+        chip_global_memory_store_bytes=local_out_bytes,
+        grid_synchronizations=1,
+        inter_chip_load_bytes=remote,
+        inter_chip_store_bytes=remote,
+        inter_chip_synchronizations=int(peer_chips),
+    )
 
 
 __all__ = ["PagedAttentionCombine"]

@@ -4,7 +4,7 @@
 from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
-from flagmega.ir.ops.nn.delta_rule_gates import DeltaRuleGates
+from flagmega.ir.ops.nn.recurrent.delta_rule_gates import DeltaRuleGates
 from flagmega.runtime import load
 
 

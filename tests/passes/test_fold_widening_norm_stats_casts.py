@@ -4,8 +4,8 @@
 add + statistics formation applies; other targets keep the cast."""
 
 from flagmega import ir as fm
-from flagmega.passes.functions.form_add_norm_stats import form_add_norm_stats
-from flagmega.passes.norm_stats import fold_widening_norm_stats_casts
+from flagmega.passes.functions.add_norm_stats import form_add_norm_stats
+from flagmega.passes.graph.norm.norm_stats import fold_widening_norm_stats_casts
 from flagmega.targets import get_target
 
 
@@ -48,3 +48,15 @@ def test_only_rdna_rewrites_before_vectorization():
         assert getattr(get_target(name).machine, "pre_vectorization_rewrite", None) is not None
     machine = getattr(get_target("nvidia-sm120"), "machine", None)
     assert getattr(machine, "pre_vectorization_rewrite", None) is None
+
+
+def test_norm_stats_with_explicit_f32_profile_keeps_the_cast():
+    class ExplicitStats(fm.Module):
+        def forward(self):
+            value = self.input("value", fm.tensor_type("bfloat16", (1, 64)))
+            widened = fm.F.tensors.cast(value, "float32", name="widened")
+            stats = fm.F.nn.norm_stats(widened, axis=-1, use_mean=False, compute_profile="ggml_f32_v1")
+            self.function("main", (value,), (stats,))
+
+    module = ExplicitStats(dialect="nn", stage="decomposed", entry="main").build()
+    assert fold_widening_norm_stats_casts(module) is module

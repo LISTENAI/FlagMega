@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from flagmega import ir as fm
-from flagmega.codegen.triton.program_dependencies import elide_completed_device_barriers
+from flagmega.codegen.triton.programs.program_dependencies import elide_completed_device_barriers
 
 
 def access(offset, mode, *, peer=False):

@@ -9,7 +9,7 @@ from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
 from flagmega.passes.auto_distributed import AutoDistributedPass
 from flagmega.targets import NvidiaSm90Target
-from flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
 
 from .helpers import packed_matmul_module
 
@@ -55,26 +55,100 @@ def test_proposal_is_editable_before_any_distributed_node_is_materialized():
     assert proposed.metadata["auto_distribution_proposal"]["solver"] == ("ortools-cp-sat")
 
 
-def test_apply_preserves_agent_selection_provenance_after_materialization():
+@pytest.mark.parametrize("legacy_proposal", [False, True])
+def test_apply_preserves_agent_selection_provenance_after_materialization(legacy_proposal, tmp_path):
     target = NvidiaSm90Target()
     proposed = AutoDistributedPass.propose(packed_matmul_module(), target)
+    proposed = replace(proposed, stage="distribution_candidates")
     point = next(point for point in proposed.selection_points if point.id == "distribution.output")
+    if legacy_proposal:
+        proposal_metadata = dict(proposed.metadata["auto_distribution_proposal"])
+        del proposal_metadata["operation_cost_model"]
+        legacy_candidates = tuple(
+            replace(
+                candidate,
+                parameters={**candidate.parameters, "reason": "legacy matmul reason"},
+                facts={"objective": {
+                    "value": 1,
+                    "kind": "heuristic",
+                    "model": "flagmega.distributed-work/v1",
+                    "evidence": ("legacy matmul estimate",),
+                }},
+            )
+            for candidate in point.candidates
+        )
+        proposed = replace(
+            proposed,
+            metadata={**proposed.metadata, "auto_distribution_proposal": proposal_metadata},
+            selection_points=tuple(
+                replace(point, candidates=legacy_candidates) if item.id == point.id else item
+                for item in proposed.selection_points
+            ),
+        )
+    alternative = next(candidate.id for candidate in point.candidates if candidate.id != point.default_candidate)
     records = tuple(
         replace(
             record,
+            candidate_id=alternative,
             origin="agent",
             policy="agent-override/v1",
-            rationale="Keep the measured distribution.",
+            rationale="Select an alternative distribution.",
         ) if record.point_id == point.id else record for record in proposed.selections)
 
-    result = AutoDistributedPass.apply(replace(proposed, selections=records), target)
+    path = fm.emit_module(replace(proposed, selections=records), tmp_path / "distribution_candidates.py")
+    result = AutoDistributedPass.apply(fm.load_module(path), target)
 
     selected = result.selection_map[point.id]
+    assert selected.candidate_id == alternative
     assert selected.origin == "agent"
     assert selected.policy == "agent-override/v1"
-    assert selected.rationale == "Keep the measured distribution."
+    assert selected.rationale == "Select an alternative distribution."
     assert "auto_distribution_proposal" not in result.metadata
     assert any(node.op.startswith("distributed.") for node in result.nodes)
+    materialized = next(item for item in result.selection_points if item.id == point.id)
+    assert materialized == point
+    assert all(
+        candidate.facts["objective"]["kind"] == "analytic"
+        and candidate.facts["objective"]["model"] == target.distributed_operation_cost_model().identity
+        for candidate in materialized.candidates
+    )
+
+
+@pytest.mark.parametrize("field", ["id", "return_type", "placement", "target_op"])
+def test_apply_rejects_mismatched_paused_proposal_candidate_layout(field):
+    target = NvidiaSm90Target()
+    proposed = AutoDistributedPass.propose(packed_matmul_module(), target)
+    point = next(point for point in proposed.selection_points if point.id == "distribution.output")
+    candidate = next(candidate for candidate in point.candidates if candidate.id != point.default_candidate)
+    if field == "id":
+        stale_candidate = replace(candidate, id="outdated-candidate-id")
+    else:
+        stale_candidate = replace(candidate, parameters={**candidate.parameters, field: "outdated-layout"})
+    stale_point = replace(point, candidates=tuple(
+        stale_candidate if item.id == candidate.id else item for item in point.candidates
+    ))
+    paused = fm.verify_module(replace(
+        proposed, stage="distribution_candidates",
+        selection_points=tuple(stale_point if item.id == point.id else item for item in proposed.selection_points),
+    ))
+
+    with pytest.raises(IRVerificationError, match="no longer matches the reconstructed candidate graph"):
+        AutoDistributedPass.apply(paused, target)
+
+
+@pytest.mark.parametrize("field", ["policy", "operation_cost_model"])
+def test_apply_checks_paused_proposal_catalog_identity(field):
+    target = NvidiaSm90Target()
+    proposed = AutoDistributedPass.propose(packed_matmul_module(), target)
+    proposal_metadata = proposed.metadata["auto_distribution_proposal"]
+    paused = replace(proposed, stage="distribution_candidates", metadata={
+        **proposed.metadata, "auto_distribution_proposal": {**proposal_metadata, field: "outdated/v1"},
+    })
+
+    with pytest.raises(IRVerificationError, match=field):
+        AutoDistributedPass.apply(paused, target)
+    assert proposal_metadata["policy"] == target.distribution_policy.identity
+    assert proposal_metadata["operation_cost_model"] == target.distributed_operation_cost_model().identity
 
 
 def test_pass_rejects_multiple_unselected_topology_alternatives():

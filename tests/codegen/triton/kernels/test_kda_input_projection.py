@@ -23,9 +23,9 @@ def test_injected_catalog_preserves_nvmma_alignment():
     NvidiaSm90Target(triton_implementation_model=portable_triton_implementation_model())
 
 
-@pytest.mark.parametrize("k,variant", [(512, "wgmma_local"), (80, "mma")])
-def test_normal_codegen_declares_storage_and_descriptor_abi(tmp_path, k, variant):
-    compiled = Compiler().compile(graph(k=k)).module
+@pytest.mark.parametrize("k,heads,variant", [(512, 8, "wgmma_local"), (80, 8, "mma"), (4096, 16, "wgmma_local")])
+def test_normal_codegen_declares_storage_and_descriptor_abi(tmp_path, k, heads, variant):
+    compiled = Compiler().compile(graph(k=k, heads=heads)).module
     dispatch, = (function.dispatch
                  for function in compiled.kernel_definitions
                  if function.dispatch.semantic_op == "nn.kda_input_projection")
