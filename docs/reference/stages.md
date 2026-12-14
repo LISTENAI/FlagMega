@@ -83,7 +83,7 @@ requirements again when resuming an edited checkpoint.
 
 | Stage | States | Purpose |
 | --- | --- | --- |
-| `constant-cse` | `fused_norm → canonical_constants` | Deduplicate constants. |
+| `constant-cse` | `fused_norm → canonical_constants` | Lower eligible replicated NVFP4 projections for SM120 Triton, then deduplicate constants. |
 | `lift-constant-parameters` | `canonical_constants → constant_parameters_lifted` | Lift provable constant parameters to callers. |
 | `freeze-constants` | `constant_parameters_lifted → frozen_constants` | Freeze constant islands. |
 | `fuse-distributed-ops` | `frozen_constants → distributed_ops_fused` | Fuse distributed ops, including the paged-attention gated combine. |

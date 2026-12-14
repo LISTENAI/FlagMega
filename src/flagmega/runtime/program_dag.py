@@ -90,16 +90,27 @@ class ProgramDAG:
             max_blocks_per_sm=int(getattr(properties, "max_blocks_per_multiprocessor",
                                           24 if expected_cc == (8, 9) else 32)),
         )
-        from flagmega.runtime.nvidia_function_config import configure_joint_shared_carveout
-
-        with torch.cuda.device(device):
-            self.resource_report["shared_carveout_percent"] = configure_joint_shared_carveout(
-                prepared,
-                self.resource_report["shared_bytes"],
-                properties.shared_memory_per_multiprocessor,
+        shared_capacity = properties.shared_memory_per_multiprocessor
+        shared_bytes = self.resource_report["shared_bytes"]
+        if shared_capacity <= 0 or shared_bytes > shared_capacity:
+            raise RuntimeContractError(
+                "Joint program residency exceeds or lacks a physical shared-memory capacity."
             )
-        self.streams = tuple(torch.cuda.Stream(device=device) for _ in range(max(s["stream_index"] for s in specs) + 1))
-        self.events = {s["symbol"]: torch.cuda.Event(enable_timing=False) for s in specs}
+        self.serial = self.resource_report["streams"] == 1
+        # Concurrent streams and cooperative grids need a uniform carveout
+        # for admission. Independent serial kernels use the driver's preference.
+        if not self.serial or any(s["requires_grid_wide_sync"] for s in specs):
+            from flagmega.runtime.nvidia_function_config import configure_joint_shared_carveout
+
+            with torch.cuda.device(device):
+                self.resource_report["shared_carveout_percent"] = configure_joint_shared_carveout(
+                    prepared, shared_bytes, shared_capacity,
+                )
+        self.streams, self.events = (), {}
+        if not self.serial:
+            self.streams = tuple(torch.cuda.Stream(device=device)
+                                 for _ in range(max(s["stream_index"] for s in specs) + 1))
+            self.events = {s["symbol"]: torch.cuda.Event(enable_timing=False) for s in specs}
         self.mutable = frozenset(index for s in specs for index in s["external_writes"])
         parents = {parent for s in specs for parent in s["depends_on"]}
         self.sinks = tuple(s["symbol"] for s in specs if s["symbol"] not in parents)
@@ -134,6 +145,11 @@ class ProgramDAG:
             )
         self.caller_stream = caller.cuda_stream
         self._verify_external_aliases(external_arguments)
+        if self.serial:
+            # Ordered kernels on the caller stream already observe all DAG dependencies.
+            for prepared in self.prepared:
+                prepared.launch(*external_arguments, *descriptors, stream=caller.cuda_stream)
+            return
         for branch in self.streams:
             branch.wait_stream(caller)
         for spec, prepared in zip(self.specs, self.prepared, strict=True):

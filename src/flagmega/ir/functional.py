@@ -41,6 +41,9 @@ from flagmega.ir.ops.math.silu import Silu
 from flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
 from flagmega.ir.ops.math.vectorized_matmul import VectorizedMatMul
 from flagmega.ir.ops.math.vectorized_unary import VectorizedUnary
+from flagmega.ir.ops.nn.tensor import image_primitives
+from flagmega.ir.ops.nn.quantized import nvfp4
+from flagmega.ir.ops.tensors.nvfp4_packing import SwapNibbles, UnswizzleBlockScale
 from flagmega.ir.ops.nn.norm.add_rms_norm_q8_prepare import AddRMSNormQ8Prepare
 from flagmega.ir.ops.nn.norm.bind_norm_stats import BindNormStats
 from flagmega.ir.ops.nn.recurrent.delta_rule_block_update import DeltaRuleBlockUpdate
@@ -160,6 +163,14 @@ def _op_function(definition):
         return function
 
     return decorate
+
+
+def _op_constructor(definition):
+    @_op_function(definition)
+    def construct(*operands, **attributes):
+        return definition.construct(*operands, **attributes)
+
+    return staticmethod(construct)
 
 
 class _math:
@@ -437,6 +448,25 @@ class _math:
 
 
 class _nn:
+    nvfp4_amax_partials = _op_constructor(nvfp4.Nvfp4AmaxPartials)
+    nvfp4_quantize_activation = _op_constructor(nvfp4.Nvfp4QuantizeActivation)
+    nvfp4_dot_scaled_matmul = _op_constructor(nvfp4.Nvfp4DotScaledMatmul)
+    dense_projection = _op_constructor(image_primitives.DenseProjection)
+    channels_first_image = _op_constructor(image_primitives.ChannelsFirstImage)
+    block_scaled_fp4_matmul = _op_constructor(image_primitives.BlockScaledFP4MatMul)
+    row_normalize = _op_constructor(image_primitives.RowNormalize)
+    row_norm_scale = _op_constructor(image_primitives.RowNormScale)
+    qk_rms_norm_rope = _op_constructor(image_primitives.QKRMSNormRoPE)
+    gated_residual_norm_scale = _op_constructor(image_primitives.GatedResidualNormScale)
+    strided_swiglu = _op_constructor(image_primitives.StridedSwiGLU)
+    gated_residual_add = _op_constructor(image_primitives.GatedResidualAdd)
+    pointwise_activation = _op_constructor(image_primitives.PointwiseActivation)
+    rotary_pairs = _op_constructor(image_primitives.RotaryPairs)
+    sequence_attention = _op_constructor(image_primitives.SequenceAttention)
+    timestep_features = _op_constructor(image_primitives.TimestepFeatures)
+    causal_conv_frame = _op_constructor(image_primitives.CausalConvFrame)
+    spatial_upsample = _op_constructor(image_primitives.SpatialUpsample)
+
     @_op_function(HcPreNorm)
     def hc_pre_norm(streams: Node, residual: Node | None, norm_weight: Node, **kwargs) -> Node:
         return HcPreNorm.construct(streams, _builtin.none() if residual is None else residual, norm_weight, **kwargs)
@@ -2042,6 +2072,9 @@ class _nn:
 
 
 class _tensors:
+    swap_nibbles = _op_constructor(SwapNibbles)
+    unswizzle_block_scale = _op_constructor(UnswizzleBlockScale)
+
 
     @staticmethod
     @_op_function(Slice)

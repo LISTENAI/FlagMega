@@ -4,6 +4,10 @@
 
 from functools import partial
 
+from flagmega.codegen.triton.families.static_tensor import FAMILIES, NVFP4_FAMILIES
+from flagmega.codegen.triton.renderers.quantized.sm120_projection import dense_projection_call, sm120_projection_call
+from flagmega.codegen.triton.renderers.tensor.static_tensor import static_tensor_call
+
 from flagmega.codegen.triton.renderers.tensor import (
     broadcast_to_call, concat_call, gather_call, tensor_transform_call, vector_relayout_call,
 )
@@ -85,7 +89,11 @@ from flagmega.codegen.triton.renderers.moe import (
 from flagmega.errors import CodegenError
 
 
+_FAMILY_ENCODERS.update(dict.fromkeys(FAMILIES, static_tensor_call))
+_FAMILY_ENCODERS.update(dict.fromkeys(NVFP4_FAMILIES, sm120_projection_call))
+
 _FAMILY_ENCODERS.update({
+    "dense_projection": dense_projection_call,
     "split_k_dense_glu": split_k_dense_glu_call,
     "delta_rule_coefficients": delta_rule_coefficients_call,
     "delta_rule_log_prefix": delta_rule_log_prefix_call,

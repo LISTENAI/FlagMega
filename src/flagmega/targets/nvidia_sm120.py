@@ -19,6 +19,19 @@ from flagmega.targets.topology import (
 )
 
 
+# Entries are (BM, BN, BK, warps, pipeline stages, GROUP_M).
+SM120_PROJECTION_TILES = {
+    "nvfp4": (128, 128, 128, 4, 3, 1),
+    "nvfp4_wide": (128, 256, 128, 8, 3, 8),
+    "nvfp4_long_k": (128, 128, 128, 4, 3, 1),
+    "nvfp4_small": (64, 64, 128, 4, 1, 1),
+    "dense": (32, 64, 32, 4, 1, 1),
+    "dense_small": (16, 64, 32, 4, 1, 1),
+    "quantize": {"num_warps": 4, "groups_per_cta": 64, "max_ctas": 0},
+    "swizzled_scales": frozenset({"nvfp4", "nvfp4_wide", "nvfp4_long_k", "nvfp4_small"}),
+}
+
+
 @dataclass(frozen=True)
 class Sm120Capability(Sm90Capability):
     compute_major: ClassVar[int] = 12
@@ -70,6 +83,12 @@ class NvidiaSm120Machine(NvidiaSm90Machine):
         from flagmega.codegen.triton.renderers.sampling.greedy_sample_sm120 import IMPLEMENTATION as GREEDY_SAMPLE
         from flagmega.targets.nvidia.ops.recurrent.gdn import gdn_sm120_implementations
 
+        from flagmega.codegen.triton.implementation import TritonImplementation
+        from flagmega.codegen.triton.families.sm120_projection import implementations as projections
+
+        from flagmega.codegen.triton.families.static_tensor import sm120_implementations
+
+        image = sm120_implementations()
         base = super().triton_implementation_model()
         bounded = tuple(bound_transfer_pipeline_to_shared_memory(value, self.capability)
             for value in (*base.implementations, *implementations(), SM120_IMPLEMENTATION, GDN_HEAD_CTA))
@@ -77,20 +96,30 @@ class NvidiaSm120Machine(NvidiaSm90Machine):
             replace(value, parameters={**value.parameters, "elements_per_program": 1024})
             if value.id == "tir.embedding.decode" else value for value in bounded
         )
+        flash_attention = TritonImplementation(
+            "tir.sequence_attention.sm120_flash", "sequence_attention", "sm120_flash",
+            {"num_warps": 4, "block_m": 64, "num_stages": 1,
+             "mma_warps_m": 4, "mma_warps_n": 1, "flash_sm120": True},
+            {"indexing": "local", "flash_sm120": True},
+            facts={"compact_tensor_tasks": True, "flash_sm120": True, "use_default_ptxas_occupancy": True},
+        )
         gdn = tuple(gdn_sm120_implementations())
         return replace(
             base, name="nvidia-sm120", _cost_model_preferences=None,
             preferences={
                 **base.preferences,
+                **{impl.family: (impl.id, f"tir.{impl.family}.local") for impl in image},
                 "gdn_convolution": (gdn[0].id, *base.preferences["gdn_convolution"]),
                 "gdn_recurrent": (*(impl.id for impl in gdn[1:]), *base.preferences["gdn_recurrent"]),
                 "gdn_fused_q8": tuple(impl.id for impl in GDN_FUSED_Q8),
                 "greedy_sample": (GREEDY_SAMPLE.id, *base.preferences["greedy_sample"]),
+                "sequence_attention": (flash_attention.id, "tir.sequence_attention.sm120_chunked",
+                                       "tir.sequence_attention.local"),
             },
-            implementations=(*bounded,
+            implementations=(*bounded, *projections(), *image,
                              *iq4_q8(), *gdn, SM120_GQA_DECODE_IMPLEMENTATION, SM120_GQA_DECODE_MULTIROW_IMPLEMENTATION,
                              *GDN_FUSED_Q8,
-                             GREEDY_SAMPLE, *NORM_Q8),
+                             GREEDY_SAMPLE, *NORM_Q8, flash_attention),
         )
 
 

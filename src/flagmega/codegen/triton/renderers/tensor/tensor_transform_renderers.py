@@ -56,7 +56,12 @@ def tensor_transform_call(raw):
             mask = f"(({coordinate}) >= 0) & (({coordinate}) < {bound})"
             masks.append(f"({mask})")
             coordinates[axis] = f"tl.where({mask}, {coordinate}, 0)"
+    from flagmega.codegen.triton.families.fixed_tensor_tiles import fixed_tensor_partition
+
+    fixed_tile = raw["parameters"].get("fixed_tensor_tile")
     return {
+        **({"task_partition": fixed_tensor_partition(domain["capacity"], fixed_tile)} if fixed_tile else {}),
+
         "source":
         _pointer(source),
         "result":
@@ -74,7 +79,7 @@ def tensor_transform_call(raw):
         "pad_value":
         _transform_fill(input_abi, attrs.get("pad_value", 0)),
         "tile":
-        int(raw["parameters"]["elements_per_program"]),
+        fixed_tile or int(raw["parameters"]["elements_per_program"]),
     }
 
 

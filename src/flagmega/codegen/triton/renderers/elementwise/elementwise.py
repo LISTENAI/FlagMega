@@ -28,6 +28,8 @@ from math import prod
 
 
 def _elementwise_call(raw) -> dict[str, object]:
+    from flagmega.codegen.triton.families.fixed_tensor_tiles import fixed_tensor_partition
+
     variant = str(raw.get("variant", raw.get("parameters", {}).get("variant", "")))
     binary = variant in {"add", "mul", "div"}
     lhs = _buffer(raw, "inputs", "lhs" if binary else "value")
@@ -71,7 +73,9 @@ def _elementwise_call(raw) -> dict[str, object]:
             raise CodegenError('Elementwise dynamic task mapping is invalid.')
         recipe = TaskLaunchRecipe(domain['capacity'], int(physical['elements_per_program']),
                                   task_mapping['program_kind'], task_mapping['max_ctas'], task_mapping['ctas_per_sm'])
+    fixed_tile = raw["parameters"].get("fixed_tensor_tile")
     return {
+        **({"task_partition": fixed_tensor_partition(domain["capacity"], fixed_tile)} if fixed_tile else {}),
         "fusion_lines":
         fusion_lines,
         "fusion_value":
@@ -117,7 +121,7 @@ def _elementwise_call(raw) -> dict[str, object]:
             domain["local_coordinates"],
             lane_coordinate=domain.get("lane_coordinate"),
         ),
-        "tile": int(physical["elements_per_program"]),
+        "tile": fixed_tile or int(physical["elements_per_program"]),
         **({'task_launch_recipe': recipe.to_data()} if recipe is not None else {}),
         "output_type": _triton_dtype(str(result_abi["scalar_dtype"])),
     }

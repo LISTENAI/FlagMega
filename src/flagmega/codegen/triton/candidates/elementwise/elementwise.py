@@ -7,6 +7,7 @@ from flagmega.codegen.triton.abi.vectorization import (
     configured_vector_schedule,
     vectorization_contract,
 )
+from flagmega.codegen.triton.families.fixed_tensor_tiles import uses_fixed_tensor_tiles
 from flagmega.ir import Node
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
 from flagmega.codegen.triton.candidates.core import _default_proposal
@@ -21,6 +22,7 @@ class ElementwiseCandidateProvider:
         from flagmega.ir.execution_mesh import effective_execution_mesh, ExecutionMeshKind
         mesh = effective_execution_mesh(context.module, node)
         dynamic = mesh is not None and mesh.kind is ExecutionMeshKind.DYNAMIC
+        fixed = uses_fixed_tensor_tiles(node, context)
         candidates = tuple(
             context.configure_implementation(
                 implementation,
@@ -28,6 +30,7 @@ class ElementwiseCandidateProvider:
                     "vector_schedule": _elementwise_vector_schedule(
                         contract, implementation.parameters
                     ),
+                    **({"fixed_tensor_tile": 1024} if fixed else {}),
                     **({'task_mapping': {
                         'schema': 'flagmega.independent-linear-tiles/v1',
                         'program_kind': node.metadata.get('kernel_program_kind', 'ordinary'),

@@ -1,0 +1,8 @@
+# flagmega-kernel: block_scaled_fp4_matmul/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "block_scaled_fp4_matmul" %}
+{{ kernel.header(call) }}
+{% include "kernels/_shared/_static_projection.py.jinja" %}
+{% endfor %}
+{% endif %}

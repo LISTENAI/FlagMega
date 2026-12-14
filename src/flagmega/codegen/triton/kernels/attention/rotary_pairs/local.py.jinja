@@ -1,0 +1,33 @@
+# flagmega-kernel: rotary_pairs/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "rotary_pairs" %}
+{{ kernel.header(call) }}
+        offset = task * 128 + tl.arange(0, 128)
+        mask = offset < {{ call.size }}
+        feature = offset % {{ call.width }}
+        token = offset // {{ call.width * call.heads }}
+{% if call.interleaved %}
+        pair = feature // 2
+        paired_offset = offset ^ 1
+        first = feature % 2 == 0
+{% else %}
+        pair = feature % {{ call.half }}
+        first = feature < {{ call.half }}
+        paired_offset = tl.where(first, offset + {{ call.half }}, offset - {{ call.half }})
+{% endif %}
+        table_offset = token * {{ call.width }} + pair
+        cos = tl.load({{ call.table }} + table_offset, mask, 0.)
+        sin = tl.load({{ call.table }} + table_offset + {{ call.half }}, mask, 0.)
+        x = tl.load({{ call.source }} + offset, mask, 0.).to(tl.float32)
+        other = tl.load({{ call.source }} + paired_offset, mask, 0.).to(tl.float32)
+{% if call.round_products %}
+        p = libdevice.mul_rn(x, cos.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        q = libdevice.mul_rn(other, sin.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        value = p + tl.where(first, -q, q)
+{% else %}
+        value = x * cos + other * tl.where(first, -sin, sin)
+{% endif %}
+        tl.store({{ call.result }} + offset, value, mask & ({{ call.writer }}))
+{% endfor %}
+{% endif %}

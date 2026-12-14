@@ -4,9 +4,11 @@
 from contextlib import nullcontext
 import copy
 from math import prod
+from mmap import PAGESIZE
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+import weakref
 
 import numpy as np
 import pytest
@@ -230,6 +232,15 @@ def test_loader_direct_does_not_register(simulated_cuda_loader):
     assert opened.count('source.bin') == 1  # One file mapping, repeated output legal.
 
 
+def test_flattened_source_shape_does_not_register(simulated_cuda_loader):
+    root, index, _, opened = simulated_cuda_loader
+    # A contiguous gamma column can be loaded as a flat row without CUDA mapping.
+    index['programs'][0]['concat_shape'] = [29, 1, 1]
+    actual = loader.load_source_rdata(root, index, object(), chip=0, device='cuda').value
+    assert actual[7:36].tolist() == list(range(13, 42))
+    assert opened.count('source.bin') == 1
+
+
 @pytest.mark.parametrize('selected', [None, ['b'], ['physical'], ['b', 'physical'], []])
 def test_selected_shared_pool_preserves_unselected_and_padding(simulated_cuda_loader, selected):
     root, index, _, opened = simulated_cuda_loader
@@ -259,6 +270,71 @@ def test_generic_registration_error_is_not_caught(simulated_cuda_loader):
     with pytest.raises(ArtifactError, match='driver status 801'):
         loader.load_source_rdata(root, index, object(), chip=0, device='cuda')
     assert opened.count('source.bin') == 1  # First direct output preceded generic failure.
+
+
+@pytest.mark.parametrize('selected', [None, ['b']])
+def test_permuted_source_stages_when_readonly_registration_is_unsupported(
+        simulated_cuda_loader, monkeypatch, selected):
+    root, index, layouts, opened = simulated_cuda_loader
+    path = root / 'source.bin'
+    path.write_bytes(path.read_bytes().ljust(PAGESIZE, b'\0') + bytes(range(100, 164)))
+    index['sources'][0]['nbytes'] = PAGESIZE + 64
+    program, layouts['b'], _, _ = geometry((3, 2, 4), src=PAGESIZE + 13, dst=40)
+    program.update(buffer='b', concat_shape=[2, 3, 4],
+                   transforms=[dict(shape=[3, 2, 4], source_strides=[4, 12, 1])])
+    program['operands'][0]['extent'] = 2
+    index['programs'][1] = program
+    fake_torch = sys.modules['torch']
+    staged_ref = None
+    pending = None
+
+    def unsupported(source_path, offset, count):
+        assert (source_path, offset, count) == (path, PAGESIZE, 64)
+        raise loader._ReadonlyRegistrationUnsupported('GPU cannot register readonly source pages: driver status 801.')
+
+    def empty(length, *, dtype, device):
+        nonlocal staged_ref
+        assert length == 64 and dtype == torch.uint8 and device == _Device()
+        staged = torch.empty(length, dtype=dtype)
+        staged_ref = weakref.ref(staged)
+        return staged
+
+    class Gather:
+
+        def __getitem__(self, grid):
+            assert grid == (1, 1)
+            return self.launch
+
+        def launch(self, pool, addresses, prefix, offsets, parameters, start, count, **geometry):
+            nonlocal pending
+
+            def read():
+                staged = staged_ref()
+                assert staged is not None
+                _, relative, _ = loader.byte_addresses(program, geometry['SHAPE'], [], start, count)
+                base = int(addresses[0, 0].item()) - staged.data_ptr()
+                assert base == 13
+                pool.value[offsets[0] + start:offsets[0] + start + count] = staged[base + relative]
+
+            pending = read
+
+    def synchronize(device):
+        assert device == _Device()
+        pending()
+
+    monkeypatch.setattr(loader, '_RegisteredFile', unsupported)
+    monkeypatch.setattr(fake_torch, 'empty', empty)
+    monkeypatch.setattr(fake_torch.cuda, 'synchronize', synchronize)
+    kernel = sys.modules['flagmega.runtime.source_rdata_kernel']
+    monkeypatch.setattr(kernel, 'gather_source_bytes', Gather())
+    actual = loader.load_source_rdata(root, index, object(), chip=0, device='cuda', buffer_ids=selected).value
+    expected = torch.zeros(80, dtype=torch.uint8)
+    if selected is None:
+        expected[:7] = 211
+        expected[7:36] = torch.arange(13, 42, dtype=torch.uint8)
+    expected[40:64] = torch.arange(113, 137, dtype=torch.uint8).reshape(2, 3, 4).transpose(0, 1).flatten()
+    assert torch.equal(actual, expected)
+    assert opened.count('source.bin') == 1
 
 
 def test_direct_copy_error_propagates(simulated_cuda_loader, monkeypatch):

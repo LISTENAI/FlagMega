@@ -553,9 +553,16 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         """
         return self.external_arguments
 
-    def load(self, device: str = "cuda:0", *, shared_rdata=None) -> "GeneratedTirCallGraphModule":
+    def load(self, device: str = "cuda:0", *, shared_rdata=None, workspace=None) -> "GeneratedTirCallGraphModule":
+        """Load weights and scratch, optionally binding caller-owned invocation scratch.
+
+        The caller must order all users of shared scratch on the same stream
+        and keep inputs and outputs disjoint from that scratch.
+        """
         if getattr(self, "_expert_bank", None) is None:
-            return self._load(device, shared_rdata=shared_rdata)
+            return self._load(device, shared_rdata=shared_rdata, workspace=workspace)
+        if workspace is not None:
+            raise RuntimeContractError("Expert bank execution requires a private workspace.")
         with self._bank_lock:
             if self.runtime_state is not RuntimeState.CREATED:
                 raise RuntimeContractError("Expert bank load requires a fresh runtime context.")
@@ -570,7 +577,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 self._release_resources()
                 raise
 
-    def _load(self, device, *, shared_rdata):
+    def _load(self, device, *, shared_rdata, workspace=None):
         torch = _torch()
         _validate_artifact_device(torch, device, self.manifest.get("target"))
         window_storage = self.codegen.get("device_window_storage")
@@ -598,6 +605,15 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         zeroed_role = WorkspaceLifetime.PERSISTENT_ZEROED.buffer_role
         zeroed_spaces = {value.storage for value in getattr(self.buffer_plan, "buffers", ())
                          if value.role == zeroed_role}
+        if workspace is not None and (
+            self._needs_device_dptr or window_storage is not None or persistent is not None
+            or getattr(self, "_phase_binding", False)
+            or self.codegen.get("continuous_stream_contract")
+            or legacy_residency.needs_trace_workspace(self.codegen)
+            or "workspace" in zeroed_spaces
+            or sum(pool["storage"] == "workspace" for pool in self.runtime_binding["pools"]) != 1
+        ):
+            raise RuntimeContractError("Shared workspace requires one ordinary invocation scratch pool.")
         for pool in self.runtime_binding["pools"]:
             if getattr(self, "_expert_bank", None) is not None and pool.get("expert_bank") is not None:
                 continue
@@ -615,7 +631,14 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             packet_lut = storage == 'workspace' and any(c.get('parameters', {}).get('packet_mode') == 'global_lut' for c in self.runtime_binding.get('call_abi', {}).get('kernel_calls', ()))
             if packet_lut:
                 nbytes = max(nbytes, 8192)
-            if storage == "rdata":
+            if storage == "workspace" and workspace is not None:
+                if (packet_lut or not isinstance(workspace, torch.Tensor) or workspace.dtype != torch.uint8
+                        or workspace.device != torch.device(device) or workspace.ndim != 1
+                        or not workspace.is_contiguous() or workspace.numel() < nbytes
+                        or workspace.data_ptr() % self.buffer_plan.alignment):
+                    raise RuntimeContractError("Shared workspace must be an aligned, matching device byte tensor.")
+                pools[name] = workspace[:nbytes]
+            elif storage == "rdata":
                 pools[name] = self._load_rdata(torch, device, nbytes, shared_rdata=shared_rdata)
             elif storage == "workspace" or storage in self.buffer_plan.memory_space_map:
                 space = self.buffer_plan.memory_space_map[storage]
@@ -1026,10 +1049,20 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     # The frozen ptxas CTA target also bounds resources when preparing the cubin.
                     min_ctas = int(expected["ptx_options"].removeprefix("--minnctapersm="))
                     contract = replace(contract, resident_blocks_per_sm=min_ctas)
+                calls = spec.get("calls", ())
+                dispatch = None
+                if len(calls) == 1 and target.startswith("nvidia-") and not contract.requires_grid_wide_sync:
+                    node = self.ir_module.node_map.get(calls[0])
+                    if node is not None:
+                        dispatch = kernel_dispatch_for_call(self.ir_module, node)
+                default_occupancy = dispatch is not None and dispatch.facts.get("use_default_ptxas_occupancy") is True
                 options = compilation_options(
                     contract, target,
                     floating_point_contract=self.ir_module.metadata.get("floating_point_contract"),
+                    num_stages=dispatch.resolved_parameters.get("num_stages") if default_occupancy else None,
                 )
+                if default_occupancy:
+                    options.pop("ptx_options", None)
                 is_whole_head_gdn = False
                 for call in spec.get("calls", ()):
                     node = self.ir_module.node_map.get(call)
@@ -1105,8 +1138,9 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 "flagmega.kernel-programs/v7-mesh-dag",
             }:
                 from flagmega.runtime.program_dag import ProgramDAG
+
                 self._program_dag = ProgramDAG(
-                    specs, tuple(prepared), device=self._device, target=self.manifest.get("target")
+                    specs, tuple(prepared), device=self._device, target=self.manifest.get("target"),
                 )
             self._prepared = tuple(prepared)
             self._step_graph_compatible = (

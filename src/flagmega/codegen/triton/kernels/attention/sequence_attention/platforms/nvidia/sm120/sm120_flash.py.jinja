@@ -1,0 +1,271 @@
+{% if render_calls is defined %}
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "sequence_attention" and call.variant == "sm120_flash" %}
+{% set flash = "_sm120_flash" ~ call.symbol %}
+@triton.jit
+def {{ flash }}_copy(base, smem, rows, d, L: tl.constexpr, HK: tl.constexpr,
+                    D: tl.constexpr, BN: tl.constexpr, CACHE: tl.constexpr):
+    ptr = base + rows[:, None] * (HK * D) + d[None, :]
+    if L % BN == 0:
+        tle.gpu.copy(ptr, smem, [BN, D], is_async=True, cache_modifier=CACHE)
+    else:
+        tle.gpu.copy(ptr, smem, [BN, D], mask=rows[:, None] < L,
+                     is_async=True, cache_modifier=CACHE)
+    tle.gpu.async_commit_group()
+
+
+@triton.jit
+def {{ flash }}_phase(K, V, q, q_block, row, m, l, acc, k_smem, v_smem, p_smem,
+                     L: tl.constexpr, HK: tl.constexpr, D: tl.constexpr,
+                     BM: tl.constexpr, BN: tl.constexpr, CAUSAL: tl.constexpr,
+                     SCALE: tl.constexpr, MMA: tl.constexpr, KV: tl.constexpr,
+                     CACHE: tl.constexpr, EARLY_K: tl.constexpr, STAGES: tl.constexpr,
+                     SINGLE_TILE: tl.constexpr = False, USE_EXP2: tl.constexpr = True,
+                     REVERSE_K: tl.constexpr = False, HOIST_ACC_SCALE: tl.constexpr = False):
+    d = tle.gpu.set_layout(tl.arange(0, D), tle.gpu.SlicedEncoding(0, KV))
+    col = tl.arange(0, BN)
+    kv_col = tle.gpu.set_layout(col, tle.gpu.SlicedEncoding(1, KV))
+    if SINGLE_TILE:
+        # Keep the iteration count constant even when the causal mask depends on q_block.
+        n_tiles: tl.constexpr = 1
+    else:
+        end = tl.minimum(L, (q_block + 1) * BM) if CAUSAL else L
+        n_tiles = tl.cdiv(end, BN)
+    if REVERSE_K:
+        # Short causal GQA visits the newest K/V tile first.
+        first_tile = n_tiles - 1
+    else:
+        first_tile = 0
+    {{ flash }}_copy(K, k_smem, first_tile * BN + kv_col, d, L, HK, D, BN, CACHE)
+    for start in tl.range(n_tiles, num_stages=STAGES):
+        if REVERSE_K:
+            tile = first_tile - start
+            next_tile = tile - 1
+        else:
+            tile = start
+            next_tile = start + 1
+        {{ flash }}_copy(V, v_smem, tile * BN + kv_col, d, L, HK, D, BN, CACHE)
+        # V is in flight. Wait for the earlier K group before consuming it.
+        tle.gpu.async_wait_group(1)
+        tl.debug_barrier()
+        k_row = k_smem.load()
+        qk_acc = tle.gpu.set_layout(tl.zeros((BM, BN), tl.float32), MMA)
+        scores = tl.dot(q, tl.trans(k_row), qk_acc)
+        if EARLY_K:
+            tl.debug_barrier()
+            if start + 1 < n_tiles:
+                {{ flash }}_copy(K, k_smem, next_tile * BN + kv_col, d, L, HK, D, BN, CACHE)
+
+        if CAUSAL or L % BN != 0:
+            t = tile * BN + tle.gpu.set_layout(col, tle.gpu.SlicedEncoding(0, MMA))
+            if CAUSAL:
+                scores = tl.where((t[None, :] <= row[:, None]) & (t[None, :] < L),
+                                  scores, float("-inf"))
+            else:
+                scores = tl.where(t[None, :] < L, scores, float("-inf"))
+        new_m = tl.maximum(m, tl.max(scores, 1))
+        if USE_EXP2:
+            alpha = tl.math.exp2((m - new_m) * SCALE)
+            m_scaled = new_m * SCALE
+            if REVERSE_K:
+                p = tl.math.exp2(libdevice.mul_rn(scores, SCALE) - m_scaled[:, None])
+            else:
+                p = tl.math.exp2(tl.fma(scores, SCALE, -m_scaled[:, None]))
+        else:
+            alpha = tl.exp((m - new_m) * SCALE)
+            p = tl.exp((scores - new_m[:, None]) * SCALE)
+        l = l * alpha + tl.sum(p, 1)
+        p_smem.store(p.to(tl.bfloat16))
+        if HOIST_ACC_SCALE:
+            acc = acc * alpha[:, None]
+        else:
+            p_in = p_smem.load()
+
+        if not EARLY_K:
+            tl.debug_barrier()
+            if start + 1 < n_tiles:
+                {{ flash }}_copy(K, k_smem, next_tile * BN + kv_col, d, L, HK, D, BN, CACHE)
+        # Keep the next K group in flight while consuming V, then drain at the phase boundary.
+        if start + 1 < n_tiles:
+            tle.gpu.async_wait_group(1)
+        else:
+            tle.gpu.async_wait_group(0)
+        tl.debug_barrier()
+        if HOIST_ACC_SCALE:
+            p_in = p_smem.load()
+            acc = tl.dot(p_in, v_smem.load(), acc)
+        else:
+            acc = tl.dot(p_in, v_smem.load(), acc * alpha[:, None])
+        tl.debug_barrier()
+        m = new_m
+    return m, l, acc
+
+
+@triton.jit
+def {{ flash }}_db_step(K, V, q, m, l, acc, k_cur, v_cur, v_other, p_smem,
+                       tile, kv_col, d, L: tl.constexpr, HK: tl.constexpr, D: tl.constexpr,
+                       BM: tl.constexpr, BN: tl.constexpr, SCALE: tl.constexpr,
+                       MMA: tl.constexpr, CACHE: tl.constexpr,
+                       HAS_NEXT: tl.constexpr, HAS_NEXT2: tl.constexpr):
+    tle.gpu.async_wait_group(2 if HAS_NEXT else 1)
+    # K is ready. All warps have finished reading the previous V and P.
+    tl.debug_barrier()
+    qk_acc = tle.gpu.set_layout(tl.zeros((BM, BN), tl.float32), MMA)
+    scores = tl.dot(q, tl.trans(k_cur.load()), qk_acc)
+    if HAS_NEXT:
+        {{ flash }}_copy(V, v_other, (tile + 1) * BN + kv_col, d, L, HK, D, BN, CACHE)
+    if not HAS_NEXT and L % BN != 0:
+        col = tle.gpu.set_layout(tl.arange(0, BN), tle.gpu.SlicedEncoding(0, MMA))
+        scores = tl.where(tile * BN + col[None, :] < L, scores, float("-inf"))
+    new_m = tl.maximum(m, tl.max(scores, 1))
+    alpha = tl.math.exp2((m - new_m) * SCALE)
+    p = tl.math.exp2(tl.fma(scores, SCALE, -(new_m * SCALE)[:, None]))
+    l = l * alpha + tl.sum(p, 1)
+    p_smem.store(p.to(tl.bfloat16))
+    acc = acc * alpha[:, None]
+
+    tle.gpu.async_wait_group(2 if HAS_NEXT else 0)
+    # V and P are ready. All warps have finished reading K from k_cur.
+    tl.debug_barrier()
+    acc = tl.dot(p_smem.load(), v_cur.load(), acc)
+    if HAS_NEXT2:
+        {{ flash }}_copy(K, k_cur, (tile + 2) * BN + kv_col, d, L, HK, D, BN, CACHE)
+    return new_m, l, acc
+
+
+@triton.jit
+def {{ flash }}_phase_db(K, V, q, m, l, acc, k0, k1, v0, v1, p_smem,
+                        L: tl.constexpr, HK: tl.constexpr, D: tl.constexpr,
+                        BM: tl.constexpr, BN: tl.constexpr, SCALE: tl.constexpr,
+                        MMA: tl.constexpr, KV: tl.constexpr, CACHE: tl.constexpr):
+    d = tle.gpu.set_layout(tl.arange(0, D), tle.gpu.SlicedEncoding(0, KV))
+    kv_col = tle.gpu.set_layout(tl.arange(0, BN), tle.gpu.SlicedEncoding(1, KV))
+    n_tiles: tl.constexpr = (L + BN - 1) // BN
+    {{ flash }}_copy(K, k0, kv_col, d, L, HK, D, BN, CACHE)
+    {{ flash }}_copy(V, v0, kv_col, d, L, HK, D, BN, CACHE)
+    if n_tiles > 1:
+        {{ flash }}_copy(K, k1, BN + kv_col, d, L, HK, D, BN, CACHE)
+
+    main_pairs: tl.constexpr = (n_tiles - 2) // 2 if n_tiles >= 4 else 0
+    for pair in tl.range(main_pairs, num_stages=1):
+        m, l, acc = {{ flash }}_db_step(K, V, q, m, l, acc, k0, v0, v1, p_smem,
+                                       pair * 2, kv_col, d, L, HK, D, BM, BN, SCALE, MMA, CACHE, True, True)
+        m, l, acc = {{ flash }}_db_step(K, V, q, m, l, acc, k1, v1, v0, p_smem,
+                                       pair * 2 + 1, kv_col, d, L, HK, D, BM, BN, SCALE, MMA, CACHE, True, True)
+
+    rem_start: tl.constexpr = main_pairs * 2
+    rem: tl.constexpr = n_tiles - rem_start
+    m, l, acc = {{ flash }}_db_step(K, V, q, m, l, acc, k0, v0, v1, p_smem,
+                                   rem_start, kv_col, d, L, HK, D, BM, BN, SCALE, MMA, CACHE, rem > 1, rem > 2)
+    if rem > 1:
+        m, l, acc = {{ flash }}_db_step(K, V, q, m, l, acc, k1, v1, v0, p_smem,
+                                       rem_start + 1, kv_col, d, L, HK, D, BM, BN, SCALE, MMA, CACHE, rem > 2, False)
+    if rem > 2:
+        m, l, acc = {{ flash }}_db_step(K, V, q, m, l, acc, k0, v0, v1, p_smem,
+                                       rem_start + 2, kv_col, d, L, HK, D, BM, BN, SCALE, MMA, CACHE, False, False)
+    tl.debug_barrier()
+    return m, l, acc
+
+
+@triton.jit
+def {{ flash }}(Q, CK, CV, IK, IV, O, task, writer, LQ: tl.constexpr,
+                LC: tl.constexpr, LI: tl.constexpr, HQ: tl.constexpr, HK: tl.constexpr,
+                D: tl.constexpr, CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                WM: tl.constexpr, WN: tl.constexpr, STAGES: tl.constexpr,
+                CACHE: tl.constexpr, EARLY_K: tl.constexpr, USE_EXP2: tl.constexpr = True,
+                REVERSE_K: tl.constexpr = False, DOUBLE_BUFFER: tl.constexpr = False,
+                HOIST_ACC_SCALE: tl.constexpr = False):
+    if task is None:
+        task = tl.program_id(0)
+    tiles_q: tl.constexpr = tl.cdiv(LQ, BM)
+    head = (task // tiles_q).to(tl.int32)
+    q_block = (task % tiles_q).to(tl.int32)
+    q_offset = head.to(tl.int64) * D
+    kv_offset = (head // (HQ // HK)).to(tl.int64) * D
+
+    mma_layout: tl.constexpr = tle.gpu.MmaEncoding([2, 0], [WM, WN], [16, 8])
+    kv_tpw_c: tl.constexpr = D // 8
+    kv_block: tl.constexpr = tle.gpu.BlockEncoding([1, 8], [32 // kv_tpw_c, kv_tpw_c],
+                                                   [WM * WN, 1], [1, 0])
+    kv_layout: tl.constexpr = tle.gpu.swizzled_shared_layout(8, 1, D // 16, [1, 0], 1,
+                                                           [1, 1], [1, 1], [1, 0])
+    p_per_phase: tl.constexpr = 64 // BN if BN < 64 else 1
+    p_max_phase: tl.constexpr = BN // 8 if BN < 64 else 8
+    p_layout: tl.constexpr = tle.gpu.swizzled_shared_layout(8, p_per_phase, p_max_phase, [1, 0], 1,
+                                                          [1, 1], [1, 1], [1, 0])
+
+    row = q_block * BM + tl.arange(0, BM)
+    qr = tle.gpu.set_layout(row, tle.gpu.SlicedEncoding(1, kv_block))
+    qd = tle.gpu.set_layout(tl.arange(0, D), tle.gpu.SlicedEncoding(0, kv_block))
+    q_ptr = Q + q_offset + qr[:, None] * (HQ * D) + qd[None, :]
+    if LQ % BM == 0:
+        q = tl.load(q_ptr)
+    else:
+        q = tl.load(q_ptr, qr[:, None] < LQ, 0)
+    q_smem = tle.gpu.alloc((BM, D), tl.bfloat16, layout=kv_layout)
+    q_smem.store(q)
+    q = tle.gpu.set_layout(q_smem.load(), tle.gpu.DotOperandEncoding(0, mma_layout, 2))
+    # Finish reading Q before reusing shared memory for K.
+    tl.debug_barrier()
+    row = tle.gpu.set_layout(row, tle.gpu.SlicedEncoding(1, mma_layout))
+    m = tle.gpu.set_layout(tl.full((BM,), float("-inf"), tl.float32),
+                          tle.gpu.SlicedEncoding(1, mma_layout))
+    l = tle.gpu.set_layout(tl.zeros((BM,), tl.float32), tle.gpu.SlicedEncoding(1, mma_layout))
+    acc = tle.gpu.set_layout(tl.zeros((BM, D), tl.float32), mma_layout)
+    scale: tl.constexpr = (D ** -0.5) * (1.4426950408889634 if USE_EXP2 else 1.0)
+    if DOUBLE_BUFFER:
+        tl.static_assert(not CAUSAL and USE_EXP2 and not REVERSE_K)
+        k0 = tle.gpu.alloc((BN, D), tl.bfloat16, layout=kv_layout)
+        k1 = tle.gpu.alloc((BN, D), tl.bfloat16, layout=kv_layout)
+        v0 = tle.gpu.alloc((BN, D), tl.bfloat16, layout=kv_layout)
+        v1 = tle.gpu.alloc((BN, D), tl.bfloat16, layout=kv_layout)
+        p_smem = tle.gpu.alloc((BM, BN), tl.bfloat16, layout=p_layout)
+        if LC > 0:
+            m, l, acc = {{ flash }}_phase_db(CK + kv_offset, CV + kv_offset, q, m, l, acc,
+                                            k0, k1, v0, v1, p_smem, LC, HK, D, BM, BN,
+                                            scale, mma_layout, kv_block, CACHE)
+        m, l, acc = {{ flash }}_phase_db(IK + kv_offset, IV + kv_offset, q, m, l, acc,
+                                        k0, k1, v0, v1, p_smem, LI, HK, D, BM, BN,
+                                        scale, mma_layout, kv_block, CACHE)
+    else:
+        k_smem = tle.gpu.alloc((BN, D), tl.bfloat16, layout=kv_layout)
+        v_smem = tle.gpu.alloc((BN, D), tl.bfloat16, layout=kv_layout)
+        p_smem = tle.gpu.alloc((BM, BN), tl.bfloat16, layout=p_layout)
+        if LC > 0:
+            m, l, acc = {{ flash }}_phase(CK + kv_offset, CV + kv_offset, q, q_block, row,
+                                         m, l, acc, k_smem, v_smem, p_smem, LC, HK, D, BM, BN,
+                                         False, scale, mma_layout, kv_block, CACHE, EARLY_K, STAGES,
+                                         HOIST_ACC_SCALE=HOIST_ACC_SCALE)
+        m, l, acc = {{ flash }}_phase(IK + kv_offset, IV + kv_offset, q, q_block, row,
+                                     m, l, acc, k_smem, v_smem, p_smem, LI, HK, D, BM, BN,
+                                     CAUSAL, scale, mma_layout, kv_block, CACHE, EARLY_K, STAGES,
+                                     SINGLE_TILE={{ call.single_tile }}, USE_EXP2=USE_EXP2,
+                                     REVERSE_K=REVERSE_K, HOIST_ACC_SCALE=HOIST_ACC_SCALE)
+    do = tle.gpu.set_layout(tl.arange(0, D), tle.gpu.SlicedEncoding(0, mma_layout))
+    out_ptr = O + q_offset + row[:, None] * (HQ * D) + do[None, :]
+    if USE_EXP2:
+        output = acc / l[:, None]
+    else:
+        output = acc * tl.div_rn(1.0, l[:, None])
+    tl.store(out_ptr, output, (row[:, None] < LQ) & writer)
+
+
+{{ entry.kernel_decorator(call, prefer_inline=true) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    {% if call.tasks == 1 %}
+    task = tl.full((), 0, tl.int32)
+    {% else %}
+    task = _flagmega_task_index
+    {% endif %}
+    {{ flash }}({{ call.source }}, {{ call.prefix_key if call.has_prefix else call.key }},
+                 {{ call.prefix_value if call.has_prefix else call.value }},
+                 {{ call.key }}, {{ call.value }}, {{ call.result }}, task, ({{ call.writer }}),
+                 {{ call.q }}, {{ call.prefix_k_len }}, {{ call.k }}, {{ call.heads }}, {{ call.kv_heads }},
+                 {{ call.width }}, {{ call.causal }}, {{ call.block_m }}, {{ call.block_n }},
+                 {{ call.mma_warps_m }}, {{ call.mma_warps_n }}, {{ call.num_stages }},
+                 {{ call.cache_modifier | tojson }}, {{ call.early_k_prefetch }},
+                 {{ call.use_exp2 }}, {{ call.reverse_k }}, {{ call.double_buffer }},
+                 {{ call.hoist_acc_scale }})
+{% endfor %}
+{% endif %}

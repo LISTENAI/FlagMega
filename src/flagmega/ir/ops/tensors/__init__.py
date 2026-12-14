@@ -20,3 +20,5 @@ __all__ = [
     "Bitcast", "BroadcastTo", "Gather", "Slice", "TopK", "Cast", "Concat", "Pack", "Pad", "Permute", "Reshape",
     "SliceToShape", "Unpack"
 ]
+
+from . import nvfp4_packing

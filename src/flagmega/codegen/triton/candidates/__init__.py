@@ -59,6 +59,7 @@ from flagmega.codegen.triton.candidates.recurrent.gdn import GdnCandidateProvide
 from flagmega.codegen.triton.candidates.sampling.greedy_sample import GreedySampleCandidateProvider
 from flagmega.codegen.triton.candidates.norm.rms_norm import RmsNormCandidateProvider
 from .moe.sparse_experts import SparseExpertsCandidateProvider
+from .tensor.static_tensor import StaticTensorCandidateProvider
 from .tensor.tensor_transform import TensorTransformCandidateProvider
 
 
@@ -72,6 +73,7 @@ def default_triton_candidate_registry(
             ElementwiseCandidateProvider(),
             TensorTransformCandidateProvider(),
             ReductionCandidateProvider(),
+            StaticTensorCandidateProvider(),
             KdaCandidateProvider(),
             KdaInputProjectionCandidateProvider(),
             PartitionedLinearCandidateProvider(),

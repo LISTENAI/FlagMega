@@ -1,0 +1,71 @@
+# flagmega-kernel: gated_residual_norm_scale/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "gated_residual_norm_scale" %}
+{{ kernel.header(call) }}
+{% if call.amax_partials %}
+        task_i32 = task.to(tl.int32)
+        _flagmega_c = tl.arange(0, {{ call.tile }})
+{% if call.tile != call.width %}
+        _flagmega_mask = _flagmega_c < {{ call.width }}
+{% endif %}
+{% set hoist_bf16 = call.gate_scale_bf16 | default(true) %}
+        _flagmega_gate = tl.load({{ call.gate }} + _flagmega_c{% if call.tile != call.width %}, _flagmega_mask, 0.{% endif %}){% if not hoist_bf16 %}.to(tl.float32){% endif +%}
+        _flagmega_scale = tl.load({{ call.scale }} + _flagmega_c{% if call.tile != call.width %}, _flagmega_mask, 0.{% endif %}){% if not hoist_bf16 %}.to(tl.float32){% endif +%}
+{% if call.scale_offset | default(0) %}
+        _flagmega_scale = (_flagmega_scale.to(tl.float32) + {{ call.scale_offset }}).to(tl.bfloat16){% if not hoist_bf16 %}.to(tl.float32){% endif +%}
+{% endif %}
+        amax_vec = tl.full(({{ call.tile }},), 0.0, tl.float32)
+        for row in tl.range(task_i32, {{ call.rows }}, {{ call.amax_partials }}, num_stages=1):
+            _flagmega_offsets = row * {{ call.width }} + _flagmega_c
+            _flagmega_update = tl.load({{ call.update_ptr }} + _flagmega_offsets{% if call.tile != call.width %}, _flagmega_mask, 0.{% endif %}).to(tl.float32)
+            _flagmega_product = libdevice.mul_rn(_flagmega_update, _flagmega_gate{% if hoist_bf16 %}.to(tl.float32){% endif %})
+            _flagmega_product = _flagmega_product.to(tl.bfloat16).to(tl.float32)
+            _flagmega_x = tl.load({{ call.source }} + _flagmega_offsets{% if call.tile != call.width %}, _flagmega_mask, 0.{% endif %}).to(tl.float32)
+            _flagmega_r = _flagmega_x + _flagmega_product
+            _flagmega_residual = _flagmega_r.to(tl.bfloat16)
+            tl.store({{ call.result0 }} + _flagmega_offsets, _flagmega_residual{% if call.tile != call.width %}, _flagmega_mask & ({{ call.writer0 }}){% elif call.writer0 != "True" %}, {{ call.writer0 }}{% endif %})
+            _flagmega_r = _flagmega_residual.to(tl.float32)
+            _flagmega_centered = _flagmega_r - tl.sum(_flagmega_r, 0) / {{ call.width }}
+{% if call.tile != call.width %}
+            _flagmega_centered = tl.where(_flagmega_mask, _flagmega_centered, 0.)
+{% endif %}
+            _flagmega_norm = _flagmega_centered * tl.rsqrt(tl.sum(_flagmega_centered * _flagmega_centered, 0) / {{ call.width }} + {{ call.epsilon }})
+            _flagmega_norm = _flagmega_norm.to(tl.bfloat16).to(tl.float32)
+            _flagmega_out = (_flagmega_norm * _flagmega_scale{% if hoist_bf16 %}.to(tl.float32){% endif %}).to(tl.bfloat16)
+            tl.store({{ call.result1 }} + _flagmega_offsets, _flagmega_out{% if call.tile != call.width %}, _flagmega_mask & ({{ call.writer1 }}){% elif call.writer1 != "True" %}, {{ call.writer1 }}{% endif %})
+            _flagmega_out_abs = tl.abs(_flagmega_out.to(tl.float32))
+{% if call.tile != call.width %}
+            _flagmega_out_abs = tl.where(_flagmega_mask, _flagmega_out_abs, 0.0)
+{% endif %}
+            amax_vec = tl.maximum(amax_vec, _flagmega_out_abs)
+        tl.store({{ call.amax_out }} + task, tl.max(amax_vec, 0){% if call.amax_writer != "True" %}, {{ call.amax_writer }}{% endif %})
+{% else %}
+        c = tl.arange(0, {{ call.tile }})
+        offsets = task * {{ call.width }} + c
+{% if call.tile != call.width %}
+        mask = c < {{ call.width }}
+{% endif %}
+        update = tl.load({{ call.update_ptr }} + offsets{% if call.tile != call.width %}, mask, 0.{% endif %}).to(tl.float32)
+        gate = tl.load({{ call.gate }} + c{% if call.tile != call.width %}, mask, 0.{% endif %}).to(tl.float32)
+        product = libdevice.mul_rn(update, gate)
+        product = product.to(tl.bfloat16).to(tl.float32)
+        x = tl.load({{ call.source }} + offsets{% if call.tile != call.width %}, mask, 0.{% endif %}).to(tl.float32)
+        r = x + product
+        residual = r.to(tl.bfloat16)
+        tl.store({{ call.result0 }} + offsets, residual{% if call.tile != call.width %}, mask & ({{ call.writer0 }}){% elif call.writer0 != "True" %}, {{ call.writer0 }}{% endif %})
+        r = residual.to(tl.float32)
+        centered = r - tl.sum(r, 0) / {{ call.width }}
+{% if call.tile != call.width %}
+        centered = tl.where(mask, centered, 0.)
+{% endif %}
+        norm = centered * tl.rsqrt(tl.sum(centered * centered, 0) / {{ call.width }} + {{ call.epsilon }})
+        norm = norm.to(tl.bfloat16).to(tl.float32)
+        scale = tl.load({{ call.scale }} + c{% if call.tile != call.width %}, mask, 0.{% endif %}).to(tl.float32)
+{% if call.scale_offset | default(0) %}
+        scale = (scale + {{ call.scale_offset }}).to(tl.bfloat16).to(tl.float32)
+{% endif %}
+        tl.store({{ call.result1 }} + offsets, (norm * scale).to(tl.bfloat16){% if call.tile != call.width %}, mask & ({{ call.writer1 }}){% elif call.writer1 != "True" %}, {{ call.writer1 }}{% endif %})
+{% endif %}
+{% endfor %}
+{% endif %}

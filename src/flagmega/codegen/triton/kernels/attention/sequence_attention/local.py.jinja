@@ -1,0 +1,54 @@
+# flagmega-kernel: sequence_attention/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "sequence_attention" and call.variant == "local" %}
+{{ kernel.header(call) }}
+        row = task // {{ call.heads }}
+        head = task % {{ call.heads }}
+        kv_head = head // {{ call.grouped }}
+        d = tl.arange(0, {{ call.width_tile }})
+        j = tl.arange(0, {{ call.key_tile }})
+        q = tl.load({{ call.source }} + task * {{ call.width }} + d, d < {{ call.width }}, 0.).to(tl.float32)
+        maximum = tl.full((), float("-inf"), tl.float32)
+        denominator = tl.full((), 0., tl.float32)
+        output = tl.full(({{ call.width_tile }},), 0., tl.float32)
+        {% if call.has_prefix | default(false) %}
+        prefix_end = {{ call.prefix_k_len }}
+        for base in tl.range(0, prefix_end, {{ call.key_tile }}):
+            key_row = base + j
+            offset = ((key_row * {{ call.kv_heads }} + kv_head) * {{ call.width }})[:, None] + d[None, :]
+            valid = (key_row[:, None] < prefix_end) & (d[None, :] < {{ call.width }})
+            key_tile = tl.load({{ call.prefix_key }} + offset, valid, 0.).to(tl.float32)
+            value_tile = tl.load({{ call.prefix_value }} + offset, valid, 0.).to(tl.float32)
+            score = tl.sum(q[None, :] * key_tile, 1) * {{ call.attention_scale }}
+            score = tl.where(key_row < prefix_end, score, float("-inf"))
+            next_maximum = tl.maximum(maximum, tl.max(score, 0))
+            p = tl.exp(score - next_maximum)
+            correction = tl.exp(maximum - next_maximum)
+            output = output * correction + tl.sum(p[:, None] * value_tile, 0)
+            denominator = denominator * correction + tl.sum(p, 0)
+            maximum = next_maximum
+        {% endif %}
+        {% if call.causal %}
+        end = row + 1
+{% else %}
+        end = {{ call.k }}
+{% endif %}
+        for base in tl.range(0, end, {{ call.key_tile }}):
+            key_row = base + j
+            offset = ((key_row * {{ call.kv_heads }} + kv_head) * {{ call.width }})[:, None] + d[None, :]
+            valid = (key_row[:, None] < end) & (d[None, :] < {{ call.width }})
+            key_tile = tl.load({{ call.key }} + offset, valid, 0.).to(tl.float32)
+            value_tile = tl.load({{ call.value }} + offset, valid, 0.).to(tl.float32)
+            score = tl.sum(q[None, :] * key_tile, 1) * {{ call.attention_scale }}
+            score = tl.where(key_row < end, score, float("-inf"))
+            next_maximum = tl.maximum(maximum, tl.max(score, 0))
+            p = tl.exp(score - next_maximum)
+            correction = tl.exp(maximum - next_maximum)
+            output = output * correction + tl.sum(p[:, None] * value_tile, 0)
+            denominator = denominator * correction + tl.sum(p, 0)
+            maximum = next_maximum
+        tl.store({{ call.result }} + task * {{ call.width }} + d,
+                 output / denominator, (d < {{ call.width }}) & ({{ call.writer }}))
+{% endfor %}
+{% endif %}

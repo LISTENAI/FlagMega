@@ -13,6 +13,9 @@ from flagmega.importer.checkpoint import Checkpoint
 from flagmega.ir import IRModule
 
 
+EXECUTION_MODES = ("decode-1", "prefill", "denoise-step", "vae-decode")
+
+
 LayerImporter = Callable[[Checkpoint, int, str | None], IRModule]
 ModelImporter = Callable[[Checkpoint, str | None], IRModule]
 
@@ -33,8 +36,8 @@ class ModelImporterSpec:
         object.__setattr__(self, "architectures", frozenset(str(value) for value in self.architectures))
         object.__setattr__(self, "model_types", frozenset(str(value) for value in self.model_types))
         modes = frozenset(self.execution_modes)
-        if not modes or not modes <= {"decode-1", "prefill"}:
-            raise ImporterError("Importer execution_modes must name decode-1 and/or prefill.")
+        if not modes or not modes <= set(EXECUTION_MODES):
+            raise ImporterError("Importer execution_modes must use registered execution modes.")
         object.__setattr__(self, "execution_modes", modes)
         if not self.name or not self.architectures and not self.model_types:
             raise ImporterError("Importer spec requires a name and architecture or model_type key.")
@@ -57,6 +60,8 @@ class ModelImporterSpec:
 
     def matches(self, config: Mapping[str, object]) -> bool:
         architectures = {str(value) for value in config.get("architectures", ())}
+        if "_class_name" in config:
+            architectures.add(str(config["_class_name"]))
         model_type = str(config.get("model_type", ""))
         return bool(self.architectures & architectures or model_type in self.model_types)
 

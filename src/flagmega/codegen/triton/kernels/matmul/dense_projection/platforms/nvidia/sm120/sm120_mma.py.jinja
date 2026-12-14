@@ -1,0 +1,21 @@
+# flagmega-kernel: dense_projection/sm120_mma platform=nvidia arch=sm120
+{% if render_calls is defined %}
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% include "microkernels/matmul/sm120_dense_projection.py" %}
+{% for call in render_calls if call.family == "dense_projection" and call.variant == "sm120_mma" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% set projection = "dense_gemv_sm120" if call.dense_gemv else "dense_projection_sm120" %}
+{% set indent = "    " if call.projection_writer == "True" else "        " %}
+{% if call.projection_writer != "True" %}
+    if {{ call.projection_writer }}:
+{% endif %}
+{% if tasks_per_owner | default(1) > 1 %}
+{{ indent }}{{ projection }}({{ call.projection_args }}, _flagmega_task_index)
+{% else %}
+{{ indent }}for task in tl.range(0, {{ call.tasks }}):
+{{ indent }}    {{ projection }}({{ call.projection_args }}, task)
+{% endif %}
+{% endfor %}
+{% endif %}

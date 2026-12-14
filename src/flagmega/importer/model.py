@@ -35,6 +35,18 @@ def _register_builtin_importers() -> None:
         execution_modes=frozenset({"decode-1", "prefill"}),
         numerical_profiles={VLLM_INDUCTOR_LEVEL3: apply_llama3_vllm_profile},
     ))
+    from flagmega.importer.qwen_image_21 import DIT, TEXT, VAE, import_dit, import_text, import_vae, reject_layer
+
+    for kind, architecture, callback, modes in (
+        (TEXT, "Qwen3VLForConditionalGeneration", import_text, {"prefill"}),
+        (DIT, "QwenImage21Transformer2DModel", import_dit, {"prefill", "denoise-step"}),
+        (VAE, "AutoencoderKLQwenImage21", import_vae, {"vae-decode"}),
+    ):
+        importer_registry.register(ModelImporterSpec(
+            kind, frozenset({architecture}), frozenset({kind}), reject_layer, callback,
+            execution_modes=frozenset(modes),
+        ))
+
     from flagmega.importer.dflash import DFlashImporter
     importer_registry.register(ModelImporterSpec(
         "dflash", frozenset({"DFlashForCausalLM"}), frozenset({"dflash"}),
@@ -144,7 +156,9 @@ def _execution_options(spec, mode, num_tokens):
         raise ImporterError(f"Importer {spec.name!r} does not support execution mode {mode!r}.")
     if type(num_tokens) is not int or num_tokens <= 0 or mode == "decode-1" and num_tokens != 1:
         raise ImporterError("num_tokens must be a positive integer; decode-1 requires exactly one token.")
-    return {} if mode == "decode-1" else {"execution_phase": "prefill", "num_tokens": num_tokens}
+    if mode == "vae-decode" and num_tokens != 1:
+        raise ImporterError("vae-decode takes its latent grid from the component configuration.")
+    return {} if mode == "decode-1" else {"execution_phase": mode, "num_tokens": num_tokens}
 
 
 def apply_numerical_profile(module: IRModule, profile: str) -> IRModule:

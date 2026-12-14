@@ -31,6 +31,7 @@ from flagmega.errors import (
     UnsupportedSelectionError,
 )
 from flagmega.ir import IRModule, companion_suffix, emit_module, load_module
+from flagmega.importer.registry import EXECUTION_MODES
 from flagmega.importer import Checkpoint, checkpoint_from_path, import_model, import_model_layer
 from flagmega.optimize import cli as _optimize_cli
 from flagmega.optimize import stage_ir
@@ -89,8 +90,8 @@ def _parser() -> argparse.ArgumentParser:
     import_command.add_argument("--numerical-profile", default="nncase", help="Explicit importer numerical contract")
     import_command.add_argument("--layer", type=int, default=0)
     import_command.add_argument("--full-model", action="store_true")
-    import_command.add_argument("--mode", choices=("decode-1", "prefill"), default="decode-1")
-    import_command.add_argument("--num-tokens", type=int, default=1, help="Static prompt token count for prefill import")
+    import_command.add_argument("--mode", choices=EXECUTION_MODES, default="decode-1")
+    import_command.add_argument("--num-tokens", type=int, default=1, help="Static text or condition-prefix token count")
     import_command.add_argument("--output", required=True)
     _json_option(import_command)
 
@@ -110,7 +111,7 @@ def _parser() -> argparse.ArgumentParser:
     compile_command.add_argument("--numerical-profile", help="Importer contract; with --input it must match the saved IR")
     compile_command.add_argument("--layer", type=int, default=0)
     compile_command.add_argument("--full-model", action="store_true")
-    compile_command.add_argument("--mode", choices=("decode-1", "prefill"), help="Execution phase selected at model import")
+    compile_command.add_argument("--mode", choices=EXECUTION_MODES, help="Execution phase selected at model import")
     compile_command.add_argument("--num-tokens", type=int, help="Static prompt token count selected at model import")
     compile_command.add_argument(
         "--checkpoint",

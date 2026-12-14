@@ -1,0 +1,22 @@
+# flagmega-kernel: gated_residual_add/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "gated_residual_add" %}
+{{ kernel.header(call) }}
+{% if call.tiles_w == 1 %}
+        row = task
+        c = tl.arange(0, {{ call.tile }})
+{% else %}
+        row = task // {{ call.tiles_w }}
+        c = (task % {{ call.tiles_w }}) * {{ call.tile }} + tl.arange(0, {{ call.tile }})
+{% endif %}
+        mask = c < {{ call.width }}
+        offsets = row * {{ call.width }} + c
+        update = tl.load({{ call.update_ptr }} + offsets, mask, 0.).to(tl.float32)
+        gate = tl.load({{ call.gate }} + c, mask, 0.).to(tl.float32)
+        product = libdevice.mul_rn(update, gate)
+        product = product.to(tl.bfloat16).to(tl.float32)
+        x = tl.load({{ call.source }} + offsets, mask, 0.).to(tl.float32)
+        tl.store({{ call.result }} + offsets, (x + product).to(tl.bfloat16), mask & ({{ call.writer }}))
+{% endfor %}
+{% endif %}

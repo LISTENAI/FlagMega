@@ -24,7 +24,8 @@ class CarveoutSetter:
         return self.status
 
 
-def construct(monkeypatch, *, status=0, shared=(31240, 55296, 0), capacity=233472):
+def construct(monkeypatch, *, status=0, shared=(31240, 55296, 0), capacity=233472,
+              streams=(0, 1, 0), grid_sync=True):
     torch = pytest.importorskip("torch")
     properties = SimpleNamespace(major=9, minor=0, multi_processor_count=132, shared_memory_per_multiprocessor=capacity)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
@@ -36,13 +37,50 @@ def construct(monkeypatch, *, status=0, shared=(31240, 55296, 0), capacity=23347
     parents = ((), (), ("left", "right"))
     specs = tuple(
         dict(symbol=name, depends_on=dep, stream_index=stream, external_writes=(), grid=(
-            128, 1, 1), requires_grid_wide_sync=True)
-        for name, dep, stream in zip(("left", "right", "join"), parents, (0, 1, 0)))
+            128, 1, 1), requires_grid_wide_sync=grid_sync)
+        for name, dep, stream in zip(("left", "right", "join"), parents, streams))
     prepared = tuple(
         SimpleNamespace(compiled_kernel=SimpleNamespace(function=0x1000 + i), contract=ResourceContract(4, 1),
                         resource_report=dict(num_warps=4, registers_per_thread=32, shared_memory_bytes=n))
         for i, n in enumerate(shared))
     return setter, lambda: ProgramDAG(specs, prepared, device="cuda:0", target="nvidia-sm90")
+
+
+def test_one_stream_dag_runs_on_caller_without_allocating_events(monkeypatch):
+    torch = pytest.importorskip("torch")
+    _, build = construct(monkeypatch, streams=(0, 0, 0))
+    calls = []
+
+    def unexpected(**kwargs):
+        pytest.fail("A single-stream program should not allocate private CUDA scheduling resources.")
+
+    monkeypatch.setattr(torch.cuda, "Event", unexpected)
+    monkeypatch.setattr(torch.cuda, "Stream", unexpected)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=17))
+    dag = build()
+    for spec, program in zip(dag.specs, dag.prepared, strict=True):
+        program.launch = lambda *args, stream, name=spec["symbol"]: calls.append((name, stream))
+    dag.launch((), ())
+    assert calls == [("left", 17), ("right", 17), ("join", 17)]
+    assert dag.resource_report["streams"] == 1
+
+
+def test_single_independent_program_keeps_native_carveout(monkeypatch):
+    setter, build = construct(monkeypatch, shared=(32768,), streams=(0,), grid_sync=False)
+    dag = build()
+    assert dag.resource_report["shared_bytes"] == 33792
+    assert setter.calls == []
+
+
+def test_serial_independent_dag_keeps_native_carveout(monkeypatch):
+    setter, build = construct(
+        monkeypatch, shared=(56320, 40960, 0), capacity=101376, streams=(0, 0, 0), grid_sync=False,
+    )
+    dag = build()
+    assert dag.serial is True
+    assert dag.resource_report["streams"] == 1
+    assert setter.calls == []
+    assert "shared_carveout_percent" not in dag.resource_report
 
 
 def test_dag_prepare_aligns_cache_preferences_on_both_sides_of_48k_threshold(monkeypatch):

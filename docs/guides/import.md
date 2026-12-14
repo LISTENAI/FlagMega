@@ -8,11 +8,12 @@ weights, and the only place where a source-runtime numerical profile is chosen.
 | Format | How it is passed | Extra |
 | --- | --- | --- |
 | `safetensors` directory | `--model /path/to/model-dir` (contains `config.json` and weights) | `.[safetensors]` |
+| Single `safetensors` component | `--model /path/to/component.safetensors` | `.[safetensors]` |
 | GGUF file | `--model /path/to/model.gguf` | `.[gguf]` |
 
 The importer reads `config.json` for directory checkpoints and GGUF metadata for GGUF files.
 It resolves the model family from `architectures` and `model_type`; there is no `--arch`
-flag and no guessing from filenames.
+flag. Configless ComfyUI component files are recognized by tensor keys.
 
 For a split Qwen4 IQ4_XS checkpoint, pass the first `.gguf` shard as `--model`.
 Keep the remaining numbered shards and the matching `ple-…-IQ4_NL.gguf` in the same directory.
@@ -33,10 +34,17 @@ The decoder activations and recurrent convolution state are FP32. The attention 
 | Qwen3.5 / Qwen3.8 MoE | `qwen3.5_moe` | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` / `qwen3_5_moe` | decode-1, prefill |
 | Qwen4 MoE | `qwen4_moe` | `Qwen4MoeForConditionalGeneration` / `qwen4_moe` / GGUF `qwen4exp` | decode-1 |
 | GLM5 MoE | `glm5_moe` | `Glm5NextForConditionalGeneration` / `glm5_next_text` | decode-1 |
+| Qwen3-VL text conditioning | `qwen3_vl` | `Qwen3VLForConditionalGeneration` / `qwen3_vl` | prefill |
+| Qwen Image 2.1 transformer | `qwen_image_21_dit` | `QwenImage21Transformer2DModel` / `qwen_image_21_dit` | prefill, denoise-step |
+| Qwen Image 2.1 RGBA decoder | `qwen_image_21_vae` | `AutoencoderKLQwenImage21` / `qwen_image_21_vae` | vae-decode |
 | DFlash | `dflash` | `DFlashForCausalLM` / `dflash` | decode-1 |
 
 Dispatch must be unique. Two matching specs raise `Importer dispatch is ambiguous`; no match
 raises `FlagMega has no ... importer for architectures=...`.
+
+On `nvidia-sm120`, Qwen Image 2.1 executes all four compiled phases through the generated
+Triton programs. Prefill uses native NVFP4 quantization and GEMMs. For up to 128 query tokens,
+sequence attention keeps softmax probabilities and value accumulation in FP32.
 
 ## Whole model or one layer
 
@@ -69,6 +77,17 @@ compile: `compile --input` with a mismatched `--mode` or `--num-tokens` raises a
 
 Prefill in this compiler is a static-token causal scan, not a batched continuous-batching
 prefill. If you need a different prompt length, import another graph.
+
+## Text-to-image components
+
+Use `--full-model` for each component. The text encoder's `prefill` mode takes the full
+formatted text token count. The transformer's `prefill` and `denoise-step` modes both take
+the conditioning prefix length as `--num-tokens`. The released image grid uses 4096 tokens
+and the VAE decodes the resulting latent grid into BF16 RGBA.
+
+Build the batch-one pipeline with `--target nvidia-sm120 --codegen-backend triton`. The script
+`examples/05-qwen-image-2.1-nvfp4/nvidia-rtx5060ti/t2i/build_t2i_suite.py` in the
+repository imports and verifies all four artifacts.
 
 ## Numerical profile
 

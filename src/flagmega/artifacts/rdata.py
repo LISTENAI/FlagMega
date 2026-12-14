@@ -624,6 +624,7 @@ def _as_numpy_array(value, buffer):
     scalar = dtype.elem_type if isinstance(dtype, VectorType) else dtype
     storage_dtype = {
         "bool": numpy.bool_,
+        "uint8": numpy.uint8,
         "int32": numpy.int32,
         "int64": numpy.int64,
         "bfloat16": numpy.uint16,
@@ -643,6 +644,7 @@ def _range_numpy_array(buffer, source):
     scalar = dtype.elem_type if isinstance(dtype, VectorType) else dtype
     storage_dtype = {
         "bool": numpy.bool_,
+        "uint8": numpy.uint8,
         "int32": numpy.int32,
         "int64": numpy.int64,
         "bfloat16": numpy.uint16,
@@ -1732,4 +1734,4 @@ def _tensor_buffer(tensor) -> memoryview:
     # The ndarray and memoryview both retain the tensor storage owner. Casting
     # to a flat byte view gives file.write/hashlib the buffer protocol directly
     # and avoids a second model-sized allocation from ndarray.tobytes().
-    return memoryview(contiguous.view(torch.uint8).numpy()).cast("B")
+    return memoryview(contiguous.reshape(-1).view(torch.uint8).numpy()).cast("B")

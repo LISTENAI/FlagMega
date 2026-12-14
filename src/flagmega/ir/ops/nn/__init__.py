@@ -237,5 +237,7 @@ __all__ = [
     "VectorizedRMSNorm",
 ]
 
+from .tensor import image_primitives
+from .quantized import nvfp4
 from .quantized.iq4_xs_q8_1_glu import IQ4XSQ8_1Glu
 from .quantized.iq4_xs_q8_1_interleaved_projection import IQ4XSQ8_1InterleavedProjection

@@ -1,0 +1,19 @@
+# flagmega-kernel: spatial_upsample/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "spatial_upsample" %}
+{{ kernel.header(call) }}
+        offset = task * {{ call.tile }} + tl.arange(0, {{ call.tile }})
+        mask = offset < {{ call.size }}
+        channel = offset % {{ call.oc }}
+        y = offset // {{ call.oc * call.ow }}
+        x = offset // {{ call.oc }} % {{ call.ow }}
+{% if call.subpixel %}
+        channel = (((channel * {{ call.temporal }} + {{ call.temporal - 1 }}) * {{ call.factor }}
+                    + y % {{ call.factor }}) * {{ call.factor }} + x % {{ call.factor }}) // {{ call.repeats }}
+{% endif %}
+        source = ((y // {{ call.factor }}) * {{ call.w }} + x // {{ call.factor }}) * {{ call.c }} + channel
+        value = tl.load({{ call.source }} + source, mask, 0.)
+        tl.store({{ call.result }} + offset, value, mask & ({{ call.writer }}))
+{% endfor %}
+{% endif %}

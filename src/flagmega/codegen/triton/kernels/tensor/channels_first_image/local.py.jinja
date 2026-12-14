@@ -1,0 +1,12 @@
+# flagmega-kernel: channels_first_image/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "channels_first_image" %}
+{{ kernel.header(call) }}
+        offset = task * 128 + tl.arange(0, 128)
+        mask = offset < {{ call.size }}
+        source = (offset % {{ call.pixels }}) * {{ call.channels }} + offset // {{ call.pixels }}
+        value = tl.load({{ call.source }} + source, mask, 0.)
+        tl.store({{ call.result }} + offset, value, mask & ({{ call.writer }}))
+{% endfor %}
+{% endif %}

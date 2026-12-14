@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owner-local tensor indexing operations, independent of vector scheduling."""
 
+from flagmega.codegen.triton.families.fixed_tensor_tiles import uses_fixed_tensor_tiles
 from flagmega.ir.axis import normalize_axis
 from flagmega.ir.distributed_inference import tensor_of
 
@@ -33,7 +34,9 @@ class TensorTransformCandidateProvider:
                 implementations = (min(
                     available,
                     key=lambda implementation: int(implementation.parameters["elements_per_program"])), )
-        candidates = tuple(context.configure_implementation(implementation) for implementation in implementations)
+        fixed = {"fixed_tensor_tile": 1024} if family == "slice" and uses_fixed_tensor_tiles(node, context) else {}
+        candidates = tuple(context.configure_implementation(implementation, semantic_parameters=fixed)
+                           for implementation in implementations)
         if not candidates:
             return None
         candidates = tuple(sorted(candidates, key=lambda candidate: int(candidate.parameters["elements_per_program"])))

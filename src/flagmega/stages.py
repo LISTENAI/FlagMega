@@ -204,6 +204,7 @@ def _lower_vectorization_contracts(module: IRModule, _target: Target) -> IRModul
 
 
 def _propose_vectorization(module: IRModule, target: Target) -> IRModule:
+    module = _prepare_image_primitives(module, target)
     return target.propose_vectorization(prepare_ordinary_decode(module, target))
 
 
@@ -321,18 +322,29 @@ def _finalize_tir_package(module: IRModule, target: Target) -> IRModule:
     )
 
 
-def _constant_cse(module: IRModule, _target: Target) -> IRModule:
-    return ConstantCSEPass().run(module)
+def _constant_cse(module: IRModule, target: Target) -> IRModule:
+    from flagmega.passes.lower_sm120_nvfp4 import lower_sm120_nvfp4
+
+    return ConstantCSEPass().run(lower_sm120_nvfp4(module, target))
 
 
 def _freeze_constants(module: IRModule, _target: Target) -> IRModule:
     return FreezeConstantIslandsPass().run(module)
 
 
-def _pre_distribution_freeze(module: IRModule, _target: Target) -> IRModule:
+def _prepare_image_primitives(module: IRModule, target: Target) -> IRModule:
+    if (getattr(target, "codegen_architecture", None) == "sm120" and getattr(target, "codegen_backend", None) == "triton"
+            and any(node.op in {"nn.causal_conv_frame", "nn.row_normalize"} for node in module.nodes)):
+        from flagmega.passes.graph.tensor.prepare_image_primitives import prepare_image_primitives
+
+        return prepare_image_primitives(module)
+    return module
+
+
+def _pre_distribution_freeze(module: IRModule, target: Target) -> IRModule:
     if constant_phase(module) == ConstantPhase.FROZEN:
         return verify_module(module)
-    return freeze_constant_islands(remove_unused_functions(module))
+    return freeze_constant_islands(_prepare_image_primitives(remove_unused_functions(module), target))
 
 
 def _post_distribution_thaw(module: IRModule, _target: Target) -> IRModule:

@@ -1,0 +1,104 @@
+# flagmega-kernel: qk_rms_norm_rope/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% macro rotate(call, src, result, writer, weight, heads, block, start) %}
+            h = {{ start }} + tl.arange(0, {{ block }})
+{% set masked = heads % block != 0 or call.half != call.half_tile %}
+{% if masked %}
+            mask = (h[:, None] < {{ heads }}) & (c[None, :] < {{ call.half }})
+{% endif %}
+{% set lane = "2 * c" if call.interleaved and not call.paired else "c" %}
+{% set second = 1 if call.interleaved else call.half %}
+            offsets = (token * {{ heads }} + h[:, None]) * {{ call.half if call.paired else call.width }} + ({{ lane }})[None, :]
+{% if call.paired %}
+            src_pairs = ({{ src }}).to(tl.pointer_type(tl.uint32))
+            weight_pairs = ({{ weight }}).to(tl.pointer_type(tl.uint32))
+            pairs = tl.load(src_pairs + offsets{% if masked %}, mask, 0{% endif %})
+            first = (pairs << 16).to(tl.float32, bitcast=True)
+            second = (pairs & tl.full((), 0xFFFF0000, tl.uint32)).to(tl.float32, bitcast=True)
+{% else %}
+            first = tl.load({{ src }} + offsets{% if masked %}, mask, 0.{% endif %}).to(tl.float32)
+            second = tl.load({{ src }} + offsets + {{ second }}{% if masked %}, mask, 0.{% endif %}).to(tl.float32)
+{% endif %}
+            ms = tl.sum(first * first + second * second, axis=1) / {{ call.width }}
+            rstd = tl.rsqrt(ms + {{ call.epsilon }})[:, None]
+            first = first * rstd
+            second = second * rstd
+{% if call.round_before_weight %}
+            first = first.to(tl.bfloat16).to(tl.float32)
+            second = second.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+{% if call.paired %}
+            weights = tl.load(weight_pairs + c{% if call.half != call.half_tile %}, c < {{ call.half }}, 0{% endif %})
+            w_first = (weights << 16).to(tl.float32, bitcast=True)
+            w_second = (weights & tl.full((), 0xFFFF0000, tl.uint32)).to(tl.float32, bitcast=True)
+{% else %}
+            w_first = tl.load({{ weight }} + ({{ lane }}){% if call.half != call.half_tile %}, c < {{ call.half }}, 0.{% endif %}).to(tl.float32)
+            w_second = tl.load({{ weight }} + {{ second }} + ({{ lane }}){% if call.half != call.half_tile %}, c < {{ call.half }}, 0.{% endif %}).to(tl.float32)
+{% endif %}
+            first = (first * (w_first[None, :] + {{ call.weight_offset }})).to(tl.bfloat16).to(tl.float32)
+            second = (second * (w_second[None, :] + {{ call.weight_offset }})).to(tl.bfloat16).to(tl.float32)
+{% if call.round_products %}
+            # Keep the BF16 product boundaries through CUDA FMA contraction.
+            ac = libdevice.mul_rn(first, cos[None, :]).to(tl.bfloat16).to(tl.float32)
+            bs = libdevice.mul_rn(second, sin[None, :]).to(tl.bfloat16).to(tl.float32)
+            bc = libdevice.mul_rn(second, cos[None, :]).to(tl.bfloat16).to(tl.float32)
+            a_sin = libdevice.mul_rn(first, sin[None, :]).to(tl.bfloat16).to(tl.float32)
+{% else %}
+            # Each product rounds to FP32 before the rotation's sum/difference.
+            ac = tl.fma(first, cos[None, :], 0.)
+            bs = tl.fma(second, sin[None, :], 0.)
+            bc = tl.fma(second, cos[None, :], 0.)
+            a_sin = tl.fma(first, sin[None, :], 0.)
+{% endif %}
+            out_first = (ac - bs).to(tl.bfloat16)
+            out_second = (bc + a_sin).to(tl.bfloat16)
+{% if call.paired %}
+            low = out_first.to(tl.uint16, bitcast=True).to(tl.uint32)
+            high = out_second.to(tl.uint16, bitcast=True).to(tl.uint32)
+            result_pairs = ({{ result }}).to(tl.pointer_type(tl.uint32))
+            tl.store(result_pairs + offsets, low | (high << 16){% if masked %}, mask & ({{ writer }}){% elif writer != "True" %}, {{ writer }}{% endif %})
+{% else %}
+            tl.store({{ result }} + offsets, out_first{% if masked %}, mask & ({{ writer }}){% elif writer != "True" %}, {{ writer }}{% endif %})
+            tl.store({{ result }} + offsets + {{ second }}, out_second{% if masked %}, mask & ({{ writer }}){% elif writer != "True" %}, {{ writer }}{% endif %})
+{% endif %}
+{% endmacro %}
+{% macro rotate_block(call, src, result, writer, weight, heads, block, start) %}
+{% if call.interleaved and not call.paired and block > 1 %}
+            # A dense view can begin on an odd BF16 element. Keep both strided
+            # scalar loads and stores in one row layout in that fallback.
+            for inner_head in tl.range({{ start }}, tl.minimum({{ heads }}, ({{ start }}) + {{ block }})):
+{{ rotate(call, src, result, writer, weight, heads, 1, "inner_head") | indent(4, true) }}
+{% else %}
+{{ rotate(call, src, result, writer, weight, heads, block, start) }}
+{% endif %}
+{% endmacro %}
+{% for call in render_calls if call.family == "qk_rms_norm_rope" %}
+{{ kernel.header(call) }}
+{% if call.split %}
+        token = task // {{ call.tiles_q + call.tiles_k }}
+        head_tile = task % {{ call.tiles_q + call.tiles_k }}
+{% else %}
+        token = task
+{% endif %}
+        c = tl.arange(0, {{ call.half_tile }})
+        table_offset = token * {{ call.width }} + c
+        cos = tl.load({{ call.table }} + table_offset{% if call.half != call.half_tile %}, c < {{ call.half }}, 0.{% endif %})
+        sin = tl.load({{ call.table }} + table_offset + {{ call.half }}{% if call.half != call.half_tile %}, c < {{ call.half }}, 0.{% endif %})
+{% if call.round_products %}
+        cos = cos.to(tl.bfloat16).to(tl.float32)
+        sin = sin.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+{% if call.split %}
+        if head_tile < {{ call.tiles_q }}:
+{{ rotate_block(call, call.source, call.result0, call.writer0, call.q_weight, call.hq, call.block_q, "head_tile * " ~ call.block_q) }}
+        else:
+{{ rotate_block(call, call.key, call.result1, call.writer1, call.k_weight, call.hk, call.block_k, "(head_tile - " ~ call.tiles_q ~ ") * " ~ call.block_k) }}
+{% else %}
+        for head in tl.static_range(0, {{ call.tiles_q }}):
+{{ rotate_block(call, call.source, call.result0, call.writer0, call.q_weight, call.hq, call.block_q, "head * " ~ call.block_q) }}
+        for head in tl.static_range(0, {{ call.tiles_k }}):
+{{ rotate_block(call, call.key, call.result1, call.writer1, call.k_weight, call.hk, call.block_k, "head * " ~ call.block_k) }}
+{% endif %}
+{% endfor %}
+{% endif %}

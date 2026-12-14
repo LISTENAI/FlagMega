@@ -1,0 +1,43 @@
+# flagmega-kernel: causal_conv_frame/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "causal_conv_frame" and call.variant == "local" %}
+{{ kernel.header(call) }}
+        m = task // {{ call.tiles_n }} * 16 + tl.arange(0, 16)
+        n = task % {{ call.tiles_n }} * 32 + tl.arange(0, 32)
+        y = m // {{ call.w }}
+        x = m % {{ call.w }}
+        accum = tl.full((16, 32), 0., tl.float32)
+        # Keep one spatial tap live so the convolution fits the register budget.
+        for tap in tl.range(0, {{ call.kh * call.kw }}, loop_unroll_factor=1):
+            r = tap // {{ call.kw }}
+            s = tap % {{ call.kw }}
+            sy = y + r - {{ call.kh // 2 }}
+            sx = x + s - {{ call.kw // 2 }}
+            pixel = sy * {{ call.w }} + sx
+            spatial = ((m < {{ call.m }}) & (sy >= 0) & (sy < {{ call.h }})
+                       & (sx >= 0) & (sx < {{ call.w }}))
+            for c0 in tl.range(0, {{ call.c }}, 32):
+                c = c0 + tl.arange(0, 32)
+                source = tl.load({{ call.source }} + pixel[:, None] * {{ call.c }} + c[None, :],
+                                 spatial[:, None] & (c[None, :] < {{ call.c }}), 0.)
+{% if call.packed %}
+                weight_offset = ((tap * {{ call.c }} + c[:, None]) * {{ call.n }}) + n[None, :]
+{% else %}
+                weight_offset = (((n[None, :] * {{ call.c }} + c[:, None]) * {{ call.kt }}
+                                  + {{ call.kt - 1 }}) * {{ call.kh }} + r) * {{ call.kw }} + s
+{% endif %}
+                weight = tl.load({{ call.weight }} + weight_offset,
+                                 (c[:, None] < {{ call.c }}) & (n[None, :] < {{ call.n }}), 0.)
+                accum = tl.dot(source, weight, accum)
+        bias = tl.load({{ call.bias }} + n, n < {{ call.n }}, 0.).to(tl.float32)
+        offset = m[:, None] * {{ call.n }} + n[None, :]
+        valid = (m[:, None] < {{ call.m }}) & (n[None, :] < {{ call.n }}) & ({{ call.writer }})
+        value = accum + bias[None, :]
+{% if call.residual %}
+        residual = tl.load({{ call.residual }} + offset, valid, 0.).to(tl.float32)
+        value = value.to(tl.bfloat16).to(tl.float32) + residual
+{% endif %}
+        tl.store({{ call.result }} + offset, value, valid)
+{% endfor %}
+{% endif %}

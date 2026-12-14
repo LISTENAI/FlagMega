@@ -25,6 +25,7 @@ from flagmega.ir import DType, tensor_type
 
 _SAFETENSORS_DTYPES = {
     "BOOL": DType.BOOL,
+    "U8": DType.UINT8,
     "I32": DType.INT32,
     "I64": DType.INT64,
     "BF16": DType.BFLOAT16,
@@ -167,12 +168,14 @@ class DirectoryCheckpoint:
     """A metadata-first checkpoint reader that never instantiates a model."""
 
     def __init__(self, root: str | Path, *, integrity_report: str | Path | None = None) -> None:
-        self.root = Path(root).resolve()
+        path = Path(root).absolute()
+        self._single_shard = path.name if path.is_file() and path.suffix == ".safetensors" else None
+        self.root = path.parent.resolve() if self._single_shard else path.resolve()
         config_path = self.root / "config.json"
-        if not config_path.is_file():
+        if not config_path.is_file() and not self._single_shard:
             raise ImporterError(f"Checkpoint config.json is missing under {self.root}.")
         try:
-            self._config = json.loads(config_path.read_text(encoding="utf-8"))
+            self._config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
         except (OSError, json.JSONDecodeError) as error:
             raise ImporterError(f"Failed to read checkpoint config {config_path}: {error}") from error
         self._headers: dict[str, dict[str, Any]] = {}
@@ -183,6 +186,10 @@ class DirectoryCheckpoint:
         self._source_digests: dict[Path, tuple[tuple[int, ...], str]] = {}
         self._tensor_handles = OrderedDict()
         self._tensor_handles_lock = RLock()
+        if self._single_shard and not self._config:
+            from flagmega.importer.qwen_image_21 import identify_component
+
+            self._config = identify_component(self.keys)
         if integrity_report is not None:
             self.attach_integrity_report(integrity_report)
 
@@ -384,17 +391,16 @@ class DirectoryCheckpoint:
         }
 
     def quantization_of(self, key: str) -> str | None:
-        """Return the device-side encoding for a tensor, if any.
+        """Return the encoding; tensor_info continues to describe physical storage."""
+        info = self.tensor_info(key)
+        if info.dtype != DType.UINT8 or not key.endswith(".weight"):
+            return None
+        from flagmega.importer.nvfp4 import nvfp4_layout
 
-        Safetensors checkpoints are represented by ordinary scalar dtypes and
-        therefore do not need a quantized kernel selector.
-        """
-
-        self.tensor_info(key)
-        return None
+        return "nvfp4" if nvfp4_layout(self, key) is not None else None
 
     def _load_weight_map(self) -> dict[str, str]:
-        index_candidates = sorted(self.root.glob("*.safetensors.index.json"))
+        index_candidates = [] if self._single_shard else sorted(self.root.glob("*.safetensors.index.json"))
         if index_candidates:
             if len(index_candidates) != 1:
                 raise ImporterError(
@@ -424,7 +430,8 @@ class DirectoryCheckpoint:
                 result[tensor_key] = source
             return result
 
-        shards = sorted(self.root.glob("*.safetensors"))
+        shards = ([self.root / self._single_shard] if self._single_shard
+                  else sorted(self.root.glob("*.safetensors")))
         if not shards:
             raise ImporterError(f"Checkpoint {self.root} has no .safetensors files or index.")
         weight_map: dict[str, str] = {}
@@ -1092,7 +1099,7 @@ class GGUFCheckpoint:
 
 
 def checkpoint_from_path(path: str | Path) -> Checkpoint:
-    """Open either a safetensors directory or a single GGUF file."""
+    """Open a safetensors directory, safetensors file, or GGUF file."""
 
     value = Path(path)
     if value.is_file() and value.suffix.lower() == ".gguf":

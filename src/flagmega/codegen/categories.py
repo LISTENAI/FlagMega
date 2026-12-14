@@ -119,6 +119,8 @@ KERNEL_FAMILY_CATEGORIES: Mapping[str, str] = MappingProxyType({
     "mhc_post": "residual",
     "mhc_pre": "residual",
 
+    "pointwise_activation": "elementwise",
+    "strided_swiglu": "elementwise",
     "elementwise": "elementwise",
     "reduce_sum": "elementwise",
     "softmax": "elementwise",
@@ -130,6 +132,9 @@ KERNEL_FAMILY_CATEGORIES: Mapping[str, str] = MappingProxyType({
     "pack": "tensor",
     "pad": "tensor",
     "slice": "tensor",
+    "channels_first_image": "tensor",
+    "spatial_upsample": "tensor",
+    "timestep_features": "tensor",
     "tensor_transform": "tensor",
     "unpack": "tensor",
 
@@ -137,5 +142,18 @@ KERNEL_FAMILY_CATEGORIES: Mapping[str, str] = MappingProxyType({
 
     "greedy_sample": "sampling",
 
+    "qk_rms_norm_rope": "attention",
+    "rotary_pairs": "attention",
+    "sequence_attention": "attention",
+    "dense_projection": "matmul",
+    "row_normalize": "norm",
+    "row_norm_scale": "norm",
+    "block_scaled_fp4_matmul": "quantized",
+    "nvfp4_amax_partials": "quantized",
+    "nvfp4_dot_scaled_matmul": "quantized",
+    "nvfp4_quantize_activation": "quantized",
+    "causal_conv_frame": "recurrent",
+    "gated_residual_add": "residual",
+    "gated_residual_norm_scale": "residual",
     "distributed_boxing": "distributed",
 })

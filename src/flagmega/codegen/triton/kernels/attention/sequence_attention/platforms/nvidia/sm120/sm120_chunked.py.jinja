@@ -1,0 +1,56 @@
+# flagmega-kernel: sequence_attention/sm120_chunked platform=nvidia
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "sequence_attention" and call.variant == "sm120_chunked" %}
+{{ kernel.header(call) }}
+        task = task.to(tl.int32)
+        chunks: tl.constexpr = triton.cdiv({{ call.width }}, {{ call.bd_out }})
+        q0 = task // ({{ call.heads }} * chunks) * {{ call.bm }}
+        head = (task // chunks) % {{ call.heads }}
+        kv_head = head // {{ call.grouped }}
+        d0 = task % chunks * {{ call.bd_out }}
+        qr = q0 + tl.arange(0, {{ call.bm }})
+        kr = tl.arange(0, {{ call.bn }})
+        dk = tl.arange(0, {{ call.bk }})
+        dv = d0 + tl.arange(0, {{ call.bd_out }})
+        maximum = tl.full(({{ call.bm }},), float("-inf"), tl.float32)
+        denominator = tl.full(({{ call.bm }},), 0., tl.float32)
+        output = tl.full(({{ call.bm }}, {{ call.bd_out }}), 0., tl.float32)
+        layout: tl.constexpr = tle.gpu.MmaEncoding([2, 0], [1, 4], [16, 8])
+        q_score = q0 + tle.gpu.set_layout(tl.arange(0, {{ call.bm }}), tle.gpu.SlicedEncoding(1, layout))
+        k_score = tle.gpu.set_layout(tl.arange(0, {{ call.bn }}), tle.gpu.SlicedEncoding(0, layout))
+{% if call.causal %}
+        key_end = tl.minimum(q0 + {{ call.bm }}, {{ call.k }})
+{% else %}
+        key_end = {{ call.k }}
+{% endif %}
+        for kb in tl.range(0, key_end, {{ call.bn }}):
+            key_row = kb + kr
+            score = tl.full(({{ call.bm }}, {{ call.bn }}), 0., tl.float32)
+            for db in tl.range(0, {{ call.width }}, {{ call.bk }}):
+                d = db + dk
+                q = tl.load({{ call.source }} + ((qr * {{ call.heads }} + head) * {{ call.width }})[:, None] + d[None, :],
+                            (qr[:, None] < {{ call.q }}) & (d[None, :] < {{ call.width }}), 0.)
+                k = tl.load({{ call.key }} + d[:, None] + ((key_row * {{ call.kv_heads }} + kv_head) * {{ call.width }})[None, :],
+                            (d[:, None] < {{ call.width }}) & (key_row[None, :] < {{ call.k }}), 0.)
+                score = tl.dot(q, k, score)
+            key_score = kb + k_score
+            valid = key_score[None, :] < {{ call.k }}
+{% if call.causal %}
+            valid = valid & (key_score[None, :] <= q_score[:, None])
+{% endif %}
+            score = tl.where(valid, score * {{ call.attention_scale }}, float("-inf"))
+            next_maximum = tl.maximum(maximum, tl.max(score, 1))
+            p = tl.exp(score - next_maximum[:, None])
+            correction = tl.exp(maximum - next_maximum)
+            v = tl.load({{ call.value }} + ((key_row * {{ call.kv_heads }} + kv_head) * {{ call.width }})[:, None] + dv[None, :],
+                        (key_row[:, None] < {{ call.k }}) & (dv[None, :] < {{ call.width }}), 0.)
+            output = tl.dot(p.to(tl.bfloat16), v, output * correction[:, None])
+            denominator = denominator * correction + tl.sum(p, 1)
+            maximum = next_maximum
+        do = d0 + tle.gpu.set_layout(tl.arange(0, {{ call.bd_out }}), tle.gpu.SlicedEncoding(0, layout))
+        tl.store({{ call.result }} + ((q_score * {{ call.heads }} + head) * {{ call.width }})[:, None] + do[None, :],
+                 output / denominator[:, None],
+                 (q_score[:, None] < {{ call.q }}) & (do[None, :] < {{ call.width }}) & ({{ call.writer }}))
+{% endfor %}
+{% endif %}

@@ -1,0 +1,39 @@
+        m = (task // {{ call.tiles_n }}) * 16 + tl.arange(0, 16)
+        n = (task % {{ call.tiles_n }}) * 32 + tl.arange(0, 32)
+{% if call.family == "block_scaled_fp4_matmul" %}
+        global_scale = tl.load({{ call.tensor_scale }}).to(tl.bfloat16).to(tl.float32)
+{% endif %}
+        accum = tl.full((16, 32), 0., tl.float32)
+        for k0 in tl.range(0, {{ call.k }}, 32):
+            k = k0 + tl.arange(0, 32)
+            x = tl.load({{ call.source }} + m[:, None] * {{ call.k }} + k[None, :],
+                        (m[:, None] < {{ call.m }}) & (k[None, :] < {{ call.k }}), 0)
+            valid = (k[:, None] < {{ call.k }}) & (n[None, :] < {{ call.n }})
+{% if call.family == "block_scaled_fp4_matmul" %}
+            byte = tl.load({{ call.weight }} + n[None, :] * {{ call.k // 2 }} + k[:, None] // 2, valid, 0)
+            nibble = tl.where(k[:, None] % 2 == 0, byte >> 4, byte & 15)
+            magnitude = (nibble & 7).to(tl.int32)
+            value = tl.where(magnitude < 4, magnitude * 0.5,
+                             tl.where(magnitude < 6, magnitude - 2., magnitude * 2. - 8.))
+            value = tl.where(nibble >= 8, -value, value)
+            group = k[:, None] // 16
+{% if call.swizzled %}
+            scale_offset = ((n[None, :] // 128 * {{ call.scale_groups // 4 }} + group // 4) * 512
+                            + n[None, :] % 32 * 16 + n[None, :] % 128 // 32 * 4 + group % 4)
+{% else %}
+            scale_offset = n[None, :] * {{ call.scale_groups }} + group
+{% endif %}
+            scale_bits = tl.load(({{ call.scale }}).to(tl.pointer_type(tl.uint8)) + scale_offset, valid, 0)
+            scale = scale_bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            combined = (scale * global_scale).to(tl.bfloat16).to(tl.float32)
+            weights = (value * combined).to(tl.bfloat16)
+{% else %}
+            weights = tl.load({{ call.weight }} + n[None, :] * {{ call.k }} + k[:, None], valid, 0.)
+{% endif %}
+            accum = tl.dot(x, weights, accum)
+{% if call.family == "dense_projection" and call.apply_silu %}
+        accum = accum.to(tl.bfloat16).to(tl.float32)
+        accum = tl.div_rn(accum, 1.0 + tl.exp(-accum))
+{% endif %}
+        tl.store({{ call.result }} + m[:, None] * {{ call.n }} + n[None, :], accum,
+                 (m[:, None] < {{ call.m }}) & (n[None, :] < {{ call.n }}) & ({{ call.writer }}))

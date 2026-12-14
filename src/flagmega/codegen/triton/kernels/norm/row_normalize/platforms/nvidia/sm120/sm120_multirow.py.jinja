@@ -1,0 +1,39 @@
+# flagmega-kernel: row_normalize/sm120_multirow platform=nvidia
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "row_normalize" and call.variant == "sm120_multirow" %}
+{{ kernel.header(call) }}
+{% set row_warps = [4, call.rows_per_cta] | min %}
+        layout: tl.constexpr = tle.gpu.BlockEncoding([1, 8], [1, 32], [{{ row_warps }}, {{ 4 // row_warps }}], [1, 0])
+        r = task * {{ call.rows_per_cta }} + tle.gpu.set_layout(
+            tl.arange(0, {{ call.rows_per_cta }}), tle.gpu.SlicedEncoding(1, layout))
+        c = tle.gpu.set_layout(tl.arange(0, {{ call.tile }}), tle.gpu.SlicedEncoding(0, layout))
+        cols = c < {{ call.width }}
+        mask = (r[:, None] < {{ call.rows }}) & cols[None, :]
+        offsets = r[:, None] * {{ call.width }} + c[None, :]
+        value = tl.load({{ call.source }} + offsets, mask, 0).to(tl.float32)
+{% if call.mode == "layer" %}
+        value = tl.where(cols[None, :], value - tl.sum(value, 1)[:, None] / {{ call.width }}, 0.)
+{% endif %}
+        total = tl.sum(value * value, 1)
+{% if call.mode == "l2_scaled" %}
+        norm = tl.maximum(tl.sqrt(total), {{ call.epsilon }})
+        value = (value / norm[:, None]).to(tl.bfloat16).to(tl.float32)
+        value = (value * {{ call.sqrt_width }}).to(tl.bfloat16).to(tl.float32)
+{% else %}
+        value = value * tl.rsqrt(total / {{ call.width }} + {{ call.epsilon }})[:, None]
+{% if call.round_before_weight %}
+        value = value.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+{% endif %}
+{% if call.weight %}
+        weight = tl.load({{ call.weight }} + c, cols, 0).to(tl.float32)
+        value = value * (weight[None, :] + {{ call.weight_offset }})
+{% endif %}
+{% if call.apply_silu | default(false) %}
+        value = value.to(tl.bfloat16).to(tl.float32)
+        value = value * tl.sigmoid(value)
+{% endif %}
+        tl.store({{ call.result }} + offsets, value, mask & ({{ call.writer }}))
+{% endfor %}
+{% endif %}

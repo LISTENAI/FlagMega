@@ -4,7 +4,9 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-{% if call.task_launch_recipe | default(none) %}
+{% if call.task_partition is defined and tasks_per_owner | default(1) > 1 %}
+    for local_start in tl.range(_flagmega_task_index * {{ call.tile }}, {{ call.local_capacity }}, {{ tasks_per_owner * call.tile }}):
+{% elif call.task_launch_recipe | default(none) %}
 {% if call.task_launch_recipe.program_kind == 'persistent' %}
     for local_start in tl.range(tl.program_id(0) * {{ call.tile }}, {{ call.local_capacity }}, tl.num_programs(0) * {{ call.tile }}):
 {% else %}

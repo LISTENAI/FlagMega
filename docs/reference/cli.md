@@ -132,7 +132,7 @@ with `stage --decisions`.
 
 ```sh
 flagmega import --model PATH [--revision REV] [--numerical-profile NAME]
-  [--layer N | --full-model] [--mode {decode-1,prefill}] [--num-tokens N]
+  [--layer N | --full-model] [--mode {decode-1,prefill,denoise-step,vae-decode}] [--num-tokens N]
   --output FILE.py [--json]
 ```
 
@@ -141,7 +141,7 @@ flagmega import --model PATH [--revision REV] [--numerical-profile NAME]
 | `--layer N` | 0 | One layer. |
 | `--full-model` | off | The complete decoder. Mutually exclusive with `--layer` in effect. |
 | `--mode` | `decode-1` | Execution phase selected at import. |
-| `--num-tokens` | 1 | Static prompt length for `prefill`. |
+| `--num-tokens` | 1 | Static text or prefix length for `prefill` or `denoise-step`. |
 | `--numerical-profile` | `nncase` | Import contract; recorded in metadata. |
 
 Writes `FILE.py` and its readable companion.

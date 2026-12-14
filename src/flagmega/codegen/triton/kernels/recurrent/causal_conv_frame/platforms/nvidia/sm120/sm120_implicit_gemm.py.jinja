@@ -1,0 +1,23 @@
+# flagmega-kernel: causal_conv_frame/sm120_implicit_gemm platform=nvidia
+{% if render_calls is defined %}
+{% if render_calls | selectattr("variant", "equalto", "sm120_implicit_gemm") | list %}
+{% include "microkernels/recurrent/implicit_gemm_conv.py" %}
+{% endif %}
+
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "causal_conv_frame" and call.variant == "sm120_implicit_gemm" %}
+{{ entry.kernel_decorator(call, prefer_inline=true) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if tasks_per_owner | default(1) > 1 %}
+    task = _flagmega_task_index
+{% else %}
+    for task in tl.range({{ call.tasks }}):
+{% endif %}
+{{ "    " if tasks_per_owner | default(1) > 1 else "        " }}implicit_gemm_conv({{ call.source }}, {{ call.weight }}, {{ call.bias }},
+                           {{ call.residual or call.source }}, {{ call.result }}, task, {{ call.writer }},
+                           {{ call.h }}, {{ call.w }}, {{ call.c }}, {{ call.n }}, {{ call.kh }}, {{ call.kw }},
+                           {{ call.bm }}, {{ call.bn }}, {{ call.bk }}, {{ call.stages }}, {{ call.group_m }},
+                           {{ call.wm }}, {{ call.wn }}, {{ call.residual is not none }})
+{% endfor %}
+{% endif %}

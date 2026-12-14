@@ -1,0 +1,18 @@
+# flagmega-kernel: pointwise_activation/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "pointwise_activation" %}
+{{ kernel.header(call) }}
+        offset = task * 128 + tl.arange(0, 128)
+        mask = offset < {{ call.size }}
+        x = tl.load({{ call.source }} + offset, mask, 0).to(tl.float32)
+{% if call.mode == "tanh" %}
+        value = libdevice.tanh(x)
+{% elif call.mode == "clamp_unit" %}
+        value = tl.maximum(-1., tl.minimum(x, 1.))
+{% else %}
+        value = (0.5 * x) * (1. + libdevice.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+{% endif %}
+        tl.store({{ call.result }} + offset, value, mask & ({{ call.writer }}))
+{% endfor %}
+{% endif %}

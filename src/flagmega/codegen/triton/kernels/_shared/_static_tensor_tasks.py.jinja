@@ -1,0 +1,11 @@
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro header(call) %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if tasks_per_owner | default(1) > 1 %}
+    for task in tl.range(_flagmega_task_index, {{ call.tasks }}, {{ tasks_per_owner }}):
+{% else %}
+    for task in tl.range(0, {{ call.tasks }}):
+{% endif %}
+{%- endmacro %}

@@ -19,6 +19,7 @@ from flagmega.codegen.triton.implementation import (
     TritonImplementation,
     TritonImplementationModel,
 )
+from flagmega.codegen.triton.families.static_tensor import implementations as static_tensor_implementations
 from flagmega.codegen.triton.portable_implementations import (
     portable_attention_implementations,
     portable_attention_preferences,
@@ -113,6 +114,7 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
         *gdn_scalar_head_gate_implementations(),
         *delta_rule_implementations(),
         *portable_tensor_transform_implementations(),
+        *static_tensor_implementations(),
         *portable_gather_implementations(),
         *portable_kda_implementations(),
         *portable_mhc_implementations(),

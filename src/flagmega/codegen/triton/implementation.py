@@ -166,7 +166,28 @@ class TritonImplementation:
         kind, cap = "gemv", self.facts.get("default_maxnreg")
         if self.facts.get("internal_grid_barriers") or "grid_sync" in self.requires:
             return None
-        if self.family == "gdn_recurrent" and self.facts.get("whole_head_cta") is True:
+        if self.facts.get("sm120_projection") is True:
+            from flagmega.codegen.triton.families.sm120_projection import task_geometry
+
+            tasks, _ = task_geometry(self.family, {**params, **semantic_attrs}, input_types)
+            if tasks <= 1:
+                return None
+            geometry, kind = (tasks, params["num_warps"]), "tensor"
+        elif self.facts.get("compact_tensor_tasks") is True:
+            from flagmega.codegen.triton.families.static_tensor import FUSED_TENSOR_FAMILIES, plan_task_geometry
+
+            geometry = plan_task_geometry(self.family, result_type, params["num_warps"], parameters=params)
+            if geometry[0] <= 1 and self.family not in FUSED_TENSOR_FAMILIES:
+                return None
+            kind = "tensor"
+        elif self.family in {"elementwise", "slice"} and "fixed_tensor_tile" in params:
+            from flagmega.codegen.triton.families.fixed_tensor_tiles import fixed_tensor_tile_count
+
+            tasks = fixed_tensor_tile_count(result_type, params["fixed_tensor_tile"], params.get("vector_schedule"))
+            if tasks <= 1:
+                return None
+            geometry, kind = (tasks, 4), "tensor"
+        elif self.family == "gdn_recurrent" and self.facts.get("whole_head_cta") is True:
             tasks = self.facts.get("tasks_per_owner", semantic_attrs.get("num_value_heads"))
             if self.facts.get("packed_head_projection"):
                 tasks *= semantic_attrs["value_head_dim"] // params["tile_state"][1]

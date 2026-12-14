@@ -1,0 +1,14 @@
+# flagmega-kernel: timestep_features/local platform=generic
+{% if render_calls is defined %}
+{% import "kernels/_shared/_static_tensor_tasks.py.jinja" as kernel with context %}
+{% for call in render_calls if call.family == "timestep_features" %}
+{{ kernel.header(call) }}
+        d = tl.arange(0, {{ call.tile }})
+        sigma_value = tl.load({{ call.source }} + task)
+        timestep = (sigma_value * {{ call.timestep_scale }}).to(tl.bfloat16).to(tl.float32)
+        timestep = (timestep * {{ call.reciprocal }}).to(tl.bfloat16).to(tl.float32) * {{ call.timestep_scale }}
+        angle = timestep * tl.exp((d % {{ call.half }}) * {{ call.frequency_factor }})
+        embed = tl.where(d < {{ call.half }}, libdevice.cos(angle), libdevice.sin(angle))
+        tl.store({{ call.result }} + task * {{ call.width }} + d, embed, (d < {{ call.width }}) & ({{ call.writer }}))
+{% endfor %}
+{% endif %}

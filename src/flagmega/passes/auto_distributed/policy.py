@@ -203,6 +203,11 @@ class FttDistributionPolicy:
                     "tensors.reshape",
                     "tensors.unpack"})))
         from flagmega.ir.ops.nn.moe.routed_experts import ROUTED_STAGES
+        from flagmega.ir.ops.nn.quantized import nvfp4
+        from flagmega.ir.ops.nn.tensor import image_primitives
+
+        registry.add(BroadcastCandidateProvider(image_primitives.OP_NAMES | nvfp4.OP_NAMES))
+        registry.add(BroadcastCandidateProvider(frozenset({"tensors.swap_nibbles", "tensors.unswizzle_block_scale"})))
         registry.add(BroadcastCandidateProvider(frozenset(ROUTED_STAGES)))
         registry.add(BroadcastCandidateProvider(frozenset({
             "nn.fp32_router_logits",

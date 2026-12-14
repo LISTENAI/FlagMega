@@ -4,7 +4,11 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if call.task_partition is defined and tasks_per_owner | default(1) > 1 %}
+    for start in tl.range(_flagmega_task_index * {{ call.tile }}, {{ call.capacity }}, {{ tasks_per_owner * call.tile }}):
+{% else %}
     for start in tl.range(0, {{ call.capacity }}, {{ call.tile }}):
+{% endif %}
         offsets = start + tl.arange(0, {{ call.tile }})
         mask = (offsets < {{ call.capacity }}) & ({{ call.active }})
         value = tl.load(

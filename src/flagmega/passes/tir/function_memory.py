@@ -80,6 +80,15 @@ def plan_function_memory(
     _nodes = {node.id: node for node in module.nodes}
     for function in module.functions:
         local_nodes = function_nodes(module, function)
+        # Independent tiles share full tensors in chip storage. Keeping their
+        # surrounding one-owner temporaries in the same arena also lets the
+        # allocator reuse space between a tiled launch and its scalar stages.
+        if any(
+            (call := kernel_dispatch_for_call(module, node)) is not None
+            and (call.facts.get("compact_tensor_tasks") is True or "fixed_tensor_tile" in call.resolved_parameters)
+            for node in local_nodes
+        ):
+            continue
         local_ids = {node.id for node in local_nodes}
         users: dict[str, list[tuple[object, int]]] = {}
         for user in local_nodes:

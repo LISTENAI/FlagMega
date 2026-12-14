@@ -1,0 +1,160 @@
+diff --git a/lightx2v_kernel/nvidia/CMakeLists.txt b/lightx2v_kernel/nvidia/CMakeLists.txt
+index 6c349fb0..561a3095 100644
+--- a/lightx2v_kernel/nvidia/CMakeLists.txt
++++ b/lightx2v_kernel/nvidia/CMakeLists.txt
+@@ -62,7 +62,7 @@ set(LIGHTX2V_KERNEL_CUDA_FLAGS
+     "-DCUTLASS_DEBUG_TRACE_LEVEL=0"
+     "--expt-relaxed-constexpr"
+     "--expt-extended-lambda"
+-    "--threads=32"
++    "--threads=4"
+ 
+     # Suppress warnings
+     "-Xcompiler=-Wconversion"
+@@ -75,32 +75,15 @@ set(LIGHTX2V_GPU_ARCH "120a" CACHE STRING "Kernel target: 90a (Hopper) or 120a (
+ set_property(CACHE LIGHTX2V_GPU_ARCH PROPERTY STRINGS "90a" "120a")
+ list(APPEND LIGHTX2V_KERNEL_CUDA_FLAGS "-gencode=arch=compute_${LIGHTX2V_GPU_ARCH},code=sm_${LIGHTX2V_GPU_ARCH}")
+ 
+-set(SOURCES
+-    "csrc/gemm/fp8_f16_accum_scaled_mm.cu"
+-    "csrc/kvcache/kv_dequant_cuda.cu"
++if(NOT LIGHTX2V_GPU_ARCH STREQUAL "120a")
++    message(FATAL_ERROR "The NVFP4 benchmark requires sm_120a")
++endif()
++Python_add_library(common_ops MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI
+     "csrc/common_extension.cc"
++    "csrc/gemm/nvfp4_scaled_mm_kernels_sm120.cu"
++    "csrc/gemm/nvfp4_quant_kernels_sm120.cu"
+ )
+ 
+-Python_add_library(common_ops MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI ${SOURCES})
+-
+-if(LIGHTX2V_GPU_ARCH STREQUAL "90a")
+-    target_compile_definitions(common_ops PRIVATE LIGHTX2V_BUILD_SM90=1)
+-elseif(LIGHTX2V_GPU_ARCH STREQUAL "120a")
+-    target_sources(common_ops PRIVATE
+-        "csrc/conv/fp8_conv3d_kernels_sm120.cu"
+-        "csrc/gemm/nvfp4_scaled_mm_kernels_sm120.cu"
+-        "csrc/gemm/nvfp4_quant_kernels_sm120.cu"
+-        "csrc/gemm/mxfp4_quant_kernels_sm120.cu"
+-        "csrc/gemm/mxfp8_quant_kernels_sm120.cu"
+-        "csrc/gemm/mxfp6_quant_kernels_sm120.cu"
+-        "csrc/gemm/mxfp4_scaled_mm_kernels_sm120.cu"
+-        "csrc/gemm/mxfp6_mxfp8_scaled_mm_kernels_sm120.cu"
+-        "csrc/gemm/mxfp8_scaled_mm_kernels_sm120.cu"
+-    )
+-else()
+-    message(FATAL_ERROR "LIGHTX2V_GPU_ARCH must be 90a or 120a")
+-endif()
+-
+ message(STATUS "LIGHTX2V_KERNEL_CUDA_FLAGS: ${LIGHTX2V_KERNEL_CUDA_FLAGS}")
+ 
+ target_compile_options(common_ops PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${LIGHTX2V_KERNEL_CUDA_FLAGS}>)
+diff --git a/lightx2v_kernel/nvidia/csrc/common_extension.cc b/lightx2v_kernel/nvidia/csrc/common_extension.cc
+index a4fc94f2..388afd3c 100644
+--- a/lightx2v_kernel/nvidia/csrc/common_extension.cc
++++ b/lightx2v_kernel/nvidia/csrc/common_extension.cc
+@@ -6,46 +6,6 @@
+ 
+ TORCH_LIBRARY_FRAGMENT(lightx2v_kernel, m) {
+ 
+-#if defined(LIGHTX2V_BUILD_SM90)
+-  m.def(
+-      "cutlass_scaled_fp8_mm_f16_accum_sm90(Tensor activation, Tensor weight, Tensor activation_scale, "
+-      "Tensor weight_scale, ScalarType out_dtype, Tensor? bias=None) -> Tensor");
+-  m.impl("cutlass_scaled_fp8_mm_f16_accum_sm90", torch::kCUDA, &cutlass_scaled_fp8_mm_f16_accum);
+-  m.def(
+-      "cutlass_scaled_fp8_mm_f32_accum_sm90(Tensor activation, Tensor weight, Tensor activation_scale, "
+-      "Tensor weight_scale, ScalarType out_dtype, Tensor? bias=None) -> Tensor");
+-  m.impl("cutlass_scaled_fp8_mm_f32_accum_sm90", torch::kCUDA, &cutlass_scaled_fp8_mm_f32_accum);
+-#else
+-  // FP8 Conv3D
+-  m.def(
+-      "fp8_conv3d_f16_accum_sm120(Tensor input, Tensor weight, int stride_d, int stride_h, int stride_w) -> Tensor");
+-  m.impl(
+-      "fp8_conv3d_f16_accum_sm120",
+-      torch::kCUDA,
+-      &fp8_conv3d_f16_accum_sm120);
+-  m.def(
+-      "fp8_conv3d_f32_accum_sm120(Tensor input, Tensor weight, int stride_d, int stride_h, int stride_w) -> Tensor");
+-  m.impl(
+-      "fp8_conv3d_f32_accum_sm120",
+-      torch::kCUDA,
+-      &fp8_conv3d_f32_accum_sm120);
+-  m.def(
+-      "cutlass_scaled_fp8_mm_f16_accum_sm120(Tensor activation, Tensor weight, Tensor activation_scale, "
+-      "Tensor weight_scale, ScalarType out_dtype, Tensor? bias=None) -> Tensor");
+-  m.impl(
+-      "cutlass_scaled_fp8_mm_f16_accum_sm120",
+-      torch::kCUDA,
+-      &cutlass_scaled_fp8_mm_f16_accum);
+-
+-  m.def(
+-      "cutlass_scaled_fp8_mm_f16_accum_with_config_sm120(Tensor activation, Tensor weight, "
+-      "Tensor activation_scale, Tensor weight_scale, ScalarType out_dtype, Tensor? bias, int config_id) -> Tensor");
+-  m.impl(
+-      "cutlass_scaled_fp8_mm_f16_accum_with_config_sm120",
+-      torch::kCUDA,
+-      &cutlass_scaled_fp8_mm_f16_accum_with_config);
+-
+-
+   m.def(
+       "cutlass_scaled_nvfp4_mm_sm120(Tensor! out, Tensor mat_a, Tensor mat_b, Tensor scales_a, Tensor scales_b, Tensor "
+       "alpha, Tensor? bias) -> ()");
+@@ -56,56 +16,6 @@ TORCH_LIBRARY_FRAGMENT(lightx2v_kernel, m) {
+       "                 Tensor! output_scale, Tensor! input_scale) -> ()");
+   m.impl("scaled_nvfp4_quant_sm120", torch::kCUDA, &scaled_nvfp4_quant_sm120);
+ 
+-  m.def(
+-    "scaled_mxfp4_quant_sm120(Tensor! output, Tensor! input,"
+-    "                 Tensor! output_scale) -> ()");
+-  m.impl("scaled_mxfp4_quant_sm120", torch::kCUDA, &scaled_mxfp4_quant_sm120);
+-
+-  m.def(
+-      "scaled_mxfp8_quant_sm120(Tensor! output, Tensor! input,"
+-      "                 Tensor! output_scale) -> ()");
+-  m.impl("scaled_mxfp8_quant_sm120", torch::kCUDA, &scaled_mxfp8_quant_sm120);
+-
+-  m.def(
+-      "scaled_mxfp8_gelu_quant_sm120(Tensor! output, Tensor! input,"
+-      "                 Tensor! output_scale) -> ()");
+-  m.impl("scaled_mxfp8_gelu_quant_sm120", torch::kCUDA, &scaled_mxfp8_gelu_quant_sm120);
+-
+-  m.def(
+-      "scaled_mxfp8_modulate_quant_sm120(Tensor! output, Tensor! input, Tensor scale, Tensor shift,"
+-      "                 Tensor! output_scale) -> ()");
+-  m.impl("scaled_mxfp8_modulate_quant_sm120", torch::kCUDA, &scaled_mxfp8_modulate_quant_sm120);
+-
+-  m.def(
+-      "scaled_mxfp6_quant_sm120(Tensor! output, Tensor! input,"
+-      "                 Tensor! output_scale) -> ()");
+-  m.impl("scaled_mxfp6_quant_sm120", torch::kCUDA, &scaled_mxfp6_quant_sm120);
+-
+-  m.def(
+-    "cutlass_scaled_mxfp4_mm_sm120(Tensor! out, Tensor mat_a, Tensor mat_b, Tensor scales_a, Tensor scales_b, Tensor "
+-    "alpha, Tensor? bias) -> ()");
+-  m.impl("cutlass_scaled_mxfp4_mm_sm120", torch::kCUDA, &cutlass_scaled_mxfp4_mm_sm120);
+-
+-  m.def(
+-      "cutlass_scaled_mxfp6_mxfp8_mm_sm120(Tensor! out, Tensor mat_a, Tensor mat_b, Tensor scales_a, Tensor scales_b, Tensor "
+-      "alpha, Tensor? bias) -> ()");
+-  m.impl("cutlass_scaled_mxfp6_mxfp8_mm_sm120", torch::kCUDA, &cutlass_scaled_mxfp6_mxfp8_mm_sm120);
+-
+-  m.def(
+-      "cutlass_scaled_mxfp8_mm_sm120(Tensor! out, Tensor mat_a, Tensor mat_b, Tensor scales_a, Tensor scales_b, Tensor "
+-      "alpha, Tensor? bias) -> ()");
+-  m.impl("cutlass_scaled_mxfp8_mm_sm120", torch::kCUDA, &cutlass_scaled_mxfp8_mm_sm120);
+-
+-  m.def(
+-      "cutlass_scaled_mxfp8_mm_residual_gate_sm120(Tensor! residual, Tensor mat_a, Tensor mat_b, Tensor scales_a, "
+-      "Tensor scales_b, Tensor alpha, Tensor? bias, Tensor gate) -> ()");
+-  m.impl("cutlass_scaled_mxfp8_mm_residual_gate_sm120", torch::kCUDA, &cutlass_scaled_mxfp8_mm_residual_gate_sm120);
+-#endif
+-
+-  m.def(
+-      "dequantize_kv_cache_fp4(Tensor[] values, Tensor[] scale_factors, Tensor[] amax, "
+-      "int num_heads, int block_token_size, int dtype_code, float e2m1_max, float e4m3_max) -> Tensor");
+-  m.impl("dequantize_kv_cache_fp4", torch::kCUDA, &dequantize_kv_cache_fp4_cuda);
+ 
+ }
+ 

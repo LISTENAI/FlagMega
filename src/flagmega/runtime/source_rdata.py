@@ -28,12 +28,13 @@ def _contiguous_source_copy(program, layouts, sources, destination_nbytes):
     generic address kernel even if its total size matches a dense tensor.
     """
     shape = tuple(program["shape"])
+    concat = tuple(program["concat_shape"])
     axis = program["axis"]
     if (len(layouts) != 1 or not shape
             or any(type(n) is not int or n <= 0 for n in shape)
-            or type(axis) is not int or not 0 <= axis < len(shape)
-            or any(type(n) is not int for n in program["concat_shape"])
-            or tuple(program["concat_shape"]) != shape
+            or type(axis) is not int or not 0 <= axis < len(concat)
+            or any(type(n) is not int or n <= 0 for n in concat)
+            or prod(concat) != prod(shape)
             or program["transforms"] not in ([], ())
             or len(program["operands"]) != 1):
         return None
@@ -48,7 +49,7 @@ def _contiguous_source_copy(program, layouts, sources, destination_nbytes):
             (destination, destination_nbytes, source, offset, operand["nbytes"], operand["extent"]))
             or not 0 <= source < len(sources)
             or not 0 <= destination <= destination_nbytes - count
-            or operand["nbytes"] != count or operand["extent"] != shape[axis]):
+            or operand["nbytes"] != count or operand["extent"] != concat[axis]):
         return None
     source_nbytes = sources[source]["nbytes"]
     ranges = program["ranges"]
@@ -57,8 +58,8 @@ def _contiguous_source_copy(program, layouts, sources, destination_nbytes):
             or any(type(n) is not int for n in ranges[0])
             or tuple(ranges[0]) != (destination, count)):
         return None
-    # maps=[] makes local flat index j the global flat index; no transforms
-    # and one full concat operand preserve j. All byte ranges were checked.
+    # With no maps or transforms, a contiguous reshape preserves the flat
+    # index. One full concat operand preserves it in the source as well.
     return source, offset, destination, count
 
 
@@ -375,18 +376,22 @@ def load_source_rdata(root, index, module, *, chip, device, pool=None, buffer_id
     if target.type != "cuda":
         raise ArtifactError(f"Source-composed rdata does not support device {target}.")
     source_views = {}
+
+    def source_view(source):
+        if source not in source_views:
+            descriptor = index["sources"][source]
+            source_views[source] = torch.from_file(
+                str(root / descriptor["path"]), shared=False,
+                size=descriptor["nbytes"], dtype=torch.uint8)
+        return source_views[source]
+
     with torch.cuda.device(target):
         for program in programs:
             layouts = list(component_layouts(buffers[program["buffer"]], chip))
             direct = _contiguous_source_copy(program, layouts, index["sources"], size)
             if direct is not None:
                 source, offset, destination, count = direct
-                if source not in source_views:
-                    descriptor = index["sources"][source]
-                    source_views[source] = torch.from_file(
-                        str(root / descriptor["path"]), shared=False,
-                        size=descriptor["nbytes"], dtype=torch.uint8)
-                _copy_source_bytes(pool, source_views[source], offset, destination, count)
+                _copy_source_bytes(pool, source_view(source), offset, destination, count)
                 continue
             from flagmega.runtime.source_rdata_kernel import gather_source_bytes
             shape = tuple(layouts[0][1])
@@ -411,17 +416,27 @@ def load_source_rdata(root, index, module, *, chip, device, pool=None, buffer_id
             transform_begin = tuple(sum(transform_counts[:i]) for i in range(len(transforms)))
             for transfer in source_transfers(program, layouts, index["sources"], budget=PINNED_SOURCE_LIMIT):
                 with ExitStack() as stack:
-                    mappings = []
+                    source_bases = []
+                    staged_windows = []
+                    stack.callback(staged_windows.clear)
                     for window in transfer.windows:
-                        mapping = _RegisteredFile(root / index["sources"][window.source]["path"],
-                                                  window.begin, window.end - window.begin)
-                        stack.callback(mapping.close)
-                        mappings.append(mapping)
-                    # All transfers finish before any window is unregistered,
+                        length = window.end - window.begin
+                        try:
+                            mapping = _RegisteredFile(root / index["sources"][window.source]["path"],
+                                                      window.begin, length)
+                        except _ReadonlyRegistrationUnsupported:
+                            view = source_view(window.source)
+                            staged_windows.append(torch.empty(length, dtype=torch.uint8, device=target))
+                            _copy_source_bytes(staged_windows[-1], view, window.begin, 0, length)
+                            source_bases.append(staged_windows[-1].data_ptr() - window.begin)
+                        else:
+                            stack.callback(mapping.close)
+                            source_bases.append(mapping.device_pointer - mapping.offset)
+                    # All transfers finish before registered or staged windows are released,
                     # including when allocation or a later launch raises.
                     stack.callback(torch.cuda.synchronize, target)
                     addresses = torch.tensor([
-                        [0 if slot is None else mappings[slot].device_pointer - mappings[slot].offset + operand["offset"]
+                        [0 if slot is None else source_bases[slot] + operand["offset"]
                          for operand, slot in zip(program["operands"], row, strict=True)]
                         for row in transfer.window_indices
                     ], dtype=torch.uint64, device=target)

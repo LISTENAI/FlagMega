@@ -1,0 +1,20 @@
+# flagmega-kernel: nvfp4_quantize_activation/sm120_mma platform=nvidia arch=sm120
+{% if render_calls is defined %}
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% include "microkernels/quantized/sm120_nvfp4_quantize_activation.py" %}
+{% for call in render_calls if call.family == "nvfp4_quantize_activation" and call.variant == "sm120_mma" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% set indent = "    " if call.projection_writer == "True" else "        " %}
+{% if call.projection_writer != "True" %}
+    if {{ call.projection_writer }}:
+{% endif %}
+{% if tasks_per_owner | default(1) > 1 %}
+{{ indent }}nvfp4_quantize_activation({{ call.projection_args }}, _flagmega_task_index{% if call.quantize_contiguous %}, CONTIGUOUS=True{% endif %})
+{% else %}
+{{ indent }}for task in tl.range(0, {{ call.tasks }}):
+{{ indent }}    nvfp4_quantize_activation({{ call.projection_args }}, task{% if call.quantize_contiguous %}, CONTIGUOUS=True{% endif %})
+{% endif %}
+{% endfor %}
+{% endif %}
