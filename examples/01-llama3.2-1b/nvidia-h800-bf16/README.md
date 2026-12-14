@@ -89,8 +89,8 @@ across builds.
 
 ## Next
 
-- [Qwen3 1.7B on AMD RDNA](../../02-qwen3-1.7b-bf16/amd-rdna/README.md) — the AMD path.
-- [Qwen3.8 27B IQ4_XS on RTX 5060 Ti](../../03-qwen3.8-27b-iq4/nvidia-rtx5060ti/README.md) —
+- [Qwen3 1.7B on AMD RDNA](../../02-qwen3-1.7b/amd-rdna-bf16/README.md) — the AMD path.
+- [Qwen3.8 27B IQ4_XS on RTX 5060 Ti](../../03-qwen3.8-27b/nvidia-rtx5060ti-iq4/README.md) —
   quantized streaming and MTP.
 - [First model](../../../docs/start/first-model.md) — the same path with more explanation.
 - [Artifacts](../../../docs/guides/artifacts.md) — what is inside the directory.

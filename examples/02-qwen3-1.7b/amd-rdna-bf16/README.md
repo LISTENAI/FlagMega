@@ -25,7 +25,7 @@ Run the commands from the **repository root**.
 ## Run
 
 ```sh
-python examples/02-qwen3-1.7b-bf16/amd-rdna/run.py \
+python examples/02-qwen3-1.7b/amd-rdna-bf16/run.py \
     --checkpoint /path/to/Qwen3-1.7B --arch gfx1100 \
     --work-dir "$(mktemp -d)"
 ```
@@ -47,7 +47,7 @@ artifact somewhere durable.
 ## Benchmark
 
 ```sh
-python examples/02-qwen3-1.7b-bf16/amd-rdna/run.py \
+python examples/02-qwen3-1.7b/amd-rdna-bf16/run.py \
     --checkpoint /path/to/Qwen3-1.7B --arch gfx1100 \
     --work-dir "$(mktemp -d)" \
     --benchmark --context-lengths 1024,4096
@@ -85,6 +85,6 @@ If a step fails, the script stops at that step; the error names the stage or the
 
 ## Next
 
-- [Llama 3.2 1B on H800](../../01-llama3.2-1b-bf16/nvidia-h800/README.md) — the NVIDIA path.
+- [Llama 3.2 1B on H800](../../01-llama3.2-1b/nvidia-h800-bf16/README.md) — the NVIDIA path.
 - [Targets](../../../docs/concepts/targets.md) — what `gfx1100` and `gfx1201` own.
 - [Benchmarking](../../../docs/guides/benchmarking.md) — how to report the result.

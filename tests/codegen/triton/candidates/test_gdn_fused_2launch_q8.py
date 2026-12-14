@@ -15,7 +15,7 @@ from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
 from flagmega.targets import NvidiaSm120Target
 
 
-EXAMPLE = Path(__file__).resolve().parents[4] / "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti"
+EXAMPLE = Path(__file__).resolve().parents[4] / "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4"
 
 
 def test_fuse_decode_linear_0():

@@ -440,8 +440,8 @@ def test_r047_affine_tensor_map_resolves_both_packed_projections():
 
 
 def test_k1_probe_iterations_flag(tmp_path):
-    script = (Path(__file__).resolve().parents[2] / 'examples' / '03-qwen3.8-27b-iq4'
-              / 'nvidia-rtx5060ti' / '.local' / 'opt-run-mtp2' / 'bench' / 'k1_warp_axis.py')
+    script = (Path(__file__).resolve().parents[2] / 'examples' / '03-qwen3.8-27b'
+              / 'nvidia-rtx5060ti-iq4' / '.local' / 'opt-run-mtp2' / 'bench' / 'k1_warp_axis.py')
     if not script.is_file():
         pytest.skip('local K1 benchmark is absent')
     parse_args = runpy.run_path(str(script))['parse_args']

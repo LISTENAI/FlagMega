@@ -41,7 +41,8 @@ def test_runs_all_selected_gates_and_writes_one_table(tmp_path, monkeypatch, cap
     args = SimpleNamespace(model=["qwen3", "qwen4"], candidate_revision="tree", candidate_flagmega="mega")
     assert run_gates(args) == bool(first_status)
     assert len(calls) == 2
-    assert "02-qwen3-1.7b-bf16" in calls[0][1]
+    assert calls[0][1] == "examples/02-qwen3-1.7b/benchmark/performance_gate.py"
+    assert (SCRIPT.parents[1] / calls[0][1]).is_file()
     assert calls[1][1:3] == ["-m", "tests.qwen4.performance_gate"]
     table = summary.read_text()
     assert table in capsys.readouterr().out

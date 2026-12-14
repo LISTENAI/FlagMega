@@ -1,7 +1,7 @@
 # Qwen3.8 27B IQ4_XS — AMD RDNA (R9700 / gfx1201, W7900 / gfx1100)
 
 FlagMega compiles the original IQ4_XS GGUF used by the
-[RTX 5060 Ti example](../nvidia-rtx5060ti/README.md) into one cooperative decode
+[RTX 5060 Ti example](../nvidia-rtx5060ti-iq4/README.md) into one cooperative decode
 megakernel for the `amd-gfx1201` / `amd-gfx1100` targets. The megakernel covers
 all 64 layers (48 GDN, 16 gated full attention), the IQ4_XS output head and GPU
 greedy sampling. Weights stay packed IQ4_XS from the IR to GPU memory.
@@ -85,13 +85,13 @@ the compiled artifacts' `build.json`:
 ```sh
 # $RUNS and $TRIALS as in "Reproduce" (steps 1-4 on both GPUs); each GPU's environment.json
 # is read from its runs directory.
-python examples/03-qwen3.8-27b-iq4/amd-rdna/render_figures.py \
+python examples/03-qwen3.8-27b/amd-rdna-iq4/render_figures.py \
   --runs gfx1201=$RUNS/gfx1201 --runs gfx1100=$RUNS/gfx1100 \
   --build gfx1201=$TRIALS/gfx1201/build.json --build gfx1100=$TRIALS/gfx1100/build.json
 # or re-render one figure from its pinned source:
 python skills/flagmega-developer/scripts/render_workspace_figures.py \
-  examples/03-qwen3.8-27b-iq4/amd-rdna/figures/sources/backend-comparison.json \
-  --output examples/03-qwen3.8-27b-iq4/amd-rdna/figures/backend-comparison.svg
+  examples/03-qwen3.8-27b/amd-rdna-iq4/figures/sources/backend-comparison.json \
+  --output examples/03-qwen3.8-27b/amd-rdna-iq4/figures/backend-comparison.svg
 ```
 
 | Figure | Contents |
@@ -131,7 +131,7 @@ with the GGUF extra:
 env FLAGTREE_BACKEND=amd FLAGTREE_TLE=1 python -m pip install /path/to/FlagTree
 python -m pip install -e '.[gguf]'
 
-export EXAMPLE="$PWD/examples/03-qwen3.8-27b-iq4/amd-rdna"
+export EXAMPLE="$PWD/examples/03-qwen3.8-27b/amd-rdna-iq4"
 export LOCAL="$EXAMPLE/.local"
 export CHECKPOINT="$LOCAL/checkpoint/qwen3.8-27b-IQ4_XS-pure.gguf"
 export TRITON_CACHE_DIR="$LOCAL/triton-cache"

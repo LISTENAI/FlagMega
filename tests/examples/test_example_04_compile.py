@@ -16,8 +16,8 @@ from flagmega.optimize.artifacts import verify_published
 EXAMPLE = (
     Path(__file__).resolve().parents[2]
     / "examples"
-    / "04-qwen4-35b-a3b-iq4"
-    / "nvidia-h800"
+    / "04-qwen4-35b-a3b"
+    / "nvidia-h800-iq4"
 )
 
 

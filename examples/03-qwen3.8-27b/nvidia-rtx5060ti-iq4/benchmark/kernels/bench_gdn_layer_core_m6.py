@@ -46,7 +46,7 @@ BOUNDARY = (
 STRATA_MS = 2.0326
 REJECTIONS = (AssertionError, RuntimeError, TritonError, ValueError)
 FILES = (
-    "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/benchmark/kernels/bench_gdn_layer_core_m6.py",
+    "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/benchmark/kernels/bench_gdn_layer_core_m6.py",
     "src/flagmega/codegen/triton/renderers/recurrent/gdn_sm120_kernels.py",
     "src/flagmega/codegen/triton/renderers/recurrent/gdn_fused_q8_metadata.py",
     "src/flagmega/codegen/triton/kernel_call_renderers.py",

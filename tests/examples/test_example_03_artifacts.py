@@ -27,7 +27,7 @@ from flagmega._module_relocations import RELOCATED_MODULE_ALIASES
 from flagmega.ir.printer import text_source
 
 REPO = Path(__file__).resolve().parents[2]
-EXAMPLE = REPO / "examples" / "03-qwen3.8-27b-iq4" / "nvidia-rtx5060ti"
+EXAMPLE = REPO / "examples" / "03-qwen3.8-27b" / "nvidia-rtx5060ti-iq4"
 IR_CHECKPOINT = (
     EXAMPLE / "artifacts" / "ir" / "unused_functions_removed" / "final.py"
 )

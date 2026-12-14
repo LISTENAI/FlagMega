@@ -12,7 +12,7 @@ from flagmega.targets.nvidia_sm120 import NvidiaSm120Machine
 
 BENCHMARK = (
     Path(__file__).resolve().parents[4]
-    / "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/benchmark/kernels/bench_gqa_decode_attn.py"
+    / "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/benchmark/kernels/bench_gqa_decode_attn.py"
 )
 
 

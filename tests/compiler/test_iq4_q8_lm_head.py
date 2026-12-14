@@ -361,7 +361,7 @@ def test_no_allocate_matches_g002(sm120, rows, n, grid, loop_mode):
 @pytest.mark.gpu
 @pytest.mark.parametrize("rows", range(1, 7))
 def test_greedy_two_pass_matches_argmax(tmp_path, monkeypatch, sm120, rows):
-    example = Path(__file__).resolve().parents[2] / "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti"
+    example = Path(__file__).resolve().parents[2] / "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4"
     monkeypatch.syspath_prepend(str(example / "benchmark/kernels"))
     from bench_iq4_q8_lm_head_mtp_m6 import validate_sampler
 

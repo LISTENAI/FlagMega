@@ -140,7 +140,7 @@ of what you changed and why.
 
 Qwen3.8 27B IQ4_XS，单张 **RTX 5060 Ti 16 GB**，默认频率，greedy 采样；对照为固定 commit 的
 上游 `llama.cpp`，相同 checkpoint、相同 prompt。完整方法、逐步拆解和限制见
-[示例](examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/README.md)。
+[示例](examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/README.md)。
 
 | 条件 | FlagMega | llama.cpp | 结论 |
 | --- | ---: | ---: | --- |
@@ -155,9 +155,9 @@ Qwen3.8 27B IQ4_XS，单张 **RTX 5060 Ti 16 GB**，默认频率，greedy 采样
 
 | 示例 | 模型 | 硬件 | 学到什么 |
 | --- | --- | --- | --- |
-| [01 · Llama 3.2 1B BF16](examples/01-llama3.2-1b-bf16/nvidia-h800/README.md) | Llama 3.2 1B | NVIDIA H800 (SM90) | 端到端路径：编译、验证、运行、读 logits 与 KV state |
-| [02 · Qwen3 1.7B BF16](examples/02-qwen3-1.7b-bf16/amd-rdna/README.md) | Qwen3 1.7B | AMD RDNA3/RDNA4 | AMD 后端、脚本化运行、decode 基准 |
-| [03 · Qwen3.8 27B IQ4_XS](examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/README.md) | Qwen3.8 27B | NVIDIA RTX 5060 Ti (SM120) | 量化权重流式、MTP 推测解码、匹配口径基准、图溯源 |
+| [01 · Llama 3.2 1B BF16](examples/01-llama3.2-1b/nvidia-h800-bf16/README.md) | Llama 3.2 1B | NVIDIA H800 (SM90) | 端到端路径：编译、验证、运行、读 logits 与 KV state |
+| [02 · Qwen3 1.7B BF16](examples/02-qwen3-1.7b/amd-rdna-bf16/README.md) | Qwen3 1.7B | AMD RDNA3/RDNA4 | AMD 后端、脚本化运行、decode 基准 |
+| [03 · Qwen3.8 27B IQ4_XS](examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/README.md) | Qwen3.8 27B | NVIDIA RTX 5060 Ti (SM120) | 量化权重流式、MTP 推测解码、匹配口径基准、图溯源 |
 
 ## 当前支持
 

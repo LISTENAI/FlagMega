@@ -104,8 +104,8 @@ published JSON available, re-render a figure from its pinned source.
 
 ```sh
 flagmega opt figures render \
-  --source examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/figures/sources/graph-trace.json \
-  --output examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/figures/graph-trace.svg
+  --source examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/figures/sources/graph-trace.json \
+  --output examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/figures/graph-trace.svg
 ```
 
 During an optimization run, `flagmega opt figures collect` derives every figure from the
@@ -152,12 +152,12 @@ To build the artifact independently in an existing FlagMega environment, run
 
 ```sh
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  python examples/02-qwen3-1.7b-bf16/benchmark/build_performance_artifact.py \
+  python examples/02-qwen3-1.7b/benchmark/build_performance_artifact.py \
     --target nvidia-sm90 --output /tmp/qwen3-1.7b-artifact
 ```
 
 ## Next
 
-- [Example 03](https://github.com/flagos-ai/FlagMega/blob/main/examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/README.md) — the method applied end to end.
+- [Example 03](https://github.com/flagos-ai/FlagMega/blob/main/examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/README.md) — the method applied end to end.
 - [Artifacts](artifacts.md) — verify before you measure.
 - [Agent prompts](../agents/prompts.md) — how to ask an agent to produce a defensible result.

@@ -112,7 +112,7 @@ supply your copy with `compile.py --ir PATH`.
 export PATH="/root/miniconda3/envs/flagtree/bin:$PATH"
 export PYTHONPATH="/root/repos/FlagMega/src:${PYTHONPATH:-}"
 CHECKPOINT="/root/models/Qwen4-35B-A3B-IQ4_XS/Qwen4-35B-A3B-IQ4_XS-00001-of-00003.gguf"
-WORK_DIR="/root/repos/FlagMega/examples/04-qwen4-35b-a3b-iq4/nvidia-h800"
+WORK_DIR="/root/repos/FlagMega/examples/04-qwen4-35b-a3b/nvidia-h800-iq4"
 
 # 1. Fetch the 3-shard Qwen4-35B-A3B IQ4_XS GGUF + PLE IQ4_NL sidecar (if not cached locally)
 bash "$WORK_DIR/fetch_checkpoint.sh" /root/models/Qwen4-35B-A3B-IQ4_XS

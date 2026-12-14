@@ -38,7 +38,7 @@ EPS, PAYLOAD, SOTA_MS = 1e-6, 334184448, 1.1182080507278442
 BOUNDARY = "One batch-1 GDN decode step across 48 independent layers, timed with CUDA graph events"
 SEED_STEP = 0x9E3779B9
 CHANGED_FILES = (
-    "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/benchmark/kernels/bench_gdn_layer_core.py",
+    "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/benchmark/kernels/bench_gdn_layer_core.py",
     "src/flagmega/codegen/triton/candidates/recurrent/gdn_sm120.py",
     "src/flagmega/codegen/triton/candidates/recurrent/gdn.py",
     "src/flagmega/codegen/triton/programs/execution_programs.py",

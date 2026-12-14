@@ -21,7 +21,7 @@ D = 5120
 OPTIONS = ("--target", "nvidia-sm120", "--placement", "x=1/b", "--bufferize-opt-level", "fast")
 METADATA = dict(scope="text-decoder", model_type="qwen3_5", mode="decode-1",
                 tokens_per_call=1, hidden_size=D)
-BENCHMARK = (Path(__file__).resolve().parents[4] / "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti"
+BENCHMARK = (Path(__file__).resolve().parents[4] / "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4"
              / "benchmark/kernels/bench_fused_norm_q8_prepare.py")
 
 

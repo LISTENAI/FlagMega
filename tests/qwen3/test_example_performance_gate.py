@@ -11,7 +11,7 @@ import pytest
 
 from .helpers import config, tensor_specs
 
-BENCHMARK = Path(__file__).resolve().parents[2] / "examples/02-qwen3-1.7b-bf16/benchmark"
+BENCHMARK = Path(__file__).resolve().parents[2] / "examples/02-qwen3-1.7b/benchmark"
 with pytest.MonkeyPatch.context() as imports:
     imports.syspath_prepend(str(BENCHMARK))
     gate = runpy.run_path(str(BENCHMARK / "performance_gate.py"))

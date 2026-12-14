@@ -18,7 +18,7 @@ from flagmega.codegen.triton import tir_package
 
 torch = pytest.importorskip("torch")
 
-TUTORIAL = Path(__file__).resolve().parents[2] / "examples" / "03-qwen3.8-27b-iq4" / "amd-rdna"
+TUTORIAL = Path(__file__).resolve().parents[2] / "examples" / "03-qwen3.8-27b" / "amd-rdna-iq4"
 IQ4_XS_ROW_BYTES_PER_256 = 136
 
 

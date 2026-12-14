@@ -124,7 +124,7 @@ All commands below use the FlagMega CLI (`python -m flagmega`) and target `nvidi
 export PATH="/home/sunnycase/miniconda3/envs/flagtree/bin:$PATH"
 export PYTHONPATH="/mnt/home-nas/work/repo/FlagMega/src:/mnt/home-nas/work/repo/flagtree/python:${PYTHONPATH:-}"
 CHECKPOINT="/home/sunnycase/.cache/flagtree-gguf-validation/qwen3.8-27b-IQ4_XS-pure.gguf"
-WORK_DIR="/mnt/home-nas/work/repo/FlagMega/examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti"
+WORK_DIR="/mnt/home-nas/work/repo/FlagMega/examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4"
 
 # A. Built-in NextN Speculative Decode Suite (mtp = 1 ~ 5)
 # 1. Build & verify all 13 pure Triton-TLE MTP artifacts (draft_mtp1, verify_t1..t6, draft_kv_t1..t6)
@@ -195,7 +195,7 @@ repository root.
 
 ```sh
 git archive 1fc8128edeeb530d1fc08d611101b3e634db4b7d \
-  examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/artifacts \
-  examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/figures |
+  examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/artifacts \
+  examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/figures |
   tar -x --wildcards --skip-old-files '*/artifacts/*.py' '*/figures/*.json'
 ```

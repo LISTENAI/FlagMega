@@ -86,7 +86,7 @@ in the artifact's IR. Templates implement the choice the IR makes; they do not m
 
 The CPU evaluator and the RDNA kernels follow the same arithmetic (IEEE FP32 division and multiplication, no fused multiply-add), so they agree at every rounding tie; the CPU evaluator applies the round trip before the native IQ4_XS dot, so the IR's
 reference result follows the selected contract. `q8_1_rne` is implemented by the RDNA
-native IQ4_XS templates of the [AMD Qwen3.8 example](https://github.com/flagos-ai/FlagMega/blob/main/examples/03-qwen3.8-27b-iq4/amd-rdna/README.md);
+native IQ4_XS templates of the [AMD Qwen3.8 example](https://github.com/flagos-ai/FlagMega/blob/main/examples/03-qwen3.8-27b/amd-rdna-iq4/README.md);
 code generation rejects a `q8_1_rne` call that no installed template implements, and those
 templates reject IQ4_XS calls that do not request it. The example records its acceptance
 criteria next to the choice, in the module's `numerical_acceptance` metadata: greedy tokens

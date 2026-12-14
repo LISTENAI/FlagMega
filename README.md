@@ -159,7 +159,7 @@ measure. [`docs/agents/`](docs/agents/README.md) has the full integration guide 
 Qwen3.8 27B IQ4_XS on one **RTX 5060 Ti 16 GB** (default clocks), greedy sampling,
 against upstream `llama.cpp` at a pinned commit, same checkpoint and prompt. Full method,
 per-step breakdown, and limitations in the
-[example](examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/README.md).
+[example](examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/README.md).
 
 | Condition | FlagMega | llama.cpp | Reading |
 | --- | ---: | ---: | --- |
@@ -175,10 +175,10 @@ that only shows wins is not a benchmark page.
 
 | Example | Model | Hardware | What it teaches |
 | --- | --- | --- | --- |
-| [01 · Llama 3.2 1B BF16](examples/01-llama3.2-1b-bf16/nvidia-h800/README.md) | Llama 3.2 1B | NVIDIA H800 (SM90) | The end-to-end path: compile, verify, run, read logits and KV state |
-| [02 · Qwen3 1.7B BF16](examples/02-qwen3-1.7b-bf16/amd-rdna/README.md) | Qwen3 1.7B | AMD RDNA3/RDNA4 | The AMD backend, a scripted run, and decode benchmarking |
-| [03 · Qwen3.8 27B IQ4_XS](examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/README.md) | Qwen3.8 27B | NVIDIA RTX 5060 Ti (SM120) | Quantized weight streaming, MTP speculation, matched benchmarking, figure provenance |
-| [03 · Qwen3.8 27B IQ4_XS (AMD)](examples/03-qwen3.8-27b-iq4/amd-rdna/README.md) | Qwen3.8 27B | AMD R9700 / W7900 (RDNA4/RDNA3) | A 64-layer IQ4 megakernel on RDNA, 1.12-1.15x llama.cpp HIP |
+| [01 · Llama 3.2 1B BF16](examples/01-llama3.2-1b/nvidia-h800-bf16/README.md) | Llama 3.2 1B | NVIDIA H800 (SM90) | The end-to-end path: compile, verify, run, read logits and KV state |
+| [02 · Qwen3 1.7B BF16](examples/02-qwen3-1.7b/amd-rdna-bf16/README.md) | Qwen3 1.7B | AMD RDNA3/RDNA4 | The AMD backend, a scripted run, and decode benchmarking |
+| [03 · Qwen3.8 27B IQ4_XS](examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/README.md) | Qwen3.8 27B | NVIDIA RTX 5060 Ti (SM120) | Quantized weight streaming, MTP speculation, matched benchmarking, figure provenance |
+| [03 · Qwen3.8 27B IQ4_XS (AMD)](examples/03-qwen3.8-27b/amd-rdna-iq4/README.md) | Qwen3.8 27B | AMD R9700 / W7900 (RDNA4/RDNA3) | A 64-layer IQ4 megakernel on RDNA, 1.12-1.15x llama.cpp HIP |
 
 All examples are runnable; each README states its checkpoint, environment, commands, and
 what is measured. [`examples/README.md`](examples/README.md) is the index.

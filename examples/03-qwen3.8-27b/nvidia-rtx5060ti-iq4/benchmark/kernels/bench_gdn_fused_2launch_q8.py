@@ -37,8 +37,8 @@ DIRTY = 0x12345678
 CONV_OPTIONS = (1, True, True, True, False, 1e-12)
 GATE_OPTIONS = (False, True, True, True)
 FILES = (
-    "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/benchmark/kernels/bench_gdn_layer_core.py",
-    "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/benchmark/kernels/bench_gdn_fused_2launch_q8.py",
+    "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/benchmark/kernels/bench_gdn_layer_core.py",
+    "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/benchmark/kernels/bench_gdn_fused_2launch_q8.py",
     "src/flagmega/codegen/triton/programs/execution_programs.py",
     "src/flagmega/codegen/triton/renderers/recurrent/gdn_sm120_kernels.py",
     "src/flagmega/codegen/triton/renderers/recurrent/gdn_fused_q8_metadata.py",

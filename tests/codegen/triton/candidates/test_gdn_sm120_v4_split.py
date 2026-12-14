@@ -101,7 +101,7 @@ def test_sm120_gdn_compiler_numerics(tmp_path):
     cli("artifact", "verify", artifact)
 
     source = (Path(__file__).resolve().parents[4]
-              / "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/benchmark/kernels/bench_gdn_layer_core.py")
+              / "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/benchmark/kernels/bench_gdn_layer_core.py")
     spec = importlib.util.spec_from_file_location("sm120_gdn_bench", source)
     bench = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bench)

@@ -7,8 +7,8 @@ One tutorial for both RDNA parts -- pick the gfx target with ``--arch``:
 
 Example:
 
-    TUT=examples/02-qwen3-1.7b-bf16
-    PYTHONPATH="$TUT/amd-rdna" python "$TUT/amd-rdna/run.py" \
+    TUT=examples/02-qwen3-1.7b/amd-rdna-bf16
+    python "$TUT/run.py" \
         --checkpoint /models/Qwen3-1.7B --arch gfx1100 --benchmark
 
 Compiles for the selected AMD target and runs single-token decode. PyTorch

@@ -133,8 +133,8 @@ def test_wpr_rejects_misalignment_and_incorrect_recipe():
 
 
 def _benchmark(multirow=False, monkeypatch=None):
-    directory = (Path(__file__).resolve().parents[2] / "examples" / "03-qwen3.8-27b-iq4"
-                 / "nvidia-rtx5060ti" / "benchmark" / "kernels")
+    directory = (Path(__file__).resolve().parents[2] / "examples" / "03-qwen3.8-27b"
+                 / "nvidia-rtx5060ti-iq4" / "benchmark" / "kernels")
     name = "bench_iq4_q8_mlp_glu"
     if multirow:
         monkeypatch.syspath_prepend(str(directory))

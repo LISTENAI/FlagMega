@@ -21,8 +21,8 @@ from flagmega.optimize.figures import render_source
 FIGURES = (
     Path(__file__).resolve().parents[2]
     / "examples"
-    / "03-qwen3.8-27b-iq4"
-    / "nvidia-rtx5060ti"
+    / "03-qwen3.8-27b"
+    / "nvidia-rtx5060ti-iq4"
     / "figures"
 )
 NAMES = (

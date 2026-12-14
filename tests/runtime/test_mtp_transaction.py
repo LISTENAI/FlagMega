@@ -14,7 +14,7 @@ def test_kv_only_commit_skips_the_first_draft_slot(monkeypatch, count):
     import torch
 
     example = (Path(__file__).resolve().parents[2]
-               / "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/mtp")
+               / "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/mtp")
     monkeypatch.syspath_prepend(str(example))
     from numerics_mtp import LENGTH, SLOT, Transaction
 
@@ -48,7 +48,7 @@ def test_g001_transaction_matches_full_replay(monkeypatch):
     import torch
 
     example = (Path(__file__).resolve().parents[2]
-               / "examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/mtp")
+               / "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/mtp")
     monkeypatch.syspath_prepend(str(example))
     from numerics_mtp import numerical_gate, open_session, seed_triton_cache, verify_suite
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 
-EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "04-qwen4-35b-a3b-iq4" / "nvidia-h800"
+EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "04-qwen4-35b-a3b" / "nvidia-h800-iq4"
 
 
 def _flagmega(*args: str) -> None:

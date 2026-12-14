@@ -111,5 +111,5 @@ throughput. For a performance number, use the matched method in
 
 - [Benchmarking](benchmarking.md) — measure decode without fooling yourself.
 - [Artifacts](artifacts.md) — verify the artifact before serving it.
-- [Example 03](https://github.com/flagos-ai/FlagMega/blob/main/examples/03-qwen3.8-27b-iq4/nvidia-rtx5060ti/README.md) — a served
+- [Example 03](https://github.com/flagos-ai/FlagMega/blob/main/examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/README.md) — a served
   quantized model with MTP.
