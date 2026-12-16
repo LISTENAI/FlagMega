@@ -45,10 +45,18 @@ def {{ call.symbol }}({{ call.signature }}):
             _fm_source_0 = tl.reshape(tl.gather(
                 _fm_residual, tl.full((1, {{ call.tile }}), 0, tl.int32), 0),
                 ({{ call.tile }},))
-            _fm_out = {% if ascend %}tl.fma(_fm_comb_0[:, None], _fm_source_0[None, :], 0.0){% else %}libdevice.mul_rn(_fm_comb_0[:, None], _fm_source_0[None, :]){% endif %}
+{% if ascend %}
+            _fm_out = tl.fma(_fm_comb_0[:, None], _fm_source_0[None, :], 0.0)
+{% else %}
+            _fm_out = libdevice.mul_rn(_fm_comb_0[:, None], _fm_source_0[None, :])
+{% endif %}
             _fm_out = tl.fma(_fm_post[:, None], _fm_value[None, :], _fm_out)
 {% else %}
-            _fm_out = {% if ascend %}tl.fma(_fm_post[:, None], _fm_value[None, :], 0.0){% else %}libdevice.mul_rn(_fm_post[:, None], _fm_value[None, :]){% endif %}
+{% if ascend %}
+            _fm_out = tl.fma(_fm_post[:, None], _fm_value[None, :], 0.0)
+{% else %}
+            _fm_out = libdevice.mul_rn(_fm_post[:, None], _fm_value[None, :])
+{% endif %}
 {% endif %}
 {% for source in range(1, call.hc) %}
             _fm_source_{{ source }} = tl.reshape(tl.gather(
@@ -61,7 +69,11 @@ def {{ call.symbol }}({{ call.signature }}):
             # The evaluator rounds the FP32 branch product before adding the
             # residual. Contraction into an FMA changes the final BF16 choice
             # at a midpoint, especially after cancellation.
-            _fm_branch = {% if ascend %}tl.fma(_fm_post[:, None], _fm_value[None, :], 0.0){% else %}libdevice.mul_rn(_fm_post[:, None], _fm_value[None, :]){% endif %}
+{% if ascend %}
+            _fm_branch = tl.fma(_fm_post[:, None], _fm_value[None, :], 0.0)
+{% else %}
+            _fm_branch = libdevice.mul_rn(_fm_post[:, None], _fm_value[None, :])
+{% endif %}
             _fm_out = _fm_mixed + _fm_branch
 {% endif %}
             tl.store({{ call.result }} + ({{ call.result_offset }}),

@@ -86,6 +86,7 @@ def graph(tmp_path):
     return source, checkpoint, values
 
 
+@pytest.mark.nvidia
 def test_sm120_shared_activation_and_generated_programs(graph, tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton.experimental.tle.language")
@@ -350,6 +351,7 @@ def test_lower_preserves_returned_residual_tuple():
 
 
 @pytest.mark.parametrize("family", ("row_norm_scale", "gated_residual_norm_scale", "strided_swiglu"))
+@pytest.mark.nvidia
 def test_fused_producer_verified_artifact(family, tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton.experimental.tle.language")

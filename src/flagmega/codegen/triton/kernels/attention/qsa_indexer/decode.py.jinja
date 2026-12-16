@@ -159,7 +159,7 @@ def {{ call.symbol }}__merge(rank_keys, n_groups):
     groups = tl.arange(0, {{ call.group_tile }})
     ranked = tl.load(rank_keys + groups, mask=groups < n_groups, other=0)
     ranked = tl.sort(ranked, descending=True)
-{% if call.qsa_index_order %}
+{% if call.qsa_index_order | default(false) %}
     lane = tl.arange(0, {{ call.winner_tile }})
     winner = tl.gather(ranked, lane, axis=0).to(tl.uint32)
     winner = tl.where(lane < {{ call.budget // call.ratio }}, winner, 0)

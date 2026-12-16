@@ -131,6 +131,7 @@ def test_ascend_host_staging_graph(ascend_workload, monkeypatch):
     runtime._graph_compatible = True
     runtime._graph_stream = None
     runtime._cuda_graphs = OrderedDict()
+    runtime._seen_cuda_graph_keys = OrderedDict()
     runtime._program_dag = None
     runtime._needs_device_dptr = False
     runtime._require_prepared = lambda: None
@@ -151,7 +152,7 @@ def test_ascend_host_staging_graph(ascend_workload, monkeypatch):
         double.launch(temp, output, stream=stream)
         token_output.copy_(output[:1], non_blocking=True)
 
-    runtime._launch_bound = launch
+    runtime._launch_bound_eager = launch
     state = SimpleNamespace(
         history=(), next_history=(), context=[0], length=0,
         graph_input_ids=torch.empty_like(x), graph_next_token=torch.empty_like(y[:1]),
@@ -159,21 +160,23 @@ def test_ascend_host_staging_graph(ascend_workload, monkeypatch):
         staging_complete=torch.npu.Event(),
     )
     token_output = torch.empty_like(y[:1])
-    eager = []
+    eager = {}
     with monkeypatch.context() as env:
         env.setenv("FLAGMEGA_DISABLE_DEVICE_GRAPH", "1")
         for token in (1, 3):
             x.fill_(token)
             runtime.run_into(y, token_output, x, state)
-            eager.append((y.cpu(), token_output.cpu()))
+            eager[token] = (y.cpu(), token_output.cpu())
     for key in ("FLAGMEGA_DISABLE_DEVICE_GRAPH", "FLAGMEGA_DISABLE_CUDA_GRAPH"):
         monkeypatch.delenv(key, raising=False)
-    for token, (expected_y, expected_token) in zip((1, 3), eager, strict=True):
+    for index, token in enumerate((1, 3, 1)):
+        expected_y, expected_token = eager[token]
         x.fill_(token)
         runtime.run_into(y, token_output, x, state)
         assert torch.equal(y.cpu(), expected_y)
         assert torch.equal(token_output.cpu(), expected_token)
         assert torch.all(expected_y == 4 * token + 4).item()
+        assert len(runtime._cuda_graphs) == min(index, 1)
     assert len(runtime._cuda_graphs) == 1
     runtime._clear_cuda_graphs()
 

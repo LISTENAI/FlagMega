@@ -1,5 +1,5 @@
 # flagmega-kernel: gated_block_fp8/simt platform=generic
-{% if render_calls | selectattr("family", "equalto", "gated_block_fp8") | selectattr("weight_encoding", "in", ("Q4_0", "Q8_0")) | list %}
+{% if render_calls | selectattr("family", "equalto", "gated_block_fp8") | selectattr("weight_encoding", "defined") | selectattr("weight_encoding", "in", ("Q4_0", "Q8_0")) | list %}
 from flagmega.codegen.triton.renderers.quantized.ggml_quantization import small_block_dot as _flagmega_small_block_dot
 {% endif %}
 {% import "entrypoints/_common.py.jinja" as entry with context %}
@@ -70,7 +70,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% else %}
             row = start + tl.arange(0, {{ call.tile_n }})
 {% endif %}
-{% if call.weight_encoding in ("Q4_0", "Q8_0") %}
+{% if call.weight_encoding | default("IQ4_XS") in ("Q4_0", "Q8_0") %}
             mask = row < {{ call.logical_n }}
             projected = _flagmega_small_block_dot(
                 {{ call.value }} + token * {{ call.k }}, {{ call.weight }},

@@ -159,7 +159,8 @@ def test_host_staged_npu_graph_ping_pong_and_replay(benchmark, npu, tmp_path, mo
             context = [context[-1], token]
             assert state.context == context
             assert state.length == i + 1
-            assert len(runtime._cuda_graphs) == min(i + 1, 2)
+            # Each history binding runs eagerly once before graph capture.
+            assert len(runtime._cuda_graphs) == min(max(i - 1, 0), 2)
         assert buffers[0] is not buffers[1]
         assert all(buffer is buffers[i % 2] for i, buffer in enumerate(buffers))
     finally:

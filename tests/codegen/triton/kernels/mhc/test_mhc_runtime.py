@@ -122,7 +122,10 @@ def test_the_pre_kernel_walks_the_streams_once_for_all_three_groups(tmp_path):
 
 
 def test_the_post_kernel_hoists_the_mixing_matrix_out_of_the_hidden_loop(tmp_path):
+    import ast
+
     source = (_artifact(tmp_path, "mhc-post", _post_module()) / "generated_kernels.py").read_text("utf-8")
+    ast.parse(source)
 
     assert "# flagmega-kernel: mhc_post/local platform=generic" in source
     body = source.split("# flagmega-kernel: mhc_post/local")[1].split("@triton.jit")[1]

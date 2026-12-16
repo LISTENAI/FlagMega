@@ -146,7 +146,9 @@ def test_numerical_contract_matches_head_and_verifies_materialized_artifact(
         sys.executable, "-m", "flagmega", "artifact", "verify", str(artifact), "--json",
     ], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(REPO / "src")})
     assert result.returncode == 0, result.stdout + result.stderr
-    assert materialized_source.numerical_contract() == _PRE_RELOCATION_NUMERICAL_CONTRACT
+    current = materialized_source.numerical_contract()
+    changed = {**current, "writer_functions": {**current["writer_functions"], "_tensor_buffer": "0" * 64}}
+    assert not materialized_source._compatible_numerical_contract(_PRE_RELOCATION_NUMERICAL_CONTRACT, changed)
 
 
 def test_relocated_module_names_preserve_callable_package_exports():

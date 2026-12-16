@@ -17,6 +17,7 @@ def dense_projection_sm120(X, W, O, M: tl.constexpr, N: tl.constexpr, K: tl.cons
     m = row + tl.arange(0, BM)
     n = col + tl.arange(0, BN)
     kk = tl.arange(0, BK)
+    layout: tl.constexpr = tle.gpu.MmaEncoding([2, 0], [WM, WN], [16, 8])
     acc = tl.zeros((BM, BN), tl.float32)
     for start in range(0, K, BK):
         k = start + kk
@@ -26,10 +27,12 @@ def dense_projection_sm120(X, W, O, M: tl.constexpr, N: tl.constexpr, K: tl.cons
     if APPLY_SILU:
         acc = acc.to(tl.bfloat16).to(tl.float32)
         acc = tl.div_rn(acc, 1.0 + tl.exp(-acc))
-    layout: tl.constexpr = tle.gpu.MmaEncoding([2, 0], [WM, WN], [16, 8])
-    mo = row + tle.gpu.set_layout(tl.arange(0, BM), tle.gpu.SlicedEncoding(1, layout))
-    no = col + tle.gpu.set_layout(tl.arange(0, BN), tle.gpu.SlicedEncoding(0, layout))
-    tl.store(O + mo[:, None] * N + no[None, :], acc, (mo[:, None] < M) & (no[None, :] < N))
+    # Keep the output address independent of the input operand address trees.
+    result_row_offsets = tl.arange(0, BM) * N
+    result_col_offsets = tl.arange(0, BN)
+    output = tle.gpu.set_layout(O + row * N + col + result_row_offsets[:, None] + result_col_offsets[None, :],
+                                layout)
+    tl.store(output, acc, (m[:, None] < M) & (n[None, :] < N))
 
 
 @triton.jit
