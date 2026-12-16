@@ -4,7 +4,10 @@
 {{ entry.kernel_decorator(call, prefer_inline=call.whole_head_cta | default(false)) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-{% if call.whole_head_cta | default(false) %}
+{% set ascend_head_tasks = platform | default("") == "ascend" and tasks_per_owner | default(1) > 1 %}
+{% set whole_head = call.whole_head_cta | default(false) or ascend_head_tasks %}
+{% set capacity = call.value_dim if ascend_head_tasks else call.local_capacity %}
+{% if whole_head %}
     recurrent_head_start = _flagmega_task_index * {{ call.value_dim }}
 {% endif %}
 {% if call.local_m | default(1) != 1 %}
@@ -30,17 +33,17 @@ def {{ call.symbol }}({{ call.signature }}):
     decay = tl.zeros(({{ call.value_tile }},), tl.float32)
 {% endif %}
     for recurrent_start in tl.range(
-        0, {{ call.local_capacity }}, {{ call.value_tile }}
+        0, {{ capacity }}, {{ call.value_tile }}
     ):
-        local_values = {% if call.whole_head_cta | default(false) %}recurrent_head_start + {% endif %}recurrent_start + tl.arange(0, {{ call.value_tile }})
+        local_values = {% if whole_head %}recurrent_head_start + {% endif %}recurrent_start + tl.arange(0, {{ call.value_tile }})
         recurrent_mask = (
             (local_values < ({{ call.active_values }}))
             & ({{ call.writer_active }})
         )
         global_values = {{ call.global_value }}
 {% if call.uniform_projection_rows | default(false) %}
-        value_heads = (({{ call.global_projection_value }}) // {{ call.value_dim }}).to(tl.int64)
-        projection_active = ({% if call.whole_head_cta | default(false) %}recurrent_head_start + {% endif %}recurrent_start < ({{ call.active_values }})) & ({{ call.writer_active }})
+        value_heads = {% if ascend_head_tasks %}_flagmega_task_index{% else %}(({{ call.global_projection_value }}) // {{ call.value_dim }}).to(tl.int64){% endif %}{{ "\n" }}
+        projection_active = ({% if whole_head %}recurrent_head_start + {% endif %}recurrent_start < ({{ call.active_values }})) & ({{ call.writer_active }})
         if projection_active & (value_heads != cached_heads):
 {% else %}
         value_heads = (global_values // {{ call.value_dim }}).to(tl.int64)
@@ -74,16 +77,16 @@ def {{ call.symbol }}({{ call.signature }}):
             {{ call.round_normalized_qk }}, {{ call.round_core }},
             TILED_VALUE_HEADS={{ call.tiled_value_heads | default(false) }},
         )
-{% if call.whole_head_cta | default(false) %}
+{% if whole_head %}
     # Publish all of this CTA's core stores before any warp reads the head.
     tl.debug_barrier()
 {% else %}
 {{ entry.stage_barrier() }}
 {% endif %}
     for recurrent_norm_start in tl.range(
-        0, {{ call.local_capacity }}, {{ call.value_tile }}
+        0, {{ capacity }}, {{ call.value_tile }}
     ):
-        local_values = {% if call.whole_head_cta | default(false) %}recurrent_head_start + {% endif %}recurrent_norm_start + tl.arange(0, {{ call.value_tile }})
+        local_values = {% if whole_head %}recurrent_head_start + {% endif %}recurrent_norm_start + tl.arange(0, {{ call.value_tile }})
         recurrent_norm_mask = (
             (local_values < ({{ call.active_values }}))
             & ({{ call.writer_active }})
@@ -96,7 +99,7 @@ def {{ call.symbol }}({{ call.signature }}):
             ACCURATE_SILU={{ call.accurate_norm_silu | default(false) }},
             OUTPUT_GATE="{{ call.output_gate | default('silu') }}",
         )
-{% if call.whole_head_cta | default(false) and call.local_m | default(1) != 1 %}
+{% if whole_head and call.local_m | default(1) != 1 %}
     if recurrent_token + 1 < {{ call.local_m }}:
         # The next row reuses core scratch and reads the updated state.
         tl.debug_barrier()

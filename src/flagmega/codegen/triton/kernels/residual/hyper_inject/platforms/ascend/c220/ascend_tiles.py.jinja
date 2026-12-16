@@ -1,0 +1,51 @@
+# flagmega-kernel: hyper_inject/ascend_tiles platform=ascend.c220
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro full_tile(call) %}
+token = task // {{ call.local_width // call.tile }}
+stream = (task % {{ call.local_width // call.tile }}) // {{ call.width // call.tile }}
+start = (task % {{ call.width // call.tile }}) * {{ call.tile }}
+{{ call.symbol }}_tile({{ call.signature }}, stream, start, token, {{ call.tile }})
+{% endmacro %}
+{% for call in render_calls if call.family == "hyper_inject" %}
+{% set tiles = call.tokens * (call.local_width // call.tile) %}
+@triton.jit
+def {{ call.symbol }}_tile({{ call.signature }}, stream, start, token, TILE: tl.constexpr, SPAN: tl.constexpr = 0):
+    col = tl.arange(0, TILE)
+    lane = stream * {{ call.width }} + start + col
+    gate = tl.load({{ call.injection }} + token * {{ call.gates }} + stream)
+    if SPAN:
+        active = col < SPAN
+        value = tl.load({{ call.value }} + ({{ call.value_offset }}), active, 0.0)
+        residual = tl.load({{ call.streams }} + ({{ call.stream_offset }}), active, 0.0)
+        tl.store({{ call.result }} + ({{ call.result_offset }}), residual + value * gate, active)
+    else:
+        value = tl.load({{ call.value }} + ({{ call.value_offset }}))
+        residual = tl.load({{ call.streams }} + ({{ call.stream_offset }}))
+        tl.store({{ call.result }} + ({{ call.result_offset }}), residual + value * gate)
+
+
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.tile < call.full_tile and tasks_per_owner * 4 == tiles * 3 %}
+{% set pair_width = 2 * call.full_tile %}
+{% set block = pair_width // 3 // 16 * 16 %}
+{% set pairs = tasks_per_owner // 3 %}
+    task = _flagmega_task_index.to(tl.int32)
+    pair = task % {{ pairs }}
+    piece = task // {{ pairs }}
+    token = pair // {{ call.local_width // pair_width }}
+    stream = (pair % {{ call.local_width // pair_width }}) // {{ call.width // pair_width }}
+    start = (pair % {{ call.width // pair_width }}) * {{ pair_width }} + piece * {{ block }}
+    if piece < 2:
+        {{ call.symbol }}_tile({{ call.signature }}, stream, start, token, {{ call.full_tile }}, {{ block }})
+    else:
+        {{ call.symbol }}_tile({{ call.signature }}, stream, start, token, {{ call.full_tile }}, {{ pair_width - 2 * block }})
+{% elif tasks_per_owner == tiles %}
+    task = _flagmega_task_index.to(tl.int32)
+{{ full_tile(call) | indent(4, true) }}
+{% else %}
+    for task in tl.range(_flagmega_task_index.to(tl.int32), {{ tiles }}, {{ tasks_per_owner }}):
+{{ full_tile(call) | indent(8, true) }}
+{% endif %}
+{% endfor %}

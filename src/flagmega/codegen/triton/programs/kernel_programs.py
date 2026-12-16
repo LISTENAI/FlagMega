@@ -14,6 +14,7 @@ import re
 from math import prod
 from collections.abc import Mapping
 
+from flagmega.codegen.triton.implementation import ascend_wide_proj_geometry
 from flagmega._module_relocations import RELOCATED_MODULE_ALIASES, rewrite_relocated_from_imports
 from flagmega.codegen.triton.renderers.quantized.iq4_q8_dispatch import (
     q8_program_options as _q8_program_options,
@@ -263,6 +264,10 @@ def greedy_sample_chunk(vocab_size, vocab_tile, owner_ctas):
     return -(-total_tiles // owner_ctas) * vocab_tile
 
 
+def greedy_sample_strided_workers(vocab_size, vocab_tile, core_count):
+    return min(core_count, -(-vocab_size // vocab_tile))
+
+
 def greedy_sample_phase_geometry(vocab_size, vocab_tile, workspace_slots, sm_count):
     if vocab_size <= 0 or vocab_tile <= 0 or workspace_slots <= 1:
         return None
@@ -276,7 +281,7 @@ def greedy_sample_phase_geometry(vocab_size, vocab_tile, workspace_slots, sm_cou
     return (owner_ctas, chunk, 4, 1) if owner_ctas > 1 else None
 
 
-def _task_owner_partition(request, descriptor, selected, *, events=()):
+def _task_owner_partition(request, descriptor, selected, *, events=(), target_capability=None):
     """Validate interleaved CTA tasks against each callee's write partition."""
     tasks = request.get("tasks_per_owner", 1)
     if type(tasks) is not int or tasks < 1:
@@ -349,6 +354,113 @@ def _task_owner_partition(request, descriptor, selected, *, events=()):
         if any(c.get("task_partition", {}).get("tasks_per_owner", 1) != 1 for c in selected):
             raise CodegenError("Kernel program task count differs from its callee write partition.")
         return None
+    if descriptor.get("platform") == "ascend":
+        if len(selected) != 1 or logical != [1, 1, 1] or request.get("program_kind") != "ordinary":
+            raise CodegenError("Ascend row tasks require one isolated ordinary call.")
+        call = selected[0]
+        strided_convolution = False
+        greedy = call["family"] == "greedy_sample" and call["variant"] == "distributed_argmax"
+        strided = call["family"] in ("elementwise", "concat", "broadcast_to", "slice")
+        if strided:
+            tile = call["tile"]
+            if call["family"] == "concat":
+                width = sum(entry["capacity"] for entry in call["entries"])
+                total_tiles = call["total_tiles"]
+            else:
+                width = call["local_capacity"] if call["family"] == "elementwise" else call["capacity"]
+                total_tiles = -(-width // tile)
+            if (descriptor.get("target_architecture") != "c220" or width < 2 * tile
+                    or call.get("task_launch_recipe") is not None
+                    or tasks != min(total_tiles, (target_capability or {}).get("vector_core_num", 0))):
+                raise CodegenError("Ascend strided tasks must match the tile count and vector core capacity.")
+        elif call.get("whole_head_cta"):
+            width = call["task_partition"]["owner_extent"]
+            tile = call["task_partition"]["task_extent"]
+        elif call["family"] == "hyper_inject" and call["variant"] == "ascend_tiles":
+            tile = call["tile"]
+            width = call["local_width"] * call["tokens"]
+            if (descriptor.get("target_architecture") != "c220" or call["width"] % tile
+                    or call["local_width"] != call["width"] * call["gates"]):
+                raise CodegenError("Ascend HyperInject requires aligned tiles over complete streams.")
+        elif call["family"] == "gated_residual_inject" and call["variant"] == "q4_0_planar":
+            tile = call["chunk"]
+            width = tasks * tile
+            if (tasks != call["tasks"] or tasks != (target_capability or {}).get("vector_core_num")
+                    or tile != -(-call["d"] // tasks)):
+                raise CodegenError("Ascend injection tasks must partition the projected columns.")
+        elif call["family"] == "dense_matmul" and call["variant"] == "warp_gemv":
+            width, tile = call["local_n_capacity"], call["tile_n"]
+        elif greedy:
+            if (not call.get("single_owner") or tasks != call.get("partial_workspace_slots")
+                    or "ascend_greedy_cores" not in call["parameters"]):
+                raise CodegenError("Ascend greedy tasks require one owner and one workspace slot per worker.")
+            width, tile = call["local_capacity"], call["tile"]
+        elif call["family"] == "embedding" and call.get("weight_encoding") in ("Q4_0", "Q8_0"):
+            width, tile = call["rows"], 1
+        elif call["family"] == "embedding" and call["byte_feature_tile"]:
+            width, tile = call["local_capacity"], call["byte_feature_tile"]
+        elif call["family"] == "gdn_recurrent" and call["variant"] in ("persistent", "contiguous"):
+            width, tile = call["local_capacity"], call["value_dim"]
+            if (width != call["value_heads"] * tile
+                    or call["variant"] == "persistent" and not call["uniform_projection_rows"]):
+                raise CodegenError("Ascend recurrent tasks require complete, disjoint value heads.")
+        elif call["family"] == "gdn_convolution" and call["variant"] == "contiguous":
+            width, tile = call["local_capacity"], call["tile"]
+            strided_convolution = True
+        elif call["variant"] == "simt" and call.get("weight_encoding") in ("Q4_0", "Q8_0"):
+            if call["family"] in ("block_fp8", "gated_block_fp8", "interleaved_projection"):
+                width, tile = call["local_n_capacity"], call["tile_n"]
+            elif call["family"] in ("sparse_experts_gate_up", "sparse_experts_down"):
+                width, tile = call["scalar_n"], call["block_n"]
+            else:
+                raise CodegenError("Unsupported Ascend quantized row partition.")
+        else:
+            raise CodegenError("Unsupported Ascend row partition.")
+        expected_tasks = -(-width // tile)
+        if strided:
+            expected_tasks = min(total_tiles, (target_capability or {}).get("vector_core_num", 0))
+        elif greedy:
+            cores = call["parameters"]["ascend_greedy_cores"]
+            vector_cores = (target_capability or {}).get("vector_core_num")
+            if vector_cores is not None and cores != vector_cores:
+                raise CodegenError("Ascend greedy tasks must match the target vector core capacity.")
+            expected_tasks = greedy_sample_strided_workers(width, tile, cores)
+        elif call["family"] == "rms_norm_rope":
+            expected_tasks = min(expected_tasks, (target_capability or {}).get("vector_core_num", 0))
+        elif call["family"] == "hyper_inject":
+            expected_tasks = min(expected_tasks, (target_capability or {}).get("vector_core_num", 0))
+        elif call.get("wide_schedule") == "proj":
+            parameters = call["parameters"]
+            cores = parameters["ascend_vector_cores"]
+            expected_tile, expected_tasks = ascend_wide_proj_geometry(width, parameters, cores)
+            if tile != expected_tile:
+                raise CodegenError("Ascend projection task tile differs from its selected geometry.")
+        covers_tiles = 1 < tasks <= expected_tasks if strided_convolution else tasks == expected_tasks
+        if (not covers_tiles or request["num_warps"] != 4
+                or call.get("facts", {}).get("internal_grid_barriers", 0)
+                or any(int(buffer.get("abi", {}).get("pool_scope_stride_bytes", 0))
+                       for side in ("inputs", "outputs") for binding in call[side]
+                       for buffer in binding.get("buffers", ()))):
+            raise CodegenError("Ascend row tasks must cover disjoint owner-local tiles.")
+        partition = {"tasks_per_owner": tasks, "owner_count": 1, "order": "owner-then-task"}
+        parameters = call["parameters"]
+        stages = parameters.get("ascend_num_stages")
+        if parameters.get("wide_schedule") == "vocab" and call.get("wide_schedule") != "vocab":
+            stages = None
+        if stages is not None:
+            if type(stages) is not int or not 1 <= stages <= 8:
+                raise CodegenError("Ascend pipeline stages must be an integer in [1, 8].")
+            partition["ascend_num_stages"] = stages
+        if "ascend_npu_options" in parameters:
+            from flagmega.codegen.triton.implementation import ascend_npu_options
+
+            partition["ascend_npu_options"] = ascend_npu_options(parameters["ascend_npu_options"])
+        persistent = parameters.get("persistent_ascend", False)
+        if type(persistent) is not bool:
+            raise CodegenError("Ascend persistence must be a bool.")
+        if persistent and call.get("wide_schedule") == "vocab" and call.get("persistent_ascend") is True:
+            partition["persistent_ascend"] = True
+        return partition
     if not descriptor["distributed_entry"] or descriptor["grid_barrier_axis_groups"]:
         raise CodegenError("Task-to-owner programs require a flat full grid and owner-addressable pools.")
     from flagmega.codegen.triton.renderers.attention.paged_attention_mesh import ATTENTION_MESH, verify_attention_head_mesh
@@ -426,6 +538,39 @@ def _task_owner_partition(request, descriptor, selected, *, events=()):
         raise CodegenError("Task-to-owner callees cannot address writable CTA-private pool slices.")
     return {"tasks_per_owner": tasks, "owner_count": logical[0], "order": "owner-then-task"}
 
+
+
+def _ascend_sibling_partition(module, request, descriptor, selected, events, function):
+    from .execution_programs import ascend_sibling_tasks
+
+    tasks = request["tasks_per_owner"]
+    call_tasks = ascend_sibling_tasks(module, request["calls"], module.function_map[function])
+    mesh = request.get("execution_mesh", {})
+    if (descriptor.get("target_architecture") != "c220"
+            or request.get("program_kind") != "ordinary" or request.get("requires_grid_wide_sync") is not False
+            or mesh.get("kind") != "fixed" or mesh.get("mapping") != "row_major"
+            or tuple(mesh.get("shape", ())) != (1,) or "launch_recipe" in request
+            or tuple(request["grid"]) != (tasks, 1, 1) or call_tasks is None or max(call_tasks) != tasks
+            or tuple(selected) != tuple(request["calls"])
+            or len(events) != len(selected)
+            or any(event["kind"] != "tir.kernel_call" or event.get("barrier_before")
+                   or event.get("participation_active", "True") != "True" for event in events)
+            or any(int(buffer.get("abi", {}).get("pool_scope_stride_bytes", 0))
+                   for call in selected.values() for side in ("inputs", "outputs")
+                   for buffer in _hc_buffers(call, side))):
+        raise CodegenError("Ascend sibling tasks require two independent, barrier-free AIV calls.")
+
+    partition = None
+    for event, count in zip(events, call_tasks, strict=True):
+        if count > 1:
+            part = _task_owner_partition(
+                {**request, "tasks_per_owner": count, "grid": (count, 1, 1)},
+                descriptor, [selected[event["call"]]], target_capability=module.metadata.get("target_capability"))
+            if count == tasks:
+                partition = part
+        if count < tasks:
+            event["participation_active"] = f"_flagmega_task_index < {count}"
+    return partition
 
 def _verify_q8_k256_views(call, descriptor, plan):
     """Check the typed named views before the emitter asserts load alignment."""
@@ -643,11 +788,19 @@ def _fuse_structured_hc_epilogues(module, projected):
             down_gate = cb["family"] == "hc_pre_down_gate"
             iq4 = ca.get("weight_encoding") == "IQ4_XS" and ca.get("iq4_schedule") == "fp32_simt"
             q5 = ca.get("weight_encoding") == "Q5_K" and ca.get("q5_k_dp4a_v4")
-            if not (iq4 or down_gate and q5):
+            ascend = (ca.get("wide_schedule") == "proj"
+                      and ca.get("weight_encoding") in ("Q4_0", "Q8_0") and down_gate)
+            if not (iq4 or down_gate and q5 or ascend):
                 continue
-            tile = ca["dp4a_tile_n"]
+            tile = ca["tile_n"] if ascend else ca["dp4a_tile_n"]
             n = ca["local_n_capacity"]
-            if pa.get("tasks_per_owner", 1) * tile != n:
+            if ascend:
+                # Each tile completes K before either gate is computed. The
+                # head/gate boundary must be aligned, but the last tile may be masked.
+                if (ca.get("ascend_split_k_vocab")
+                        or cb["up_rank"] % tile or ca["active_n"] != str(n)):
+                    continue
+            elif pa.get("tasks_per_owner", 1) * tile != n:
                 continue
             source_binding = _buffer(ca, "inputs", "value")
             result_binding = _buffer(ca, "outputs", "result")
@@ -739,13 +892,99 @@ def _fuse_structured_hc_epilogues(module, projected):
             "kernels": [launch for launch in launches if launch["entry_symbol"] not in removed]}
 
 
+ASCEND_PROGRAM_OPTIONS = (
+    "num_stages", "set_workspace_multibuffer", "enable_hivm_auto_cv_balance", "unit_flag",
+    "enable_ubuf_saving", "multibuffer",
+)
+
+
+def ascend_launch_options(spec, *, error_type=CodegenError):
+    """Validate the Ascend fields shared by packaging and runtime preparation."""
+    options = {key: spec[key] for key in ASCEND_PROGRAM_OPTIONS if key in spec}
+    for key, value in options.items():
+        if key == "num_stages":
+            valid = type(value) is int and 1 <= value <= 8
+        elif key == "set_workspace_multibuffer":
+            valid = type(value) is int and value in (2, 4)
+        elif key == "unit_flag":
+            valid = value is None or type(value) is bool
+        else:
+            valid = type(value) is bool
+        if not valid:
+            raise error_type(f"Invalid Ascend launch option {key}={value!r}.")
+    return options
+
+
+def ascend_program_options(platform, calls):
+    if platform != "ascend":
+        return {}
+    options = {}
+    for call in calls:
+        parameters = call["parameters"]
+        selected = ascend_launch_options({
+            key: parameters[f"ascend_{key}"] for key in ASCEND_PROGRAM_OPTIONS
+            if f"ascend_{key}" in parameters
+        })
+        for key, value in selected.items():
+            if key in options and options[key] != value:
+                raise CodegenError(f"Ascend program has conflicting {key} selections.")
+            options[key] = value
+    return options
+
+
+def _project_inline_f16_arguments(projected):
+    """Bind only the typed buffer views that each Split-K phase accesses."""
+    views = {}
+    for program in projected["programs"]:
+        for call in program["render_calls"]:
+            plan = call.get("ascend_split_k_vocab", {})
+            if plan.get("prepare", True):
+                continue
+            if call["ascend_vocab_phase"] == "gemv":
+                names = ["_fm_value", "_fm_weight", "_fm_partials"]
+                operands = plan["gemv_bindings"]
+            else:
+                names = ["_fm_partials", "_fm_result"]
+                operands = plan["reduce_bindings"]
+            arguments = program["signature_arguments"]
+            views[program["symbol"]] = [
+                (arguments.index(root), dtype, offset) for root, dtype, offset in operands
+            ]
+            signature = ", ".join(names)
+            event, = program["entry_events"]
+            program.update(
+                signature_arguments=names, typed_signature_arguments=names, signature=signature,
+                scalar_arguments=[], scoped_entry_arguments=[],
+                render_calls=[{**call, "arguments": names, "signature": signature}],
+                entry_events=[{**event, "arguments": signature}],
+            )
+    for launch in projected["kernels"]:
+        if launch["entry_symbol"] not in views:
+            continue
+        bindings = []
+        dynamic = []
+        for index, dtype, offset in views[launch["entry_symbol"]]:
+            base = launch["argument_bindings"][index]
+            if base["kind"] not in {"argument", "pointer"} or base.get("scope_stride_bytes", 0):
+                raise CodegenError("Inline Split-K Ascend GEMV requires an unscoped pointer binding.")
+            if index in launch["dynamic_argument_indices"]:
+                dynamic.append(len(bindings))
+            bindings.append(dict(kind="pointer", source=base["source"], dtype=dtype,
+                                 byte_offset=base.get("byte_offset", 0) + offset, scope_stride_bytes=0))
+        launch.update(argument_bindings=bindings, dynamic_argument_indices=dynamic)
+    return projected
+
+
 def describe_kernel_programs(module, plan, descriptor):
     """Bind complete entries or project cuts without changing buffer ownership."""
     raw = plan.get("programs")
     if module.metadata.get('kernel_program_execution') is not None:
         from .structured_programs import describe_structured_programs
         projected = describe_structured_programs(module, plan, descriptor)
-        return _fuse_structured_hc_epilogues(module, projected)
+        projected = _fuse_structured_hc_epilogues(module, projected)
+        if descriptor.get("platform") == "ascend":
+            return _project_inline_f16_arguments(projected)
+        return projected
     requested = module.metadata.get("kernel_program_partition")
     if raw is None:
         if requested is not None:
@@ -757,7 +996,10 @@ def describe_kernel_programs(module, plan, descriptor):
         return {}
     if plain_package_value(raw) != plain_package_value(requested):
         raise CodegenError("Kernel program plan differs from its target-owned partition request.")
-    return _describe_program_partition(module, raw, descriptor)
+    projected = _describe_program_partition(module, raw, descriptor)
+    for program, launch in zip(projected["programs"], projected["kernels"], strict=True):
+        launch.update(ascend_program_options(descriptor.get("platform"), program["render_calls"]))
+    return projected
 
 
 def _describe_program_partition(module, raw, descriptor, *, function_name=None, complete_scope=True):
@@ -880,7 +1122,19 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
         pipeline = project_pipeline_schedule(module, descriptor["pipeline_schedule"], segment,
                                              complete_entry=complete_entry)
         mesh_context = {}
-        if 'execution_mesh' in request:
+        if 'execution_mesh' in request and descriptor.get("platform") == "ascend":
+            from flagmega.codegen.triton.tir_package import _local_mesh
+
+            mesh_context = _local_mesh(request["data_placement"])
+            if (any(extent != 1 for extent in mesh_context["mesh_hierarchy"])
+                    or request.get("requires_grid_wide_sync") or pipeline is not None):
+                raise CodegenError("Ascend Triton programs require a single data owner and ordinary launches.")
+            mesh_context.update(
+                distributed_entry=False, use_tle=False, grid_barrier_axis_groups=(),
+                dynamic_execution=request["execution_mesh"]["kind"] == "dynamic",
+                single_owner_cta_tasks=request.get("tasks_per_owner", 1) > 1,
+            )
+        elif 'execution_mesh' in request:
             from flagmega.codegen.triton.tir_package import _mesh_context, _attach_grid_barrier_axis_groups
             mesh_context = _mesh_context(request['data_placement'])
             mesh_context.update(distributed_entry=True, use_tle=True,
@@ -888,8 +1142,20 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
             # Scope the rendezvous to the events reached by this program.
             mesh_context['grid_barrier_axis_groups'] = _attach_grid_barrier_axis_groups(
                 visited_events, None, mesh_context)
-        task_owner = _task_owner_partition(
-            request, {**descriptor, **mesh_context}, list(selected.values()), events=segment)
+        task_descriptor = {**descriptor, **mesh_context}
+        if (descriptor.get("platform") == "ascend" and request.get("tasks_per_owner", 1) > 1
+                and len(request["calls"]) > 1):
+            task_owner = _ascend_sibling_partition(module, request, task_descriptor, selected, segment, function_name)
+        else:
+            task_owner = _task_owner_partition(
+                request, task_descriptor, list(selected.values()), events=segment,
+                target_capability=module.metadata.get("target_capability"))
+        contiguous_gdn = next((call for call in selected.values()
+                               if (call.get("family"), call.get("variant")) == ("gdn_recurrent", "contiguous")), None)
+        if contiguous_gdn:
+            if not task_owner or task_owner["tasks_per_owner"] <= 1:
+                raise CodegenError("Contiguous GDN requires independent Ascend head tasks.")
+            mesh_context["use_tle"] = contiguous_gdn["value_tile"] < contiguous_gdn["head_value_block"]
         attention_head_mesh = bool(task_owner and "attention_writers" in task_owner)
         if attention_head_mesh:
             # The event verifier proved this call follows the full-grid
@@ -918,6 +1184,8 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
             raise CodegenError('Independent dynamic tiles cannot contain grid/device waits.')
         if 'requires_grid_wide_sync' in request and request['requires_grid_wide_sync'] != bool(synchronized):
             raise CodegenError('Program requires_grid_wide_sync differs from its internal barriers.')
+        if descriptor.get("platform") == "ascend" and synchronized:
+            raise CodegenError("Ascend Triton programs cannot request a grid or device barrier.")
         launch = {
             "symbol": symbol,
             "grid": grid,
@@ -935,9 +1203,15 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
                 "external_writes": list(external_writes[symbol]),
                 "device_completion": bool(completes_device)} if streams is not None else {}),
         }
+        if task_owner and task_owner.get("persistent_ascend"):
+            # The partition retains the complete logical tile count for verification.
+            cores = module.metadata["target_capability"]["vector_core_num"]
+            launch["grid"] = [min(cores, task_owner["tasks_per_owner"]), 1, 1]
         if synchronized and any("routed_grid" in c for c in selected.values()):
             raise CodegenError("Routed expert launches publish through program completion.")
         _q8_program_options(list(selected.values()), launch)
+        if contiguous_gdn:
+            launch["compile_options"] = {"num_stages": contiguous_gdn["num_stages"]}
         launches.append(launch)
         inline_function = None
         if any(c.get('facts', {}).get('warp_specialized_entry') for c in selected.values()) and used_functions:
@@ -948,7 +1222,7 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
             inline_function = next(iter(used_functions))
         templates = {}
         whole_head_cta = any(call.get("whole_head_cta") for call in selected.values())
-        if attention_head_mesh:
+        if attention_head_mesh or descriptor.get("platform") == "ascend":
             families = {(call["family"], call["variant"]) for call in selected.values()}
             templates["kernel_templates"] = tuple(
                 template
@@ -956,7 +1230,7 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
                                           strict=True)
                 if (spec["kernel"], spec["variant"]) in families
             )
-            if module.metadata.get("paged_attention_kv_lookahead") is True:
+            if attention_head_mesh and module.metadata.get("paged_attention_kv_lookahead") is True:
                 templates["paged_attention_kv_lookahead"] = True
         if task_owner and (whole_head_cta or any(
                 call["family"] in ("fp32_router_logits", "greedy_sample") for call in selected.values())):
@@ -970,6 +1244,8 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
                 if (spec["kernel"], spec["variant"]) == (callee["family"], callee["variant"])
             )
             templates["kernel_templates"] = (template,)
+        if contiguous_gdn:
+            templates["shared_silu"] = True
         if whole_head_cta:
             mesh_context["single_owner_cta_tasks"] = True
             if not any(call.get("phased_whole_head") for call in selected.values()):
@@ -1002,7 +1278,11 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
     if tuple(seen_vectorized) != vectorized:
         raise CodegenError("Vectorized Q8_0 schedule differs from its ordered launch bindings.")
     if any(_is_phased_greedy_sample(program) or any(
-            call.get("phased_whole_head") or call.get("phased_qsa") for call in program["render_calls"])
+            call.get("phased_whole_head") or call.get("phased_qsa") or call.get("ascend_split_k_vocab")
+            or call.get("routed_partials")
+            or call.get("swiglu_split_k")
+            or call.get("gdn_split_v")
+            for call in program["render_calls"])
            for program in programs):
         if streams is not None or "kernel_program_execution" not in module.metadata:
             raise CodegenError("Phased kernels require serial structured program execution.")
@@ -1010,7 +1290,11 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
             phase for program, launch in zip(programs, launches, strict=True)
             for head_program, head_launch in _expand_whole_head_phases(program, launch)
             for qsa_program, qsa_launch in _expand_qsa_phases(head_program, head_launch)
-            for phase in _expand_greedy_sample_phases(qsa_program, qsa_launch)
+            for greedy_program, greedy_launch in _expand_greedy_sample_phases(qsa_program, qsa_launch)
+            for vocab_program, vocab_launch in _expand_ascend_vocab_phases(greedy_program, greedy_launch)
+            for routed_program, routed_launch in _expand_routed_bank_phases(vocab_program, vocab_launch)
+            for swiglu_program, swiglu_launch in _expand_swiglu_phases(routed_program, routed_launch)
+            for phase in _expand_gdn_recurrent_phases(swiglu_program, swiglu_launch)
         ]
         programs, launches = (list(values) for values in zip(*expanded, strict=True))
     from flagmega.codegen.triton.programs.function_programs import project_function_programs, KERNEL_PROGRAM_FUNCTION_SCHEMA
@@ -1041,6 +1325,94 @@ def _is_phased_greedy_sample(program):
             and calls[0]["family"] == "greedy_sample" and calls[0]["variant"] == "distributed_argmax")
 
 
+def _expand_routed_bank_phases(program, launch):
+    from flagmega.ir.launch_recipe import TaskLaunchRecipe
+
+    calls = program["render_calls"]
+    if not any(call.get("routed_partials") for call in calls):
+        yield program, launch
+        return
+    if (len(calls) != 1 or len(program["entry_events"]) != 1 or program["device_functions"]
+            or program["pipeline_schedule"] is not None or launch["requires_grid_wide_sync"]
+            or launch.get("program_kind") != "ordinary" or "launch_recipe" not in launch):
+        raise CodegenError("Routed Q4_0 partials require an isolated ordinary launch.")
+    event, = program["entry_events"]
+    if event["kind"] != "tir.kernel_call" or event.get("barrier_before"):
+        raise CodegenError("Routed Q4_0 phases require direct stream-ordered calls.")
+    call, = calls
+    parent = program["symbol"]
+    yield {**program, "phased_parent": parent}, launch
+
+    recipe = TaskLaunchRecipe(call["routed_reduce_elements"], call["routed_reduce_tile"], "ordinary")
+    geometry = {"symbol": f"{parent}_reduce", "grid": list(recipe.grid_upper_bound)}
+    yield (
+        {**program, **geometry, "phased_parent": parent,
+         "render_calls": [{**call, "routed_phase": "reduce"}]},
+        {**launch, **geometry, "launch_recipe": recipe.to_data(), "compile_options": {"num_stages": 1}},
+    )
+
+
+def _expand_swiglu_phases(program, launch):
+    calls = program["render_calls"]
+    if not any(call.get("swiglu_split_k") for call in calls):
+        yield program, launch
+        return
+    if (len(calls) != 1 or len(program["entry_events"]) != 1 or program["device_functions"]
+            or program["pipeline_schedule"] is not None or launch["requires_grid_wide_sync"]):
+        raise CodegenError("Split-K SwiGLU requires an isolated, barrier-free call.")
+    call, = calls
+    plan = call["swiglu_split_k"]
+    parent = program["symbol"]
+    phases = (("partials", 2 * plan["tiles"] * plan["splits"]), ("finalize", plan["tiles"]))
+    for phase, blocks in phases:
+        symbol = parent if phase == "finalize" else f"{parent}_partials"
+        geometry = {"symbol": symbol, "grid": [blocks, 1, 1]}
+        phase_launch = {**launch, **geometry}
+        if phase == "partials":
+            phase_launch.pop("launch_recipe", None)
+            phase_launch["enable_ubuf_saving"] = True
+        yield (
+            {**program, **geometry, "phased_parent": parent,
+             "render_calls": [{**call, "swiglu_phase": phase}]},
+            phase_launch,
+        )
+
+
+def _expand_ascend_vocab_phases(program, launch):
+    calls = program["render_calls"]
+    if not any(call.get("ascend_split_k_vocab") for call in calls):
+        yield program, launch
+        return
+    if (len(calls) != 1 or len(program["entry_events"]) != 1 or program["device_functions"]
+            or program["pipeline_schedule"] is not None or launch["requires_grid_wide_sync"]):
+        raise CodegenError("Split-K Ascend GEMV requires an isolated, barrier-free call.")
+    call, = calls
+    plan = call["ascend_split_k_vocab"]
+    parent = program["symbol"]
+    phases = ([("prepare", 1)] if plan.get("prepare", True) else []) + [("gemv", plan["cores"])]
+    if plan["tail"]:
+        phases.append(("reduce", plan["tail"]))
+    for phase, blocks in phases:
+        symbol = parent if phase == "gemv" else f"{parent}_{phase}"
+        geometry = {"symbol": symbol, "grid": [blocks, 1, 1]}
+        phase_launch = {**launch, **geometry}
+        partition = phase_launch.pop("task_owner_partition")
+        phase_call = {**call, "ascend_vocab_phase": phase}
+        if phase == "gemv":
+            # The workspace and K partition use the selected static launch grid.
+            phase_launch["task_owner_partition"] = {
+                key: value for key, value in partition.items() if key != "persistent_ascend"
+            }
+        else:
+            phase_launch["compile_options"] = {"num_stages": 1}
+            phase_call["parameters"] = {**call["parameters"], "ascend_num_stages": 1}
+        yield (
+            {**program, **geometry, "phased_parent": parent,
+             "render_calls": [phase_call]},
+            phase_launch,
+        )
+
+
 def _expand_greedy_sample_phases(program, launch):
     if not _is_phased_greedy_sample(program):
         yield program, launch
@@ -1055,13 +1427,18 @@ def _expand_greedy_sample_phases(program, launch):
     parent = program["symbol"]
     owner_ctas = program["tasks_per_owner"]
     capacity = call["local_capacity"]
-    chunk = greedy_sample_chunk(capacity, call["tile"], owner_ctas)
-    vocab_index = f"(_flagmega_task_index * {chunk} + vocab_offsets)"
     call = {**call, "partial_owner_count": owner_ctas}
-    partials = {**call, "local_capacity": chunk, "partial_owner_index": "_flagmega_task_index"}
-    for field in ("active", "logits_offset", "logical_index"):
-        partials[field] = re.sub(r"\bvocab_offsets\b", vocab_index, call[field])
-    partials["active"] = f"({partials['active']}) & ({vocab_index} < {capacity})"
+    if "ascend_greedy_cores" in call["parameters"]:
+        waves = -(-capacity // (call["tile"] * owner_ctas))
+        partials = {**call, "greedy_phase": "partials", "greedy_waves": waves}
+        call["greedy_phase"] = "finalize"
+    else:
+        chunk = greedy_sample_chunk(capacity, call["tile"], owner_ctas)
+        vocab_index = f"(_flagmega_task_index * {chunk} + vocab_offsets)"
+        partials = {**call, "local_capacity": chunk, "partial_owner_index": "_flagmega_task_index"}
+        for field in ("active", "logits_offset", "logical_index"):
+            partials[field] = re.sub(r"\bvocab_offsets\b", vocab_index, call[field])
+        partials["active"] = f"({partials['active']}) & ({vocab_index} < {capacity})"
     partial_geometry = {"symbol": f"{parent}_partials", "grid": [owner_ctas, 1, 1], "num_warps": 4}
     yield (
         {**program, **partial_geometry, "phased_parent": parent, "single_owner_cta_tasks": True,
@@ -1089,9 +1466,13 @@ def _expand_qsa_phases(program, launch):
         raise CodegenError("Phased QSA requires one isolated ordinary owner.")
     call, = calls
     parent = program["symbol"]
-    phases = (("score", call["score_tasks"]), ("merge", 1)) if call["can_rank"] else (("merge", 1),)
-    for phase, tasks in phases:
-        geometry = {"symbol": f"{parent}_score" if phase == "score" else parent, "grid": [tasks, 1, 1]}
+    phases = [("merge", 1)]
+    if call["can_rank"]:
+        phases.insert(0, ("score", call["score_tasks"]))
+        if call.get("ascend_ordered_qsa"):
+            phases.append(("order", 1))
+    for i, (phase, tasks) in enumerate(phases):
+        geometry = {"symbol": parent if i == len(phases) - 1 else f"{parent}_{phase}", "grid": [tasks, 1, 1]}
         yield ({**program, **geometry, "phased_parent": parent,
                 "render_calls": [{**call, "qsa_phase": phase}]},
                {**launch, **geometry})
@@ -1118,7 +1499,8 @@ def _expand_whole_head_phases(program, launch):
                     "load_modifier": call["state_load_modifier"], "store_modifier": call["state_store_modifier"],
                     **{key: call[key] for key in ("key_heads", "value_heads", "key_dim", "value_dim")}}
             phase_program["entry_events"] = [{**event, "whole_head_core": core}]
-        phase_launch = {**launch, **geometry}
+        phase_options = ascend_launch_options(call.get("phase_options", {}).get(phase, {}))
+        phase_launch = {**launch, **geometry, **phase_options}
         if phase != "core":
             phase_program.pop("maxnreg", None)
             phase_launch.pop("maxnreg", None)
@@ -1127,6 +1509,36 @@ def _expand_whole_head_phases(program, launch):
         if cap is not None:
             phase_program["maxnreg"] = phase_launch["maxnreg"] = cap
         yield phase_program, phase_launch
+
+
+def _expand_gdn_recurrent_phases(program, launch):
+    calls = program["render_calls"]
+    if not any(call.get("gdn_split_v") for call in calls):
+        yield program, launch
+        return
+    if (len(calls) != 1 or len(program["entry_events"]) != 1 or program["device_functions"]
+            or program["pipeline_schedule"] is not None or launch["requires_grid_wide_sync"]
+            or "launch_recipe" in launch):
+        raise CodegenError("Split-V GDN requires one isolated, barrier-free recurrent call.")
+    call, = calls
+    event, = program["entry_events"]
+    partition = launch.get("task_owner_partition")
+    heads = call["value_heads"]
+    if (event["kind"] != "tir.kernel_call" or event.get("barrier_before")
+            or partition is None or partition["tasks_per_owner"] != heads):
+        raise CodegenError("Split-V GDN requires independent, complete heads in one data owner.")
+    parent = program["symbol"]
+    phases = [("update", call["gdn_vector_cores"]), ("finish", heads)]
+    if call["gdn_prepare_heads"]:
+        phases.insert(0, ("prepare", heads))
+    for phase, tasks in phases:
+        symbol = parent if phase == "update" else f"{parent}_{phase}"
+        geometry = {"symbol": symbol, "grid": [tasks, 1, 1]}
+        yield (
+            {**program, **geometry, "phased_parent": parent, "tasks_per_owner": tasks,
+             "render_calls": [{**call, "gdn_phase": phase}]},
+            {**launch, **geometry, "task_owner_partition": {**partition, "tasks_per_owner": tasks}},
+        )
 
 
 def verify_q8_schedule_export(manifest, module, records, *, read_source=None):

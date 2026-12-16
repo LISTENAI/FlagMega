@@ -5,11 +5,15 @@
 from dataclasses import replace
 
 from flagmega.ir import DType, IRModule, Node, TensorType, verify_module
+from flagmega.ir.ops.math._quantized import block_elements
 from flagmega.ir.ops.nn.moe.routed_bank_down import ACTIVATION_QUANTIZATION, RoutedBankDown
 from flagmega.ir.ops.tensors.concat import Concat
 from flagmega.ir.ops.tensors.slice import Slice
 from flagmega.passes.functions.graph import function_nodes
 from flagmega.rules.rewriter import DataflowRewriter
+
+
+_SOURCE_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q5_K": "ggml_q8_1_ds4", "Q4_0": "dynamic_fp8"}
 
 
 def _unwrap(node, op, nodes):
@@ -28,10 +32,10 @@ def _slice_source(node, axis, index, nodes):
 def _projection(node, nodes):
     attrs = node.attrs
     encoding = attrs.get("weight_encoding")
-    mode = ACTIVATION_QUANTIZATION.get(encoding)
+    mode = _SOURCE_QUANTIZATION.get(encoding)
     if (node.op != "math.block_scaled_matmul" or len(node.inputs) != 3 or mode is None
-            or attrs.get("activation_quantization") != mode or attrs.get("output_data_type") != "float32"
-            or (attrs.get("weight_block_n"), attrs.get("weight_block_k")) != (1, 256)
+            or attrs.get("activation_quantization", "dynamic_fp8") != mode or attrs.get("output_data_type") != "float32"
+            or (attrs.get("weight_block_n"), attrs.get("weight_block_k")) != (1, block_elements(encoding))
             or any(attrs.get(key) for key in ("pre_ops", "post_ops", "output_lanes", "weight_dequant_dtype"))):
         return None
     value, matrix, _ = map(nodes.__getitem__, node.inputs)
@@ -90,7 +94,8 @@ def _match(node, nodes):
     if (not all(dim.is_fixed for node in (values[0], ids[0], banks[0], scores[0]) for dim in node.type.shape)
             or scores[0].type.shape != ids[0].type.shape or scores[0].type.dtype != DType.FLOAT32
             or values[0].type.dtype != DType.FLOAT32 or values[0].type.rank != 2
-            or values[0].type.shape[0].fixed_value != 1 or values[0].type.shape[1].fixed_value % 256
+            or values[0].type.shape[0].fixed_value != 1
+            or values[0].type.shape[1].fixed_value % block_elements(encodings[0])
             or route_count > banks[0].type.shape[0].fixed_value
             or any(value.type != values[0].type for value in values)):
         return None

@@ -1,0 +1,70 @@
+{# Copyright 2026 FlagOS Contributors. SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: staged_routing/router_topk platform=ascend architecture=c220
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% import "kernels/moe/staged_routing/platforms/ascend/c220/vector_topk.py.jinja" as topk with context %}
+from triton.language.extra.cann.extension import extract_slice as _flagmega_extract_slice
+
+{% macro project(call, block, indent) %}
+{{ indent }}_fm_router_rows = ({{ block }}) * {{ call.router_tile_n }} + tl.arange(0, {{ call.router_tile_n }})
+{{ indent }}_fm_router_acc = tl.full(({{ call.router_tile_n }}, {{ call.router_block_k }}), 0.0, tl.float32)
+{{ indent }}for _fm_router_chunk in tl.range(0, {{ call.router_k // call.router_block_k }}):
+{{ indent }}    _fm_router_cols = _fm_router_chunk * {{ call.router_block_k }} + tl.arange(0, {{ call.router_block_k }})
+{{ indent }}    _fm_router_activation = tl.load({{ call.activation }} + ({{ call.activation_offset }}))
+{{ indent }}    _fm_router_weights = tl.load({{ call.weight }} + ({{ call.weight_offset }}))
+{{ indent }}    _fm_router_acc = tl.fma(_fm_router_weights, _fm_router_activation[None, :], _fm_router_acc)
+{{ indent }}_fm_router_row_logits = tl.sum(_fm_router_acc, axis=1)
+{% endmacro %}
+
+{% for call in render_calls if call.family == "staged_routing" and call.variant == "router_topk" %}
+{% set phase = call.whole_head_phase | default("legacy") %}
+{{ entry.kernel_decorator(call, prefer_inline=true) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if phase == "project" %}
+    _fm_router_rows = tl.program_id(0) * {{ call.router_tile_n }} + tl.arange(0, {{ call.router_tile_n }})
+    _fm_router_lanes = tl.arange(0, {{ call.router_k }})
+    _fm_router_activation = tl.load({{ call.activation }} + ({{ call.activation_row_offset }}))
+    _fm_router_acc = tl.full(({{ call.router_tile_n }}, {{ call.router_block_k }}), 0.0, tl.float32)
+    for chunk in tl.static_range({{ call.router_k // call.router_block_k }}):
+        _fm_router_cols = chunk * {{ call.router_block_k }} + tl.arange(0, {{ call.router_block_k }})
+        x = _flagmega_extract_slice(_fm_router_activation, (chunk * {{ call.router_block_k }},), ({{ call.router_block_k }},), (1,))
+        weights = tl.load({{ call.weight }} + ({{ call.weight_offset }}))
+        _fm_router_acc = tl.fma(weights, x[None, :], _fm_router_acc)
+    tl.store({{ call.source }} + ({{ call.logits_tile_offset }}), tl.sum(_fm_router_acc, axis=1))
+{% elif phase == "core" %}
+    _fm_row = 0
+    _fm_offsets = tl.arange(0, {{ call.tile }})
+    logits = tl.load({{ call.source }} + ({{ call.source_offset }}))
+{{ topk.select_topk(call, "    ", indexed_max=true) }}
+{% else %}
+    _fm_router_pid = tl.program_id(0)
+{{ project(call, "_fm_router_pid", "    ") }}
+    # Each program advances only its own zero-initialized epoch. Invocation
+    # order ensures that all participants start with the same previous epoch.
+    _fm_router_epoch = tl.load({{ call.flags }} + ({{ call.epoch_offset }}), volatile=True).to(tl.uint32) + 1
+    tl.store({{ call.source }} + ({{ call.logits_tile_offset }}), _fm_router_row_logits)
+    tl.debug_barrier()
+    tl.store({{ call.flags }} + ({{ call.block_flags_offset }}), _fm_router_epoch.to(tl.int32))
+    if _fm_router_pid == 0:
+        _fm_row = 0
+        _fm_offsets = tl.arange(0, {{ call.tile }})
+        _fm_router_ready = tl.load({{ call.flags }} + ({{ call.flags_offset }}), volatile=True).to(tl.uint32) == _fm_router_epoch
+        _fm_router_polls = 0
+        while (tl.sum(_fm_router_ready.to(tl.int32), 0) != {{ call.tile }}) & (_fm_router_polls < 16):
+            _fm_router_ready = tl.load({{ call.flags }} + ({{ call.flags_offset }}), volatile=True).to(tl.uint32) == _fm_router_epoch
+            _fm_router_polls += 1
+        tl.debug_barrier()
+        if tl.sum(_fm_router_ready.to(tl.int32), 0) == {{ call.tile }}:
+            logits = tl.load({{ call.source }} + ({{ call.source_offset }}), volatile=True)
+        else:
+            # Recompute the row locally if another program was delayed. The
+            # wait stays bounded, and this path never reads unfinished tiles.
+            logits = tl.zeros(({{ call.tile }},), tl.float32)
+            for _fm_router_block in tl.range(0, {{ call.tile // call.router_tile_n }}):
+{{ project(call, "_fm_router_block", "                ") }}
+                _fm_router_group = (_fm_offsets // {{ call.router_tile_n }}) == _fm_router_block
+                _fm_router_tile_logits = tl.gather(_fm_router_row_logits, _fm_offsets % {{ call.router_tile_n }}, axis=0)
+                logits = tl.where(_fm_router_group, _fm_router_tile_logits, logits)
+{{ topk.select_topk(call, "        ") }}
+{% endif %}
+{% endfor %}

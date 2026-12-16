@@ -33,7 +33,7 @@ def test_hygiene_strict_and_compilation_matrix():
     evidence = evaluate_generalization_gate(repo_root)
     assert evidence["ok"], evidence
     cases = evidence["heterogeneous_compile"]["cases"]
-    assert len(cases) == 6 and all(case["ok"] for case in cases)
+    assert len(cases) == 10 and all(case["ok"] for case in cases)
     assert {tuple(case["shape"]) for case in cases} == {(1, 256, 512), (1, 384, 768)}
     assert not scan_source_hygiene(repo_root, strict=True)["ok"]
 

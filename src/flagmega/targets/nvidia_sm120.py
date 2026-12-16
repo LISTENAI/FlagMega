@@ -13,7 +13,7 @@ from flagmega.targets.pyftt import PyFttTarget
 from flagmega.targets.topology import (
     DeviceTopologyProfile,
     RTX_5060TI_36SM,
-    _reconfigure_nvidia_target,
+    _reconfigure_topology_target,
     bound_transfer_pipeline_to_shared_memory,
     resolve_device_topology,
 )
@@ -63,7 +63,7 @@ class NvidiaSm120Machine(NvidiaSm90Machine):
     ):
         super().__init__(
             capability or Sm120Capability(),
-            topology=resolve_device_topology(topology, default=RTX_5060TI_36SM),
+            topology=resolve_device_topology(topology, default=RTX_5060TI_36SM, expected_platform="nvidia"),
             implementation_model=implementation_model,
         )
 
@@ -233,7 +233,7 @@ class NvidiaSm120Target(PyFttTarget):
         """Reconfigure distribution before proposal, retaining installed kernels."""
         if not isinstance(placement, Placement):
             raise TypeError("placement must be a Placement")
-        return _reconfigure_nvidia_target(self, self.machine.topology, placement=placement)
+        return _reconfigure_topology_target(self, self.machine.topology, placement=placement)
 
     def with_topology(self, topology: DeviceTopologyProfile | str) -> "NvidiaSm120Target":
-        return _reconfigure_nvidia_target(self, topology)
+        return _reconfigure_topology_target(self, topology)

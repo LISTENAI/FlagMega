@@ -54,6 +54,7 @@ from flagmega.ir.ops.nn.attention._paged_attention_state import (
 )
 from flagmega.ir.tir.kernel_dispatch import kernel_dispatch_for_call
 from flagmega.runtime import _legacy_residency as legacy_residency
+from flagmega.runtime._device_backend import ACCELERATOR_TYPES, device_namespace
 from flagmega.runtime.prepared import PreparedKernel, ResourceContract, _BASE_PREPARED_LAUNCH, prepare_jit_kernel
 from flagmega.runtime.nvidia_launch import compilation_knobs, compilation_options
 from flagmega.runtime.kernel_programs import verified_kernel_programs
@@ -94,6 +95,15 @@ def _resource_contract(codegen, target, *, requires_grid_wide_sync: bool = False
     shared_memory_capacity_bytes = _target_shared_memory_capacity_bytes(target)
     if diagnostic_resources is not None and target != "nvidia-sm90":
         raise ArtifactError("Diagnostic resources require the NVIDIA SM90 Triton runtime.")
+    if target.startswith("ascend-"):
+        if requires_grid_wide_sync:
+            raise RuntimeContractError("Ascend runtime does not support the GPU grid-wide barrier ABI.")
+        return ResourceContract(
+            compute_num_warps=int(codegen["num_warps"]), resident_blocks_per_sm=1,
+            shared_memory_capacity_bytes=shared_memory_capacity_bytes,
+            reports_ptxas_resource_fields=False, forbid_spills=False,
+            uses_gpu_occupancy=False,
+        )
     if target == "iluvatar-bi-v150":
         # BI-V150's driver has no CUDA cooperative-launch admission API, so a
         # grid-wide barrier is only safe when the launch grid cannot exceed
@@ -204,6 +214,7 @@ class GeneratedElementwiseModule(RuntimeModule):
     def load(self, device: str = "cuda:0") -> GeneratedElementwiseModule:
         torch = _torch()
         _validate_artifact_device(torch, device, self.manifest.get("target"))
+        device = _resolve_runtime_device(torch, device)
         self._mark_loaded(device)
         return self
 
@@ -566,8 +577,6 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         with self._bank_lock:
             if self.runtime_state is not RuntimeState.CREATED:
                 raise RuntimeContractError("Expert bank load requires a fresh runtime context.")
-            if device == "cuda":
-                device = f"cuda:{_torch().cuda.current_device()}"
             specs = self._kernel_launch_specs()
             self._bank_launch_specs = specs
             self._bank_external_writes = frozenset(index for spec in specs for index in spec["external_writes"])
@@ -580,6 +589,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
     def _load(self, device, *, shared_rdata, workspace=None):
         torch = _torch()
         _validate_artifact_device(torch, device, self.manifest.get("target"))
+        device = _resolve_runtime_device(torch, device)
         window_storage = self.codegen.get("device_window_storage")
         window_storage = None if window_storage is None else str(window_storage)
         if window_storage is not None and not self._needs_device_dptr:
@@ -664,8 +674,9 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     # Consumers bind only the ordinary scratch extent. The
                     # registered allocation owns the channel for module life.
                     pools[name] = self._device_window[:nbytes]
-                    if torch.device(device).type == "cuda":
-                        torch.cuda.current_stream(device).synchronize()
+                    namespace = device_namespace(torch, device)
+                    if namespace is not None:
+                        namespace.current_stream(device).synchronize()
                 if storage in zeroed_spaces:
                     views = memory_pool_view_specs(
                         self.buffer_plan, entry=self.ir_module.entry, memory_space=storage, role=zeroed_role,
@@ -676,8 +687,9 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     for view in views:
                         begin = view.byte_offset
                         scopes[:, begin:begin + view.byte_size].zero_()
-                    if torch.device(device).type == "cuda":
-                        torch.cuda.current_stream(device).synchronize()
+                    namespace = device_namespace(torch, device)
+                    if namespace is not None:
+                        namespace.current_stream(device).synchronize()
             else:
                 raise ArtifactError(
                     f"Unsupported TIR runtime pool storage {storage!r}."
@@ -815,8 +827,14 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         list entry instead.
         """
         if "kernel_program_schema" in self.codegen:
-            if any("enable_static_shared" in spec for spec in self.codegen.get("kernels", ())):
-                from flagmega.codegen.triton.programs.kernel_programs import verified_option_programs
+            from flagmega.codegen.triton.programs.kernel_programs import ASCEND_PROGRAM_OPTIONS, verified_option_programs
+            from flagmega.codegen.triton.programs.structured_programs import KERNEL_PROGRAM_STRUCTURED_SCHEMA
+
+            kernels = self.codegen.get("kernels", ())
+            ascend_options = (self.manifest.get("target", "").startswith("ascend-")
+                              and self.codegen["kernel_program_schema"] != KERNEL_PROGRAM_STRUCTURED_SCHEMA
+                              and any(any(key in spec for key in ASCEND_PROGRAM_OPTIONS) for spec in kernels))
+            if ascend_options or any("enable_static_shared" in spec for spec in kernels):
                 return verified_option_programs(self.codegen, self.kernels, self.ir_module)
             return verified_kernel_programs(self.codegen, self.kernels, self.ir_module)
         raw_kernels = self.codegen.get("kernels")
@@ -967,9 +985,12 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 grid = spec['grid']
                 if 'launch_recipe' in spec:
                     from flagmega.ir.launch_recipe import TaskLaunchRecipe
-                    properties = _torch().cuda.get_device_properties(self._device)
                     grid = TaskLaunchRecipe.from_data(spec['launch_recipe']).resolve(
-                        sm_count=int(properties.multi_processor_count))
+                        sm_count=_device_core_count(_torch(), self._device))
+                partition = spec.get("task_owner_partition", {})
+                if partition.get("persistent_ascend"):
+                    properties = device_namespace(_torch(), self._device).get_device_properties(self._device)
+                    grid = (min(int(properties.vector_core_num), partition["tasks_per_owner"]), 1, 1)
                 context = getattr(self, "_diagnostic_resources", None)
                 if context is not None:
                     symbol = (self.codegen["kernels"][index]["symbol"]
@@ -1049,6 +1070,16 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     # The frozen ptxas CTA target also bounds resources when preparing the cubin.
                     min_ctas = int(expected["ptx_options"].removeprefix("--minnctapersm="))
                     contract = replace(contract, resident_blocks_per_sm=min_ctas)
+                ascend_options = {}
+                if target.startswith("ascend-"):
+                    from flagmega.codegen.triton.programs.kernel_programs import ascend_launch_options
+
+                    ascend_options = ascend_launch_options(spec, error_type=ArtifactError)
+                stages = ascend_options.pop("num_stages", None)
+                if stages is None and target.startswith("ascend-"):
+                    stages = partition.get("ascend_num_stages")
+                    if stages is None and isinstance(declared_occupancy, Mapping):
+                        stages = declared_occupancy.get("num_stages")
                 calls = spec.get("calls", ())
                 dispatch = None
                 if len(calls) == 1 and target.startswith("nvidia-") and not contract.requires_grid_wide_sync:
@@ -1059,10 +1090,15 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 options = compilation_options(
                     contract, target,
                     floating_point_contract=self.ir_module.metadata.get("floating_point_contract"),
-                    num_stages=dispatch.resolved_parameters.get("num_stages") if default_occupancy else None,
+                    num_stages=dispatch.resolved_parameters.get("num_stages") if default_occupancy else stages,
                 )
                 if default_occupancy:
                     options.pop("ptx_options", None)
+                if target.startswith("ascend-") and "ascend_npu_options" in partition:
+                    from flagmega.codegen.triton.implementation import ascend_npu_options
+
+                    options.update(ascend_npu_options(partition["ascend_npu_options"]))
+                options.update(ascend_options)
                 is_whole_head_gdn = False
                 for call in spec.get("calls", ()):
                     node = self.ir_module.node_map.get(call)
@@ -1099,8 +1135,8 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 bindings = spec.get("argument_bindings")
                 stream_contract=spec.get('continuous_stream_contract', {})
                 if stream_contract.get('q8_aligned'):
-                    properties=_torch().cuda.get_device_properties(self._device)
-                    if grid[0] > stream_contract.get("resident_ctas_per_sm",6)*properties.multi_processor_count:
+                    cores = _device_core_count(_torch(), self._device)
+                    if grid[0] > stream_contract.get("resident_ctas_per_sm", 6) * cores:
                         raise ArtifactError(f'Q8 polling grid {grid[0]} exceeds six-CTA resident capacity')
                 if frozen is None:
                     instance = prepare_jit_kernel(
@@ -2853,8 +2889,36 @@ def _torch_dtype(torch, dtype):
         raise ArtifactError(f"Runtime cannot materialize dtype {scalar!r}.") from error
 
 
+def _resolve_runtime_device(torch, device: str) -> str:
+    if device in ACCELERATOR_TYPES:
+        return f"{device}:{device_namespace(torch, device).current_device()}"
+    return device
+
+
+def _device_core_count(torch, device: str) -> int:
+    properties = device_namespace(torch, device).get_device_properties(device)
+    # The launch recipe's capacity uses the target topology's Cube core count.
+    if str(device).partition(":")[0] == "npu":
+        return int(properties.cube_core_num)
+    return int(properties.multi_processor_count)
+
+
 def _validate_artifact_device(torch, device: str, target: object) -> None:
     target = str(target or "")
+    if target == "ascend-910":
+        if str(device).partition(":")[0] != "npu":
+            raise RuntimeContractError(f"Executable target {target!r} requires an NPU, got {device!r}.")
+        try:
+            namespace = device_namespace(torch, device)
+        except ImportError as error:
+            raise RuntimeContractError("An Ascend artifact requires torch_npu.") from error
+        if not namespace.is_available():
+            raise RuntimeContractError(f"Executable target {target!r} requires a visible NPU.")
+        properties = namespace.get_device_properties(torch.device(device))
+        cube_cores = getattr(properties, "cube_core_num", None)
+        if not str(properties.name).startswith("Ascend910") or not cube_cores or cube_cores < 1:
+            raise RuntimeContractError(f"Artifact target {target!r} requires an Ascend 910, got {properties.name!r}.")
+        return
     if not device.startswith("cuda") or not torch.cuda.is_available():
         raise RuntimeContractError(f"Executable target {target!r} requires a CUDA-compatible device, got {device!r}.")
     # ROCm/HIP GPUs report through the "cuda" device namespace. An RDNA artifact

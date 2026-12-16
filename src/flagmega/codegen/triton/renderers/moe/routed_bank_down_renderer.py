@@ -5,6 +5,10 @@
 from math import prod
 
 from flagmega.errors import CodegenError
+from flagmega.ir.launch_recipe import TaskLaunchRecipe
+from flagmega.passes.tir.canonicalize_planar_routed_q4_weights import routed_planar_tile_n
+
+from .routed_bank_gate_up_renderer import routed_bank_schedule
 
 
 def routed_bank_down_call(raw):
@@ -20,8 +24,11 @@ def routed_bank_down_call(raw):
                 or abi["scalar_lane_count"] != 1 or abi["owner_count"] != 1 or abi["memory_sharing_scope"] != "chip"):
             raise CodegenError(f"Routed down {name!r} requires contiguous chip storage with one owner.")
     parameters = raw["parameters"]
+    mapping = parameters.get("task_mapping")
+    bank_abi = buffers[2]["abi"]
     return {
         "pointers": [_pointer(buffer) for buffer in buffers],
+        **routed_bank_schedule(raw, shapes[-1][1], shapes[0][1], shapes[1][1], buffers, gate_up=False),
         "hidden_size": shapes[0][1],
         "expert_rows": shapes[-1][1],
         "tile_n": parameters["tile_n"],
@@ -32,4 +39,12 @@ def routed_bank_down_call(raw):
         "vector_source": buffers[0]["abi"]["alignment_bytes"] % 16 == 0,
         "vector_result": buffers[-1]["abi"]["alignment_bytes"] % 16 == 0,
         "bank_aligned": buffers[2]["abi"]["alignment_bytes"] % 8 == 0,
+        "routes": shapes[1][1],
+        "blk_blocks": parameters.get("blk_blocks"),
+        "num_stages": parameters.get("num_stages", 1),
+        "hoist_x": parameters.get("hoist_x", False),
+        "planar_tile_n": routed_planar_tile_n(parameters, shapes[-1][1], shapes[0][1]),
+        "grid_ctas": TaskLaunchRecipe.from_data(mapping).task_count if mapping else None,
+        "bank_aligned_2b": bank_abi["alignment_bytes"] % 2 == bank_abi["pool_byte_offset"] % 2 == 0,
+        "weight_encoding": raw.get("semantic_attrs", {}).get("weight_encoding", "IQ4_XS"),
     }

@@ -89,6 +89,10 @@ def describe_tir_package(
             str(error), stage=error.stage, node_id=error.node_id
         ) from error
     verify_buffer_plan(module)
+    platform, architecture = module_template_target(module)
+    # Bind each callee's aligned subviews at launch. C220 cannot recover the
+    # base address of a dynamically rebased byte pool for a wide view.
+    pool_function_arguments = pool_function_arguments and platform != "ascend"
     package_plan = require_package_plan(module, "tir_call_graph")
     launch = module.metadata.get("launch_contract")
     if not isinstance(launch, Mapping):
@@ -122,6 +126,7 @@ def describe_tir_package(
             bindings[name]["call_abi"]["kernel_calls"],
             function_name=name,
             owned_pool_origins=owned_origins.get(name),
+            platform=platform,
         )
         for name in function_names
     }
@@ -133,6 +138,7 @@ def describe_tir_package(
         encoded_calls = {
             name: prepare_kernel_calls(bindings[name]["call_abi"]["kernel_calls"], function_name=name,
                                        readonly_device_views=nvidia_readonly_plan.views,
+                                       platform=platform,
                                        owned_pool_origins=owned_origins.get(name))
             for name in function_names
         }
@@ -320,7 +326,6 @@ def describe_tir_package(
                 call["partial_owner_count"] = 1
                 call["partial_owner_index"] = "0"
 
-    platform, architecture = module_template_target(module)
     readonly_layout = (None if nvidia_readonly_plan is None else
                        dict(nvidia_readonly_plan.data["device_layout"]))
     if platform == "corex" and architecture == "bi_v150" and int(plan_launch["num_warps"]) == 16:

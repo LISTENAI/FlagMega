@@ -37,7 +37,7 @@ FROZEN_FILE = "task.frozen.yaml"
 FROZEN_SHA_FILE = "task.frozen.sha256"
 EXAMPLE_FILE = Path(__file__).with_name("assets") / "task.example.yaml"
 
-DEVICE_VENDORS = ("nvidia", "amd", "iluvatar")
+DEVICE_VENDORS = ("nvidia", "amd", "iluvatar", "ascend")
 METRIC_DIRECTIONS = ("higher", "lower")
 WORKLOAD_MODES = ("decode", "prefill")
 VERIFIER_MODES = ("async", "sync", "none")

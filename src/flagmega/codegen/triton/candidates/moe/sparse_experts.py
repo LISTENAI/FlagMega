@@ -9,6 +9,7 @@ from flagmega.codegen.triton.renderers.moe.mma import supports_block_fp8_wgmma
 from flagmega.codegen.triton.renderers.moe.routed import encoding_for
 from flagmega.errors import CodegenError
 from flagmega.ir import DType, DistributedType, VectorType, local_tensor_type, local_shard_descriptor, logical_type
+from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.ops.core import get_definition
 from flagmega.ir.ops.nn.moe.routed_experts import ROUTED_STAGES
 
@@ -40,6 +41,13 @@ class SparseExpertsCandidateProvider:
             dtype = element_type(logical_type(context.module.node_map[weight.read(node.inputs)].type).dtype)
             if dtype == DType.FLOAT8_E4M3FN or node.attrs.get("activation_quantization", "dynamic_fp8") != "none":
                 facts["requires"] = ("fp8",)
+        if getattr(context.target, "codegen_platform", None) == "ascend":
+            for parameter in get_definition(node.op).input_parameters:
+                if parameter.name.endswith(("_weight", "_proj_scale")):
+                    tensor = tensor_of(context.module.node_map[parameter.read(node.inputs)].type)
+                    if tensor.dtype.value == "float8_e4m3fn" or (
+                            parameter.name.endswith("_proj_scale") and tensor.rank > 2):
+                        return None
         candidates = tuple(
             context.configure_implementation(implementation, facts=facts)
             for implementation in context.implementations(family, node=node, indexing="local", rounding="explicit")

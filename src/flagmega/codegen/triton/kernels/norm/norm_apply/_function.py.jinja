@@ -36,7 +36,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
         norm_apply_variance = tl.maximum(norm_apply_variance, 0.0)
 {% if call.accurate_math %}
-        norm_apply_inverse_std = libdevice.rsqrt(
+        norm_apply_inverse_std = {{ "tl" if platform | default("") == "ascend" else "libdevice" }}.rsqrt(
 {% else %}
         norm_apply_inverse_std = tl.rsqrt(
 {% endif %}

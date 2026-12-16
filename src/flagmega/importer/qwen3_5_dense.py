@@ -186,7 +186,7 @@ class Qwen35DenseImporter:
         info = self.checkpoint.tensor_info(key)
         if info.shape != shape:
             raise ImporterError(f'Tensor {key!r} requires shape {shape}, got {info.shape}.')
-        if info.quant_type not in (None, 'IQ4_XS', 'Q4_K'):
+        if info.quant_type not in (None, 'IQ4_XS', 'Q4_K', 'Q4_0', 'Q8_0'):
             raise ImporterError(f'Unsupported GGUF encoding {info.quant_type!r} for {key!r}.')
         return info
 

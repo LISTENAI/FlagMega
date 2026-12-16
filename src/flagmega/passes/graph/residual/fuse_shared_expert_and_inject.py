@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Recognize native SwiGLU projections and the shared residual stream update."""
 
+from collections import Counter
 from dataclasses import replace
 from math import isfinite
 
@@ -9,8 +10,9 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir import DType, TensorType, verify_module
 from flagmega.ir.execution_mesh import ExecutionMesh
 from flagmega.ir.ops.nn.residual.gated_residual_inject import GatedResidualInject
-from flagmega.ir.ops.nn.quantized.swiglu_block_scaled_matmul import SwigluBlockScaledMatMul
+from flagmega.ir.ops.nn.quantized.swiglu_block_scaled_matmul import PROJECTION_MODES, SwigluBlockScaledMatMul
 from flagmega.ir.ops.tensors.slice import Slice
+from flagmega.passes.graph.residual.form_hyper_inject import match_gated_segments
 from flagmega.rules.neutral._utility import make_node
 from flagmega.rules.rewriter import DataflowRewriter
 
@@ -49,17 +51,20 @@ def _replacement(op, node, inputs, attrs, mesh):
     return replacement if replacement.type == node.type else None
 
 
-def _iq4_projection(node, nodes):
+def _quantized_projection(node, nodes, encoding, readonly):
     attrs = node.attrs
-    if (_plain(node, "math.block_scaled_matmul")
-            and (attrs.get("weight_encoding"), attrs.get("weight_block_n"), attrs.get("weight_block_k"),
-                 attrs.get("activation_quantization")) == ("IQ4_XS", 1, 256, "ggml_q8_1_fp32")
-            and not (attrs.get("weight_dequant_dtype") or attrs.get("output_lanes"))):
+    block, modes = PROJECTION_MODES[encoding]
+    if (_plain(node, "math.block_scaled_matmul") and attrs.get("weight_encoding") == encoding
+            and (attrs.get("weight_block_n"), attrs.get("weight_block_k")) == (1, block)
+            and attrs.get("activation_quantization", "dynamic_fp8") in modes
+            and attrs.get("output_data_type", "float32") == "float32"
+            and not (attrs.get("weight_dequant_dtype") or attrs.get("output_lanes"))
+            and (readonly is None or readonly(node.inputs[1]))):
         return _operands(node, node.op, nodes)
     return ()
 
 
-def _swiglu(node, nodes):
+def _swiglu(node, nodes, encoding, readonly):
     for activated, up in _commuted(node, "math.mul", nodes):
         gate = _operands(activated, "math.silu", nodes)
         explicit = False
@@ -73,10 +78,15 @@ def _swiglu(node, nodes):
             if gate is None:
                 continue
             explicit = True
-        lhs, rhs = _iq4_projection(gate, nodes), _iq4_projection(up, nodes)
-        if lhs and rhs and lhs[0].id == rhs[0].id and gate.type == up.type == node.type:
-            return _replacement(SwigluBlockScaledMatMul.op_name, node, (*lhs, *rhs[1:]),
-                                {"explicit_sigmoid": explicit}, ExecutionMesh.dynamic())
+        lhs = _quantized_projection(gate, nodes, encoding, readonly)
+        rhs = _quantized_projection(up, nodes, encoding, readonly)
+        mode = gate.attrs.get("activation_quantization", "dynamic_fp8")
+        if (lhs and rhs and lhs[0].id == rhs[0].id and gate.type == up.type == node.type
+                and mode == up.attrs.get("activation_quantization", "dynamic_fp8")):
+            return _replacement(SwigluBlockScaledMatMul.op_name, node, (*lhs, *rhs[1:]), {
+                "explicit_sigmoid": explicit, "weight_encoding": encoding,
+                "weight_block_k": PROJECTION_MODES[encoding][0], "activation_quantization": mode,
+            }, ExecutionMesh.dynamic())
     return None
 
 
@@ -134,8 +144,21 @@ def _injection_gate(gate, nodes):
     return gate, {}
 
 
-def _epilogue(node, nodes):
+def _inject_operands(node, nodes, uses):
     operands = _operands(node, "nn.hyper_inject", nodes)
+    if operands:
+        return operands
+    for streams, concat in _commuted(node, "math.add", nodes):
+        if streams.type == concat.type and len(concat.inputs) == 4:
+            matched = match_gated_segments(concat, nodes, uses)
+            if matched is not None:
+                merged, injection, _ = matched
+                return streams, merged, injection
+    return ()
+
+
+def _epilogue(node, nodes, uses, encoding, readonly):
+    operands = _inject_operands(node, nodes, uses)
     if not operands:
         return None
     streams, merged, injection = operands
@@ -152,16 +175,26 @@ def _epilogue(node, nodes):
                 if projection.op == SwigluBlockScaledMatMul.op_name and projection.inputs[0] == weight.id:
                     activation, weight = weight, activation
             gate, attrs = _injection_gate(injection, nodes)
-            return _replacement(GatedResidualInject.op_name, node, (streams, activation, weight, down, routed, gate),
+            extra = ()
+            if encoding == "Q4_0":
+                projection = _quantized_projection(down, nodes, encoding, readonly)
+                if not projection or projection[0].op != SwigluBlockScaledMatMul.op_name:
+                    continue
+                attrs["down_activation_quantization"] = down.attrs.get("activation_quantization", "dynamic_fp8")
+                down, *extra = projection
+            return _replacement(GatedResidualInject.op_name, node,
+                                (streams, activation, weight, down, routed, gate, *extra),
                                 {**attrs, "gate_reduction": reduction}, ExecutionMesh.fixed((1,)))
     return None
 
 
-def fuse_shared_expert_and_inject(module):
+def fuse_shared_expert_and_inject(module, *, encoding="IQ4_XS", readonly=None):
+    uses = Counter(value for node in module.nodes for value in node.inputs)
     nodes = dict(module.node_map)
     changed = False
     for node in module.nodes:
-        replacement = _swiglu(node, nodes) if node.op == "math.mul" else _epilogue(node, nodes)
+        replacement = (_swiglu(node, nodes, encoding, readonly) if node.op == "math.mul"
+                       else _epilogue(node, nodes, uses, encoding, readonly))
         if replacement is not None:
             nodes[node.id] = replacement
             changed = True

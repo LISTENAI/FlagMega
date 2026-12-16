@@ -1,0 +1,248 @@
+# flagmega-kernel: qsa_indexer/decode_phased platform=ascend architecture=c220
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+from triton.language.extra.cann.extension import extract_slice as _flagmega_extract_slice, get_element as _flagmega_get_element, insert_slice as _flagmega_insert_slice, sort as _flagmega_cann_sort
+
+{% for call in render_calls if call.family == "qsa_indexer" and call.variant == "decode_phased" %}
+{% set phase = ("merge" if call.whole_head_phase == "core" else call.whole_head_phase) if call.parallel_merge else call.qsa_phase %}
+{% if phase == "score" %}
+@triton.jit
+def {{ call.symbol }}__score(query_ptr, cache, table, layer, norm, rank_keys, n_groups):
+    d = tl.arange(0, {{ call.dim_tile }})
+    h = tl.arange(0, {{ call.head_tile }})
+{% if not call.score_page_tile %}
+    token = tl.arange(0, {{ call.ratio_tile }})
+{% endif %}
+    groups_in_tile = tl.arange(0, {{ call.score_tile }})
+    scale = 1.0 + tl.load(norm + d, d < {{ call.dim }}, 0.).to(tl.float32)
+    half: tl.constexpr = {{ call.rotary_half }}
+{% if call.slice_rotary %}
+    lane = tl.arange(0, half)
+    frequency = tl.full((half,), 1.0, tl.float32)
+{% else %}
+    lane = d % half
+    frequency = tl.full(({{ call.dim_tile }},), 1.0, tl.float32)
+{% endif %}
+{% for value in call.frequencies[1:] %}
+    frequency = tl.where(lane == {{ loop.index }}, {{ value }}, frequency)
+{% endfor %}
+    query = tl.load(query_ptr + h[:, None] * {{ call.dim }} + d[None, :],
+                    (h[:, None] < {{ call.heads }}) & (d[None, :] < {{ call.dim }}), 0.).to(tl.float32)
+    for start in tl.range(tl.program_id(0) * {{ call.score_tile }}, n_groups, {{ call.score_tasks * call.score_tile }}):
+        groups = start + groups_in_tile
+{% if call.score_page_tile %}
+        # Each tile occupies rows of a single page. Read those rows by DMA.
+        first = start * {{ call.ratio }}
+        logical_page = first // {{ call.page_size }}
+        page = tl.load(table + logical_page).to(tl.int64)
+        base = page * {{ call.cache_strides[0] }} + layer * {{ call.cache_strides[1] }}
+        rows = tl.minimum({{ call.page_size }}, n_groups * {{ call.ratio }} - logical_page * {{ call.page_size }})
+        key_ptr = tl.make_block_ptr(
+            cache + base, (rows, {{ call.dim }}), ({{ call.cache_strides[3] }}, 1),
+            (first % {{ call.page_size }}, 0),
+            ({{ call.score_tile * call.ratio }}, {{ call.dim_tile }}), (1, 0))
+        keys = tl.load(key_ptr, boundary_check={{ "(0,)" if call.dim == call.dim_tile else "(0, 1)" }},
+                       padding_option="zero").reshape({{ call.score_tile }}, {{ call.ratio }}, {{ call.dim_tile }}).to(tl.float32)
+{% else %}
+        positions = groups[:, None] * {{ call.ratio }} + token[None, :]
+        live = (groups[:, None] < n_groups) & (token[None, :] < {{ call.ratio }})
+        page = tl.load(table + positions // {{ call.page_size }}, live, 0).to(tl.int64)
+        base = (page * {{ call.cache_strides[0] }} + layer * {{ call.cache_strides[1] }}
+                + (positions % {{ call.page_size }}) * {{ call.cache_strides[3] }})
+        keys = tl.load(cache + base[:, :, None] + d[None, None, :],
+                       live[:, :, None] & (d[None, None, :] < {{ call.dim }}), 0.).to(tl.float32)
+{% endif %}
+        pooled = (tl.sum(keys, 1) / {{ call.ratio }}).to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(pooled * pooled, 1) / {{ call.dim }} + {{ call.epsilon }})
+        key = (pooled * inv_rms[:, None] * scale[None, :]).to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+        angle = (groups * {{ call.ratio }})[:, None].to(tl.float32) * frequency[None, :]
+{% if call.slice_rotary %}
+        cos = tl.cos(angle)
+        sin = tl.sin(angle)
+        lo = _flagmega_extract_slice(key, (0, 0), ({{ call.score_tile }}, half), (1, 1))
+        hi = _flagmega_extract_slice(key, (0, half), ({{ call.score_tile }}, half), (1, 1))
+        rotated = _flagmega_insert_slice(key, lo * cos - hi * sin, (0, 0), ({{ call.score_tile }}, half), (1, 1))
+        rotated = _flagmega_insert_slice(rotated, hi * cos + lo * sin, (0, half), ({{ call.score_tile }}, half), (1, 1))
+{% else %}
+        partner = tl.where(d < half, d + half, tl.where(d < 2 * half, d - half, d))
+        partner = tl.broadcast_to(partner[None, :], ({{ call.score_tile }}, {{ call.dim_tile }}))
+        paired = tl.gather(key, partner, 1)
+        paired = tl.where(d[None, :] < half, -paired, paired)
+        rotated = tl.where(d[None, :] < 2 * half, key * tl.cos(angle) + paired * tl.sin(angle), key)
+{% endif %}
+        rotated = rotated.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+        scores = tl.sum(query[None, :, :] * rotated[:, None, :], 2)
+        score = tl.sum(tl.where(scores > 0., scores, 0.), 1) * {{ call.scale }}
+        # Scores are nonnegative. Their signed FP32 bit patterns have the
+        # same order and leave -1 available for masked lanes.
+        key_bits = tl.where(score > 0., score, 0.).to(tl.int32, bitcast=True)
+        tl.store(rank_keys + groups, key_bits, groups < n_groups)
+
+{% elif phase == "merge" and call.can_rank %}
+{% if call.parallel_merge %}
+@triton.jit
+def {{ call.symbol }}__parallel_select(rank_keys, result, length, n_groups, start):
+    lanes = tl.arange(0, {{ call.parallel_rank_tile }})
+    winners: tl.constexpr = {{ call.budget // call.ratio }}
+    key = tl.load(rank_keys + lanes, lanes < n_groups, -1)
+    threshold = tl.full((), 0, tl.int32)
+    greater = tl.sum((key > 0).to(tl.int32), 0)
+    if greater > winners:
+        scores = tl.where(lanes < n_groups, key.to(tl.float32, bitcast=True), -1.)
+        ordered = _flagmega_cann_sort(scores, descending=True)
+        threshold = _flagmega_get_element(ordered, (winners - 1,)).to(tl.int32, bitcast=True)
+
+    # A worker owns consecutive input groups. Compute the global count and
+    # the two prefix counts together. Each is smaller than the rank tile.
+    bits: tl.constexpr = {{ call.rank_count_bits }}
+    field: tl.constexpr = (1 << bits) - 1
+    before = lanes < start
+    packed = tl.where(key > threshold, 1 + (before.to(tl.int32) << bits),
+                      (before & (key == threshold)).to(tl.int32) << (2 * bits))
+    counts = tl.sum(packed, 0)
+    greater_before = (counts >> bits) & field
+    ties_before = counts >> (2 * bits)
+    ties_left = winners - (counts & field)
+    cursor = greater_before + tl.minimum(ties_before, ties_left)
+    slot = tl.arange(0, {{ call.merge_group_tile }})
+    group = start + slot
+    chunk = _flagmega_extract_slice(key, (start,), ({{ call.merge_group_tile }},), (1,))
+    tie = chunk == threshold
+    ties = tl.cumsum(tie.to(tl.int32), 0) + ties_before
+    keep = (chunk > threshold) | (tie & (ties <= ties_left))
+    count = tl.sum(keep.to(tl.int32), 0)
+    compact = _flagmega_cann_sort(tl.where(keep, group, n_groups).to(tl.float32)).to(tl.int32)
+    token = tl.arange(0, {{ call.ratio }})
+    tl.store(result + (cursor + slot[:, None]) * {{ call.ratio }} + token[None, :],
+             compact[:, None] * {{ call.ratio }} + token[None, :], slot[:, None] < count)
+{% if call.ratio > 1 %}
+    if start == 0:
+        tail = n_groups * {{ call.ratio }} + token
+        tl.store(result + {{ call.budget }} + token, tl.where(tail < length, tail, -1), token < {{ call.ratio - 1 }})
+{% endif %}
+
+
+{% endif %}
+@triton.jit
+def {{ call.symbol }}__emit(result, group, key, live, threshold, remaining, cursor):
+    tie = live & (key == threshold)
+    ties = tl.cumsum(tie.to(tl.int32), 0)
+    keep = live & ((key > threshold) | (tie & (ties <= remaining)))
+    rank = tl.cumsum(keep.to(tl.int32), 0) + cursor - 1
+{% if call.ratio_tile <= 8 %}
+    token = tl.arange(0, {{ call.ratio_tile }})
+    tl.store(result + rank[:, None] * {{ call.ratio }} + token[None, :],
+             group[:, None] * {{ call.ratio }} + token[None, :],
+             keep[:, None] & (token[None, :] < {{ call.ratio }}))
+{% else %}
+    for token in tl.static_range({{ call.ratio }}):
+        tl.store(result + rank * {{ call.ratio }} + token, group * {{ call.ratio }} + token, keep)
+{% endif %}
+    return remaining - tl.sum(tie.to(tl.int32), 0), cursor + tl.sum(keep.to(tl.int32), 0)
+
+
+@triton.jit
+def {{ call.symbol }}__select(rank_keys, result, length, n_groups):
+    lanes = tl.arange(0, {{ call.rank_tile }})
+    winners: tl.constexpr = {{ call.budget // call.ratio }}
+    threshold = tl.full((), 0, tl.int32)
+    greater = tl.full((), 0, tl.int32)
+    if n_groups <= {{ call.rank_tile }}:
+        key = tl.load(rank_keys + lanes, lanes < n_groups, -1)
+        for i in tl.range(0, 31):
+            bit = 1 << (30 - i)
+            trial = threshold | bit
+            count = tl.sum((key >= trial).to(tl.int32), 0)
+            threshold = tl.where(count >= winners, trial, threshold)
+        greater = tl.sum((key > threshold).to(tl.int32), 0)
+        remaining = winners - greater
+        cursor = tl.full((), 0, tl.int32)
+{% if call.rank_tile > 512 %}
+        # Prefix scans have more live temporaries than the threshold reduction.
+        # Scan bounded slices of the resident keys, without rereading them.
+        for start in tl.range(0, n_groups, 512):
+            group = start + tl.arange(0, 512)
+            keys = _flagmega_extract_slice(key, (start,), (512,), (1,))
+            remaining, cursor = {{ call.symbol }}__emit(
+                result, group, keys, group < n_groups, threshold, remaining, cursor)
+{% else %}
+        {{ call.symbol }}__emit(result, lanes, key, lanes < n_groups, threshold, remaining, cursor)
+{% endif %}
+    else:
+        # Bound UB usage when the context exceeds one rank tile.
+        for i in tl.range(0, 31):
+            bit = 1 << (30 - i)
+            trial = threshold | bit
+            count = tl.full((), 0, tl.int32)
+            for start in tl.range(0, n_groups, {{ call.rank_tile }}):
+                group = start + lanes
+                key = tl.load(rank_keys + group, group < n_groups, -1)
+                count += tl.sum((key >= trial).to(tl.int32), 0)
+            threshold = tl.where(count >= winners, trial, threshold)
+        for start in tl.range(0, n_groups, {{ call.rank_tile }}):
+            group = start + lanes
+            key = tl.load(rank_keys + group, group < n_groups, -1)
+            greater += tl.sum((key > threshold).to(tl.int32), 0)
+        remaining = winners - greater
+        cursor = tl.full((), 0, tl.int32)
+        emit_lanes = tl.arange(0, {{ [call.rank_tile, 512] | min }})
+        for start in tl.range(0, n_groups, {{ [call.rank_tile, 512] | min }}):
+            group = start + emit_lanes
+            live = group < n_groups
+            key = tl.load(rank_keys + group, live, -1)
+            remaining, cursor = {{ call.symbol }}__emit(result, group, key, live, threshold, remaining, cursor)
+{% if call.ratio > 1 %}
+    token = tl.arange(0, {{ call.ratio_tile }})
+    tail = n_groups * {{ call.ratio }} + token
+    tl.store(result + {{ call.budget }} + token, tl.where(tail < length, tail, -1),
+             token < {{ call.ratio - 1 }})
+{% endif %}
+{% endif %}
+
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    length = tl.load({{ call.position }}).to(tl.int32) + 1
+    n_groups = length // {{ call.ratio }}
+{% if phase == "score" %}
+    if n_groups * {{ call.ratio }} > {{ call.budget }}:
+        {{ call.symbol }}__score({{ call.query }}, {{ call.cache }}, {{ call.table }}, {{ call.layer }},
+                                 {{ call.norm }}, {{ call.rank_keys }}, n_groups)
+{% elif phase == "order" %}
+    if (n_groups * {{ call.ratio }} > {{ call.budget }}) & ({{ call.writer_active }}):
+        slot = tl.arange(0, {{ call.winner_tile }})
+        group = tl.load({{ call.result }} + slot * {{ call.ratio }}, slot < {{ call.budget // call.ratio }}, 0) // {{ call.ratio }}
+        score = tl.load({{ call.rank_keys }} + group, slot < {{ call.budget // call.ratio }}, -1)
+        token = tl.arange(0, {{ call.ratio_tile }})
+        for rank in tl.range(0, {{ call.budget // call.ratio }}):
+            best = tl.max(score, 0)
+            winner = tl.min(tl.where(score == best, group, n_groups), 0)
+            score = tl.where(group == winner, -1, score)
+            tl.store({{ call.result }} + rank * {{ call.ratio }} + token, winner * {{ call.ratio }} + token,
+                     token < {{ call.ratio }})
+{% else %}
+{% if call.parallel_merge %}
+    pid = tl.program_id(0)
+    if {{ call.writer_active }}:
+        if (n_groups * {{ call.ratio }} > {{ call.budget }}) & (n_groups <= {{ call.parallel_rank_tile }}):
+            start = pid * {{ call.merge_group_tile }}
+            if start < n_groups:
+                {{ call.symbol }}__parallel_select({{ call.rank_keys }}, {{ call.result }}, length, n_groups, start)
+        elif pid == 0:
+            if n_groups * {{ call.ratio }} > {{ call.budget }}:
+                {{ call.symbol }}__select({{ call.rank_keys }}, {{ call.result }}, length, n_groups)
+            else:
+                slot = tl.arange(0, {{ call.output_tile }})
+                tl.store({{ call.result }} + slot, tl.where(slot < length, slot, -1), slot < {{ call.width }})
+{% else %}
+    if {{ call.writer_active }}:
+{% if call.can_rank %}
+        if n_groups * {{ call.ratio }} > {{ call.budget }}:
+            {{ call.symbol }}__select({{ call.rank_keys }}, {{ call.result }}, length, n_groups)
+        else:
+{% endif %}
+{{ "            " if call.can_rank else "        " }}slot = tl.arange(0, {{ call.output_tile }})
+{{ "            " if call.can_rank else "        " }}tl.store({{ call.result }} + slot, tl.where(slot < length, slot, -1), slot < {{ call.width }})
+{% endif %}
+{% endif %}
+
+{% endfor %}

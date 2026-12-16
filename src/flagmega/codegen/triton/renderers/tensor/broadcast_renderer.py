@@ -24,7 +24,7 @@ def broadcast_to_call(raw):
     if BroadcastTo.infer_call_type((Node("source", "builtin.var", (), input_type), ), attrs) != output_type:
         raise CodegenError("BroadcastTo ABI does not match the operation's owner mapping.")
     input_tensor, output_tensor = tensor_of(input_type), tensor_of(output_type)
-    domain = _scalar_local_domain(result["abi"], "_fm_offsets")
+    domain = _scalar_local_domain(result["abi"], "_fm_offsets", bounded=True)
     offset = output_tensor.rank - input_tensor.rank
     coordinates = tuple("0" if dim.is_fixed and dim.fixed_value == 1 else domain["local_coordinates"][axis + offset]
                         for axis, dim in enumerate(input_tensor.shape))
@@ -59,11 +59,13 @@ def broadcast_to_call(raw):
         "scalar_value":
         source_value,
         "source_offset":
-        None if scalar else emit_local_scalar_offset(source["abi"], coordinates, lane_coordinate=source_lane),
+        None if scalar else emit_local_scalar_offset(source["abi"], coordinates, lane_coordinate=source_lane,
+                                                     bounded_vars=domain.get("bounded_vars")),
         "result":
         _pointer(result),
         "result_offset":
-        emit_local_scalar_offset(result["abi"], domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"]),
+        emit_local_scalar_offset(result["abi"], domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"],
+                                 bounded_vars=domain.get("bounded_vars")),
         "capacity":
         domain["capacity"],
         "active":

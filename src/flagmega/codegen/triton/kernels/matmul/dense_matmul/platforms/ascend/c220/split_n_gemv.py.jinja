@@ -1,0 +1,29 @@
+# flagmega-kernel: dense_matmul/split_n_gemv platform=ascend architecture=c220
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro accumulate(call, indent) %}
+{{ indent }}_fm_k_mask = (_fm_k < {{ call.k }}) & ({{ call.source_active }})
+{{ indent }}_fm_x = tl.load({{ call.source }} + ({{ call.source_offset }}), mask=_fm_k_mask, other=0.0)
+{{ indent }}_fm_w = tl.load({{ call.weight }} + ({{ call.weight_offset_2d }}),
+{{ indent }}                   mask=_fm_n_mask[:, None] & _fm_k_mask[None, :], other=0.0)
+{{ indent }}_fm_acc = tl.fma(_fm_w, _fm_x[None, :], _fm_acc)
+{% endmacro %}
+{% for call in render_calls if call.family == "dense_matmul" and call.variant == "split_n_gemv" %}
+{{ entry.kernel_decorator(call, prefer_inline=true) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    _fm_base_n = tl.program_id(0) * {{ call.tile_n }}
+    _fm_n = _fm_base_n + tl.arange(0, {{ call.tile_n }})
+    _fm_n_mask = (_fm_n < {{ call.n }}) & ({{ call.result_active }})
+    _fm_acc = tl.full(({{ call.tile_n }}, {{ call.block_k }}), 0.0, tl.float32)
+{% if call.k <= call.block_k %}
+    _fm_k = tl.arange(0, {{ call.block_k }})
+{{ accumulate(call, "    ") }}
+{% else %}
+    for _fm_block in tl.range(0, {{ (call.k + call.block_k - 1) // call.block_k }}):
+        _fm_k = _fm_block * {{ call.block_k }} + tl.arange(0, {{ call.block_k }})
+{{ accumulate(call, "        ") }}
+{% endif %}
+    _fm_result = tl.sum(_fm_acc, axis=1)
+    tl.store({{ call.result }} + ({{ call.result_offset }}), _fm_result,
+             mask=_fm_n_mask & ({{ call.writer_active }}))
+{% endfor %}

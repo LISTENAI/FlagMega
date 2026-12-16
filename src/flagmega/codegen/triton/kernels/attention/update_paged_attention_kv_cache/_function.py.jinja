@@ -1,10 +1,25 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == cache_update_family and call.variant in ("decode", "decode_local") %}
-@triton.jit(noinline=True)
+{% set cache_value = "cache_value" if call.shared_kv else "_fm_cache_value" %}
+{{ "@triton.jit" if platform | default("") == "ascend" else "@triton.jit(noinline=True)" }}
 def {{ call.symbol }}__write({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     cache_position = tl.load({{ call.sequence_lengths }}).to(tl.int64)
+{% if call.token_row %}
+    for cache_token in {{ "tl.static_range" if call.num_tokens == 1 else "tl.range" }}({{ call.num_tokens }}):
+        cache_token_position = cache_position + cache_token
+        cache_physical_block = tl.load({{ call.block_table }} + cache_token_position // {{ call.block_size }}).to(tl.int64)
+        cache_offsets = tl.arange(0, {{ call.token_row.tile }})
+        cache_mask = cache_offsets < {{ call.token_row.width }}
+        cache_destination = (
+            (((cache_physical_block * {{ call.num_layers }} + {{ call.layer_id }})
+              * 2 + {{ call.cache_index }}) * {{ call.block_size }}
+             + cache_token_position % {{ call.block_size }}) * {{ call.token_row.width }}
+            + cache_offsets
+        )
+        {{ cache_value }} = tl.load({{ call.slots }} + ({{ call.token_row.slots_offset }}), mask=cache_mask, other=0.0)
+{% else %}
     for cache_start in tl.range(0, {{ call.local_capacity }}, {{ call.tile }}):
         cache_offsets = cache_start + tl.arange(0, {{ call.tile }})
         cache_mask = (
@@ -25,21 +40,15 @@ def {{ call.symbol }}__write({{ call.signature }}):
                + cache_block_offset) * {{ call.num_kv_heads }} + cache_head)
              * {{ call.head_dim }} + cache_dimension)
         )
+        {{ cache_value }} = tl.load({{ call.slots }} + ({{ call.slots_offset }}), mask=cache_mask, other=0.0)
+{% endif %}
+{% if call.round_cache_dtype %}
+        {{ cache_value }} = {{ cache_value }}.to({{ call.round_cache_dtype }}, fp_downcast_rounding="rtne")
+{% endif %}
+        tl.store({{ call.kv_cache }} + cache_destination, {{ cache_value }}, mask=cache_mask)
 {% if call.shared_kv %}
-        cache_value = tl.load({{ call.slots }} + ({{ call.slots_offset }}), mask=cache_mask, other=0.0)
-        tl.store({{ call.kv_cache }} + cache_destination, cache_value, mask=cache_mask)
         tl.store({{ call.kv_cache }} + cache_destination
-                 + {{ call.block_size * call.num_kv_heads * call.head_dim }}, cache_value, mask=cache_mask)
-{% else %}
-        tl.store(
-            {{ call.kv_cache }} + cache_destination,
-            tl.load(
-                {{ call.slots }} + ({{ call.slots_offset }}),
-                mask=cache_mask,
-                other=0.0,
-            ),
-            mask=cache_mask,
-        )
+                 + {{ call.block_size * call.num_kv_heads * call.head_dim }}, {{ cache_value }}, mask=cache_mask)
 {% endif %}
     if {{ call.metadata_writer_active }}:
         tl.store({{ call.slot_mapping }}, cache_position)
@@ -47,7 +56,7 @@ def {{ call.symbol }}__write({{ call.signature }}):
         tl.store({{ call.query_start_loc }} + 1, {{ call.num_tokens }})
 
 
-@triton.jit(noinline=True)
+{{ "@triton.jit" if platform | default("") == "ascend" else "@triton.jit(noinline=True)" }}
 def {{ call.symbol }}__advance({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     if {{ call.metadata_writer_active }}:

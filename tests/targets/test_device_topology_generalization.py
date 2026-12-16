@@ -82,3 +82,17 @@ def test_shared_memory_ring_shrinks_on_sm120():
         assert ring.maximum_nbytes == 65536
         assert sum(workspace.maximum_nbytes for workspace in impl.shared_workspaces) <= machine.capability.max_shared_memory_bytes
     assert any(len(impl.shared_workspaces) == 1 for impl in matches)
+
+
+@pytest.mark.parametrize(("target_name", "preset"), [
+    ("NvidiaSm90Target", "ascend-910b-20aic"),
+    ("Ascend910Target", "nvidia-h800-sxm"),
+])
+def test_topology_rejects_cross_platform_presets(target_name, preset):
+    from flagmega import targets
+
+    target = getattr(targets, target_name)
+    with pytest.raises(IRSchemaError, match="does not match"):
+        target(topology=preset)
+    with pytest.raises(IRSchemaError, match="does not match"):
+        target().with_topology(preset)

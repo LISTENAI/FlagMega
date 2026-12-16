@@ -28,6 +28,8 @@ def compilation_options(
         options["enable_fp_fusion"] = False
     # Pipeline depth is an explicit, checked option. It must not change when
     # an artifact is loaded in a different process environment.
+    if num_stages is None and target.startswith("ascend-"):
+        num_stages = 1
     if num_stages is not None:
         if type(num_stages) is not int or not 1 <= num_stages <= 8:
             raise ValueError(f"num_stages must be in [1, 8], got {num_stages}")
@@ -35,7 +37,7 @@ def compilation_options(
     # The ptxas occupancy flag (--minnctapersm) is NVIDIA-only; COREX has no
     # equivalent and the AMD/RDNA backend rejects it. RDNA compiles correctly
     # with just the warp count (occupancy tuning is a later performance pass).
-    if target != "iluvatar-bi-v150" and not target.startswith("amd-"):
+    if target.startswith("nvidia-"):
         options["ptx_options"] = f"--minnctapersm={contract.resident_blocks_per_sm}"
     # BI-V150 does not implement the CUDA cooperative-launch admission API.
     # Its grid barriers use the backend global-atomic protocol and ordinary

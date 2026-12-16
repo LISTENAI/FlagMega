@@ -1,18 +1,30 @@
 # flagmega-kernel: concat/local platform=generic
 {% if render_calls is defined %}
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro copy_tile(input, call) -%}
+_fm_offsets = _fm_start + tl.arange(0, {{ call.tile }})
+_fm_mask = (_fm_offsets < {{ input.capacity }}){{ entry.and_mask(input.active) }}
+_fm_value = tl.load({{ input.source }} + ({{ entry.vector_offset(input.input_offset, "_fm_offsets") }}), mask=_fm_mask, other=0.0)
+tl.store({{ call.result }} + ({{ entry.vector_offset(input.output_offset, "_fm_offsets") }}), _fm_value, mask=_fm_mask{{ entry.and_mask(call.writer_active) }})
+{%- endmacro %}
 {% for call in render_calls %}
 {% if call.family == "concat" %}
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if platform | default("") == "ascend" and tasks_per_owner | default(1) > 1 %}
+    for _fm_tile in tl.range(_flagmega_task_index.to(tl.int32), {{ call.total_tiles }}, {{ tasks_per_owner }}):
+{% for input in call.entries %}
+        {{ "if" if loop.first else "elif" }} _fm_tile < {{ input.tile_end }}:
+            _fm_start = (_fm_tile - {{ input.tile_start }}) * {{ call.tile }}
+{{ copy_tile(input, call) | indent(12, true) }}
+{% endfor %}
+{% else %}
 {% for input in call.entries %}
     for _fm_start in tl.range(0, {{ input.capacity }}, {{ call.tile }}):
-        _fm_offsets = _fm_start + tl.arange(0, {{ call.tile }})
-        _fm_mask = (_fm_offsets < {{ input.capacity }}) & ({{ input.active }})
-        _fm_value = tl.load({{ input.source }} + ({{ input.input_offset }}), mask=_fm_mask, other=0.0)
-        tl.store({{ call.result }} + ({{ input.output_offset }}), _fm_value, mask=_fm_mask & ({{ call.writer_active }}))
+{{ copy_tile(input, call) | indent(8, true) }}
 {% endfor %}
+{% endif %}
 
 
 {% endif %}

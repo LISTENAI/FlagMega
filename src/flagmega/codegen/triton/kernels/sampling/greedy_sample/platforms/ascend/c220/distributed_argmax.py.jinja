@@ -1,0 +1,89 @@
+# flagmega-kernel: greedy_sample/distributed_argmax platform=ascend architecture=c220
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "greedy_sample" and call.variant == "distributed_argmax" %}
+{% do require_codegen(call.single_owner, "Ascend greedy sampling requires a single data owner.") %}
+{% if call.greedy_phase is defined %}
+@triton.jit
+def {{ call.symbol }}_reduce(values, indices, SENTINEL: tl.constexpr):
+    # NaN wins against every number, including positive infinity.
+    is_nan = values != values
+    numeric = tl.where(is_nan, -float("inf"), values)
+    maximum = tl.max(numeric, axis=0)
+    nan_index = tl.min(tl.where(is_nan, indices, SENTINEL), axis=0)
+    max_index = tl.min(tl.where(numeric == maximum, indices, SENTINEL), axis=0)
+    has_nan = nan_index < SENTINEL
+    return tl.where(has_nan, float("nan"), maximum), tl.where(has_nan, nan_index, max_index)
+
+
+{% if call.greedy_phase == "partials" %}
+@triton.jit
+def {{ call.symbol }}__partials({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    worker = tl.program_id(0).to(tl.int32)
+    first_offsets = worker * {{ call.tile }} + tl.arange(0, {{ call.tile }})
+    for batch_local in tl.{{ "static_range" if call.batch_capacity == 1 else "range" }}(0, {{ call.batch_capacity }}):
+        vocab_offsets = first_offsets
+        valid = {{ call.active }}
+        best = tl.load({{ call.logits }} + ({{ call.logits_offset }}), valid, other=-float("inf")).to(tl.float32)
+        best_indices = tl.where(valid, {{ call.logical_index }}, {{ call.vocab_size }}).to(tl.int32)
+{% if call.greedy_waves > 1 %}
+        # Each worker reads one contiguous tile per wave. Later waves have
+        # larger indices, so equal values and subsequent NaNs keep the first.
+        for wave in tl.{{ "static_range" if call.greedy_waves == 2 else "range" }}(1, {{ call.greedy_waves }}):
+            vocab_offsets = first_offsets + wave * {{ call.partial_owner_count * call.tile }}
+            valid = {{ call.active }}
+            values = tl.load({{ call.logits }} + ({{ call.logits_offset }}), valid, other=-float("inf")).to(tl.float32)
+            take_new = (valid) & (best == best) & ((values != values) | (values > best))
+            best = tl.where(take_new, values, best)
+            best_indices = tl.where(take_new, ({{ call.logical_index }}).to(tl.int32), best_indices)
+{% endif %}
+        maximum, index = {{ call.symbol }}_reduce(best, best_indices, {{ call.vocab_size }})
+        slot = batch_local * {{ call.partial_workspace_slots }} + worker
+        tl.store({{ call.partial_max }} + slot, maximum)
+        tl.store({{ call.partial_index }} + slot, index)
+
+{% else %}
+@triton.jit
+def {{ call.symbol }}__finalize({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    owners = tl.arange(0, triton.next_power_of_2({{ call.partial_owner_count }}))
+    valid = owners < {{ call.partial_owner_count }}
+    for result_batch in tl.{{ "static_range" if call.result_capacity == 1 else "range" }}(0, {{ call.result_capacity }}):
+        slot = result_batch * {{ call.partial_workspace_slots }} + owners
+        values = tl.load({{ call.partial_max }} + slot, valid, other=-float("inf"))
+        indices = tl.load({{ call.partial_index }} + slot, valid, other={{ call.vocab_size }})
+        _, index = {{ call.symbol }}_reduce(values, indices, {{ call.vocab_size }})
+        tl.store({{ call.result }} + ({{ call.result_offset }}), index,
+                 mask=({{ call.result_writer }}) & ({{ call.result_active }}))
+
+{% endif %}
+{% else %}
+{% do require_codegen(call.parameters.ascend_greedy_cores is not defined, "Ascend two-phase greedy sampling requires separate partial and finalize launches.") %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    for batch_local in tl.range(0, {{ call.batch_capacity }}):
+        best_value = -float("inf")
+        best_index = {{ call.vocab_size }}
+        best_nan = False
+        for vocab_start in tl.range(0, {{ call.local_capacity }}, {{ call.tile }}):
+            vocab_offsets = vocab_start + tl.arange(0, {{ call.tile }})
+            vocab_mask = (vocab_offsets < {{ call.local_capacity }}) & ({{ call.active }})
+            vocab_value = tl.load({{ call.logits }} + ({{ call.logits_offset }}),
+                                  mask=vocab_mask, other=-float("inf")).to(tl.float32)
+            nan_mask = vocab_mask & (vocab_value != vocab_value)
+            nan_lane = tl.argmax(nan_mask.to(tl.int32), axis=0).to(tl.int32)
+            tile_nan = tl.max(nan_mask.to(tl.int32), axis=0) > 0
+            candidate_values = tl.where(nan_mask, -float("inf"), vocab_value)
+            tile_lane = tl.argmax(candidate_values, axis=0).to(tl.int32)
+            tile_value = tl.max(candidate_values, axis=0)
+            tile_index = vocab_start + tl.where(tile_nan, nan_lane, tile_lane)
+            if (tile_nan & ~best_nan) | (~tile_nan & ~best_nan & ((tile_value > best_value) | ((tile_value == best_value) & (tile_index < best_index)))):
+                best_value = tile_value
+                best_index = tile_index
+                best_nan = tile_nan
+        result_batch = batch_local
+        tl.store({{ call.result }} + ({{ call.result_offset }}), best_index,
+                 mask=({{ call.result_writer }}) & ({{ call.result_active }}))
+{% endif %}
+{% endfor %}

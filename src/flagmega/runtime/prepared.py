@@ -8,11 +8,15 @@ call the compiled C launcher directly.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from math import prod
 from typing import Any, Sequence
 
 from flagmega.errors import RuntimeContractError
+from flagmega.runtime._device_backend import (
+    ACCELERATOR_TYPES, device_namespace, stream_handle, stream_pointer, synchronize_device,
+)
 from flagmega.runtime.diagnostic_resources import BoundDiagnosticEntry
 
 
@@ -53,6 +57,8 @@ class ResourceContract:
     # missing/broken" -- which is exactly the case that must still raise.
     reports_ptxas_resource_fields: bool = True
     diagnostic_resources: BoundDiagnosticEntry | None = None
+    # The Ascend compiler uses a separate unified-buffer and launch ABI.
+    uses_gpu_occupancy: bool = True
 
     def __post_init__(self) -> None:
         positive = (
@@ -102,13 +108,16 @@ class PreparedKernel:
         self._pointer_alignments = _compiled_pointer_alignments(compiled_kernel, self._arguments)
         self.grid = _normalize_grid(grid)
         self.contract = contract
-        from triton.experimental.tle.grid_barrier_runtime import validate_launch_contract
-        validate_launch_contract(compiled_kernel.metadata, self.grid)
+        if contract.uses_gpu_occupancy or contract.requires_grid_wide_sync:
+            from triton.experimental.tle.grid_barrier_runtime import validate_launch_contract
+
+            validate_launch_contract(compiled_kernel.metadata, self.grid)
         self._global_scratch = _prepare_global_scratch(compiled_kernel, self._arguments, self.grid,
                                                      allocation_device=allocation_device)
         self._scratch_stream = None
         self._launch_admission = _rdna_launch_admission(compiled_kernel, self.grid, allocation_device)
         self._launcher = _instance_launcher(compiled_kernel, self._launch_admission)
+        self._allocation_device = allocation_device
         if len(set(self._dynamic_indices)) != len(self._dynamic_indices):
             raise RuntimeContractError("Prepared dynamic argument indices must be unique.")
         if any(value < 0 or value >= len(self._arguments) for value in self._dynamic_indices):
@@ -126,6 +135,12 @@ class PreparedKernel:
     @property
     def resource_report(self) -> dict[str, object]:
         compiled = self.compiled_kernel
+        if not self.contract.uses_gpu_occupancy:
+            return {
+                "name": str(compiled.name),
+                "grid": list(self.grid),
+                "required_ub_bytes": _required_ub_bytes(compiled),
+            }
         registers = int(compiled.n_regs)
         dynamic_shared = int(compiled.metadata.shared)
         static_shared = int(getattr(compiled.metadata, "static_shared", 0))
@@ -165,12 +180,24 @@ class PreparedKernel:
                     f"Prepared argument {index} must retain its compiled {alignment}-byte pointer alignment; "
                     "prepare another specialization for a differently aligned buffer.")
             arguments[index] = value
+        if not self.contract.uses_gpu_occupancy and self._allocation_device is not None:
+            import torch
+
+            namespace = device_namespace(torch, self._allocation_device)
+            with namespace.device(self._allocation_device):
+                self._launch(arguments, stream=stream)
+        else:
+            self._launch(arguments, stream=stream)
+
+    def _launch(self, arguments: Sequence[object], *, stream=None) -> None:
         compiled = self.compiled_kernel
         if stream is None:
             from triton.runtime.driver import driver
 
             device = driver.active.get_current_device()
             stream = driver.active.get_current_stream(device)
+        elif hasattr(stream, "npu_stream"):
+            stream = stream_handle(stream)
         if self._global_scratch is not None:
             stream_identity = _stream_identity(stream)
             if self._scratch_stream is None:
@@ -298,7 +325,7 @@ def _prepare_global_scratch(compiled, arguments: Sequence[object], grid: Sequenc
         (
             value.device
             for value in arguments
-            if getattr(getattr(value, "device", None), "type", None) == "cuda"
+            if getattr(getattr(value, "device", None), "type", None) in ACCELERATOR_TYPES
         ),
         None,
     )
@@ -309,11 +336,12 @@ def _prepare_global_scratch(compiled, arguments: Sequence[object], grid: Sequenc
     if allocation_device is not None:
         # Execution ownership is independent of argument storage: an entry
         # may take only runtime handles or addresses of peer allocations.
+        namespace = device_namespace(torch, allocation_device)
+        if namespace is None:
+            raise RuntimeContractError("Compiler global scratch requires a CUDA or NPU allocation device.")
         device = torch.device(allocation_device)
-        if device.type != 'cuda':
-            raise RuntimeContractError('Compiler global scratch requires a CUDA allocation device.')
     if device is None:
-        raise RuntimeContractError('Compiler global scratch requires an explicit allocation device or a CUDA tensor argument.')
+        raise RuntimeContractError('Compiler global scratch requires an explicit allocation device or a CUDA or NPU tensor argument.')
     # TLE's grid barrier is a reusable sense-reversing counter.  Its atomic
     # protocol preserves the phase bit between barriers, but requires the
     # arrival-count low bits to start at zero.  An uninitialized CUDA
@@ -328,7 +356,7 @@ def _prepare_global_scratch(compiled, arguments: Sequence[object], grid: Sequenc
     # stream.  Make the one-time counter initialization globally visible
     # before the prepared object is published; steady-state launches remain
     # asynchronous and are still restricted to one stream below.
-    torch.cuda.synchronize(device)
+    synchronize_device(torch, device)
     byte_offset = (-storage.data_ptr()) % alignment
     buffer = storage.narrow(0, byte_offset, nbytes)
     return _PreparedGlobalScratch(storage, buffer, nbytes, alignment)
@@ -351,25 +379,33 @@ def prepare_jit_kernel(
         raise RuntimeContractError(
             f"Launch requests {requested_warps} warps; contract requires {contract.compute_num_warps}.")
     normalized_grid = _normalize_grid(grid)
-    compiled = kernel.run(
-        *arguments,
-        grid=normalized_grid,
-        warmup=True,
-        **launch_options,
-    )
-    if compiled is None:
-        raise RuntimeContractError("Triton compilation returned no compiled kernel.")
-    if hasattr(compiled, "result"):
-        compiled = compiled.result()
-    _validate_resources(compiled, contract, normalized_grid)
-    return PreparedKernel(
-        compiled,
-        arguments,
-        dynamic_argument_indices,
-        grid=normalized_grid,
-        contract=contract,
-        allocation_device=allocation_device,
-    )
+    context = nullcontext()
+    if not contract.uses_gpu_occupancy:
+        launch_options.setdefault("num_stages", 1)
+        if allocation_device is not None:
+            import torch
+
+            context = device_namespace(torch, allocation_device).device(allocation_device)
+    with context:
+        compiled = kernel.run(
+            *arguments,
+            grid=normalized_grid,
+            warmup=True,
+            **launch_options,
+        )
+        if compiled is None:
+            raise RuntimeContractError("Triton compilation returned no compiled kernel.")
+        if hasattr(compiled, "result"):
+            compiled = compiled.result()
+        _validate_resources(compiled, contract, normalized_grid)
+        return PreparedKernel(
+            compiled,
+            arguments,
+            dynamic_argument_indices,
+            grid=normalized_grid,
+            contract=contract,
+            allocation_device=allocation_device,
+        )
 
 
 def prepare_compiled_kernel(
@@ -425,7 +461,28 @@ def _rdna_launch_admission(compiled, grid, allocation_device):
     return rdna_resident_launch(compiled, grid, device)
 
 
+def _required_ub_bytes(compiled) -> int:
+    return (int(getattr(compiled.metadata, "required_ub_bits", 0) or 0) + 7) // 8
+
+
 def _validate_resources(compiled, contract: ResourceContract, grid: Sequence[int] = (1,)) -> None:
+    if not contract.uses_gpu_occupancy:
+        metadata = compiled.metadata
+        if getattr(getattr(metadata, "target", None), "backend", None) != "npu":
+            raise RuntimeContractError("An Ascend resource contract requires an NPU kernel.")
+        if hasattr(metadata, "tle_flags_launch_contract"):
+            raise RuntimeContractError("Ascend runtime does not support GPU tle_flags_launch_contract metadata.")
+        if contract.requires_grid_wide_sync or getattr(metadata, "launch_cooperative_grid", False):
+            raise RuntimeContractError("Ascend runtime does not support the GPU grid-wide barrier ABI.")
+        # Ascend's metadata.shared is launcher metadata, and its SIMD/Cube
+        # launch ABI does not report GPU warp, register, or spill usage.
+        ub_bytes = _required_ub_bytes(compiled)
+        if ub_bytes > contract.shared_memory_capacity_bytes:
+            raise RuntimeContractError(
+                f"Compiled kernel requires {ub_bytes} unified-buffer bytes; limit is "
+                f"{contract.shared_memory_capacity_bytes}.")
+        _ = compiled.run
+        return
     # Shared usage is available before driver loading. A failed load may cache
     # an error launcher without initializing the driver register counters.
     # metadata.shared is the launch's dynamic byte count. Static allocation
@@ -539,7 +596,7 @@ def _normalize_grid(grid: Sequence[int]) -> tuple[int, int, int]:
 
 
 def _stream_identity(stream: object) -> object:
-    value = getattr(stream, "cuda_stream", stream)
+    value = stream_pointer(stream)
     try:
         return int(value)
     except (TypeError, ValueError):

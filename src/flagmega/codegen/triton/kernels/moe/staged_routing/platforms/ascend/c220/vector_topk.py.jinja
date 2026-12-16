@@ -1,0 +1,47 @@
+{# Copyright 2026 FlagOS Contributors. SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: staged_routing/vector_topk platform=ascend architecture=c220
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+
+{% macro select_topk(call, indent, indexed_max=false) %}
+{{ indent }}numerator = tl.exp(logits - tl.max(logits, 0))
+{{ indent }}probabilities = numerator / tl.sum(numerator, 0)
+
+{{ indent }}# Compare rounded softmax scores and resolve ties using the lower id.
+{{ indent }}# A full row needs no masking or scalar index stores during selection.
+{{ indent }}keys = tl.where(probabilities != probabilities, float("inf"), probabilities)
+{{ indent }}_fm_selected_offsets = tl.arange(0, {{ call.selected_tile }})
+{{ indent }}selected = tl.zeros(({{ call.selected_tile }},), tl.float32)
+{{ indent }}ids = tl.zeros(({{ call.selected_tile }},), tl.int32)
+{{ indent }}for rank in tl.static_range({{ call.k }}):
+{% if indexed_max %}
+{{ indent }}    expert = tl.argmax(keys, 0, tie_break_left=True).to(tl.int32)
+{{ indent }}    index = tl.full((1,), 0, tl.int32) + expert
+{{ indent }}    largest = tl.gather(keys, index, 0)
+{% else %}
+{{ indent }}    largest = tl.max(keys, 0)
+{{ indent }}    expert = tl.min(tl.where(keys == largest, _fm_offsets, {{ call.tile }}), 0)
+{% endif %}
+{{ indent }}    keys = tl.where(_fm_offsets == expert, -float("inf"), keys)
+{{ indent }}    selected = tl.where(_fm_selected_offsets == rank, largest, selected)
+{{ indent }}    ids = tl.where(_fm_selected_offsets == rank, expert, ids)
+{{ indent }}selected = tl.where(selected == float("inf"), float("nan"), selected)
+{% if call.normalize %}
+{{ indent }}selected = selected / tl.sum(selected, 0)
+{% endif %}
+{{ indent }}_fm_write_mask = (_fm_selected_offsets < {{ call.k }}) & ({{ call.outer_active }})
+{{ indent }}tl.store({{ call.values_pointer }} + ({{ call.values_offset }}), selected * {{ call.scaling }},
+{{ indent }}         _fm_write_mask & ({{ call.values_active }}))
+{{ indent }}tl.store({{ call.indices_pointer }} + ({{ call.indices_offset }}), ids,
+{{ indent }}         _fm_write_mask & ({{ call.indices_active }}))
+{% endmacro %}
+
+{% for call in render_calls if call.family == "staged_routing" and call.variant == "vector_topk" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    _fm_row = 0
+    _fm_offsets = tl.arange(0, {{ call.tile }})
+    logits = tl.load({{ call.source }} + ({{ call.source_offset }}), {{ call.active }}, -float("inf")).to(tl.float32)
+{{ select_topk(call, "    ") }}
+
+{% endfor %}

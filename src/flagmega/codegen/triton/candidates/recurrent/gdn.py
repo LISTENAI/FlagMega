@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
+
+from math import prod
 from flagmega.errors import CodegenError
-from flagmega.ir import DistributedType, DType, Node, TensorType, VectorType
+from flagmega.ir import DistributedType, DType, Node, RefType, TensorType, VectorType
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import is_fully_sharded_across_placement
+from flagmega.ir.distributed_type import SBPSplit, is_fully_sharded_across_placement
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
 from flagmega.codegen.triton.candidates.core import _proposal
 
@@ -28,16 +30,49 @@ class GdnCandidateProvider:
                 raise CodegenError("Whole-head GDN CTAs require the strict SM120 decode-one recurrence ABI.",
                                    node_id=node.id)
             return _proposal((context.configure_implementation(implementation),))
-        candidates = tuple(
-            _configure_gdn(implementation, node, context)
-            for implementation in context.implementations(family, node=node)
-            if implementation.id != gdn_head_cta.SM120_IMPLEMENTATION.id
-            and _gdn_applicable(node, context, implementation)
-        )
+        candidates = []
+        for implementation in context.implementations(family, node=node):
+            if implementation.id == gdn_head_cta.SM120_IMPLEMENTATION.id or not _gdn_applicable(
+                node, context, implementation
+            ):
+                continue
+            if implementation.parameters.get("gdn_q4_gates"):
+                if not _gdn_q4_gates_applicable(node, context):
+                    continue
+                params = {}
+                if implementation.parameters.get("gdn_split_v"):
+                    params = _gdn_split_v_parameters(node, context, implementation)
+                    if params is None:
+                        continue
+                candidates.append(context.configure_implementation(implementation, semantic_parameters=params))
+            else:
+                candidates.append(_configure_gdn(implementation, node, context))
         if not candidates:
             return None
+        candidates = tuple(candidates)
         return _proposal(candidates, context.choose_default(family, candidates, node=node))
 
+
+def _gdn_q4_gates_applicable(node, context):
+    tokens, _ = node.type.fields[0].tensor.shape
+    width = tensor_of(context.module.node_map[node.inputs[3]].type).shape[-1]
+    # Sixteen Q4_0 blocks provide a complete 32-byte row after transposition
+    # in the int16 unified buffer.
+    return (tokens.fixed_value == 1 and width.is_fixed and width.fixed_value >= 16 * 32
+            and node.attrs.get("b_weight_encoding") == node.attrs.get("a_weight_encoding") == "Q4_0")
+
+
+def _gdn_split_v_parameters(node, context, implementation):
+    from flagmega.codegen.triton.implementation import ascend_gdn_v_split_geometry
+
+    cores = context.target.capability.vector_core_num
+    geometry = ascend_gdn_v_split_geometry(
+        node.attrs["num_value_heads"], node.attrs["value_head_dim"], cores,
+    )
+    if geometry is None or geometry[-1] > implementation.parameters["tile_state"][1]:
+        return None
+    splits, _, _, tile = geometry
+    return {"gdn_v_splits": splits, "gdn_split_tile": tile, "gdn_vector_cores": cores}
 
 def _configure_gdn(implementation, node, context):
     from flagmega.targets.nvidia.ops.recurrent.gdn import SM90_WHOLE_HEAD_IMPLEMENTATIONS, sm90_value_tile
@@ -60,6 +95,9 @@ def _gdn_applicable(node, context, implementation):
     if implementation.variant in gdn_sm120.VARIANTS:
         return gdn_sm120.applicable(node, context, implementation.variant)
 
+    if implementation.family == "gdn_convolution" and implementation.variant == "contiguous":
+        return _contiguous_gdn_applicable(node, context, implementation.parameters["tile_channels"])
+
     from flagmega.targets.nvidia.ops.recurrent.gdn import SM90_WHOLE_HEAD_IMPLEMENTATIONS, matches_sm90_direct_kernel
 
     if implementation in SM90_WHOLE_HEAD_IMPLEMENTATIONS:
@@ -71,10 +109,32 @@ def _gdn_applicable(node, context, implementation):
     if implementation.contract.get("scalar_head_gates"):
         from .gdn_head_gates import applicable
         return applicable(node, context)
+    if implementation.variant == "contiguous":
+        output = node.type.fields[0]
+        key_dim = int(node.attrs["key_head_dim"])
+        value_dim = int(node.attrs["value_head_dim"])
+        key_tile, value_tile = implementation.parameters["tile_state"]
+        stages = implementation.parameters["num_stages"]
+        capability = context.target.capability
+        # Budget the staged state loads, one FP32 state tile, and the
+        # persistent head vectors. Leave room for projection temporaries.
+        key_block = 1 << (key_dim - 1).bit_length()
+        value_block = 1 << (value_dim - 1).bit_length()
+        state_bytes = 4 * (min(value_tile, value_block) * key_block * (stages + 1) + 8 * value_block)
+        return (
+            context.codegen_backend == "triton"
+            and getattr(capability, "package_profile", None) == "ascend-c220"
+            and isinstance(output, DistributedType) and output.partial is None and output.exclusive is None
+            and output.placement.hierarchy == (1,) and output.placement.hierarchy_levels == "b"
+            and output.tensor.rank == 2 and all(dim.is_fixed for dim in output.tensor.shape)
+            and int(node.attrs["num_value_heads"]) > 1
+            and key_dim <= key_tile and key_dim % 4 == 0
+            and state_bytes + 16 * 1024 <= capability.max_shared_memory_bytes
+            # CANN's automatic multibuffering is opt-in for this recurrence.
+            and (stages == 1 or context.module.metadata.get("gdn_recurrent_autobuffer") is True)
+        )
     if node.op == "nn.gdn_recurrent_core" and node.attrs.get("b_weight_encoding") is not None:
-        # The native packed projection helper is implemented by the persistent
-        # recurrent kernel; the state-pipeline variant still assumes dense rows.
-        if implementation.variant != "persistent":
+        if implementation.variant not in ("persistent", "contiguous"):
             return False
     if (node.op == "nn.gdn_recurrent_core"
             and int(node.attrs["key_head_dim"]) > implementation.parameters["tile_state"][0]):
@@ -104,3 +164,35 @@ def _gdn_applicable(node, context, implementation):
     return (isinstance(leaf, TensorType) and leaf.dtype == VectorType(DType.FLOAT32, (4, )) and len(shape) == 4
             and all(value.is_fixed for value in shape) and tuple(value.fixed_value for value in shape)
             == (1, int(node.attrs["num_value_heads"]), int(node.attrs["value_head_dim"]), key_dim // 4))
+
+
+def _contiguous_gdn_applicable(node, context, tile):
+    if (context.codegen_backend not in (None, "triton") or context.module.metadata.get("mtp_state_snapshots")
+            or tile < 8 or tile % 8 or tile & (tile - 1)):
+        return False
+    qkv, state, weight = (context.module.node_map[value].type for value in node.inputs[:3])
+    convolution = dict(state.fields).get("convolution") if isinstance(state, RefType) else None
+    if (not isinstance(convolution, TensorType) or convolution.rank != 3
+            or not isinstance(convolution.dtype, VectorType) or convolution.dtype.lanes != (8,)
+            or tensor_of(qkv).rank != 2 or tensor_of(weight).rank not in (2, 3)):
+        return False
+    output = node.type.fields[0]
+    channels = tensor_of(output).shape[1]
+    if not channels.is_fixed or channels.fixed_value % 8:
+        return False
+    if isinstance(output, DistributedType):
+        split = output.axis_policies[1]
+        if isinstance(split, SBPSplit):
+            shards = prod(output.placement.hierarchy[axis] for axis in split.hierarchy_axes)
+            if shards > 1:
+                if not split.is_contiguous or channels.fixed_value % (8 * shards):
+                    return False
+                # Explicit widths can introduce partial groups even when the
+                # evenly divided logical shape would have no tails.
+                extent = channels.fixed_value
+                for stage in split.stages:
+                    extent //= prod(output.placement.hierarchy[axis] for axis in stage.hierarchy_axes)
+                    granularity = stage.distribution.granularity
+                    if granularity is not None and granularity.value != extent:
+                        return False
+    return True

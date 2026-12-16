@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 
 from flagmega.ir import local_shard_descriptor, type_from_data
 
+from flagmega.codegen.triton.implementation import ascend_inline_f16_projection_geometry, ascend_wide_proj_geometry
 from flagmega.codegen.triton.programs.kernel_programs import iq4_v2_geometry_supported
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
@@ -43,7 +44,9 @@ from math import prod
 Q8_1_RECORD_BYTES = 36
 
 
-def _native_gguf_row_start(weight_abi: Mapping[str, object], local_n: str, owner: str) -> str:
+def _native_gguf_row_start(
+    weight_abi: Mapping[str, object], local_n: str, owner: str, *, bounded_vars=None,
+) -> str:
     """Element offset of K = 0 of a native GGUF weight row.
 
     Native GGUF GEMVs walk a whole packed row from its first block. A
@@ -53,11 +56,11 @@ def _native_gguf_row_start(weight_abi: Mapping[str, object], local_n: str, owner
     """
     if str(weight_abi.get("coordinate_space")) == "canonical_global":
         row = emit_logical_coordinate(weight_abi, 0, (local_n, "0"))
-        return emit_global_scalar_offset(weight_abi, (row, "0"))
+        return emit_global_scalar_offset(weight_abi, (row, "0"), bounded_vars=bounded_vars)
     if _static_shape(weight_abi, "local_capacity_shape")[-1] != _static_shape(weight_abi, "logical_shape")[-1]:
         raise CodegenError(f"{owner} requires each owner to store complete K rows of its native GGUF weight.")
     _require_complete_active_k_rows(weight_abi, owner)
-    return emit_local_scalar_offset(weight_abi, (local_n, "0"))
+    return emit_local_scalar_offset(weight_abi, (local_n, "0"), bounded_vars=bounded_vars)
 
 
 def _require_complete_active_k_rows(weight_abi: Mapping[str, object], owner: str) -> None:
@@ -166,7 +169,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
     prequantized = raw["parameters"].get("prequantize_q8_1", False)
     if prequantized:
         if (value_shape != (1, activation_extent) or value_abi["scalar_dtype"] != "uint8"
-                or activation_extent <= 0 or activation_extent % (16 * 36)
+                or activation_extent <= 0 or activation_extent % (16 * Q8_1_RECORD_BYTES)
                 or tuple(value_abi["scalar_storage_strides"]) != (activation_extent, 1)
                 or value_abi["alignment_bytes"] < 16 or value_abi["pool_byte_offset"] % 16
                 or tuple(result_abi["scalar_storage_strides"]) != (global_n_size, 1)
@@ -180,7 +183,8 @@ def _block_fp8_call(raw) -> dict[str, object]:
         global_k=global_k_size,
         owner="TIR block-FP8",
     )
-    if encoding not in (None, "IQ4_XS", "Q4_K", "Q5_K", "Q8_0", "Q6_K"):
+    if (encoding not in (None, "IQ4_XS", "Q4_0", "Q4_K", "Q5_K", "Q8_0", "Q6_K")
+            and not (raw.get("platform") == "ascend" and encoding == "IQ4_NL")):
         raise CodegenError(f"Unsupported native GGUF weight encoding {encoding!r}.")
     try:
         precision = normalize_block_scaled_precision(raw["semantic_attrs"], "TIR block-FP8")
@@ -217,15 +221,26 @@ def _block_fp8_call(raw) -> dict[str, object]:
             raise CodegenError("Native GGUF quantized GEMV requires an unsharded K axis.")
         block_elements_k = block_elements(encoding)
         weight_abi = weight["abi"]
-        row_bytes = global_k_size // block_elements_k * BLOCK_BYTES[encoding]
+        block_bytes = BLOCK_BYTES[encoding]
+        if (raw["parameters"].get("planar_q4_0_split_k")
+                or raw["parameters"].get("planar_q4_layout") == "tiled_transposed_f16_codes"):
+            if encoding != "Q4_0":
+                raise CodegenError("FP16-code Ascend GEMV requires Q4_0 weights.")
+            block_bytes = 2 * (block_bytes - 2) + 2
+        row_bytes = global_k_size // block_elements_k * block_bytes
         if (global_k_size % block_elements_k or weight_abi["scalar_dtype"] != "uint8"
                 or _static_shape(weight_abi, "logical_shape") != (global_n_size, row_bytes)
                 or tuple(weight_abi["scalar_storage_strides"])[-1] != 1):
             raise CodegenError(f"{encoding} GEMV requires complete K{block_elements_k} blocks in contiguous "
                                "UINT8 rows.")
     # Each UINT8 row of a native GGUF weight holds one output row's packed blocks.
-    weight_row = (emit_local_scalar_offset(weight["abi"], (local_n, "0")) if encoding is None
-                  else _native_gguf_row_start(weight["abi"], local_n, "Native GGUF quantized GEMV"))
+    if encoding is None:
+        weight_row = emit_local_scalar_offset(weight["abi"], (local_n, "0"))
+    else:
+        bounds = {local_n: output_domain["capacity"]} if raw.get("platform") == "ascend" else None
+        weight_row = _native_gguf_row_start(
+            weight["abi"], local_n, "Native GGUF quantized GEMV", bounded_vars=bounds,
+        )
     scale_row = emit_global_scalar_offset(
         scale_abi,
         (f"({global_n}) // {block_n}", f"({value_domain['global_scalar']}) // {block_k}"),
@@ -263,6 +278,139 @@ def _block_fp8_call(raw) -> dict[str, object]:
         "weight_dequant_type": _triton_dtype(precision["weight_dequant_dtype"])
         if precision.get("weight_dequant_dtype") is not None else "None",
     }
+    parameters = raw["parameters"]
+    if raw.get("platform") == "ascend" and parameters.get("wide_schedule") == "proj":
+        context["tile_n"], tasks = ascend_wide_proj_geometry(
+            context["local_n_capacity"], parameters, parameters["ascend_vector_cores"],
+        )
+        context["wide_schedule"] = "proj"
+        context["persistent_ascend"] = parameters.get("persistent_ascend", False)
+        context["wide_proj_full_tiles"] = (
+            context["local_n_capacity"] % context["tile_n"] == 0
+            and all(emit_active_extent(result_abi, axis) == str(extent)
+                    for axis, extent in enumerate(result_local))
+        )
+        if parameters.get("planar_q4_0") is True:
+            layout = parameters.get("planar_q4_layout", "matrix")
+            tile_k = parameters.get("planar_q4_tile_k", min(global_k_size & -global_k_size, 512))
+            tile_n = context["tile_n"]
+            if (encoding != "Q4_0" or weight_abi["storage"] not in ("rdata", "parameter")
+                    or context["local_n_capacity"] != global_n_size
+                    or tuple(weight_abi["scalar_storage_strides"]) != (row_bytes, 1)
+                    or type(tile_k) is not int or tile_k < 32 or tile_k & (tile_k - 1) or global_k_size % tile_k
+                    or layout not in ("matrix", "row", "tiled_k_major", "tiled_transposed_f16_codes")
+                    or layout in ("tiled_k_major", "tiled_transposed_f16_codes") and global_n_size % tile_n):
+                raise CodegenError("Invalid Ascend planar Q4_0 projection ABI.")
+            if layout == "tiled_transposed_f16_codes" and (
+                not context["wide_proj_full_tiles"] or local_m != 1 or weight_abi["pool_byte_offset"] % 2
+                or value_abi["scalar_storage_strides"][-1] != 1
+                or result_abi["scalar_storage_strides"][-1] != 1
+            ):
+                raise CodegenError("FP16-code Ascend projections require aligned, dense GEMV buffers.")
+            context.update(
+                planar_q4_layout=layout,
+                planar_q4_tile_k=tile_k,
+                planar_q4_expand_scales=parameters.get("planar_q4_expand_scales", False),
+            )
+            if splits := parameters.get("planar_q4_inline_splits"):
+                from flagmega.codegen.triton.layout.physical_access import simplify_affine_index
+
+                cores = parameters["ascend_vector_cores"]
+                geometry = ascend_inline_f16_projection_geometry(global_n_size, global_k_size, cores)
+                if (layout != "tiled_transposed_f16_codes" or result_abi["scalar_dtype"] != "float32"
+                        or geometry != (tile_n, splits)):
+                    raise CodegenError("Invalid geometry for inline Split-K Ascend GEMV.")
+                partials = _buffer(raw, "workspaces", "partials")
+                abi = partials["abi"]
+                tiles = global_n_size // tile_n
+                if (abi["scalar_dtype"] != "float32"
+                        or _static_shape(abi, "logical_shape") != (tiles, splits, tile_n)
+                        or tuple(abi["scalar_storage_strides"]) != (splits * tile_n, tile_n, 1)):
+                    raise CodegenError("Inline Split-K Ascend GEMV has an incompatible partials workspace.")
+                def bound_pointer(buffer, dtype):
+                    binding = buffer["abi"]
+                    if "view_byte_offset" in binding or binding.get("pool_scope_stride_bytes", 0):
+                        raise CodegenError("Inline Split-K Ascend GEMV requires static, chip-local buffers.")
+                    return buffer["runtime_argument"], dtype, binding["pool_byte_offset"]
+
+                if any(simplify_affine_index(domain["owner_base_offset"]) != "0"
+                       for domain in (value_domain, output_domain)):
+                    raise CodegenError("Inline Split-K Ascend GEMV requires complete owner-local rows.")
+                context.update(
+                    ascend_split_k_vocab={
+                        "prepare": False, "cores": tasks, "tail": tiles, "splits": splits,
+                        "gemv_bindings": (
+                            bound_pointer(value, value_abi["scalar_dtype"]),
+                            bound_pointer(weight, "float16"), bound_pointer(partials, "float32"),
+                        ),
+                        "reduce_bindings": (
+                            bound_pointer(partials, "float32"), bound_pointer(result, "float32"),
+                        ),
+                    },
+                    ascend_vocab_phase="gemv",
+                )
+    if (raw.get("platform") == "ascend" and raw["variant"] == "simt"
+            and encoding in ("Q4_0", "Q8_0") and raw["parameters"].get("wide_schedule") == "vocab"):
+        # A single dense owner permits a row-base ABI for the persistent helper.
+        if (local_m == 1 and output_domain["capacity"] == global_n_size
+                and tuple(value_abi["scalar_storage_strides"])[-1] == value_domain["lane_count"]
+                and tuple(result_abi["scalar_storage_strides"])[-1] == output_domain["lane_count"]
+                and tuple(weight_abi["scalar_storage_strides"]) == (row_bytes, 1)
+                and weight_abi["pool_byte_offset"] % 2 == 0):
+            if weight_abi["coordinate_space"] == "canonical_global":
+                output_base = emit_logical_coordinate(result_abi, 1, ("0", "0"))
+                weight_base = emit_global_scalar_offset(
+                    weight_abi, (f"({output_base}) * {output_domain['lane_count']}", "0"),
+                )
+            else:
+                weight_base = emit_local_scalar_offset(weight_abi, ("0", "0"))
+            context.update(
+                wide_schedule="vocab",
+                persistent_ascend=raw["parameters"].get("persistent_ascend", False),
+                vocab_weight_base=weight_base,
+                vocab_destination_base=output_domain["owner_base_offset"],
+            )
+    if parameters.get("wide_schedule") == "vocab" and parameters.get("planar_q4_0"):
+        layout = raw["parameters"].get("planar_q4_0_layout")
+        if context.get("wide_schedule") != "vocab" or layout not in {
+            "matrix", "row", "tiled_transposed", "tiled_transposed_f16_codes"
+        }:
+            raise CodegenError("Planar Q4_0 requires a dense, complete Ascend GEMV weight ABI.")
+        if layout.startswith("tiled_transposed") and output_domain["capacity"] % context["tile_n"]:
+            raise CodegenError("Tile-transposed Q4_0 requires complete output tiles.")
+        context.update(planar_q4_0_layout=layout, planar_q4_0_tile_k=raw["parameters"]["tile_k"])
+        tail_n = raw["parameters"].get("planar_q4_0_tail_n", 0)
+        if type(tail_n) is not int or (tail_n and (
+            layout != "tiled_transposed" or tail_n < 32 or tail_n >= context["tile_n"]
+            or tail_n & (tail_n - 1) or context["tile_n"] % tail_n
+        )):
+            raise CodegenError("Planar Q4_0 tail slices must evenly subdivide a transposed output tile.")
+        context["planar_q4_0_tail_n"] = tail_n
+        if parameters.get("planar_q4_0_split_k"):
+            from flagmega.codegen.triton.implementation import ascend_split_k_vocab_geometry
+
+            tile = context["tile_n"]
+            cores = parameters["ascend_vector_cores"]
+            k = context["k"]
+            if (layout != "tiled_transposed_f16_codes" or result_abi["scalar_dtype"] != "float32"
+                    or k < 256 or k & (k - 1) or global_n_size // tile < cores):
+                raise CodegenError("Split-K Ascend GEMV requires whole output tiles and power-of-two K.")
+            full, tail, splits = ascend_split_k_vocab_geometry(global_n_size, k, tile, cores)
+            coeff = _buffer(raw, "workspaces", "activation_coefficients")
+            if _static_shape(coeff["abi"], "logical_shape") != (k + k // 32,):
+                raise CodegenError("Split-K Ascend GEMV has an incompatible coefficient workspace.")
+            partials = "None"
+            if tail:
+                scratch = _buffer(raw, "workspaces", "tail_partials")
+                shape = _static_shape(scratch["abi"], "logical_shape")
+                if shape != (tail, splits, tile):
+                    raise CodegenError(f"Split-K Ascend GEMV requires partials {(tail, splits, tile)}, got {shape}.")
+                partials = _pointer(scratch)
+            context["ascend_split_k_vocab"] = {
+                "coefficients": _pointer(coeff), "partials": partials,
+                "cores": cores, "full": full, "tail": tail, "splits": splits,
+            }
+            context["ascend_vocab_phase"] = "gemv"
     if raw.get("variant") == "cooperative_wgmma":
         from flagmega.codegen.triton.renderers.quantized.block_fp8_cooperative_renderer import cooperative_block_context
 
@@ -397,10 +545,18 @@ def _gated_block_fp8_call(raw):
     result = _buffer(raw, "outputs", "result")
     rows, k = dense_row_abi(value["abi"], "float32")
     n, row_bytes = dense_row_abi(weight["abi"], "uint8")
-    if (k % 256 or row_bytes != k // 256 * 136 or dense_row_abi(scale["abi"], "float32") != (n, k // 256)
+    from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
+
+    encoding = raw["semantic_attrs"].get("weight_encoding")
+    quantization = raw["semantic_attrs"].get("activation_quantization")
+    if (encoding, quantization) not in {("IQ4_XS", "ggml_q8_1_fp32"), ("Q4_0", "none"), ("Q8_0", "none")}:
+        raise CodegenError("Unsupported gated native weight/activation encoding.")
+    elements = block_elements(encoding)
+    if (k % elements or row_bytes != k // elements * BLOCK_BYTES[encoding]
+            or dense_row_abi(scale["abi"], "float32") != (n, k // elements)
             or dense_row_abi(gate["abi"], "float32") != (rows, 4)
             or dense_row_abi(result["abi"], "float32") != (rows, 4 * n)):
-        raise CodegenError("Invalid gated IQ4_XS row or gate ABI.")
+        raise CodegenError("Invalid gated native row or gate ABI.")
     context = {
         "value": _pointer(value), "weight": _pointer(weight), "gate": _pointer(gate), "result": _pointer(result),
         "k": k, "local_m": rows, "local_n_capacity": n, "logical_n": n, "n_gates": 4, "row_bytes": row_bytes,
@@ -466,6 +622,7 @@ def _scaled_accumulation_mode(raw, activation_quantization, block_k):
 
 
 _BLOCK_FP8_LOCALS = (
+    "projected",
     "linear_row", "local_n_tile", "local_n_start", "local_n_offsets", "n_mask", "weight_rows", "scale_rows",
     "destination_offsets",
 )

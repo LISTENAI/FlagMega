@@ -14,13 +14,14 @@ The shared Qwen3 performance gate lives in `02-qwen3-1.7b/benchmark/`.
 | [03](03-qwen3.8-27b/nvidia-rtx5060ti-iq4/README.md) | Qwen3.8 27B IQ4_XS | NVIDIA RTX 5060 Ti 16 GB (SM120) | GGUF | Quantized weight streaming, MTP speculation, matched benchmarks, figure provenance |
 | [03](03-qwen3.8-27b/amd-rdna-iq4/README.md) | Qwen3.8 27B IQ4_XS | AMD R9700 (RDNA4) / W7900 (RDNA3) | GGUF | A 64-layer IQ4 megakernel on RDNA, platform templates, and a llama.cpp-matched benchmark |
 | [04](04-qwen4-35b-a3b/nvidia-h800-iq4/README.md) | Qwen4 35B A3B IQ4_XS | NVIDIA H800 (SM90) | GGUF | Tuned MoE decode, CUDA Graph replay, and a perplexity gate |
+| [04](04-qwen4-35b-a3b/ascend-910-q4_0/README.md) | Qwen4 35B A3B Q4_0 | Ascend 910 | GGUF | Native Q4_0 decode with a Q8_0 PLE companion and verified Triton artifacts |
 
 ## Before you run
 
 1. Install FlagTree for your backend, then FlagMega — [Installation](../docs/start/installation.md).
 2. Obtain the checkpoint from its publisher under its terms. Examples do not ship weights.
 3. Set the device visibility variable explicitly (`CUDA_VISIBLE_DEVICES` or
-   `HIP_VISIBLE_DEVICES`).
+   `HIP_VISIBLE_DEVICES` or `ASCEND_RT_VISIBLE_DEVICES`).
 4. Use the target named in the example. The CLI default (`nvidia-sm90`) is not a detection
    mechanism.
 

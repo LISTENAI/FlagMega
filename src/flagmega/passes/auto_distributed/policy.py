@@ -163,6 +163,8 @@ class FttDistributionPolicy:
                     "nn.hc_pre_norm",
                     "nn.hc_pre_down_gate",
                     "nn.hc_pre_collapse",
+                    "nn.hc_norm_down_gate",
+                    "nn.hc_up_collapse",
                     "nn.partitioned_linear",
                     "nn.partitioned_block_scaled_linear",
                     "nn.kda_recurrent_core",

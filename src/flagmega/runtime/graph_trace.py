@@ -5,7 +5,7 @@
 A graph plan needs a timeline of the programs an artifact actually launches.
 CUPTI attribution can be unavailable on a host even though the kernels run
 (``CUPTI_ERROR_INVALID_DEVICE`` on a driver/wheel mismatch), so the tool times
-each prepared launch with a pair of CUDA events instead: the boundary is the
+each prepared launch with a pair of device events: the boundary is the
 program's own start and end on its stream, which needs no profiler privilege.
 
 ``opt profile capture`` runs one untimed step inside the recorder and pins the
@@ -20,10 +20,17 @@ schema and the recorder are testable on a CPU host.
 
 from __future__ import annotations
 
+import sys
+from math import gcd
 from typing import Any, Mapping, Sequence
+
+from flagmega.runtime._device_backend import device_namespace, torch_stream
 
 GRAPH_TRACE_SCHEMA = "flagmega.graph-trace/v1"
 GRAPH_TRACE_FILENAME = "graph-trace.json"
+
+_NPU_EVENT_RESOLUTIONS: dict[tuple[str, str, str], int] = {}
+_NPU_EVENT_FALLBACK_NS = 1  # Integer nanosecond reporting granularity when the quantum is unknown.
 
 
 class GraphTraceError(RuntimeError):
@@ -153,39 +160,60 @@ class GraphTrace:
 
 
 class TorchEventClock:
-    """CUDA event pairs: device timestamps without a profiler.
+    """Device timestamps from PyTorch event pairs.
 
-    ``cudaEventElapsedTime`` reports with a resolution of roughly 0.5 us, so
-    the declared resolution is 500 ns; the document states it instead of
-    pretending to nanosecond precision.
+    CUDA reports roughly 500 ns resolution. For NPU, adjacent event intervals
+    provide a timing quantum for the device model and software versions.
+    Both elapsed-time APIs return floating-point milliseconds.
     """
 
-    resolution_ns = 500
-
     def __init__(self, torch: Any, device: Any = None) -> None:
-        self.torch = torch
-        properties = torch.cuda.get_device_properties(
-            torch.cuda.current_device() if device is None else device
+        self.device = device
+        self.namespace = device_namespace(torch, device)
+        properties = self.namespace.get_device_properties(
+            self.namespace.current_device() if device is None else device
         )
-        self.source = f"CUDA events on {properties.name}"
+        kind = getattr(device, "type", None) or str(device).partition(":")[0]
+        self.source = f"{'NPU' if kind == 'npu' else 'CUDA'} events on {properties.name}"
+        self.resolution_ns = self._npu_resolution_ns(properties.name) if kind == "npu" else 500
+
+    def _npu_resolution_ns(self, name: str) -> int:
+        extension = sys.modules.get("torch_npu")
+        if getattr(extension, "npu", None) is not self.namespace:
+            return _NPU_EVENT_FALLBACK_NS
+        utils = getattr(self.namespace, "utils", self.namespace)
+        try:
+            cann = getattr(utils, "get_cann_version", lambda: None)()
+        except (OSError, RuntimeError):
+            cann = None
+        key = (name, str(cann or ""), str(getattr(extension, "__version__", "")))
+        if key in _NPU_EVENT_RESOLUTIONS:
+            return _NPU_EVENT_RESOLUTIONS[key]
+
+        try:
+            # A private stream isolates the probe from work queued by the caller.
+            stream = self.namespace.Stream(device=self.device)
+            events = [self.record(stream) for _ in range(257)]
+            stream.synchronize()
+            intervals = (self.elapsed_ns(start, end) for start, end in zip(events, events[1:]))
+            quantum = gcd(*(interval for interval in intervals if interval > 0))
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
+            return _NPU_EVENT_FALLBACK_NS
+        if quantum == 0:
+            return _NPU_EVENT_FALLBACK_NS
+        return _NPU_EVENT_RESOLUTIONS.setdefault(key, quantum)
 
     def record(self, stream: Any = None) -> Any:
-        event = self.torch.cuda.Event(enable_timing=True)
-        event.record(self._stream(stream))
+        event = self.namespace.Event(enable_timing=True)
+        event.record(torch_stream(self.namespace, self.device, stream))
         return event
 
     def elapsed_ns(self, anchor: Any, event: Any) -> int:
         return int(round(float(anchor.elapsed_time(event)) * 1_000_000.0))
 
     def synchronize(self) -> None:
-        self.torch.cuda.synchronize()
-
-    def _stream(self, stream: Any) -> Any:
-        if stream is None:
-            return self.torch.cuda.current_stream()
-        if hasattr(stream, "record_event"):
-            return stream
-        return self.torch.cuda.ExternalStream(int(stream))
+        args = () if self.device is None else (self.device,)
+        self.namespace.synchronize(*args)
 
 
 def normalize_trace(

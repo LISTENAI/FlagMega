@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""One-token SwiGLU over selected native IQ4_XS expert rows."""
+"""One-token SwiGLU over selected native expert rows."""
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.distributed_inference import all_broadcast, placement_of, tensor_of
@@ -13,12 +13,7 @@ from flagmega.ir.ops.nn.moe._sparse_experts import role_axes
 from flagmega.ir.type_pattern import has_rank, is_tensor
 
 
-GATE_UP_CONTRACT = {
-    "weight_encoding": "IQ4_XS",
-    "activation_quantization": "ggml_q8_1_fp32",
-    "activation": "silu",
-    "output_dtype": "float32",
-}
+ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "none"}
 
 
 @op_definition("nn.routed_bank_gate_up", namespace="nn", functional_name="routed_bank_gate_up")
@@ -27,10 +22,10 @@ class RoutedBankGateUp(OpDefinition):
     router_expert_ids = input_parameter(is_tensor() & has_rank(2), memory_effect=MemoryEffect.CHIP_READ)
     gate_weight = input_parameter(is_tensor() & has_rank(3), memory_effect=MemoryEffect.CHIP_READ)
     up_weight = input_parameter(is_tensor() & has_rank(3), memory_effect=MemoryEffect.CHIP_READ)
-    weight_encoding = attribute_parameter(default=GATE_UP_CONTRACT["weight_encoding"])
-    activation_quantization = attribute_parameter(default=GATE_UP_CONTRACT["activation_quantization"])
-    activation = attribute_parameter(default=GATE_UP_CONTRACT["activation"])
-    output_dtype = attribute_parameter(default=GATE_UP_CONTRACT["output_dtype"])
+    weight_encoding = attribute_parameter(default="IQ4_XS")
+    activation_quantization = attribute_parameter(default="ggml_q8_1_fp32")
+    activation = attribute_parameter(default="silu")
+    output_dtype = attribute_parameter(default="float32")
     result_memory_effects = (MemoryEffect.CHIP_WRITE,)
     supports_broadcast_lifting = False
     const_evaluable = False
@@ -38,8 +33,10 @@ class RoutedBankGateUp(OpDefinition):
     @classmethod
     def normalize_attrs(cls, attributes):
         attrs = super().normalize_attrs(attributes)
-        if attrs != GATE_UP_CONTRACT:
-            raise IRSchemaError("Routed gate/up requires IQ4_XS, FP32 Q8_1, SiLU and FP32 output.")
+        mode = ACTIVATION_QUANTIZATION.get(attrs["weight_encoding"])
+        if (mode is None or attrs["activation_quantization"] != mode
+                or attrs["activation"] != "silu" or attrs["output_dtype"] != "float32"):
+            raise IRSchemaError("Routed gate/up requires a supported native encoding, its activation mode, SiLU and FP32 output.")
         return attrs
 
     @classmethod
@@ -58,7 +55,7 @@ class RoutedBankGateUp(OpDefinition):
                 or value.dtype != DType.FLOAT32 or ids.dtype not in {DType.INT32, DType.INT64}
                 or gate.dtype != DType.UINT8 or gate != up
                 or width % block or row_bytes != width // block * BLOCK_BYTES[encoding]):
-            raise IRSchemaError("Routed gate/up requires one FP32 token, integer route IDs and matching IQ4_XS banks.")
+            raise IRSchemaError("Routed gate/up requires one FP32 token, integer route IDs and matching native banks.")
         result = tensor_type("float32", (routes, rows))
         placement = placement_of(*types)
         if placement is None:
@@ -96,10 +93,11 @@ class RoutedBankGateUp(OpDefinition):
     def evaluate(cls, node, arguments, context):
         value, ids, gate, up = arguments
         torch = context.torch
-        quantized = ggml_q8_1_dequantize(value, fp32=True)
+        if node.attrs["activation_quantization"] == "ggml_q8_1_fp32":
+            value = ggml_q8_1_dequantize(value, fp32=True)
         encoding = node.attrs["weight_encoding"]
         chosen = ids.reshape(-1).long()
         rows = gate.shape[1]
-        gate, up = (native_linear(quantized, bank.index_select(0, chosen).flatten(0, 1), encoding).reshape(-1, rows)
+        gate, up = (native_linear(value, bank.index_select(0, chosen).flatten(0, 1), encoding).reshape(-1, rows)
                     for bank in (gate, up))
         return torch.nn.functional.silu(gate) * up

@@ -1,6 +1,6 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
 # flagmega-kernel: fp32_router_logits/row_k256_v1 platform=nvidia architecture=sm120
-from flagmega.codegen.triton.renderers.moe.fp32_router_logits_renderer import router_row_k256
+from flagmega.codegen.triton.renderers.moe.fp32_router_logits_nvidia import router_row_k256
 
 {% for call in render_calls if call.family == "fp32_router_logits" and call.variant == "row_k256_v1" %}
 @triton.jit

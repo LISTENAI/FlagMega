@@ -18,7 +18,7 @@ def {{ call.symbol }}({{ call.signature }}):
         _fm_softplus = tl.where(_fm_x <= {{ call.threshold }}, _fm_softplus, _fm_x)
         _fm_g = -tl.exp(_fm_a_log) * _fm_softplus
 {% if call.accurate_exp %}
-        _fm_alpha = libdevice.exp(_fm_g)
+        _fm_alpha = {{ "tl" if platform | default("") == "ascend" else "libdevice" }}.exp(_fm_g)
 {% else %}
         _fm_alpha = tl.exp(_fm_g)
 {% endif %}

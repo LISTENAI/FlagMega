@@ -1,9 +1,9 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""GPU discovery and exclusive per-card leases.
+"""Accelerator discovery and exclusive device leases.
 
-A lease is an ``flock`` on one file per physical card, keyed by the card UUID
-when ``nvidia-smi`` reports one.  The lease directory is shared by every run
+A lease is an ``flock`` on one file per physical NVIDIA GPU or Ascend die, keyed by
+the device UUID when available.  The lease directory is shared by every run
 on the host (``$FLAGMEGA_LEASE_DIR``, default ``/tmp/flagmega-leases-<uid>``),
 so two work directories cannot benchmark the same card at once.  ``flock``
 locks disappear when every holder of the open file exits, so a crashed job
@@ -31,6 +31,7 @@ QUERY = "index,name,memory.total,uuid"
 POLL_SECONDS = 0.05
 
 _SAFE_KEY = re.compile(r"[^A-Za-z0-9_.-]")
+_VDIE_ID = re.compile(r"[0-9a-f]{8}(?:\s+[0-9a-f]{8}){4}")
 
 
 def parse_devices(text: str) -> list[dict[str, Any]]:
@@ -56,20 +57,70 @@ def parse_devices(text: str) -> list[dict[str, Any]]:
     return devices
 
 
-def detect_devices(argv: Sequence[str] | None = None) -> list[dict[str, Any]]:
-    """Return the visible GPUs; empty when the tool or any device is missing."""
-
-    command = list(argv) if argv is not None else [NVIDIA_SMI]
-    command += [f"--query-gpu={QUERY}", "--format=csv,noheader,nounits"]
+def _query(command: Sequence[str]) -> str:
     try:
         completed = subprocess.run(
             command, capture_output=True, text=True, timeout=10, check=False
         )
     except (OSError, subprocess.SubprocessError):
-        return []
-    if completed.returncode != 0:
-        return []
-    return parse_devices(completed.stdout)
+        return ""
+    return completed.stdout if completed.returncode == 0 else ""
+
+
+def _smi_fields(text: str) -> dict[str, str]:
+    return {
+        key.strip(): value.strip()
+        for key, colon, value in (line.partition(":") for line in text.splitlines())
+        if colon
+    }
+
+
+def _ascend_devices(command: Sequence[str]) -> list[dict[str, Any]]:
+    devices: list[dict[str, Any]] = []
+    for line in _query([*command, "info", "-m"]).splitlines():
+        columns = line.split(maxsplit=4)
+        if len(columns) != 5 or columns[2] == "-" or columns[4].lower() == "mcu":
+            continue
+        card, chip, logic_id, phy_id, chip_name = columns
+        if not all(value.isdecimal() for value in (card, chip, logic_id, phy_id)):
+            continue
+        selector = ["-i", card, "-c", chip]
+        board = _smi_fields(_query([*command, "info", "-t", "board", *selector]))
+        identity = board.get("VDie ID", "").lower()
+        if not _VDIE_ID.fullmatch(identity):
+            # A partial scan must never offer a different lease for this die.
+            continue
+        vdie = "".join(identity.split())
+        if not vdie.strip("0"):
+            continue
+        memory = _smi_fields(_query([*command, "info", "-t", "memory", *selector]))
+        name = board.get("Chip Name") or chip_name
+        model = board.get("NPU Name")
+        if model and model.upper() != "NA" and model.lower() != name.lower():
+            name = model if model.lower().startswith("ascend") else f"{name}_{model}"
+        capacity = memory.get("HBM Capacity(MB)", "")
+        devices.append({
+            "index": int(logic_id),
+            "name": name,
+            "memory_mib": float(capacity) if re.fullmatch(r"\d+(?:\.\d+)?", capacity) else 0.0,
+            "uuid": f"ascend-{vdie}-phy-{int(phy_id)}",
+            "vendor": "ascend",
+        })
+    return sorted(devices, key=lambda device: device["index"])
+
+
+def detect_devices(
+    argv: Sequence[str] | None = None, *, vendor: str | None = None,
+) -> list[dict[str, Any]]:
+    """Discover devices of the requested vendor, or try NVIDIA then Ascend."""
+
+    if vendor == "ascend":
+        return _ascend_devices(list(argv) if argv is not None else ["npu-smi"])
+    command = list(argv) if argv is not None else [NVIDIA_SMI]
+    devices = parse_devices(_query([*command, f"--query-gpu={QUERY}", "--format=csv,noheader,nounits"]))
+    if devices or argv is not None or vendor:
+        return devices
+    return _ascend_devices(["npu-smi"])
 
 
 def matches_model(device: Mapping[str, Any], model: str | None) -> bool:
@@ -90,7 +141,7 @@ def lease_dir() -> Path:
 
 
 def as_device(value: Any) -> dict[str, Any]:
-    """Accept an index or a device mapping; return ``{index, name[, uuid]}``."""
+    """Accept an index or a device mapping; keep its identity and vendor."""
 
     if isinstance(value, Mapping):
         device: dict[str, Any] = {
@@ -99,6 +150,8 @@ def as_device(value: Any) -> dict[str, Any]:
         }
         if value.get("uuid"):
             device["uuid"] = str(value["uuid"])
+        if value.get("vendor"):
+            device["vendor"] = str(value["vendor"])
         return device
     return {"index": int(value), "name": ""}
 
@@ -256,10 +309,11 @@ def pick(
     *,
     model: str | None = None,
     count: int = 1,
+    vendor: str | None = None,
 ) -> list[dict[str, Any]]:
     """The ``count`` lowest-index free cards that match ``model``."""
 
-    pool = list(devices) if devices is not None else detect_devices()
+    pool = list(devices) if devices is not None else detect_devices(vendor=vendor)
     if not pool:
         raise ResourceError("no GPU detected; pass an explicit --gpu index")
     matching = [as_device(device) for device in pool if matches_model(as_device(device), model)]

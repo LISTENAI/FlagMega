@@ -62,8 +62,8 @@ Accepted by `stage`, `compile`, `resume`, and `replay`:
 
 | Option | Meaning |
 | --- | --- |
-| `--target NAME` | Target; default `nvidia-sm90`. Choices are the registered targets. |
-| `--topology {auto,nvidia-h20-sxm,nvidia-h800-sxm,nvidia-rtx4090,nvidia-rtx5060ti,nvidia-rtx5090}` | Select an NVIDIA device topology profile. `auto` probes the first visible CUDA device and requires an exact compute capability match with the target. It uses a calibrated preset when the GPU model and SM count match, and otherwise uses the detected SM count and L2 size where available. The topology updates the default cooperative placement unless `--placement` is also provided. |
+| `--target NAME` | Target; default `nvidia-sm90`. Choices include `ascend-910` for Ascend 910B and 910C. |
+| `--topology PROFILE` | Select a device topology preset for the target platform. `auto` probes the first visible NPU for Ascend or the first visible CUDA device for NVIDIA. NVIDIA detection requires an exact compute capability match. See [Targets](../concepts/targets.md#device-topology) for preset names. The topology updates the default cooperative placement unless `--placement` is also provided. |
 | `--placement SPEC` | Explicit physical placement, e.g. `cyx=4x8x16/cbb`; target must support it. |
 | `--work-dir DIR` | Dump/diagnostic directory; required when dump flags are set. |
 | `--bufferize-opt-level {fast,optimized}` | Allocation policy; must be set before bufferize. |
@@ -312,8 +312,8 @@ By default, `opt dispatch` uses high Codex reasoning effort (`--effort high`). A
 | `measure --kind K --run V --run V ...` | Record a measurement whose value is the statistic of its runs. A verified measurement cites the succeeded job (`--job`) whose `runs.json` holds those runs. Use `--runs-document` to cite another timing JSON file by its path relative to the job directory. |
 | `start` | Pass the baseline gate and enter stage 1. |
 | `loop start\|advance --to S\|attempt --kernel K\|replan\|artifact --path P\|close` | The big loop. `artifact` verifies the artifact, checks compiler generalization, and records the digest and gate summary. |
-| `profile capture --artifact D --input F [--input F ...]`, `profile --file F --job J` | Run the tool-owned profile inside a job; record the validated document for this loop. Each `--input` binds one value the runtime's `prepare` takes, in slot order; one dict/tuple `.pt` may hold the whole bundle instead. Capture also pins TTGIR evidence for every compiled program (`--no-ttgir` opts out) and a device graph trace of one decode step, `graph-trace.json`, timed by CUDA events at every program boundary (`--no-graph` opts out). PROFILE may not advance to GRAPH_PLAN without the trace. |
-| `kernel trace --kernel K --artifact D --input F [--input F ...] [--program P]` | Inside the dispatching job, time one untimed decode step and write `kernel-trace.json` for kernel `K`'s programs (`--program` defaults to the plan's `covers`). Inputs bind like `profile capture`: one `--input` per `prepare` slot, or one dict/tuple `.pt` bundle. It records nothing itself: the job is still running, and recording needs a succeeded receipt. |
+| `profile capture --artifact D --input F [--input F ...] [--device DEVICE]`, `profile --file F --job J` | Capture the tool-owned profile inside a job and record the validated document for this loop. Pass one `--input` per runtime `prepare` slot in order, or pass the whole bundle in a single dict or tuple `.pt` file. Capture also writes `graph-trace.json` with device-event timing at every program boundary of one decode step. Use `--no-graph` to omit the trace. PROFILE requires the trace to advance to GRAPH_PLAN. |
+| `kernel trace --kernel K --artifact D --input F [--input F ...] [--program P] [--device DEVICE]` | Write device-event timings for kernel `K`'s programs over one decode step to `kernel-trace.json` inside the dispatching job. `--program` defaults to the plan's `covers`. Inputs bind the same way as for `profile capture`. Record the trace after the job succeeds. |
 | `kernel record --file F --job J` | Pin the trace file `kernel trace` wrote, once job `J` succeeded, and bind it to the artifact. Split-program names match a planned program prefix, such as `flagmega_main` matching `flagmega_main_program_2_gemv_0`. Every accepted kernel needs one before INTEGRATE; only the user's answer may waive it (`unblock --waive-trace K`). |
 | `analyze [--artifact D] [--ttgir-evidence D]` | Run the rule packs frozen at stage 1 over the artifact the loop would ship, write `analysis/<loop>/<subject>.{json,md}` in the run directory, and record the findings (`TTGIR` from the profile's pinned evidence unless given). |
 | `plan --file F` | Record the loop's graph plan, dispositioning every open finding as `fix` or `accept` (with a rationale). |
@@ -328,6 +328,18 @@ By default, `opt dispatch` uses high Codex reasoning effort (`--effort high`). A
 | `artifact publish [--artifact D] [--subdir S] [--stage-checkpoint STAGE=PATH] [--supersedes-artifact-sha256 SHA256]` | Export lightweight reviewable IR/TIR checkpoints and `generated_kernels.py` (without binary weight `.bin` files, `.gitkeep`, or `__pycache__`) into `DIR/artifacts/` and pin every exported file by SHA-256 in `published.json`. The optional supersedes digest must match the same entry's prior artifact digest or its verified historical digest. Publication checks that the prior exported kernel file matches its recorded SHA-256 and the new kernel bytes, then records `supersedes_kernels_sha256` alongside the historical artifact digest. |
 | `finish --reason R`, `report --file F` | Stop at the user's request; record the final report, refresh derived and published figures, and verify embedded `figures/*.svg` links. |
 | `check --action A` | Dry-run an action against the current state. A refused action lists every missing requirement with the command that records it. |
+
+For both `opt profile capture` and `opt kernel trace`, `--device` defaults to
+`npu:0` for Ascend tasks and `cuda:0` otherwise. Graph and kernel traces use NPU
+events on Ascend and CUDA events on GPU. Profile capture retries the native
+profiler with device graph replay disabled when no device rows appear or their
+total is less than 5% of the median profiled step time multiplied by the step
+count. If attribution is still low, capture falls back to per-launch device
+events. Both timing windows use the same execution mode. On Ascend, capture
+uses the CANN profiler when available and per-launch NPU events otherwise.
+
+Profile capture collects TTGIR for compiled programs on GPU targets that emit it.
+Use `--no-ttgir` to omit it on those targets. Capture automatically omits TTGIR on Ascend.
 
 `flagmega opt gate --stage done` and `flagmega opt brief` require a current
 `artifact_sha256` that matches the measured best build. Archive checks can opt in to

@@ -9,6 +9,7 @@ import json
 from math import prod
 from pathlib import Path
 
+from flagmega.runtime._device_backend import synchronize_device
 from flagmega.artifacts.source_layout import SOURCE_LAYOUT_DIGEST, component_layouts
 from flagmega.errors import ArtifactError
 from flagmega.ir import verify_buffer_plan
@@ -112,8 +113,7 @@ class SharedReadonlyPool:
                     _copy_source_bytes(self.tensor, host,
                                        chip*index['segment_nbytes']+offset,
                                        offset, prod(shape))
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        synchronize_device(torch, self.device)
         self._regions.update(claims)
         return self.tensor
 

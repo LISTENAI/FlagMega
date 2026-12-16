@@ -1,69 +1,117 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% set ascend = platform | default("") == "ascend" %}
+{% set small_block_encodings = ("Q4_0", "Q8_0") if ascend else ("Q4_0",) %}
+{% if render_calls | selectattr("family", "equalto", "embedding") | selectattr("weight_encoding", "in", small_block_encodings) | list %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import decode_small_block_tile as _flagmega_decode_small_block_tile
+{% endif %}
 {% for call in render_calls %}
 {% if call.family == "embedding" and call.variant == "decode" %}
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% set row_tasks = ascend and tasks_per_owner | default(1) > 1 %}
+{% set feature_tasks = row_tasks and call.byte_feature_tile %}
+{% if row_tasks %}
+{% if feature_tasks %}
+    embedding_row = 0
+{% else %}
+    embedding_row = _flagmega_task_index.to(tl.int32)
+{% endif %}
+{% else %}
     for embedding_row in range({{ call.rows }}):
-        if {{ call.row_active }}:
-{% filter indent(8, true) %}
+{% endif %}
+{% filter indent(0 if row_tasks else 4, first=True) %}
+    if {{ call.row_active }}:
+{% filter indent(4, first=True) %}
     token_id = tl.load({{ call.indices }} + ({{ call.indices_offset }})).to(tl.int32)
     tl.device_assert(
         (token_id >= 0) & (token_id < {{ call.vocab_size }}),
         "input id outside vocabulary",
     )
+{% if feature_tasks %}
+    local_offsets = _flagmega_task_index.to(tl.int32) * {{ call.byte_feature_tile }} + tl.arange(0, {{ call.byte_feature_tile }})
+{% else %}
     for local_start in tl.range(0, {{ call.local_capacity }}, {{ call.tile }}):
         local_offsets = local_start + tl.arange(0, {{ call.tile }})
-        local_mask = local_offsets < ({{ call.active }})
+{% endif %}
+{% filter indent(0 if feature_tasks else 4, first=True) %}
+    local_mask = local_offsets < ({{ call.active }})
 {% if call.weight_encoding == "IQ4_NL" %}
-        value = _flagmega_iq4_nl_embedding(
-            {{ call.weight }} + ({{ call.native_weight_row_offset }}),
-            {{ call.global_feature }}, local_mask, {{ call.native_value_type }},
+    value = _flagmega_iq4_nl_embedding(
+        {{ call.weight }} + ({{ call.native_weight_row_offset }}),
+        {{ call.global_feature }}, local_mask, {{ call.native_value_type }},
+    )
+{% elif call.weight_encoding in small_block_encodings %}
+    weight_row = tl.full((1,), {{ call.native_weight_row_offset }}, tl.int64)
+    token_active = tl.full((1,), (token_id >= 0) & (token_id < {{ call.vocab_size }}), tl.int1)
+{% if call.contiguous_native_features %}
+    blocks = local_start // 32 + tl.arange(0, {{ call.tile // 32 }})
+    decoded = _flagmega_decode_small_block_tile(
+        {{ call.weight }}, weight_row, blocks, token_active, blocks < {{ call.weight_hidden // 32 }},
+        {{ call.weight_encoding == "Q4_0" }},
+    )
+    value = tl.reshape(decoded, ({{ call.tile }},)).to({{ call.native_value_type }})
+{% else %}
+    feature = {{ call.global_feature }}
+    value = tl.zeros(({{ call.tile }},), {{ call.native_value_type }})
+    for feature_start in tl.range(0, {{ call.weight_hidden }}, {{ call.tile }}):
+        blocks = feature_start // 32 + tl.arange(0, {{ call.tile // 32 }})
+        decoded = _flagmega_decode_small_block_tile(
+            {{ call.weight }}, weight_row, blocks, token_active, blocks < {{ call.weight_hidden // 32 }},
+            {{ call.weight_encoding == "Q4_0" }},
         )
+        relative = feature - feature_start
+        in_tile = (relative >= 0) & (relative < {{ call.tile }})
+        lane = tl.where(in_tile, relative, 0).to(tl.int32)
+        selected = tl.gather(tl.reshape(decoded, ({{ call.tile }},)), lane, 0)
+        value = tl.where(in_tile, selected.to({{ call.native_value_type }}), value)
+{% endif %}
 {% elif call.weight_encoding == "Q8_0" %}
-        value = _flagmega_q8_0_embedding(
-            {{ call.weight }} + ({{ call.native_weight_row_offset }}),
-            {{ call.global_feature }},
-            local_mask & (token_id >= 0) & (token_id < {{ call.vocab_size }}),
-            {{ call.native_value_type }},
-        )
+    value = _flagmega_q8_0_embedding(
+        {{ call.weight }} + ({{ call.native_weight_row_offset }}),
+        {{ call.global_feature }},
+        local_mask & (token_id >= 0) & (token_id < {{ call.vocab_size }}),
+        {{ call.native_value_type }},
+    )
 {% elif call.weight_encoding in ("IQ4_XS", "Q4_K") %}
 {% if call.weight_encoding == "IQ4_XS" %}
-        value = _flagmega_iq4_xs_embedding(
+    value = _flagmega_iq4_xs_embedding(
 {% if call.native_weight_row_offset is defined and call.native_weight_row_offset is not none %}
-            {{ call.weight }} + ({{ call.native_weight_row_offset }}), 0, {{ call.global_feature }}, local_mask, {{ call.weight_hidden }}, {{ call.native_value_type }},
+        {{ call.weight }} + ({{ call.native_weight_row_offset }}), 0, {{ call.global_feature }}, local_mask, {{ call.weight_hidden }}, {{ call.native_value_type }},
 {% else %}
-            {{ call.weight }}, token_id, {{ call.global_feature }}, local_mask, {{ call.weight_hidden }}, {{ call.native_value_type }},
+        {{ call.weight }}, token_id, {{ call.global_feature }}, local_mask, {{ call.weight_hidden }}, {{ call.native_value_type }},
 {% endif %}
-        )
+    )
 {% else %}
-        value = _flagmega_q4_k_embedding(
+    value = _flagmega_q4_k_embedding(
 {% if call.native_weight_row_offset is defined and call.native_weight_row_offset is not none %}
-            {{ call.weight }} + ({{ call.native_weight_row_offset }}), 0, {{ call.global_feature }}, local_mask, {{ call.weight_hidden }}, {{ call.native_value_type }},
+        {{ call.weight }} + ({{ call.native_weight_row_offset }}), 0, {{ call.global_feature }}, local_mask, {{ call.weight_hidden }}, {{ call.native_value_type }},
 {% else %}
-            {{ call.weight }}, token_id, {{ call.global_feature }}, local_mask, {{ call.weight_hidden }}, {{ call.native_value_type }},
+        {{ call.weight }}, token_id, {{ call.global_feature }}, local_mask, {{ call.weight_hidden }}, {{ call.native_value_type }},
 {% endif %}
-        )
+    )
 {% endif %}
 {% else %}
-        value = tl.load(
-            {{ call.weight }} + ({{ call.weight_offset }}),
-            mask=local_mask,
-            other=0,
-        ).to({{ "tl.uint8" if call.weight_scalar_dtype == "tl.uint8" else "tl.bfloat16" }})
+    value = tl.load(
+        {{ call.weight }} + ({{ call.weight_offset }}),
+        mask=local_mask,
+        other=0,
+    ).to({{ "tl.uint8" if call.weight_scalar_dtype == "tl.uint8" else "tl.bfloat16" }})
 {% endif %}
-        if {{ call.padding_idx }} >= 0:
-            value = tl.where(
-                token_id == {{ call.padding_idx }}, 0.0, value,
-            ).to(value.dtype)
+    if {{ call.padding_idx }} >= 0:
+        value = tl.where(
+            token_id == {{ call.padding_idx }}, 0.0, value,
+        ).to(value.dtype)
 {% for line in call.fusion_post_lines | default(()) %}
-        {{ line }}
+    {{ line }}
 {% endfor %}
-        tl.store(
-            {{ call.result }} + ({{ call.result_offset }}),
-            {{ call.fusion_post_value if call.fusion_post_lines else "value" }},
-            mask=local_mask & ({{ call.writer_active }}),
-        )
+    tl.store(
+        {{ call.result }} + ({{ call.result_offset }}),
+        {{ call.fusion_post_value if call.fusion_post_lines else "value" }},
+        mask=local_mask & ({{ call.writer_active }}),
+    )
+{% endfilter %}
+{% endfilter %}
 {% endfilter %}
 
 

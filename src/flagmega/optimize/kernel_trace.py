@@ -471,7 +471,7 @@ def capture(
     artifact: str | Path,
     inputs: Sequence[str | Path],
     output: str | Path | None = None,
-    device: str = "cuda:0",
+    device: str | None = None,
     warmup: int = DEFAULT_WARMUP,
     job_id: str | None = None,
     job_dir: str | Path | None = None,
@@ -520,9 +520,10 @@ def capture(
     input_paths = [Path(path) for path in inputs]
     _require(bool(input_paths), "kernel trace capture needs at least one --input tensor")
 
-    if backend is None:
-        from flagmega.optimize.profile import _TorchBackend
+    from flagmega.optimize.profile import _TorchBackend, capture_device
 
+    device = capture_device(device)
+    if backend is None:
         backend = _TorchBackend(device)
     runner = backend.runner(artifact_directory, tuple(str(path) for path in input_paths), device)
     recorder: Any = None

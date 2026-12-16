@@ -26,7 +26,7 @@ def _implementation(variant, encoding, tile, *, exact_div, cache=0):
             "exact_div": exact_div,
             "weight_cache": cache,
         },
-        {"weight_encoding": encoding, "route_count": 8, "k_alignment": 512},
+        {"architecture": "sm90", "weight_encoding": encoding, "route_count": 8, "k_alignment": 512},
         requires=("ptx",),
         facts={
             **({"activation_requantization": "lossy_q8_1"} if variant.startswith("dp4a_iq4_xs") else {}),
@@ -61,7 +61,7 @@ def _implementation_v4(variant, encoding, tile, warps, *, pre_load, exact_div, c
             "exact_div": exact_div,
             "weight_cache": cache,
         },
-        {"weight_encoding": encoding, "route_count": 8, "k_alignment": 512},
+        {"architecture": "sm90", "weight_encoding": encoding, "route_count": 8, "k_alignment": 512},
         requires=("ptx",),
         facts={
             **({"activation_requantization": "lossy_q8_1"} if variant.startswith("dp4a_iq4_xs") else {}),

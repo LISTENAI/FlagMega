@@ -14,7 +14,7 @@
                     mask=active, other=0.).to(tl.float32)
         total = tl.fma(sample, w, total)
     rounded = total.to({{ call.value }}.dtype.element_ty).to(tl.float32)
-    activated = rounded / (1.0 + libdevice.exp(-rounded))
+    activated = rounded / (1.0 + {{ "tl" if platform | default("") == "ascend" else "libdevice" }}.exp(-rounded))
 {% for residual in call.residuals %}
 {% if call.result_dtype == "tl.bfloat16" %}
     activated = activated.to({{ call.result_dtype }}).to(tl.float32)

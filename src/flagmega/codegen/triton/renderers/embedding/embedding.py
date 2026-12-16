@@ -16,6 +16,7 @@ from math import prod
 
 def _embedding_call(raw) -> dict[str, object]:
     from flagmega.codegen.triton.layout.fusion import producer_post_program
+    from flagmega.codegen.triton.implementation import ASCEND_BYTE_EMBEDDING_TILE
     indices = _buffer(raw, "inputs", "indices")
     weight = _buffer(raw, "inputs", "weight")
     result = _buffer(raw, "outputs", "result")
@@ -27,7 +28,7 @@ def _embedding_call(raw) -> dict[str, object]:
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
     if encoding is not None:
         declared = tuple(raw.get("semantic_attrs", {}).get("output_lanes", ()))
-        if (encoding not in {"IQ4_NL", "IQ4_XS", "Q4_K", "Q8_0"} or weight["abi"].get("scalar_dtype") != "uint8"
+        if (encoding not in {"IQ4_NL", "IQ4_XS", "Q4_0", "Q4_K", "Q8_0"} or weight["abi"].get("scalar_dtype") != "uint8"
                 or tuple(weight["abi"].get("scalar_lane_shape", ()))
                 or (result_abi.get("scalar_dtype") != raw.get("semantic_attrs", {}).get("output_data_type", "bfloat16")
                     and not raw.get("semantic_attrs", {}).get("post_ops"))
@@ -80,12 +81,20 @@ def _embedding_call(raw) -> dict[str, object]:
         block_bytes = BLOCK_BYTES[encoding]
         if hidden % block_bytes:
             raise CodegenError("Native GGUF embedding has an incomplete packed row.")
-        if encoding == "Q8_0" and tuple(weight_abi["scalar_storage_strides"])[-1] != 1:
-            raise CodegenError("Q8_0 embedding requires contiguous bytes within each row.")
+        if encoding in {"Q4_0", "Q8_0"} and tuple(weight_abi["scalar_storage_strides"])[-1] != 1:
+            raise CodegenError(f"{encoding} embedding requires contiguous bytes within each row.")
         hidden = hidden // block_bytes * block_elements(encoding)
     post = producer_post_program(raw, "value")
     local_capacity = local_shape[-1] * lanes
     tile = int(raw["parameters"]["elements_per_program"])
+    byte_feature_tile = (
+        ASCEND_BYTE_EMBEDDING_TILE
+        if encoding is None and local_shape[0] == 1 and lanes == 1
+        and result_abi.get("scalar_dtype") == "uint8" and not raw.get("semantic_attrs", {}).get("post_ops")
+        else 0
+    )
+    if encoding == "Q4_0" or encoding == "Q8_0" and raw.get("platform") == "ascend":
+        tile = max(32, tile)
     if encoding == "Q8_0" and local_shape[0] == 1 and not post.get("fusion_post_lines"):
         # Decode the selected row in one pass for the usual decode widths.
         tile = max(tile, min(2048, 1 << (local_capacity - 1).bit_length()))
@@ -106,11 +115,14 @@ def _embedding_call(raw) -> dict[str, object]:
             if encoding is not None else None
         ),
         "global_feature": global_feature,
+        "contiguous_native_features": global_feature.strip("()") == "local_offsets",
+        "weight_hidden": hidden,
         "result_offset": emit_local_scalar_offset(
             result_abi, coordinates, lane_coordinate=lane_coordinate,
         ),
         "writer_active": _tensor_output_writer_active(result_abi),
         "tile": tile,
+        "byte_feature_tile": byte_feature_tile,
         "vocab_size":
         _static_shape(weight_abi, "logical_shape")[0],
         "padding_idx":

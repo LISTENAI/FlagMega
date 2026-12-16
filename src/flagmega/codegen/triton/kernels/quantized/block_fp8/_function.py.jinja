@@ -1,4 +1,10 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% if render_calls | selectattr("wide_schedule", "defined") | selectattr("wide_schedule", "equalto", "proj") | selectattr("ascend_split_k_vocab", "defined") | list %}
+from flagmega.codegen.triton.renderers.quantized.ascend_vocab_gemv import (
+    inline_f16_q4_0_gemv as _flagmega_inline_f16_q4_0_gemv,
+    reduce_inline_f16_q4_0_gemv as _flagmega_reduce_inline_f16_q4_0_gemv,
+)
+{% endif %}
 {% for call in render_calls %}
 {% if call.family == "block_fp8" and call.variant == block_fp8_variant %}
 {{ entry.kernel_decorator(call, prefer_inline=(
@@ -8,7 +14,64 @@ def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {# The renderer allocates locals around the call's parameter names; a call
     built without them keeps the historical fixed names. #}
-{% set names = call.local_names | default(dict(linear_row="linear_row", local_n_tile="local_n_tile", local_n_start="local_n_start", local_n_offsets="local_n_offsets", n_mask="n_mask", weight_rows="weight_rows", scale_rows="scale_rows", destination_offsets="destination_offsets")) %}
+{% set names = call.local_names | default(dict(linear_row="linear_row", local_n_tile="local_n_tile", local_n_start="local_n_start", local_n_offsets="local_n_offsets", n_mask="n_mask", weight_rows="weight_rows", scale_rows="scale_rows", destination_offsets="destination_offsets", projected="projected")) %}
+{% if call.ascend_split_k_vocab is defined %}
+{% set _fm_plan = call.ascend_split_k_vocab %}
+{% if not (_fm_plan.prepare | default(true)) %}
+{% if call.ascend_vocab_phase == "reduce" %}
+    _flagmega_reduce_inline_f16_q4_0_gemv(
+        _fm_partials, _fm_result,
+        {{ call.tile_n }}, {{ _fm_plan.splits }},
+    )
+{% else %}
+    _flagmega_inline_f16_q4_0_gemv(
+        _fm_value, _fm_weight, _fm_partials, tl.program_id(0),
+        {{ call.k }}, {{ call.local_n_capacity }}, {{ call.tile_n }}, {{ _fm_plan.splits }},
+    )
+{% endif %}
+{% elif call.ascend_vocab_phase == "prepare" %}
+    _flagmega_ascend_prepare_planar_q4_0_gemv(
+        {{ call.value }}, {{ _fm_plan.coefficients }}, {{ call.k }},
+    )
+{% elif call.ascend_vocab_phase == "reduce" %}
+    _flagmega_ascend_reduce_planar_q4_0_tail(
+        {{ _fm_plan.partials }}, {{ call.result }} + ({{ call.vocab_destination_base }}),
+        {{ _fm_plan.full }}, {{ _fm_plan.splits }}, {{ call.tile_n }},
+    )
+{% else %}
+    _flagmega_ascend_split_k_planar_q4_0_gemv(
+        {{ _fm_plan.coefficients }}, {{ call.weight }} + ({{ call.vocab_weight_base }}),
+        {{ call.result }} + ({{ call.vocab_destination_base }}), {{ _fm_plan.partials }},
+        {{ call.k }}, {{ call.local_n_capacity }}, {{ call.tile_n }},
+        {{ _fm_plan.cores }}, {{ _fm_plan.full }}, {{ _fm_plan.splits }},
+    )
+{% endif %}
+{% elif call.planar_q4_0_layout | default("") == "tiled_transposed" %}
+    _flagmega_ascend_tiled_planar_q4_0_gemv(
+        {{ call.value }}, {{ call.weight }} + ({{ call.vocab_weight_base }}),
+        {{ call.result }} + ({{ call.vocab_destination_base }}),
+        tl.program_id(0), tl.num_programs(0),
+        {{ call.k }}, {{ call.local_n_capacity }}, {{ call.tile_n }}, {{ call.planar_q4_0_tile_k }},
+{% if call.planar_q4_0_tail_n %}
+        TAIL_N={{ call.planar_q4_0_tail_n }},
+{% endif %}
+    )
+{% elif call.planar_q4_0_layout is defined %}
+    _flagmega_ascend_planar_q4_0_gemv(
+        {{ call.value }}, {{ call.weight }} + ({{ call.vocab_weight_base }}),
+        {{ call.result }} + ({{ call.vocab_destination_base }}),
+        tl.program_id(0), tl.num_programs(0),
+        {{ call.k }}, {{ call.local_n_capacity }}, {{ call.tile_n }}, {{ call.planar_q4_0_tile_k }},
+        {{ call.planar_q4_0_layout == "matrix" }},
+    )
+{% elif call.wide_schedule | default("") == "vocab" %}
+    _flagmega_ascend_vocab_gemv(
+        {{ call.value }}, {{ call.weight }} + ({{ call.vocab_weight_base }}),
+        {{ call.result }} + ({{ call.vocab_destination_base }}),
+        tl.program_id(0), tl.num_programs(0),
+        {{ call.k }}, {{ call.local_n_capacity }}, {{ call.tile_n }}, 16, {{ call.weight_encoding == "Q4_0" }},
+    )
+{% else %}
 {% if call.local_m | default(1) != 1 %}
     # One owner-local row per iteration: row r walks K in decode-1's order over
     # its own activation row. The weight tile is read once per row and never
@@ -16,7 +79,9 @@ def {{ call.symbol }}({{ call.signature }}):
     for {{ names.linear_row }} in tl.range(0, {{ call.local_m }}):
 {% endif %}
 {% filter indent(4 if call.local_m | default(1) != 1 else 0, first=True) %}
-{% if call.weight_encoding in ("IQ4_XS", "Q4_K", "Q5_K", "Q8_0", "Q6_K") %}
+{% if platform | default("") == "ascend" and call.wide_schedule | default("") == "proj" %}
+{% include "kernels/quantized/block_fp8/platforms/ascend/c220/wide_proj.py.jinja" %}
+{% elif call.weight_encoding in ("IQ4_XS", "Q4_0", "Q4_K", "Q5_K", "Q8_0", "Q6_K", "IQ4_NL") %}
 {% set tiled = tasks_per_owner | default(1) > 1 %}
 {% set activation_quantization = call.activation_quantization | default("dynamic_fp8") %}
 {% set q8_1_fp32 = activation_quantization == "ggml_q8_1_fp32" %}
@@ -33,7 +98,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% do require_codegen(not q8_requested or native_activation, "The IR requests q8_1_rne activations, which no platform template implements for this native GGUF call.") %}
 {% do require_codegen(q8_requested or native_gguf_activation_prologue is not defined or call.weight_encoding != "IQ4_XS", "The installed q8 activation templates implement IQ4_XS calls only with activation_quantization='q8_1_rne' in the IR.") %}
 {% if tiled %}
-{% set tile_n = call.local_n_capacity // tasks_per_owner %}
+{% set tile_n = call.tile_n if platform | default("") == "ascend" else call.local_n_capacity // tasks_per_owner %}
 {% elif native_hooks %}
 {#- A platform template may dot native GGUF rows in smaller tiles than the planned tile_n. #}
 {% set tile_n = native_gguf_tile_rows | default(call.tile_n) %}
@@ -155,6 +220,14 @@ def {{ call.symbol }}({{ call.signature }}):
         {{ call.native_activation_arguments | default(native_gguf_activation_arguments) }},
 {% endif %}
     )
+{% elif call.weight_encoding == "Q4_0" or (call.weight_encoding == "Q8_0" and platform | default("") == "ascend") %}
+    {{ names.local_n_offsets }} = {{ names.local_n_start }} + tl.arange(0, {{ tile_n }})
+    {{ names.n_mask }} = ({{ call.n_mask }}) & ({{ names.local_n_offsets }} < {{ call.local_n_capacity }})
+    {{ names.projected }} = _flagmega_small_block_dot(
+        {{ call.value_row | default(call.value) }}, {{ call.weight }},
+        {{ call.weight_row_offset }}, {{ names.n_mask }}, {{ call.k }}, {{ tile_n }}, {{ call.weight_encoding == "Q4_0" }},
+    )
+    tl.store({{ call.result }} + ({{ call.destination_offset }}), {{ names.projected }}, mask={{ names.n_mask }})
 {% elif call.weight_encoding in ("IQ4_XS", "Q4_K", "Q5_K") %}
 {% if tile_n <= 16 and call.weight_encoding == "IQ4_XS" and use_iq4_tle | default(false) %}
     {{ names.local_n_offsets }} = {{ names.local_n_start }} + tle.gpu.set_layout(tl.arange(0, {{ tile_n }}), _flagmega_iq4_row_layout)
@@ -185,6 +258,12 @@ def {{ call.symbol }}({{ call.signature }}):
 {% else %}
     {{ names.local_n_offsets }} = {{ names.local_n_start }} + tl.arange(0, {{ tile_n }})
     {{ names.n_mask }} = {{ call.n_mask }}
+{% if call.weight_encoding == "IQ4_NL" %}
+    _flagmega_iq4_nl_linear_local_tile(
+        {{ call.value_row | default(call.value) }}, {{ call.weight }}, {{ call.result }},
+        {{ call.weight_row_offset }}, {{ call.destination_offset }}, {{ names.n_mask }}, {{ call.k }}, {{ tile_n }},
+    )
+{% else %}
 {% if call.weight_encoding == "Q8_0" %}
 {% if call.q8_schedule | default("legacy") == "vectorized" %}
     _flagmega_q8_0_k256_local_tile(
@@ -195,7 +274,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% if call.q6_k_dp4a | default(false) %}
 {% do require_codegen(tiled and tile_n == 8, "Q6_K DP4A requires eight-row native GEMV tasks.") %}
     _flagmega_q6_k_dp4a_tile(
-{% elif tiled %}
+{% elif tiled and platform | default("") != "ascend" %}
     _flagmega_q6_k_linear_coalesced_tile(
 {% else %}
     _flagmega_q6_k_linear_local_tile(
@@ -224,6 +303,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
     )
 {% endif %}
+{% endif %}
 {% endfilter %}
 {% else %}
     for {{ names.local_n_start }} in tl.range(
@@ -246,6 +326,7 @@ def {{ call.symbol }}({{ call.signature }}):
         )
 {% endif %}
 {% endfilter %}
+{% endif %}
 
 
 {% endif %}

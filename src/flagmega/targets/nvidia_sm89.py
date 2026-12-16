@@ -16,7 +16,7 @@ from flagmega.targets.nvidia import Sm89Capability
 from flagmega.targets.nvidia.machine import NvidiaSm89Machine
 from flagmega.targets.topology import (
     DeviceTopologyProfile,
-    _reconfigure_nvidia_target,
+    _reconfigure_topology_target,
 )
 
 
@@ -66,7 +66,7 @@ class NvidiaSm89Target(PyFttTarget):
     def with_placement(self, placement: Placement) -> "NvidiaSm89Target":
         if not isinstance(placement, Placement):
             raise TypeError("placement must be a Placement")
-        return _reconfigure_nvidia_target(self, self.machine.topology, placement=placement)
+        return _reconfigure_topology_target(self, self.machine.topology, placement=placement)
 
     def with_topology(self, topology: DeviceTopologyProfile | str) -> "NvidiaSm89Target":
-        return _reconfigure_nvidia_target(self, topology)
+        return _reconfigure_topology_target(self, topology)

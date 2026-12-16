@@ -10,16 +10,20 @@ import pytest
 from flagmega import cli
 from flagmega.artifacts import load_artifact
 from flagmega.errors import ImporterError
+from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.importer.checkpoint import GGUFCheckpoint
 from flagmega.importer.model import import_model
 from flagmega.importer.qwen4_moe.config import Qwen4MoeConfig
+from flagmega.importer.qwen4_moe.importer import Qwen4MoeImporter
 from flagmega.importer.qwen4_moe.ple_staging import PleHostTable
-from flagmega.ir import DType
+from flagmega.ir import DType, load_module
 from flagmega.ir.ops.math._quantized import decode_native_rows
+from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
+from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
 
 gguf = pytest.importorskip("gguf")
 
-from tests.qwen4.gguf_fixture import build_split_checkpoint
+from tests.qwen4.gguf_fixture import build_split_checkpoint, write_shard
 
 PREFIX = "model.language_model."
 
@@ -71,7 +75,47 @@ def test_qwen4_wrong_shard_number_is_rejected(split_checkpoint):
         GGUFCheckpoint(shards[0])
 
 
-@pytest.mark.parametrize("encoding", ["Q5_K", "IQ4_NL"])
+@pytest.mark.parametrize(("backbone", "sidecar_name"), [
+    ("Q4_0", "ple-Qwen4-fixture-IQ4_NL.gguf"),
+    ("Q8_0", "ple-Qwen4-fixture.gguf"),
+    ("IQ4_XS", "ple-Qwen4-fixture-Q8_0.gguf"),
+    ("Q4_K_M", "ple-Qwen4-fixture-IQ4_NL.gguf"),
+])
+def test_qwen4_discovers_ple_sidecar_for_backbone_suffix(tmp_path, backbone, sidecar_name):
+    shards, sidecar, _ = build_split_checkpoint(tmp_path, stem=f"Qwen4-fixture-{backbone}")
+    sidecar = sidecar.rename(tmp_path / sidecar_name)
+    checkpoint = GGUFCheckpoint(shards[1])
+    assert checkpoint.tensor_byte_range("per_layer_token_embd.weight").path == sidecar
+
+
+def test_qwen4_rejects_missing_ple_sidecar(split_checkpoint):
+    shards, sidecar, _ = split_checkpoint
+    sidecar.rename(sidecar.with_name("ple-other-model-IQ4_NL.gguf"))
+    with pytest.raises(ImporterError, match="Missing GGUF PLE sidecar"):
+        GGUFCheckpoint(shards[0])
+
+
+@pytest.mark.parametrize(("backbone", "ple_quant"), [("IQ4_XS", "IQ4_NL"), ("Q4_0", "Q4_0")])
+def test_qwen4_prefers_exact_ple_sidecar(tmp_path, backbone, ple_quant):
+    shards, sidecar, _ = build_split_checkpoint(tmp_path, stem=f"Qwen4-fixture-{backbone}", ple_quant=ple_quant)
+    write_shard(tmp_path / "ple-Qwen4-fixture-F16.gguf",
+                [("per_layer_token_embd.weight", np.zeros((8, 128), dtype=np.float16), None)])
+    checkpoint = GGUFCheckpoint(shards[0])
+    assert checkpoint.tensor_byte_range("per_layer_token_embd.weight").path == sidecar
+
+
+def test_qwen4_rejects_ambiguous_ple_sidecars(split_checkpoint):
+    shards, sidecar, _ = split_checkpoint
+    sidecar = sidecar.rename(sidecar.with_name("ple-Qwen4-fixture-Q8_0.gguf"))
+    second = sidecar.with_name("ple-Qwen4-fixture.gguf")
+    second.write_bytes(sidecar.read_bytes())
+    with pytest.raises(ImporterError, match="Ambiguous GGUF PLE sidecars") as error:
+        GGUFCheckpoint(shards[0])
+    assert sidecar.name in str(error.value)
+    assert second.name in str(error.value)
+
+
+@pytest.mark.parametrize("encoding", ["Q5_K", "IQ4_NL", "Q4_0", "Q8_0"])
 def test_qwen4_native_block_decoding_matches_gguf(encoding):
     torch = pytest.importorskip("torch")
     kind = gguf.GGMLQuantizationType[encoding]
@@ -83,6 +127,70 @@ def test_qwen4_native_block_decoding_matches_gguf(encoding):
         blocks[:, 2:4] = np.array([0.25], dtype="<f2").view(np.uint8)
     actual = decode_native_rows(torch.from_numpy(data), encoding, logical_k=3 * block)
     np.testing.assert_array_equal(actual.numpy(), gguf.dequantize(data, kind))
+
+
+@pytest.mark.parametrize("ple_quant", ["Q4_0", "Q8_0"])
+def test_qwen4_imports_and_evaluates_mixed_q4_0_q8_0_gguf(tmp_path, capsys, ple_quant):
+    torch = pytest.importorskip("torch")
+    shards, sidecar, _ = build_split_checkpoint(tmp_path, finite_weights=True, stem="Qwen4-fixture-Q4_0",
+                                                mixed_k32=True, ple_quant=ple_quant)
+    imported = tmp_path / "imported.py"
+    assert cli.main(["import", "--model", str(shards[0]), "--full-model", "--mode", "decode-1",
+                     "--output", str(imported), "--json"]) == 0, capsys.readouterr()
+    assert cli.main(["verify", str(imported), "--expect-stage", "imported", "--expect-dialect", "high_level",
+                     "--json"]) == 0, capsys.readouterr()
+    graph = load_module(imported)
+    assert graph.node_map["token_embedding"].attrs["weight_encoding"] == "Q4_0"
+    assert graph.node_map["logits"].attrs["weight_encoding"] == "Q8_0"
+    ple_embeddings = [node for node in graph.nodes if node.op == "nn.embedding" and node.id != "token_embedding"
+                      and node.attrs.get("weight_encoding")]
+    assert [node.attrs["weight_encoding"] for node in ple_embeddings] == [ple_quant]
+
+    checkpoint = GGUFCheckpoint(shards[0])
+    importer = Qwen4MoeImporter(checkpoint)
+    weights = {}
+    for node in graph.nodes:
+        if node.op != "builtin.weight":
+            continue
+        key = node.attrs["key"]
+        span = checkpoint.tensor_byte_range(key)
+        if span is None:
+            weights[key] = checkpoint.load_tensor(key)
+        else:
+            shape = checkpoint.tensor_info(key).physical_shape
+            with span.path.open("rb") as file:
+                file.seek(span.offset)
+                weights[key] = torch.frombuffer(bytearray(file.read(span.nbytes)), dtype=torch.uint8).reshape(shape)
+
+    config = importer.config
+    source_ple = gguf.GGUFReader(sidecar).tensors[0]
+    # Token 1 and EOS history give hash 3, with head offsets 0 and 4.
+    expected_ple_rows = source_ple.data[[3, 7]]
+    table = PleHostTable(checkpoint, config, PREFIX, 0)
+    try:
+        ple_rows = table.gather(1, [0, 0])
+        np.testing.assert_array_equal(ple_rows.numpy(), expected_ple_rows)
+        outputs, trace = TorchEvaluator(DictWeightResolver(weights)).run_with_trace(graph, {
+            "input_ids": torch.tensor([1], dtype=torch.int32),
+            "gated_delta_net_state": create_gdn_state(importer.gdn_config),
+            "paged_attention_state": create_paged_attention_state(importer.paged_config),
+            "qsa_index_state": create_paged_attention_state(importer.index_config),
+            "ple_rows_0": ple_rows,
+            "ple_history_0": torch.zeros(config.ple_history, config.hc_width),
+        })
+    finally:
+        table.close()
+    expected_ple = gguf.dequantize(expected_ple_rows, source_ple.tensor_type)
+    np.testing.assert_array_equal(trace[ple_embeddings[0].id].numpy(), expected_ple)
+    logits = outputs[0]
+    assert logits.shape == (1, config.vocab_size)
+    assert torch.isfinite(logits).all()
+    embedding_key = PREFIX + "embed_tokens.weight"
+    expected_embedding = gguf.dequantize(weights[embedding_key][1:2].numpy(), gguf.GGMLQuantizationType.Q4_0)
+    np.testing.assert_array_equal(trace["token_embedding"].numpy(), expected_embedding)
+    head = gguf.dequantize(weights["lm_head.weight"].numpy(), gguf.GGMLQuantizationType.Q8_0)
+    hidden = trace[graph.node_map["logits"].inputs[0]]
+    torch.testing.assert_close(logits, hidden @ torch.from_numpy(head).T, rtol=0, atol=0)
 
 
 def test_qwen4_packed_experts_reach_verified_artifact(split_checkpoint, tmp_path, capsys, monkeypatch):

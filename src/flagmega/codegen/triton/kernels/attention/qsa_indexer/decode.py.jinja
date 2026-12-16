@@ -2,6 +2,7 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "qsa_indexer" and call.variant in ("decode", "decode_phased") %}
+{% set ascend = platform | default("") == "ascend" %}
 {% if call.can_rank %}
 {% set bind_layout = platform == "nvidia" and use_tle %}
 {% set bind_score_layout = bind_layout and call.ratio_tile == call.head_tile %}
@@ -38,7 +39,7 @@
 {{ call.symbol }}__score_index_layout = tl.constexpr(tle.gpu.SlicedEncoding(1, {{ call.symbol }}__page_layout.value))
 {{ call.symbol }}__page_token_layout = tl.constexpr(tle.gpu.SlicedEncoding(0, {{ call.symbol }}__page_layout.value))
 {% endif %}
-@triton.jit(noinline=True)
+{{ "@triton.jit" if ascend else "@triton.jit(noinline=True)" }}
 def {{ call.symbol }}__score(query_ptr, cache, table, layer, norm, rank_keys, n_groups, block_index, block_count):
     token = tl.arange(0, {{ call.ratio_tile }})
     d = tl.arange(0, {{ call.dim_tile }})
@@ -110,17 +111,47 @@ def {{ call.symbol }}__score(query_ptr, cache, table, layer, norm, rank_keys, n_
             constraints="=f,f,f,f,f", args=[key, libdevice.cos(angle), signed_pair, libdevice.sin(angle)],
             dtype=tl.float32, is_pure=True, pack=1)
 {% else %}
-        rotated = key * libdevice.cos(angle) + signed_pair * libdevice.sin(angle)
+        rotated = key * {{ "tl" if ascend else "libdevice" }}.cos(angle) + signed_pair * {{ "tl" if ascend else "libdevice" }}.sin(angle)
 {% endif %}
         key = tl.where(roped[None, :], rotated, key).to(tl.bfloat16).to(tl.float32)
         projected_key = key[:, None, :]
         scores = tl.sum(query[None, :, :] * projected_key, axis=2)
         score = tl.sum(tl.maximum(scores, 0.), axis=1) * {{ call.scale }}
+{% if ascend %}
+        tl.store(rank_keys + groups, score, mask=groups < n_groups)
+{% else %}
         # Nonnegative IEEE scores sort as unsigned bits. Lower group IDs
         # win ties. A valid group always outranks the zero padding code.
         high = score.to(tl.uint32, bitcast=True).to(tl.uint64) << 32
         code = high | ({{ call.group_tile }} - groups).to(tl.uint64)
         tl.store(rank_keys + groups, code, mask=groups < n_groups)
+{% endif %}
+
+{% if ascend %}
+@triton.jit
+def {{ call.symbol }}__select(rank_keys, result, length, n_groups):
+    lanes = tl.arange(0, 256)
+    for selection in tl.range(0, {{ call.budget // call.ratio }}):
+        best_score = -float("inf")
+        best_index = n_groups
+        for start in tl.range(0, n_groups, 256):
+            group = start + lanes
+            score = tl.load(rank_keys + group, mask=group < n_groups, other=-float("inf"))
+            tile_score = tl.max(score, 0)
+            tile_index = tl.min(tl.where((score == tile_score) & (group < n_groups), group, n_groups), 0)
+            better = tile_score > best_score
+            best_index = tl.where(better, tile_index, best_index)
+            best_score = tl.maximum(best_score, tile_score)
+        tl.store(rank_keys + best_index, -float("inf"))
+        for token in tl.static_range({{ call.ratio }}):
+            tl.store(result + selection * {{ call.ratio }} + token, best_index * {{ call.ratio }} + token)
+{% if call.ratio > 1 %}
+    token = tl.arange(0, {{ call.ratio_tile }})
+    tail = n_groups * {{ call.ratio }} + token
+    tl.store(result + {{ call.budget }} + token, tl.where(tail < length, tail, -1),
+             mask=token < {{ call.ratio - 1 }})
+{% endif %}
+{% else %}
 
 
 @triton.jit(noinline=True)
@@ -128,7 +159,15 @@ def {{ call.symbol }}__merge(rank_keys, n_groups):
     groups = tl.arange(0, {{ call.group_tile }})
     ranked = tl.load(rank_keys + groups, mask=groups < n_groups, other=0)
     ranked = tl.sort(ranked, descending=True)
+{% if call.qsa_index_order %}
+    lane = tl.arange(0, {{ call.winner_tile }})
+    winner = tl.gather(ranked, lane, axis=0).to(tl.uint32)
+    winner = tl.where(lane < {{ call.budget // call.ratio }}, winner, 0)
+    winner = tl.sort(winner, descending=True)
+    tl.store(rank_keys + lane, winner.to(tl.uint64), mask=lane < {{ call.budget // call.ratio }})
+{% else %}
     tl.store(rank_keys + groups, ranked, mask=groups < {{ call.budget // call.ratio }})
+{% endif %}
 
 
 @triton.jit(noinline=True)
@@ -152,6 +191,7 @@ def {{ call.symbol }}__emit(rank_keys, result, length, n_groups):
              mask=token < {{ call.ratio - 1 }})
 {% endif %}
 
+{% endif %}
 
 {% endif %}
 {{ entry.kernel_decorator(call) }}
@@ -160,7 +200,15 @@ def {{ call.symbol }}({{ call.signature }}):
     length = tl.load({{ call.position }}).to(tl.int32) + 1
 {% if call.can_rank %}
     n_groups = length // {{ call.ratio }}
-{% if call.qsa_phase | default("") == "score" %}
+{% if ascend %}
+    if n_groups * {{ call.ratio }} > {{ call.budget }}:
+        rank_scores = {{ call.rank_keys }}
+        {{ call.symbol }}__score({{ call.query }}, {{ call.cache }}, {{ call.table }}, {{ call.layer }},
+                                 {{ call.norm }}, rank_scores, n_groups, 0, 1)
+        if {{ call.writer_active }}:
+            {{ call.symbol }}__select(rank_scores, {{ call.result }}, length, n_groups)
+    else:
+{% elif call.qsa_phase | default("") == "score" %}
     if n_groups * {{ call.ratio }} > {{ call.budget }}:
         {{ call.symbol }}__score({{ call.query }}, {{ call.cache }}, {{ call.table }}, {{ call.layer }},
                                  {{ call.norm }}, {{ call.rank_keys }}, n_groups, tl.program_id(0), {{ call.score_tasks }})

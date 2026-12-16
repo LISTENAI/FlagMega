@@ -84,7 +84,8 @@ def dsa_decode_geometry(attrs, input_types, parameters, topology):
     extents = dsa_decode_extents(attrs, input_types)
     if extents is None or topology is None:
         return None
+    cores = parameters.get("cube_cores", parameters.get("vector_cores", topology.sm_count))
     return dsa_gqa_split_kv_geometry(
-        **extents, sm_count=topology.sm_count, split_tile=parameters["split_tile"],
+        **extents, sm_count=cores, split_tile=parameters["split_tile"],
         q_group_max=parameters["q_group_max"], d_chunk=parameters["d_chunk"],
     )

@@ -1,0 +1,11 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: routed_bank_down/q4_0_persistent platform=ascend architecture=c220
+from flagmega.codegen.triton.renderers.moe.ascend_q4_0_routed import q4_0_down as _flagmega_q4_0_down
+
+{% for call in render_calls if call.family == "routed_bank_down" and call.variant == "q4_0_persistent" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _flagmega_q4_0_down({{ call.pointers | join(", ") }}, {{ call.expert_rows }}, {{ call.hidden_size }},
+              {{ call.routes }}, {{ call.tile_n }}, {{ call.blk_blocks }}, {{ call.bank_aligned_2b }},
+              {{ call.num_stages }})
+{% endfor %}

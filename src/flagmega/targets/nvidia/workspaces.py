@@ -162,7 +162,7 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
 
         for name, (dtype, shape) in sm90_phased_scratch_for(**sm90_head_geometry(node.attrs)).items():
             workspace(name, dtype, shape, 128)
-    elif family == "gdn_recurrent" and variant != "whole_head_sm90_direct32":
+    elif family == "gdn_recurrent" and variant not in ("whole_head_sm90_direct32", "contiguous"):
         from flagmega.codegen.triton.candidates.recurrent.gdn_sm120 import RECURRENT
         if variant == RECURRENT:
             workspace("normalized_qkv", DType.FLOAT32, (10240,))
@@ -196,6 +196,13 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
         if variant == "sm120_two_pass":
             tile = candidate.parameters["vocab_tile"]
             owners = (local.shape[1].fixed_value + tile - 1) // tile
+        elif "ascend_greedy_cores" in candidate.parameters:
+            from flagmega.codegen.triton.programs.kernel_programs import greedy_sample_strided_workers
+
+            owners = greedy_sample_strided_workers(
+                local.shape[1].fixed_value, candidate.parameters["vocab_tile"],
+                candidate.parameters["ascend_greedy_cores"],
+            )
         workspace("partial_max", DType.FLOAT32, (local.shape[0], owners), 128)
         workspace("partial_index", DType.INT32, (local.shape[0], owners), 128)
 

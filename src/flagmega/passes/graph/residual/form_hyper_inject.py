@@ -68,22 +68,26 @@ def hoist_gated_projection_gates(module):
     return verify_module(replace(module, nodes=scheduled))
 
 
-def _gated_segments(concat, nodes, uses):
+def _plain(node, op):
+    return node.op == op and node.effect.is_pure and not (node.attrs.get("pre_ops") or node.attrs.get("post_ops"))
+
+
+def match_gated_segments(concat, nodes, uses):
     gates = len(concat.inputs)
-    if concat.op != "tensors.concat" or gates < 2 or concat.attrs["axis"] not in (-1, 1):
+    if not _plain(concat, "tensors.concat") or gates < 2 or concat.attrs["axis"] not in (-1, 1):
         return None
     value = gate = None
     chain = set()
     for index, segment in enumerate(concat.inputs):
         mul = nodes[segment]
-        if mul.op != "math.mul":
+        if not _plain(mul, "math.mul"):
             return None
         for value_id, broadcast_id in (mul.inputs, mul.inputs[::-1]):
             broadcast = nodes[broadcast_id]
-            if broadcast.op != "tensors.broadcast_to":
+            if not _plain(broadcast, "tensors.broadcast_to"):
                 continue
             sliced = nodes[broadcast.inputs[0]]
-            if sliced.op != "tensors.slice":
+            if not _plain(sliced, "tensors.slice"):
                 continue
             gate_node = nodes[sliced.inputs[0]]
             value_node = nodes[value_id]
@@ -116,7 +120,10 @@ def _iq4_projection(node):
 
 
 def form_hyper_inject(module):
-    if module.stage not in {"decomposed", "iq4_q8_prepared"}:
+    if module.stage not in {
+        "decomposed", "dense_routing_formed", "iq4_q8_prepared",
+        "dense_linear_formed", "routed_expert_banks_fused",
+    }:
         return module
     nodes = module.node_map
     users = defaultdict(list)
@@ -129,7 +136,7 @@ def form_hyper_inject(module):
     for concat in module.nodes:
         if concat.id in removed:
             continue
-        matched = _gated_segments(concat, nodes, uses)
+        matched = match_gated_segments(concat, nodes, uses)
         if matched is None:
             continue
         value, gate, chain = matched

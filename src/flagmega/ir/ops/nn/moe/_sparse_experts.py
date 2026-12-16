@@ -16,6 +16,7 @@ from flagmega.ir.distributed_inference import placement_of, tensor_of
 from flagmega.ir.distributed_type import BlockCyclicSplit, SBPSplit, scale_split_units
 from flagmega.ir.local_shard import local_shard_descriptor
 from flagmega.ir.model import SBP, DistributedType, tensor_type
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements, decode_native_rows
 from flagmega.ir.ops.tensors.pack import pack_physical
 from flagmega.ir.ops.tensors.unpack import unpack_physical
 from flagmega.ir.type_pattern import TypePattern, has_rank, is_tensor
@@ -57,8 +58,8 @@ def floating_tensor(rank, *, packed=False):
 
 def expert_weight_tensor():
     return is_tensor() & has_rank(3) & TypePattern(
-        lambda value: tensor_of(value).dtype in {DType.BFLOAT16, DType.FLOAT32, DType.FLOAT8_E4M3FN},
-        "BF16/FP32/FP8 expert weight tensor",
+        lambda value: tensor_of(value).dtype in {DType.BFLOAT16, DType.FLOAT32, DType.FLOAT8_E4M3FN, DType.UINT8},
+        "BF16/FP32/FP8 or packed UINT8 expert weight tensor",
     )
 
 
@@ -80,15 +81,30 @@ def normalize_sparse_quantization(attrs, *, allow_unquantized=False):
         if type(attrs[name]) is not int or attrs[name] <= 0:
             raise IRSchemaError(f"SparseExperts {name} must be a positive integer.")
     mode = attrs.pop("activation_quantization", "dynamic_fp8")
-    modes = ("dynamic_fp8", "dynamic_fp8_ue8m0", "none") if allow_unquantized else ("dynamic_fp8", "dynamic_fp8_ue8m0")
-    if not isinstance(mode, str) or mode not in modes:
-        raise IRSchemaError(f"SparseExperts activation_quantization must be one of {modes}.")
+    encoding = attrs.pop("weight_encoding", None)
+    if encoding is not None:
+        if encoding not in ("Q4_0", "Q8_0") or mode != "none":
+            raise IRSchemaError("Native sparse expert weights require Q4_0 or Q8_0 and unquantized activations.")
+        attrs["weight_encoding"] = encoding
+    else:
+        modes = ("dynamic_fp8", "dynamic_fp8_ue8m0", "none") if allow_unquantized else ("dynamic_fp8", "dynamic_fp8_ue8m0")
+        if not isinstance(mode, str) or mode not in modes:
+            raise IRSchemaError(f"SparseExperts activation_quantization must be one of {modes}.")
     if mode != "dynamic_fp8":
         attrs["activation_quantization"] = mode
     return attrs
 
 
 def verify_sparse_quantization(activation, weight, projection_scale, attrs):
+    encoding = attrs.get("weight_encoding")
+    if encoding is not None:
+        width = weight.shape[-1]
+        block_bytes = BLOCK_BYTES[encoding]
+        if (weight.dtype != DType.UINT8 or not width.is_fixed or width.fixed_value % block_bytes
+                or activation.shape[-1] * lanes(activation.dtype) != width.fixed_value // block_bytes * block_elements(encoding)
+                or projection_scale.rank != 2):
+            raise IRSchemaError("Native sparse expert weights require complete packed UINT8 rows and per-expert scales.")
+        return
     if attrs.get("activation_quantization", "dynamic_fp8") != "dynamic_fp8_ue8m0":
         return
     if (element_type(activation.dtype) != DType.BFLOAT16 or weight.dtype != DType.FLOAT8_E4M3FN
@@ -220,7 +236,10 @@ def validate_expert_ids(ids, count):
 
 
 def scaled_projection(value, weight, input_scale, projection_scale, *, block_n=128, block_k=128,
-                      activation_quantization="dynamic_fp8", reduction_order="relaxed"):
+                      activation_quantization="dynamic_fp8", reduction_order="relaxed", weight_encoding=None):
+    if weight_encoding is not None:
+        decoded = decode_native_rows(weight, weight_encoding, logical_k=value.shape[-1])
+        return (((value.float() / input_scale) @ decoded.T) * input_scale) * projection_scale
     if reduction_order == "mma_k16":
         import torch
         if input_scale.numel() != 1 or not bool(input_scale == 1):

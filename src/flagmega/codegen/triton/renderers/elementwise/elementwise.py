@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
+    simplify_active_predicate,
     emit_global_scalar_offset,
     emit_local_scalar_offset,
     emit_logical_coordinate,
@@ -57,10 +58,9 @@ def _elementwise_call(raw) -> dict[str, object]:
     lhs_padding = attrs.get('lhs_pack', {}).get('padding', {})
     rhs_padding = attrs.get('rhs_pack', {}).get('padding', {})
     read_predicates = () if lhs_padding or rhs_padding else (lhs_active, rhs_active)
-    active = " & ".join(
+    active = simplify_active_predicate(" & ".join(
         f"({value})" for value in (domain["active"], *read_predicates, _canonical_writer_active(result_abi))
-        if value != "True"
-    ) or "True"
+    ), bounded_vars=domain["bounded_vars"], _truncating=True)
     from flagmega.codegen.triton.layout.fusion import elementwise_program
     from flagmega.ir.op_fusion import has_ops
     fusion_lines, fusion_value = elementwise_program(raw) if has_ops(raw.get("semantic_attrs", {})) else ((), "")
@@ -120,6 +120,7 @@ def _elementwise_call(raw) -> dict[str, object]:
             result_abi,
             domain["local_coordinates"],
             lane_coordinate=domain.get("lane_coordinate"),
+            bounded_vars=domain["bounded_vars"],
         ),
         "tile": fixed_tile or int(physical["elements_per_program"]),
         **({'task_launch_recipe': recipe.to_data()} if recipe is not None else {}),
@@ -164,7 +165,7 @@ def _elementwise_domain(
                 "A typed-vector elementwise result must agree with its selected "
                 "vector axes/lanes contract."
             )
-        scalar = _scalar_local_domain(abi, flat_coordinate)
+        scalar = _scalar_local_domain(abi, flat_coordinate, bounded=True)
         return {
             **scalar,
             "logical_capacity": prod(shape) * abi_lane_count,
@@ -188,15 +189,18 @@ def _elementwise_domain(
         emit_logical_coordinate(abi, axis, local_coordinates)
         for axis in range(len(shape))
     )
+    capacity = prod(padded_shape)
+    bounded_vars = {flat_coordinate: capacity}
     return {
-        "capacity": prod(padded_shape),
+        "capacity": capacity,
+        "bounded_vars": bounded_vars,
         "logical_capacity": prod(shape),
         "logical_shape": shape,
         "padded_shape": padded_shape,
         "vector_axes": axes,
         "local_coordinates": local_coordinates,
         "logical_coordinates": logical_coordinates,
-        "active": active,
+        "active": simplify_active_predicate(active, bounded_vars=bounded_vars, _truncating=True),
     }
 
 
@@ -285,10 +289,11 @@ def _result_lane_operand_access(operand_abi, result_abi, domain, packing, output
         raise CodegenError('Arithmetic result lane access disagrees with the operand representation.')
     active = ' & '.join(f'(({coordinate}) < ({emit_active_extent(operand_abi, axis)}))'
                         for axis, coordinate in enumerate(local)) or 'True'
-    offset = (emit_global_scalar_offset(operand_abi, logical, lane_coordinate=lane_coordinate)
+    bounds = domain.get("bounded_vars")
+    offset = (emit_global_scalar_offset(operand_abi, logical, lane_coordinate=lane_coordinate, bounded_vars=bounds)
               if str(operand_abi.get('coordinate_space')) == 'canonical_global' else
-              emit_local_scalar_offset(operand_abi, local, lane_coordinate=lane_coordinate))
-    return offset, active
+              emit_local_scalar_offset(operand_abi, local, lane_coordinate=lane_coordinate, bounded_vars=bounds))
+    return offset, simplify_active_predicate(active, bounded_vars=bounds, _truncating=True)
 
 
 def _packed_operand_access(operand_abi, result_abi, domain, packing):
@@ -324,12 +329,13 @@ def _packed_operand_access(operand_abi, result_abi, domain, packing):
                     if operand_lanes else None)
     active = ' & '.join(f'(({coordinate}) < ({emit_active_extent(operand_abi, axis)}))'
                         for axis, coordinate in enumerate(local)) or 'True'
+    bounds = domain.get("bounded_vars")
     if str(operand_abi.get('coordinate_space')) == 'canonical_global':
         offset = emit_global_scalar_offset(operand_abi, expand(domain['logical_coordinates']),
-                                          lane_coordinate=operand_lane)
+                                          lane_coordinate=operand_lane, bounded_vars=bounds)
     else:
-        offset = emit_local_scalar_offset(operand_abi, local, lane_coordinate=operand_lane)
-    return offset, active
+        offset = emit_local_scalar_offset(operand_abi, local, lane_coordinate=operand_lane, bounded_vars=bounds)
+    return offset, simplify_active_predicate(active, bounded_vars=bounds, _truncating=True)
 
 
 def _vectorized_cast_operand_access(
@@ -373,6 +379,7 @@ def _vectorized_cast_operand_access(
         f"(({coordinate}) < ({emit_active_extent(operand_abi, axis)}))"
         for axis, coordinate in enumerate(input_coordinates)
     ) or "True"
+    bounds = domain.get("bounded_vars")
     if str(operand_abi.get("coordinate_space")) == "canonical_global":
         global_coordinates, _ = _repack_vector_coordinates(
             tuple(domain["logical_coordinates"]),
@@ -385,14 +392,16 @@ def _vectorized_cast_operand_access(
             operand_abi,
             global_coordinates,
             lane_coordinate=input_lane,
+            bounded_vars=bounds,
         )
     else:
         offset = emit_local_scalar_offset(
             operand_abi,
             input_coordinates,
             lane_coordinate=input_lane,
+            bounded_vars=bounds,
         )
-    return offset, active
+    return offset, simplify_active_predicate(active, bounded_vars=bounds, _truncating=True)
 
 
 def _repack_vector_coordinates(

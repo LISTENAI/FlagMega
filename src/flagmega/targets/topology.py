@@ -86,9 +86,14 @@ RTX_5090_170SM = DeviceTopologyProfile(
     tensor_core_mac_per_sm_cycle=256, inter_chip_bandwidth_gbps=63.0,
     inter_chip_collective_latency_cycles=36105,
 )
+ASCEND_910C_24AIC = DeviceTopologyProfile("ascend-910c-24aic", 24, 201_326_592, 1555.0, 1600)
+# Defaults from FlagTree's Ascend 910B cost model. Live detection can replace L2.
+ASCEND_910B_24AIC = DeviceTopologyProfile("ascend-910b-24aic", 24, 201_326_592, 1638.4, 1850)
+ASCEND_910B_20AIC = replace(ASCEND_910B_24AIC, profile_id="ascend-910b-20aic", sm_count=20)
 
 _PRESETS = {profile.profile_id: profile for profile in (
     H800_SXM_132SM, H20_SXM_78SM, RTX_4090_128SM, RTX_5060TI_36SM, RTX_5090_170SM,
+    ASCEND_910C_24AIC, ASCEND_910B_24AIC, ASCEND_910B_20AIC,
 )}
 
 _NVIDIA_PRESET_BY_CC_AND_SM: dict[tuple[int, int, int], tuple[str, DeviceTopologyProfile]] = {
@@ -113,7 +118,9 @@ def detect_device_topology(
     expected_compute_capability: tuple[int, int] | None = None,
     default_profile: DeviceTopologyProfile | None = None,
 ) -> DeviceTopologyProfile:
-    """Resolve a calibrated preset or fill in a profile from live CUDA properties."""
+    """Resolve a preset or fill in a profile from live device properties."""
+    if expected_platform == "ascend":
+        return _detect_ascend_topology(device, target_name, default_profile)
     unavailable = "Automatic topology detection (--topology auto) requires an available CUDA device."
     try:
         import torch
@@ -156,6 +163,36 @@ def detect_device_topology(
     )
 
 
+def _detect_ascend_topology(device, target_name, default_profile) -> DeviceTopologyProfile:
+    unavailable = "Automatic topology detection (--topology auto) requires an available Ascend NPU."
+    selected_device = 0 if device is None else device
+    try:
+        import torch
+        if not hasattr(torch, "npu"):
+            import torch_npu  # noqa: F401
+        props = torch.npu.get_device_properties(selected_device) if torch.npu.is_available() else None
+    except ImportError as error:
+        raise StageError(unavailable) from error
+    except (RuntimeError, AssertionError, ValueError, TypeError, OSError) as error:
+        raise StageError(f"Could not query Ascend NPU {selected_device!r} for --topology auto: {error}") from error
+    if props is None:
+        raise StageError(unavailable)
+
+    name = str(getattr(props, "name", "")).casefold()
+    aic = int(getattr(props, "cube_core_num", 0) or 0)
+    l2 = int(getattr(props, "L2_cache_size", 0) or 0)
+    if aic == 24 and ("93" in name or "910c" in name):
+        return ASCEND_910C_24AIC
+    if "910b" in name:
+        preset = {24: ASCEND_910B_24AIC, 20: ASCEND_910B_20AIC}.get(aic)
+        if preset is not None:
+            return replace(preset, l2_cache_bytes=l2 or preset.l2_cache_bytes)
+    fallback = default_profile or ASCEND_910C_24AIC
+    count = aic or fallback.sm_count
+    return replace(fallback, profile_id=f"auto-{target_name or 'ascend'}-{count}aic",
+                   sm_count=count, l2_cache_bytes=l2 or fallback.l2_cache_bytes)
+
+
 def detect_device_topology_for_target(target, *, device: int | str | None = None) -> DeviceTopologyProfile:
     machine = getattr(target, "machine", None)
     capability = getattr(machine, "capability", None) or getattr(target, "capability", None)
@@ -172,13 +209,17 @@ def resolve_device_topology(
     spec_or_profile: DeviceTopologyProfile | str | None,
     *,
     default: DeviceTopologyProfile | str = H800_SXM_132SM,
+    expected_platform: str | None = None,
 ) -> DeviceTopologyProfile:
     profile = default if spec_or_profile is None else spec_or_profile
-    if isinstance(profile, DeviceTopologyProfile):
-        return profile
     if isinstance(profile, str) and profile in _PRESETS:
-        return _PRESETS[profile]
-    raise IRSchemaError(f"Unknown device topology profile {profile!r}.")
+        profile = _PRESETS[profile]
+    if not isinstance(profile, DeviceTopologyProfile):
+        raise IRSchemaError(f"Unknown device topology profile {profile!r}.")
+    platform = profile.profile_id.removeprefix("auto-").partition("-")[0]
+    if expected_platform and platform in {"nvidia", "ascend", "amd", "iluvatar"} and platform != expected_platform:
+        raise IRSchemaError(f"Topology profile {profile.profile_id!r} does not match target platform {expected_platform!r}.")
+    return profile
 
 
 def default_cooperative_placement(topology: DeviceTopologyProfile) -> Placement:
@@ -192,10 +233,10 @@ def default_cooperative_placement(topology: DeviceTopologyProfile) -> Placement:
     return Placement((y, x), "yx", "bb")
 
 
-def _reconfigure_nvidia_target(
+def _reconfigure_topology_target(
     target, topology: DeviceTopologyProfile | str, *, placement: Placement | None = None,
 ):
-    topology = resolve_device_topology(topology)
+    topology = resolve_device_topology(topology, expected_platform=target.codegen_platform)
     options = target.options
     if placement is not None:
         options = replace(options, placements=(placement,))
@@ -216,10 +257,10 @@ def _reconfigure_nvidia_target(
     )
     # Passing options to rebuild the target also carries implicit placements.
     configured._explicit_placement = target._explicit_placement or placement is not None
-    return _rebind_nvidia_tir_selection_policy(target, configured)
+    return _rebind_tir_selection_policy(target, configured)
 
 
-def _rebind_nvidia_tir_selection_policy(target, configured):
+def _rebind_tir_selection_policy(target, configured):
     from flagmega.codegen.triton.selection import TritonTirSelectionPolicy
 
     policy = target.tir_selection_policy
@@ -306,6 +347,9 @@ def bound_transfer_pipeline_to_shared_memory(
 
 
 __all__ = [
+    "ASCEND_910B_20AIC",
+    "ASCEND_910B_24AIC",
+    "ASCEND_910C_24AIC",
     "DEVICE_TOPOLOGY_SCHEMA",
     "DeviceTopologyProfile",
     "H800_SXM_132SM",

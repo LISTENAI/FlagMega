@@ -68,7 +68,7 @@ from flagmega.codegen.triton.renderers.common import (
     _same_suffix_local_mapping, _scalar_expression, _scalar_last_axis_domain, _scalar_local_domain,
     _static_shape, _triton_dtype, _unflattened_coordinates, _bind_explicit_task_recipe,
     _bind_rendered_operands, _call_metadata, _encoder_arguments, supports_vectorized_q8,
-    _FAMILY_ENCODERS, register_family_encoder,
+    _FAMILY_ENCODERS, _ascend_encoder_arguments, register_family_encoder,
 )
 from flagmega.codegen.triton.renderers.distributed.boxing import (
     _boxing_call, _canonical_writer_active, _compact_source_coordinates,
@@ -192,6 +192,7 @@ def prepare_kernel_calls(
     function_name: str,
     readonly_device_views=None,
     owned_pool_origins=None,
+    platform=None,
 ) -> list[dict[str, object]]:
     """Lower bufferized PrimFunction calls to structured template operands."""
 
@@ -214,6 +215,8 @@ def prepare_kernel_calls(
         if encoder is None:
             raise CodegenError(f"TIR call {call['call']!r} has no renderer for {family}/{call['variant']}.")
         encoder_raw = _encoder_arguments(raw, family, owned_pool_origins, readonly_device_views)
+        if platform == "ascend":
+            encoder_raw = _ascend_encoder_arguments(encoder_raw)
         call.update(encoder(encoder_raw))
         _bind_explicit_task_recipe(call, raw)
         call["participation_active"] = _exclusive_participation_active(raw)

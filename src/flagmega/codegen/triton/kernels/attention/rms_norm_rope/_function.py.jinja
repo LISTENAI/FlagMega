@@ -27,7 +27,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% if call.bias %}
     norm += tl.load({{ call.bias }} + dim * {{ call.bias_stride }}, valid, 0).to(tl.float32)
 {% endif %}
-    norm = norm.to({{ call.result }}.dtype.element_ty).to(tl.float32)
+    norm = norm.to({{ call.rope_type }}).to(tl.float32)
     scratch = tle.gpu.alloc(({{ call.padded_head_dim }},), tl.float32, nv_mma_shared_layout=False)
     scratch_base = tle.gpu.local_ptr(scratch, (0,))
     tl.store(scratch_base + dim, norm)
@@ -39,7 +39,8 @@ def {{ call.symbol }}({{ call.signature }}):
     cos = tl.load({{ call.cos }} + head * {{ call.cos_head_stride }} + dim * {{ call.cos_dim_stride }}, rotary, 0)
     sin = tl.load({{ call.sin }} + head * {{ call.sin_head_stride }} + dim * {{ call.sin_dim_stride }}, rotary, 0)
     rotated = norm * cos.to(tl.float32) + tl.where(first_half, -partner, partner) * sin.to(tl.float32)
+    _fm_output = tl.where(rotary, rotated, norm).to({{ call.rope_type }})
     tl.store({{ call.result }} + head * {{ call.result_strides[-2] }} + dim * {{ call.result_strides[-1] }},
-             tl.where(rotary, rotated, norm), valid)
+             _fm_output, valid)
 {% endif %}
 {% endfor %}

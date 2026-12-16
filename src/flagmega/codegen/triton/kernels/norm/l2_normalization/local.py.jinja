@@ -25,20 +25,20 @@ def {{ call.symbol }}({{ call.signature }}):
             _fm_sum += tl.sum(_fm_values * _fm_values, 0)
 {% endif %}
 {% if call.epsilon_add %}
-{% if call.accurate_math %}
+{% if call.accurate_math and platform | default("") != "ascend" %}
         _fm_denominator = libdevice.sqrt_rn(_fm_sum + {{ call.epsilon }})
 {% else %}
         _fm_denominator = tl.sqrt(_fm_sum + {{ call.epsilon }})
 {% endif %}
 {% else %}
-{% if call.accurate_math %}
+{% if call.accurate_math and platform | default("") != "ascend" %}
         _fm_denominator = libdevice.sqrt_rn(tl.maximum(_fm_sum, {{ call.epsilon }}))
 {% else %}
         _fm_denominator = tl.sqrt(tl.maximum(_fm_sum, {{ call.epsilon }}))
 {% endif %}
 {% endif %}
 {% if call.reciprocal_multiply %}
-{% if call.accurate_math %}
+{% if call.accurate_math and platform | default("") != "ascend" %}
         _fm_reciprocal = tl.div_rn(1., _fm_denominator)
 {% else %}
         _fm_reciprocal = 1. / _fm_denominator
@@ -51,7 +51,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% if call.reciprocal_multiply %}
             _fm_normalized = _fm_values * _fm_reciprocal
 {% else %}
-{% if call.accurate_math %}
+{% if call.accurate_math and platform | default("") != "ascend" %}
             _fm_normalized = tl.div_rn(_fm_values, _fm_denominator)
 {% else %}
             _fm_normalized = _fm_values / _fm_denominator

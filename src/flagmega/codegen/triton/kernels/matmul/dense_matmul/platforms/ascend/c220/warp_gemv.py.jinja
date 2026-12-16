@@ -1,0 +1,18 @@
+# flagmega-kernel: dense_matmul/warp_gemv platform=ascend architecture=c220
+{% for call in render_calls if call.family == "dense_matmul" and call.variant == "warp_gemv" %}
+{% set block_k = call.block_k if call.tile_n == 1 else [call.block_k, 512] | min %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    for _fm_row_start in tl.range(tl.program_id(0) * {{ call.tile_n }},
+                                  {{ call.local_n_capacity }}, tl.num_programs(0) * {{ call.tile_n }}):
+        _fm_rows = _fm_row_start + tl.arange(0, {{ call.tile_n }})
+        _fm_acc = tl.full(({{ call.tile_n }},), 0.0, tl.float32)
+        for _fm_k_start in tl.range(0, {{ call.k }}, {{ block_k }}):
+            _fm_cols = _fm_k_start + tl.arange(0, {{ block_k }})
+            _fm_x = tl.load({{ call.source }} + _fm_cols, mask=_fm_cols < {{ call.k }}, other=0).to(tl.float32)
+            _fm_w = tl.load({{ call.weight }} + _fm_rows[:, None] * {{ call.k }} + _fm_cols[None, :],
+                            mask=_fm_cols[None, :] < {{ call.k }}, other=0).to(tl.float32)
+            _fm_products = (_fm_x[None, :] * _fm_w).to({{ call.product_dtype }}).to(tl.float32)
+            _fm_acc += tl.sum(_fm_products, 1)
+        tl.store({{ call.result }} + _fm_rows, _fm_acc)
+{% endfor %}

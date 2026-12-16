@@ -1,7 +1,7 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "greedy_sample" and call.variant == "distributed_argmax" %}
-@triton.jit(noinline=True)
+{{ "@triton.jit" if platform | default("") == "ascend" else "@triton.jit(noinline=True)" }}
 def {{ call.symbol }}__partials({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     for batch_local in tl.range(0, {{ call.batch_capacity }}):
@@ -26,7 +26,7 @@ def {{ call.symbol }}__partials({{ call.signature }}):
         tl.store({{ call.partial_index }} + partial_offset, greedy_index)
 
 
-@triton.jit(noinline=True)
+{{ "@triton.jit" if platform | default("") == "ascend" else "@triton.jit(noinline=True)" }}
 def {{ call.symbol }}__finalize({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     if {{ call.result_writer }}:

@@ -8,6 +8,19 @@ import os
 
 from flagmega.errors import ImporterError
 from flagmega.ir import DType
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
+
+
+def packed_ple_row_bytes(info, row_width):
+    encoding = info.quant_type
+    if encoding not in {"IQ4_NL", "Q4_0", "Q8_0"}:
+        raise ImporterError(f"Unsupported Qwen4 PLE table storage {encoding!r} for {info.key!r}.")
+    block = block_elements(encoding)
+    row_bytes = row_width // block * BLOCK_BYTES[encoding]
+    if (info.shape[1:] != (row_width,) or info.shape[0] <= 0 or row_width % block
+            or info.physical_shape != (info.shape[0], row_bytes)):
+        raise ImporterError(f"Malformed Qwen4 {encoding} PLE table {info.key!r}.")
+    return row_bytes
 
 
 def ngram_rows(token, context, *, eos, multipliers, sizes, offsets, heads_per_ngram):
@@ -37,19 +50,16 @@ class PleHostTable:
         self._files = {}
         gguf = checkpoint.config.get("gguf")
         if gguf:
-            from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
-
             self.multipliers, self.sizes, self.offsets = (
                 tuple(gguf[f"ple_{name}"]) for name in ("multipliers", "sizes", "offsets"))
             key = f"{model_prefix}layers.{layer}.ple.ple_embedding.weight"
             info = checkpoint.tensor_info(key)
             self.row_width = config.ple_embed_dim // config.ngram_heads
-            block = block_elements("IQ4_NL")
-            if (info.quant_type != "IQ4_NL" or info.shape[1:] != (self.row_width,)
-                    or self.row_width % block):
-                raise ImporterError(f"Malformed Qwen4 IQ4_NL PLE table {key!r}.")
-            self.row_bytes = self.row_width // block * BLOCK_BYTES["IQ4_NL"]
-            self.ranges = [checkpoint.tensor_byte_range(key)]
+            self.row_bytes = packed_ple_row_bytes(info, self.row_width)
+            source = checkpoint.tensor_byte_range(key)
+            if source is None or source.nbytes != info.shape[0] * self.row_bytes:
+                raise ImporterError(f"Malformed Qwen4 PLE byte range for {key!r}.")
+            self.ranges = [source]
             self.shard_ends = (info.shape[0],)
             self._verify_rows()
             self.host = torch.empty((config.ngram_heads, self.row_bytes), dtype=torch.uint8, pin_memory=pin_memory)

@@ -4,13 +4,14 @@ A stage is a named, verified transformation with a declared input state and outp
 `flagmega stage <name>` runs exactly one; `--stop-after <name>` stops a full compile at its
 output; `--stop-after <output-state>` names the same boundary by state.
 
-There are 46 registered stages. Three aliases map older spellings onto current names:
+There are 55 registered stages and four aliases.
 
 | Alias | Stage |
 | --- | --- |
 | `form-qkv-rope-with-cache` | `decompose-gdn` |
 | `fuse-gather-reduce-add-norm-apply` | `fuse-distributed-ops` |
 | `fuse-gather-reduce-norm-apply` | `fuse-distributed-ops` |
+| `select-tir-variants` | `propose-tir` |
 
 ## Table
 
@@ -23,11 +24,17 @@ extension can insert a stage on a branch (marked **ext**).
 | --- | --- | --- |
 | `bind-shape-buckets` | `imported → shape_buckets_bound` | Specialize declared shape buckets. |
 | `decompose-gdn` | `shape_buckets_bound → decomposed` | Lower gated delta-net blocks. |
-| `insert-iq4-q8-preparation` **(ext)** | `decomposed → iq4_q8_prepared` | Prepare IQ4 weights / Q8 activations for the quantized path. |
-| `form-hyper-inject` **(ext)** | `decomposed → hyper_inject_formed` | Fuse gated stream updates and replace repeated concatenations with broadcasts. |
-| `form-interleaved-projection` **(ext)** | `decomposed → interleaved_projection_formed` | Fuse complementary head-interleaved views into their projection. |
-| `fuse-routed-expert-banks` | `decomposed → routed_expert_banks_fused` | Fuse complete routed projection groups where the target provides a legal lowering. |
-| `hoist-call-invariants` | `decomposed → call_invariants_hoisted` | Hoist call-invariant expressions. |
+| `form-dense-routing` | `decomposed → dense_routing_formed` | Form dense routing from compatible routing primitives. |
+| `form-parallel-ple` **(ext)** | `dense_routing_formed → dense_routing_formed` | Form parallel per-layer embedding operations. |
+| `insert-iq4-q8-preparation` **(ext)** | `dense_routing_formed → iq4_q8_prepared` | Prepare IQ4 weights / Q8 activations for the quantized path. |
+| `form-hyper-inject` **(ext)** | `dense_routing_formed → hyper_inject_formed` | Fuse gated stream updates and replace repeated concatenations with broadcasts. Also accepts decomposed, IQ4/Q8 prepared, dense-linear formed, and routed-bank fused checkpoints. |
+| `form-dsa-attention` **(ext)** | `decomposed → dsa_attention_formed` | Fuse decode query normalization, rotary embedding, and attention gating. Ascend c220 also fuses private head slices and casts into BF16 and FP16 cache paths. |
+| `form-interleaved-projection` **(ext)** | `dense_routing_formed → interleaved_projection_formed` | Fuse complementary head-interleaved views into their projection. |
+| `form-dense-linear` **(ext)** | `decomposed → dense_linear_formed` | Form dense linear operations from compatible projection primitives. |
+| `fuse-routed-expert-banks` **(ext)** | `dense_routing_formed → routed_expert_banks_fused` | Fuse complete routed projection groups where the target provides a legal lowering. |
+| `form-hc-pre` **(ext)** | `decomposed → hc_pre_formed` | Form hyper-connection prologue operations. Eligible Ascend c220 Q4_0 prologues use a separate projection and normalization by default. Set module metadata `hc_prologue_cofusion=True` to select the co-fused path on a target that supports it. |
+| `fuse-shared-expert-and-inject` **(ext)** | `routed_expert_banks_fused → shared_expert_and_inject_fused` | Fuse shared-expert SwiGLU and the gated residual stream update on SM90 with IQ4_XS and on Ascend c220 with readonly Q4_0. On c220 the stream update also computes the down projection. Also accepts `hc_pre_formed`. |
+| `hoist-call-invariants` | `dense_routing_formed → call_invariants_hoisted` | Pack compatible sibling projections on Ascend Triton, then hoist call-invariant expressions. |
 
 ### Vectorization and packing
 
@@ -93,13 +100,13 @@ requirements again when resuming an edited checkpoint.
 
 | Stage | States | Purpose |
 | --- | --- | --- |
-| `propose-tir` (alias `select-tir-variants`) | `tuple_boxing_lowered → selected_tir_variants` | Propose TIR variants. |
+| `propose-tir` | `tuple_boxing_lowered → selected_tir_variants` | Fuse eligible router projection and top-k when the target exposes the Triton implementation, then propose TIR variants. |
 | `lower-tir` | `selected_tir_variants → selected_tir` | Lower the selected graph to TIR. |
-| `canonicalize-packed-qkv-weights` | `selected_tir → canonicalized_tir` | Canonicalize packed QKV weights. |
+| `canonicalize-packed-qkv-weights` | `selected_tir → canonicalized_tir` | Canonicalize packed QKV weights and pack readonly Q4_0 weights and expert banks for selected planar kernels. The Ascend split-K vocabulary GEMV writes a distinct transposed FP16 code plane and preserves the original FP16 scales. |
 | `plan-tir-alignments` | `canonicalized_tir → aligned_tir` | Plan TIR alignments. |
 | `lower-tensor-subspans` | `aligned_tir → tensor_subspans_lowered` | Lower tensor subspans. |
 | `propose-microkernels` | `tensor_subspans_lowered → microkernel_candidates` | Propose microkernels. |
-| `select-microkernels` | `microkernel_candidates → selected_microkernels` | Select microkernels. |
+| `select-microkernels` | `microkernel_candidates → selected_microkernels` | Select microkernels and repack readonly Q4_0 weights, including constant arguments to outlined functions, into the selected row, matrix, or tile-transposed layout. |
 | `finalize-tir-package` | `selected_microkernels → packaged_tir` | Finalize the TIR package. |
 
 ### Memory and scheduling

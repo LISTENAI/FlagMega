@@ -1,0 +1,62 @@
+# flagmega-kernel: rms_norm_rope/decode platform=ascend architecture=c220
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+from triton.language.extra.cann.extension import extract_slice as _flagmega_extract_slice, insert_slice as _flagmega_insert_slice
+
+{% for call in render_calls if call.family == "rms_norm_rope" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    _fm_dim = tl.arange(0, {{ call.padded_head_dim }})
+    _fm_valid = _fm_dim < {{ call.head_dim }}
+    _fm_rotary = _fm_dim < {{ call.rotary_dim }}
+    _fm_half: tl.constexpr = {{ call.rotary_dim // 2 }}
+    _fm_weight = tl.load({{ call.weight }} + _fm_dim * {{ call.weight_stride }}, _fm_valid, 0).to(tl.float32)
+{% if call.bias %}
+    _fm_bias = tl.load({{ call.bias }} + _fm_dim * {{ call.bias_stride }}, _fm_valid, 0).to(tl.float32)
+{% endif %}
+    for _fm_head in tl.range(_flagmega_task_index, {{ call.num_heads }}, {{ call.tasks }}):
+        _fm_value = tl.load({{ call.value }} + _fm_head * {{ call.value_strides[-2] }}
+                        + _fm_dim * {{ call.value_strides[-1] }}, _fm_valid, 0).to(tl.float32)
+        _fm_squares = _fm_value * _fm_value
+{% if call.compute_profile == "ggml_f32_v1" %}
+        _fm_variance = (tl.sum(_fm_squares.to(tl.float64)) / {{ call.head_dim }}).to(tl.float32)
+{% else %}
+        _fm_variance = tl.sum(_fm_squares) / {{ call.head_dim }}
+{% endif %}
+        _fm_norm = _fm_value * tl.rsqrt(_fm_variance + {{ call.epsilon }})
+{% if call.round_before_scale %}
+        _fm_norm = _fm_norm.to({{ call.value }}.dtype.element_ty).to(tl.float32)
+{% endif %}
+        _fm_norm *= _fm_weight + {{ call.weight_bias }}
+{% if call.bias %}
+        _fm_norm += _fm_bias
+{% endif %}
+{% if call.rope_type == "tl.bfloat16" %}
+        _fm_norm = _fm_norm.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+{% elif call.rope_type != "tl.float32" %}
+        _fm_norm = _fm_norm.to({{ call.rope_type }}).to(tl.float32)
+{% endif %}
+{% if call.slice_rotary %}
+        _fm_lo = _flagmega_extract_slice(_fm_norm, (0,), (_fm_half,), (1,))
+        _fm_hi = _flagmega_extract_slice(_fm_norm, (_fm_half,), (_fm_half,), (1,))
+        _fm_paired = _flagmega_insert_slice(_fm_norm, -_fm_hi, (0,), (_fm_half,), (1,))
+        _fm_paired = _flagmega_insert_slice(_fm_paired, _fm_lo, (_fm_half,), (_fm_half,), (1,))
+{% else %}
+        _fm_partner = tl.where(_fm_dim < _fm_half, _fm_dim + _fm_half, tl.where(_fm_rotary, _fm_dim - _fm_half, _fm_dim))
+        _fm_paired = tl.gather(_fm_norm, _fm_partner, 0)
+        _fm_paired = tl.where(_fm_dim < _fm_half, -_fm_paired, _fm_paired)
+{% endif %}
+        _fm_cos = tl.load({{ call.cos }} + _fm_head * {{ call.cos_head_stride }} + _fm_dim * {{ call.cos_dim_stride }}, _fm_rotary, 0)
+        _fm_sin = tl.load({{ call.sin }} + _fm_head * {{ call.sin_head_stride }} + _fm_dim * {{ call.sin_dim_stride }}, _fm_rotary, 0)
+        _fm_res = tl.where(_fm_rotary, _fm_norm * _fm_cos.to(tl.float32) + _fm_paired * _fm_sin.to(tl.float32), _fm_norm)
+{% if call.rope_type != call.result_type and call.rope_type == "tl.bfloat16" %}
+        _fm_res = _fm_res.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+{% elif call.rope_type != call.result_type and call.rope_type != "tl.float32" %}
+        _fm_res = _fm_res.to({{ call.rope_type }}).to(tl.float32)
+{% endif %}
+{% if call.result_type in ("tl.bfloat16", "tl.float16") %}
+        _fm_res = _fm_res.to({{ call.result_type }}, fp_downcast_rounding="rtne")
+{% endif %}
+        tl.store({{ call.result }} + _fm_head * {{ call.result_strides[-2] }} + _fm_dim * {{ call.result_strides[-1] }}, _fm_res, _fm_valid)
+
+{% endfor %}

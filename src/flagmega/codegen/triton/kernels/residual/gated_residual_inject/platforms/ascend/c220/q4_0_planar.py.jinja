@@ -1,0 +1,114 @@
+{# Copyright 2026 FlagOS Contributors. SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: gated_residual_inject/q4_0_planar platform=ascend architecture=c220
+from flagmega.codegen.triton.renderers.quantized.ascend_small_block_proj import planar_q4_matrix as _flagmega_planar_q4_matrix, planar_q4_source as _flagmega_planar_q4_source
+from flagmega.codegen.triton.renderers.quantized.ascend_shared_expert_planar import shared_expert_source as _flagmega_shared_expert_source, shared_expert_tile as _flagmega_shared_expert_tile
+
+{% macro stream_gates(call) %}
+    _fm_inject_stream_ids = tl.arange(0, {{ call.stream_tile }})
+    stream_active = _fm_inject_stream_ids < {{ call.stream_count }}
+    _fm_inject_stream_gate = tl.load({{ call.inject_gate }} + {{ call.inject_offset }} + _fm_inject_stream_ids,
+                                    stream_active, 0)
+{% if call.apply_inject_scale %}
+    _fm_inject_stream_gate = tl.sigmoid(_fm_inject_stream_gate * {{ call.inject_pre_scale }}) * {{ call.inject_post_scale }}
+{% endif %}
+{% endmacro %}
+
+{% macro gate_dot(call) %}
+    _fm_inject_gate_lane = tl.arange(0, {{ call.gate_block_k }})
+{% if call.k > call.gate_block_k %}
+    _fm_inject_gate_dot = tl.zeros(({{ call.gate_block_k }},), tl.float32)
+    for _fm_inject_gate_start in range(0, {{ call.k }}, {{ call.gate_block_k }}):
+        _fm_inject_gate_index = _fm_inject_gate_start + _fm_inject_gate_lane
+        _fm_inject_gate_x = tl.load({{ call.activation }} + _fm_inject_gate_index, _fm_inject_gate_index < {{ call.k }}, 0)
+        _fm_inject_gate_w = tl.load({{ call.gate_weight }} + _fm_inject_gate_index, _fm_inject_gate_index < {{ call.k }}, 0)
+        _fm_inject_gate_dot += _fm_inject_gate_x * _fm_inject_gate_w
+    _fm_inject_scale = tl.sigmoid(tl.sum(_fm_inject_gate_dot, 0))
+{% else %}
+    _fm_inject_gate_x = tl.load({{ call.activation }} + _fm_inject_gate_lane, _fm_inject_gate_lane < {{ call.k }}, 0)
+    _fm_inject_gate_w = tl.load({{ call.gate_weight }} + _fm_inject_gate_lane, _fm_inject_gate_lane < {{ call.k }}, 0)
+    _fm_inject_scale = tl.sigmoid(tl.sum(_fm_inject_gate_x * _fm_inject_gate_w, 0))
+{% endif %}
+{% endmacro %}
+
+{% for call in render_calls if call.family == "gated_residual_inject" and call.variant == "q4_0_planar" %}
+{% set single_wave = call.tiled and call.d // call.tile_n <= call.tasks %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% if not single_wave %}
+{{ gate_dot(call) }}
+{% if call.stream_tile %}
+{{ stream_gates(call) }}
+{% endif %}
+{% endif %}
+    program = tl.program_id(0)
+{% if call.tiled %}
+{% set tiles = call.d // call.tile_n %}
+{% if single_wave %}
+    if program < {{ tiles }}:
+        lo, hi, bias = _flagmega_shared_expert_source({{ call.shared_down }}, {{ call.hidden }}, {{ call.fp16_codes }},
+                                          CENTERED={{ call.fp16_codes }})
+        offset = program * {{ call.tile_n }}
+{% else %}
+    lo, hi, bias = _flagmega_shared_expert_source({{ call.shared_down }}, {{ call.hidden }}, {{ call.fp16_codes }},
+                                      CENTERED={{ call.fp16_codes }})
+{% if call.compact_wave %}
+    base = {{ tiles // call.tasks }}
+    extra = {{ tiles % call.tasks }}
+    first = program * base + tl.minimum(program, extra)
+    count = base + (program < extra).to(tl.int32)
+    for tile in tl.range(first, first + count, loop_unroll_factor={{ (tiles + call.tasks - 1) // call.tasks }}):
+{% else %}
+    for tile in tl.range(program, {{ tiles }}, {{ call.tasks }}):
+{% endif %}
+        offset = tile * {{ call.tile_n }}
+{% endif %}
+{% else %}
+    lo, hi = _flagmega_planar_q4_source({{ call.shared_down }}, {{ call.hidden }})
+    base = {{ call.d // call.tasks }}
+    remainder = {{ call.d % call.tasks }}
+    start = program * base + tl.minimum(program, remainder)
+    end = start + base + (program < remainder).to(tl.int32)
+{% if call.tile_n < call.chunk %}
+    for offset in tl.range(start, end, {{ call.tile_n }}):
+{% else %}
+    offset = start
+{% endif %}
+{% endif %}
+{% filter indent(4 if call.tiled or call.tile_n < call.chunk else 0, first=True) %}
+    rows = offset + tl.arange(0, {{ call.tile_n }})
+{% if call.tiled %}
+    down = _flagmega_shared_expert_tile(lo, hi, bias, {{ call.down_weight }}, offset,
+                              {{ call.d }}, {{ call.hidden }}, {{ call.tile_n }}, {{ call.block_k }},
+                              {{ call.fp16_codes }}, CENTERED={{ call.fp16_codes }})
+{% set mask = "" %}
+{% else %}
+    active = rows < end
+    down = _flagmega_planar_q4_matrix(lo, hi, {{ call.down_weight }}, rows, active,
+                            {{ call.d }}, {{ call.hidden }}, {{ call.block_k }}, False)
+{% set mask = ", active" %}
+{% endif %}
+{% if single_wave %}
+{{ gate_dot(call) }}
+{% if call.stream_tile %}
+{{ stream_gates(call) }}
+{% endif %}
+{% endif %}
+    _fm_inject_routed = tl.load({{ call.routed_out }} + rows{{ mask }}{% if mask %}, 0{% endif %})
+    branch = tl.fma(down, _fm_inject_scale, _fm_inject_routed)
+{% if call.stream_tile %}
+    index = _fm_inject_stream_ids[:, None] * {{ call.d }} + rows[None, :]
+    residual = tl.load({{ call.streams }} + index, stream_active[:, None], 0)
+    tl.store({{ call.result }} + index, tl.fma(_fm_inject_stream_gate[:, None], branch[None, :], residual),
+             stream_active[:, None])
+{% else %}
+    for stream in tl.static_range({{ call.stream_count }}):
+        gate = tl.load({{ call.inject_gate }} + ({{ call.inject_offset }} + stream))
+{% if call.apply_inject_scale %}
+        gate = tl.sigmoid(gate * {{ call.inject_pre_scale }}) * {{ call.inject_post_scale }}
+{% endif %}
+        index = stream * {{ call.d }} + rows
+        residual = tl.load({{ call.streams }} + index{{ mask }}{% if mask %}, 0{% endif %})
+        tl.store({{ call.result }} + index, residual + branch * gate{{ mask }})
+{% endif %}
+{% endfilter %}
+{% endfor %}

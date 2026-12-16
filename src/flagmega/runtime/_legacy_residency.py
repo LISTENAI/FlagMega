@@ -80,6 +80,16 @@ def register_limit(spec, contract):
 def apply_program_compile_options(self, spec, target, options):
     if 'compile_options' in spec:
         declared = spec['compile_options']
+        if target.startswith("ascend-"):
+            # Contiguous GDN publishes its pipeline depth in this field.
+            from flagmega.codegen.triton.programs.kernel_programs import ascend_launch_options
+
+            if not isinstance(declared, Mapping) or set(declared) != {"num_stages"}:
+                raise ArtifactError("Invalid checked Ascend program compile options.")
+            checked = ascend_launch_options(declared, error_type=ArtifactError)
+            if checked["num_stages"] != options.get("num_stages"):
+                raise ArtifactError("Ascend pipeline stages conflict with normal prepare.")
+            return
         allowed = {'num_warps', 'num_ctas', 'num_stages', 'maxnreg',
                    'enable_fp_fusion', 'enable_static_shared', 'ptx_options'}
         if isinstance(declared, Mapping) and declared.get('cross_layer_registers') is True:

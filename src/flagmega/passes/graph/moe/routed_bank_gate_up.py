@@ -1,15 +1,19 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Replace complete sets of unrolled IQ4_XS gate and up projections."""
+"""Replace complete sets of unrolled native gate and up projections."""
 
 from collections import defaultdict
 from dataclasses import replace
 
 from flagmega.ir import DType, IRModule, Node, TensorType
-from flagmega.ir.ops.nn.moe.routed_bank_gate_up import RoutedBankGateUp
+from flagmega.ir.ops.math._quantized import block_elements
+from flagmega.ir.ops.nn.moe.routed_bank_gate_up import ACTIVATION_QUANTIZATION as TARGET_QUANTIZATION, RoutedBankGateUp
 from flagmega.ir.ops.tensors.slice import Slice
 from flagmega.passes.functions.graph import function_nodes
 from flagmega.rules.rewriter import DataflowRewriter
+
+
+_SOURCE_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "dynamic_fp8"}
 
 
 def _unary(node, op, nodes):
@@ -17,11 +21,14 @@ def _unary(node, op, nodes):
 
 
 def _projection(node, nodes):
-    if (node.op != "math.block_scaled_matmul" or len(node.inputs) != 3
-            or node.attrs.get("weight_encoding") != "IQ4_XS"
-            or node.attrs.get("activation_quantization") != "ggml_q8_1_fp32"
-            or node.attrs.get("output_data_type") != "float32"
-            or any(node.attrs.get(key) for key in ("pre_ops", "post_ops", "output_lanes", "weight_dequant_dtype"))):
+    attrs = node.attrs
+    encoding = attrs.get("weight_encoding")
+    mode = _SOURCE_QUANTIZATION.get(encoding)
+    if (node.op != "math.block_scaled_matmul" or len(node.inputs) != 3 or mode is None
+            or attrs.get("activation_quantization", "dynamic_fp8") != mode
+            or (attrs.get("weight_block_n"), attrs.get("weight_block_k")) != (1, block_elements(encoding))
+            or attrs.get("output_data_type") != "float32"
+            or any(attrs.get(key) for key in ("pre_ops", "post_ops", "output_lanes", "weight_dequant_dtype"))):
         return None
     value, matrix, _ = map(nodes.__getitem__, node.inputs)
     selection = _unary(matrix, "tensors.reshape", nodes)
@@ -33,7 +40,7 @@ def _projection(node, nodes):
     if (bank is None or not isinstance(bank.type, TensorType) or bank.type.rank != 3 or not all(d.is_fixed for d in bank.type.shape)
             or matrix.type.shape != bank.type.shape[1:]):
         return None
-    return value, index, bank
+    return value, index, bank, encoding
 
 
 def _route(node, nodes):
@@ -41,13 +48,13 @@ def _route(node, nodes):
     if gate is None or gate.id == node.inputs[1]:
         return None
     left, right = _projection(gate, nodes), _projection(nodes[node.inputs[1]], nodes)
-    if left is None or right is None or left[:2] != right[:2]:
+    if left is None or right is None or left[:2] != right[:2] or left[3] != right[3]:
         return None
-    value, index, gate_bank = left
+    value, index, gate_bank, encoding = left
     up_bank = right[2]
-    if (not isinstance(value.type, TensorType) or value.type.dtype != DType.FLOAT32
-            or not value.type.shape[0].is_fixed or value.type.shape[0].fixed_value != 1 or gate_bank.type != up_bank.type
-            or gate_bank.type.shape[1].fixed_value % 8):
+    if (not isinstance(value.type, TensorType) or value.type.dtype != DType.FLOAT32 or value.type.rank != 2
+            or not all(dim.is_fixed for dim in value.type.shape)
+            or value.type.shape[0].fixed_value != 1 or gate_bank.type != up_bank.type):
         return None
     part = _unary(index, "tensors.reshape", nodes)
     if part is None or part.op != "tensors.slice":
@@ -60,7 +67,7 @@ def _route(node, nodes):
     ranges = Slice.ranges(ids.type, part.attrs)
     if len(ranges) != 1 or ranges[0][0] != 1 or len(ranges[0][1]) != 1 or ranges[0][1].step != 1:
         return None
-    return (value.id, ids.id, gate_bank.id, up_bank.id), ranges[0][1][0]
+    return (value.id, ids.id, gate_bank.id, up_bank.id), encoding, ranges[0][1][0]
 
 
 def _call(definition, id, operands, attrs, metadata):
@@ -69,28 +76,47 @@ def _call(definition, id, operands, attrs, metadata):
                 call.result_type, effect=call.effect, attrs=call.attrs, metadata=metadata)
 
 
-def fuse_routed_bank_gate_up(module: IRModule) -> IRModule:
+def fuse_routed_bank_gate_up(module: IRModule, *, admit=None) -> IRModule:
     """Fuse only complete route groups with the same activation, IDs and banks."""
     nodes = module.node_map
     insertions = {}
     replacements = {}
+    removed = set()
     for function in module.functions:
         groups = defaultdict(list)
-        for node in function_nodes(module, function):
+        body = function_nodes(module, function)
+        concats = {}
+        for node in body:
             if node.op == "math.mul" and (match := _route(node, nodes)) is not None:
-                operands, route = match
-                groups[operands].append((node, route))
-        for operand_ids, group in groups.items():
+                operands, encoding, route = match
+                groups[operands, encoding].append((node, route))
+            elif node.op == "tensors.concat" and node.attrs["axis"] == 0:
+                concats.setdefault(node.inputs, node)
+        for (operand_ids, encoding), group in groups.items():
             if any(node.id in replacements for node, _ in group):
                 continue
             operands = tuple(nodes[value] for value in operand_ids)
             count = operands[1].type.shape[1].fixed_value
             if count > operands[2].type.shape[0].fixed_value or sorted(route for _, route in group) != list(range(count)):
                 continue
+            width = operands[0].type.shape[1].fixed_value
+            rows = operands[2].type.shape[1].fixed_value
+            if admit is None:
+                if encoding == "IQ4_XS" and rows % 8:
+                    continue
+            elif not admit(encoding, count, width, rows):
+                continue
             first = group[0][0]
-            fused = _call(RoutedBankGateUp, f"{first.id}.routed_bank_gate_up", operands, {},
-                          {"execution_mesh": "*", "kernel_program_kind": "ordinary"})
+            route_ids = tuple(node.id for node, _ in sorted(group, key=lambda entry: entry[1]))
+            concat = concats.get(route_ids)
+            fused_id = concat.id if concat is not None else f"{first.id}.routed_bank_gate_up"
+            attrs = {"weight_encoding": encoding, "activation_quantization": TARGET_QUANTIZATION[encoding]}
+            metadata = {} if concat is None else dict(concat.metadata)
+            fused = _call(RoutedBankGateUp, fused_id, operands, attrs,
+                          {**metadata, "execution_mesh": "*", "kernel_program_kind": "ordinary"})
             insertions[first.id] = fused
+            if concat is not None:
+                removed.add(concat.id)
             for node, route in group:
                 replacement = _call(Slice, node.id, (fused,), {"starts": (route,), "ends": (route + 1,)},
                                     node.metadata)
@@ -99,6 +125,8 @@ def fuse_routed_bank_gate_up(module: IRModule) -> IRModule:
         return module
     updated = []
     for node in module.nodes:
+        if node.id in removed:
+            continue
         if node.id in insertions:
             updated.append(insertions[node.id])
         updated.append(replacements.get(node.id, node))

@@ -18,6 +18,16 @@ The target is selected once per compiler invocation with `--target`; the default
 | `amd-gfx1100` | RDNA3 | RX 7900 / W7900 | AMD |
 | `amd-gfx1201` | RDNA4 | RX 9070 | AMD |
 | `iluvatar-bi-v150` | BI-V150 | Iluvatar BI-V150 | Iluvatar |
+| `ascend-910` | Ascend C220 | Ascend 910B / 910C | Ascend |
+
+## Device topology
+
+Pass `--topology auto` to probe the first visible device on supported platforms, or use
+a preset for the target platform. NVIDIA presets are `nvidia-h20-sxm`, `nvidia-h800-sxm`,
+`nvidia-rtx4090`, `nvidia-rtx5060ti`, and `nvidia-rtx5090`. Ascend presets are
+`ascend-910b-20aic`, `ascend-910b-24aic`, and `ascend-910c-24aic`. The default
+topology for `ascend-910` is `ascend-910c-24aic`.
+
 
 The registered names are authoritative: `python -m flagmega --help` prints the choices for
 `--target`. A target name that exists in another FlagTree revision but not this build is

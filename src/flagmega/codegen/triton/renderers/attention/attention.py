@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from ctypes import c_float
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
     emit_global_scalar_offset,
@@ -50,6 +51,7 @@ from flagmega.errors import (
 )
 from flagmega.ir import DistributedType
 from math import (
+    isfinite,
     log2,
     prod,
 )
@@ -836,6 +838,27 @@ def _cache_update_call(raw) -> dict[str, object]:
     dimension = domain["logical_coordinates"][dim_axis]
     if lane_count != 1:
         dimension = f"(({dimension}) * {lane_count} + ({domain['lane_coordinate']}))"
+    seq_axis = layout.index("seq")
+    token_row = {}
+    width = shape[head_axis] * cache_head_dim
+    identity = tuple(f"local_coord_{axis}" for axis in range(len(shape)))
+    if (raw.get("platform") == "ascend" and local and (not pair or shared_kv) and width <= 4096
+            and tuple(slots_abi["logical_coordinate_expressions"]) == identity):
+        coordinates = [""] * len(shape)
+        coordinates[seq_axis] = "cache_token"
+        coordinates[head_axis] = f"(cache_offsets // {cache_head_dim})"
+        coordinates[dim_axis] = f"((cache_offsets % {cache_head_dim}) // {lane_count})"
+        slots_offset = emit_local_scalar_offset(
+            slots_abi, coordinates, lane_coordinate=f"(cache_offsets % {lane_count})" if lane_count > 1 else None,
+        )
+        strides = slots_abi["scalar_storage_strides"]
+        if (slots_abi["coordinate_space"] != "parent_shard_local"
+                and strides[head_axis] == cache_head_dim and strides[dim_axis] == lane_count):
+            slots_offset = f"cache_token * {strides[seq_axis]} + cache_offsets"
+        token_row = {"width": width, "slots_offset": slots_offset, "tile": _next_power_of_two(width)}
+    cache_dtype = state[0]["abi"]["scalar_dtype"]
+    round_cache = (raw.get("platform") == "ascend" and slots_abi["scalar_dtype"] == "float32"
+                   and cache_dtype in ("bfloat16", "float16"))
     return {
         "slots": _pointer(slots),
         "kv_cache": _pointer(state[0]),
@@ -855,14 +878,16 @@ def _cache_update_call(raw) -> dict[str, object]:
         "active": domain["active"],
         "writer_active": "True" if local else _chip_local_unique_writer_active(slots_abi),
         "metadata_writer_active": "True" if local else f"({_chip_local_owner_group(slots_abi, 1)[0]} == 0)",
-        "num_tokens": shape[layout.index("seq")],
-        "logical_token": domain["logical_coordinates"][layout.index("seq")],
+        "num_tokens": shape[seq_axis],
+        "token_row": token_row,
+        "logical_token": domain["logical_coordinates"][seq_axis],
         "logical_head": domain["logical_coordinates"][head_axis],
         "logical_dimension": f"(({dimension}) % {cache_head_dim})" if pair else dimension,
         "slots_offset": emit_local_scalar_offset(
             slots_abi, domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"]
         ),
         "tile": int(raw["parameters"]["elements_per_program"]),
+        "round_cache_dtype": _triton_dtype(cache_dtype) if round_cache else None,
     }
 
 
@@ -1475,26 +1500,92 @@ def _qsa_indexer_call(raw) -> dict[str, object]:
     ratio = int(attrs["compress_ratio"])
     budget = int(attrs["token_budget"])
     width = budget + ratio - 1
+    score_tile = int(raw["parameters"]["groups_per_tile"])
+    ascend = raw.get("platform") == "ascend"
+    rotary_half = int(attrs["rotary_dim"]) // 2
+    theta = float(attrs["theta"])
+    log2_theta = log2(theta)
+    frequencies = []
+    if ascend and raw["variant"] == "decode_phased":
+        # Apply the same FP32 rounding as the semantic op before multiplying
+        # by position. Computing exp2 in the kernel can shift rank near a tie.
+        for lane in range(rotary_half):
+            exponent = -lane / rotary_half
+            value = c_float(theta ** exponent).value if log2_theta * exponent < 128 else float("inf")
+            frequencies.append(repr(value) if isfinite(value) else 'float("inf")')
+    if ascend:
+        # Both the key pool and the head score contraction use FP32 scratch.
+        group_bytes = _next_power_of_two(max(ratio, heads)) * _next_power_of_two(dim) * 8
+        ub_groups = max(1, (128 << 10) // group_bytes)
+        score_tile = min(score_tile, 1 << (ub_groups.bit_length() - 1))
     groups = pages * page_size // ratio
     can_rank = groups * ratio > budget
+    rank_keys = None
+    if can_rank:
+        rank = _buffer(raw, "workspaces", "rank_keys")
+        if raw.get("platform") == "ascend":
+            key_type = "int32" if raw["variant"] == "decode_phased" else "float32"
+            rank = {**rank, "abi": {**rank["abi"], "scalar_dtype": key_type,
+                                    "scalar_itemsize": 4, "address_cast": False}}
+        rank_keys = _pointer(rank)
+    score_tasks = int(raw["parameters"].get("score_tasks", 1))
+    index_order = attrs.get("selection_order", "score") == "index"
+    phased = raw["variant"] == "decode_phased"
+    rank_tile = min(8192, _next_power_of_two(max(1, groups)))
+    merge_group_tile = 32
+    parallel_rank_tile = min(rank_tile, 1024)
+    parallel_merge = (
+        ascend and phased and index_order and can_rank
+        and merge_group_tile <= parallel_rank_tile <= score_tasks * merge_group_tile
+        and budget // ratio < parallel_rank_tile
+        and ratio == _next_power_of_two(ratio) and ratio <= 8
+    )
+    warps = int(raw["parameters"].get("compute_num_warps", 4))
     return {
-        "phased_qsa": raw["variant"] == "decode_phased",
-        "score_tasks": int(raw["parameters"].get("score_tasks", 1)),
+        "phased_qsa": phased and not parallel_merge,
+        "parallel_merge": parallel_merge,
+        **({
+            "phased_whole_head": True,
+            "phase_launches": (("score", score_tasks, warps), ("core", parallel_rank_tile // merge_group_tile, warps)),
+            "parallel_rank_tile": parallel_rank_tile,
+            "rank_count_bits": (parallel_rank_tile - 1).bit_length(),
+            "merge_group_tile": merge_group_tile,
+        } if parallel_merge else {}),
+        "score_tasks": score_tasks,
         "query": _pointer(query), "cache": _pointer(state[0]), "position": _pointer(state[3]),
         "table": _pointer(state[4]), "layer": _scalar_expression(layer), "norm": _pointer(norm),
         "result": _pointer(result), "writer_active": _tensor_output_writer_active(result["abi"]),
         "page_size": page_size, "cache_strides": strides, "heads": heads, "dim": dim,
         "ratio": ratio, "budget": budget, "width": width, "can_rank": can_rank,
-        "rank_keys": _pointer(_buffer(raw, "workspaces", "rank_keys")) if can_rank else None,
-        "score_tile": int(raw["parameters"]["groups_per_tile"]),
+        "rank_keys": rank_keys,
+        "qsa_index_order": index_order,
+        "ascend_ordered_qsa": ascend and not index_order,
+        "rank_tile": rank_tile,
+        "score_tile": score_tile,
+        "score_page_tile": (page_size % (score_tile * ratio) == 0
+                            and ratio == _next_power_of_two(ratio)
+                            and strides[-1] == int(state[0]["abi"].get("scalar_lane_count", 1))),
         "winner_tile": _next_power_of_two(budget // ratio),
         "group_tile": _next_power_of_two(max(1, groups)), "output_tile": _next_power_of_two(width),
+        "slice_rotary": rotary_half == _next_power_of_two(rotary_half),
         "ratio_tile": _next_power_of_two(ratio), "head_tile": _next_power_of_two(heads),
-        "dim_tile": _next_power_of_two(dim), "rotary_half": int(attrs["rotary_dim"]) // 2,
-        "theta": repr(float(attrs["theta"])), "log2_theta": repr(log2(float(attrs["theta"]))),
+        "dim_tile": _next_power_of_two(dim), "rotary_half": rotary_half,
+        "theta": repr(theta), "log2_theta": repr(log2_theta), "frequencies": tuple(frequencies),
         "epsilon": repr(float(attrs["epsilon"])),
         "scale": repr(dim**-0.5),
     }
+
+
+def _head_window_pointer(binding, window):
+    pointer = _pointer(binding)
+    strides = _contiguous_vector_strides(binding)
+    if window is None:
+        return pointer, strides
+    start, _ = window
+    if len(strides) == 4 and strides[-2] != strides[-1] * (
+            _static_shape(binding["abi"], "logical_shape")[-1] * int(binding["abi"].get("scalar_lane_count", 1))):
+        raise CodegenError("An interleaved head window requires contiguous inner projection axes.")
+    return f"({pointer} + {start * strides[-1]})", (*strides[:2], strides[-1])
 
 
 def _rms_norm_rope_call(raw) -> dict[str, object]:
@@ -1503,18 +1594,23 @@ def _rms_norm_rope_call(raw) -> dict[str, object]:
     result = _buffer(raw, "outputs", "result")
     attrs = raw["semantic_attrs"]
 
-    shape = _static_shape(value["abi"], "logical_shape")
-    dim = shape[-1] * int(value["abi"].get("scalar_lane_count", 1))
+    shape = _static_shape(result["abi"], "logical_shape")
+    dim = shape[-1] * int(result["abi"].get("scalar_lane_count", 1))
+    value_pointer, value_strides = _head_window_pointer(value, attrs.get("value_window"))
+    tasks = min(shape[-2], int(raw["parameters"].get("vector_cores", shape[-2])))
+    rope_type = _triton_dtype(attrs.get("rope_input_dtype") or result["abi"]["scalar_dtype"])
     cos_shape = _static_shape(cos["abi"], "logical_shape")
     sin_shape = _static_shape(sin["abi"], "logical_shape")
     return {
-        "value": _pointer(value), "weight": _pointer(weight), "cos": _pointer(cos), "sin": _pointer(sin),
+        "value": value_pointer, "weight": _pointer(weight), "cos": _pointer(cos), "sin": _pointer(sin),
         "bias": _pointer(bias) if bias else None, "result": _pointer(result),
         "whole_head_cta": True, "num_heads": shape[-2], "head_dim": dim, "padded_head_dim": 1 << (dim - 1).bit_length(),
-        "task_partition": {"tasks_per_owner": shape[-2], "owner_extent": shape[-2] * dim,
+        "task_partition": {"tasks_per_owner": tasks, "owner_extent": shape[-2] * dim,
                            "task_extent": dim, "disjoint_writes": True},
-        "rotary_dim": attrs.get("rotary_dim") or dim,
-        "value_strides": _contiguous_vector_strides(value), "weight_stride": _contiguous_vector_strides(weight)[-1],
+        "rotary_dim": attrs.get("rotary_dim") or dim, "tasks": tasks,
+        "rope_type": rope_type, "result_type": _triton_dtype(result["abi"]["scalar_dtype"]),
+        "slice_rotary": (attrs.get("rotary_dim") or dim) // 2 == _next_power_of_two((attrs.get("rotary_dim") or dim) // 2),
+        "value_strides": value_strides, "weight_stride": _contiguous_vector_strides(weight)[-1],
         "cos_head_stride": _contiguous_vector_strides(cos)[-2] if cos_shape[-2] > 1 else 0,
         "sin_head_stride": _contiguous_vector_strides(sin)[-2] if sin_shape[-2] > 1 else 0,
         "cos_dim_stride": _contiguous_vector_strides(cos)[-1], "sin_dim_stride": _contiguous_vector_strides(sin)[-1],
@@ -1621,12 +1717,31 @@ def _dsa_paged_attention_call(raw) -> dict[str, object]:
         chunks = (query_dim + chunk - 1) // chunk
         tokens = (topk_width + splits - 1) // splits
         gate = next((item["buffers"][0] for item in raw["inputs"] if item["formal"] == "gate"), None)
+        gate_pointer, gate_strides = _head_window_pointer(gate, attrs.get("gate_window")) if gate else (None, ())
+        cube_tile = params.get("ascend_cube_tile") if raw.get("platform") == "ascend" else None
+        cache_scalar_dtype = state[0]["abi"]["scalar_dtype"]
+        if (cache_scalar_dtype not in ("float16", "bfloat16")
+                or int(state[0]["abi"]["scalar_storage_strides"][-1]) != cache_lanes
+                or query_dim < 16 or query_dim > 256 or query_dim % 16):
+            cube_tile = None
+        prefix_check_tile = None
+        if cube_tile and attrs.get("prefix_topk", False) and cache_shape[3] % cube_tile == 0:
+            tokens_per_split = ((topk_width + splits * cube_tile - 1) // (splits * cube_tile)) * cube_tile
+            if tokens_per_split <= 512:
+                prefix_check_tile = _next_power_of_two(tokens_per_split)
+        table_pages = _static_shape(state[4]["abi"], "logical_shape")[-1]
+        cache_elements = cache_shape[0] * int(state[0]["abi"]["scalar_storage_strides"][0])
         split = {
             **{name: _pointer(value) for name, value in workspaces.items()},
             "num_splits": splits, "padded_splits": 1 << (splits - 1).bit_length(),
             "tokens_per_split": tokens, "padded_tokens": 1 << (tokens - 1).bit_length(),
             "q_group_size": group_size, "q_groups": groups, "d_chunk": chunk, "d_chunks": chunks,
-            "padded_q_group": 1 << (group_size - 1).bit_length(),
+            "padded_q_group": max(16 if cube_tile else 1, _next_power_of_two(group_size)),
+            "cube_tile": cube_tile, "prefix_check_tile": prefix_check_tile, "table_pages": table_pages,
+            "sparse_page_tile": 32 if table_pages <= 32 else None,
+            "cache_triton_dtype": _triton_dtype(cache_scalar_dtype) if cube_tile else None,
+            "gather_offset_type": "tl.int32" if cache_elements < 2**31 else "tl.int64",
+            "phase_options": {"partial": params["ascend_attention_options"]} if cube_tile else {},
             "whole_head_cta": True, "phased_whole_head": True,
             # The final feature tile masks its tail in the result buffer.
             "task_partition": {"tasks_per_owner": heads * chunks, "owner_extent": heads * chunks * chunk,
@@ -1634,8 +1749,8 @@ def _dsa_paged_attention_call(raw) -> dict[str, object]:
             "phase_launches": (("partial", kv_heads * groups * splits, params["partial_warps"]),
                                ("core", heads * chunks, params["num_warps"])),
             "phase_maxnreg": {"partial": params["partial_maxnreg"]} if "partial_maxnreg" in params else {},
-            "gate": _pointer(gate) if gate else None,
-            "gate_strides": _contiguous_vector_strides(gate) if gate else (),
+            "gate": gate_pointer, "gate_strides": gate_strides,
+            "prefix_topk": attrs.get("prefix_topk", False),
             "query_dim_stride": _contiguous_vector_strides(query)[-1],
             "result_dim_stride": _contiguous_vector_strides(result)[-1],
         }
@@ -1668,7 +1783,8 @@ def _dsa_paged_attention_call(raw) -> dict[str, object]:
         "result_dim_stride": int(result["abi"]["scalar_storage_strides"][-1]),
         "cache_strides": tuple(int(value) for value in state[0]["abi"]["scalar_storage_strides"]),
         "scale": repr(float(attrs["scale"])),
-        "token_tile": 64,
+        # The Ascend vector path keeps both key and value tiles in unified buffer.
+        "token_tile": 8 if raw.get("platform") == "ascend" else 64,
         "decode_schedule": schedule,
         "padded_head_dim": 1 << (query_dim - 1).bit_length(),
         "scale_log2": repr(float(attrs["scale"]) * 1.4426950408889634),

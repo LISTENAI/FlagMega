@@ -20,7 +20,9 @@ def _flagmega_iq4_xs_{% if gated_iq4 | default(false) %}gated_{% endif %}linear_
     n_mask = n_mask_input
     weight_u8 = weight.to(tl.pointer_type(tl.uint8))
     weight_f16 = weight.to(tl.pointer_type(tl.float16))
+{% if platform | default("") != "ascend" %}
     weight_u16 = weight.to(tl.pointer_type(tl.uint16))
+{% endif %}
     accumulator = tl.zeros((TN,), tl.float32)
     k_offsets = tl.arange(0, 128)
 {% if use_iq4_tle %}
@@ -42,10 +44,16 @@ def _flagmega_iq4_xs_{% if gated_iq4 | default(false) %}gated_{% endif %}linear_
         nibble = lane // 16
         block_base = weight_row_offsets[:, None] + block[None, :] * 136
         active = n_mask[:, None] & k_mask[None, :]
-        scale_l = tl.load(weight_u8 + block_base + 4 + group[None, :] // 2, mask=active, other=0)
+        scale_l = tl.load(weight_u8 + block_base + 4 + group[None, :] // 2, mask=active, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
+{% if platform | default("") == "ascend" %}
+        scale_high_lo = tl.load(weight_u8 + block_base + 2, mask=active, other=0).to(tl.int32)
+        scale_high_hi = tl.load(weight_u8 + block_base + 3, mask=active, other=0).to(tl.int32)
+        scale_h = scale_high_lo | (scale_high_hi << 8)
+{% else %}
         scale_h = tl.load(weight_u16 + (block_base + 2) // 2, mask=active, other=0)
+{% endif %}
         delta = tl.load(weight_f16 + block_base // 2, mask=active, other=0.0).to(tl.float32)
-        packed = tl.load(weight_u8 + block_base + 8 + group[None, :] * 16 + byte_index[None, :], mask=active, other=0)
+        packed = tl.load(weight_u8 + block_base + 8 + group[None, :] * 16 + byte_index[None, :], mask=active, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
         source_value = tl.load(source + k, mask=k_mask, other=0.0).to(tl.float32)
 {% if use_iq4_tle %}
         if TN <= 16:

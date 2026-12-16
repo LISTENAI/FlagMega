@@ -237,7 +237,7 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
                                       "or pass one dict/tuple .pt bundle; per-step inputs repeat the set")
     profile_capture.add_argument("--output",
                                  help="Profile directory inside the job directory (default: $FLAGMEGA_JOB_DIR/profile)")
-    profile_capture.add_argument("--device", default="cuda:0")
+    profile_capture.add_argument("--device", help="PyTorch device (default: npu:0 for Ascend tasks, cuda:0 otherwise)")
     profile_capture.add_argument("--steps", type=int, default=profile_mod.DEFAULT_STEPS)
     profile_capture.add_argument("--warmup", type=int, default=profile_mod.DEFAULT_WARMUP)
     profile_capture.add_argument("--top", type=int, default=profile_mod.DEFAULT_TOP)
@@ -279,7 +279,7 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
     kernel_trace_parser.add_argument(
         "--output", help="Trace directory inside the job directory (default: $FLAGMEGA_JOB_DIR/kernel-trace)"
     )
-    kernel_trace_parser.add_argument("--device", default="cuda:0")
+    kernel_trace_parser.add_argument("--device", help="PyTorch device (default: npu:0 for Ascend tasks, cuda:0 otherwise)")
     kernel_trace_parser.add_argument("--warmup", type=int, default=kernel_trace_mod.DEFAULT_WARMUP)
     kernel_trace_parser.add_argument("--json", action="store_true", dest="json_output",
                                      default=argparse.SUPPRESS)
@@ -1013,19 +1013,19 @@ def _cmd_wait(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
 
 def _cmd_devices(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     root = Path(args.work_dir) if args.work_dir else task_mod.discover_work_dir(Path.cwd())
-    model = ""
-    if root is not None:
-        try:
-            model = str(task_mod.load_frozen(root)["device"]["model"])
-        except TaskError:
-            model = ""
+    hardware = jobs.task_device(root) if root is not None else {}
+    model = str(hardware.get("model") or "")
+    detected = (
+        resources.detect_devices(vendor=hardware["vendor"]) if hardware.get("vendor")
+        else resources.detect_devices()
+    )
     devices = [
         {
             **device,
             "free": resources.is_free(device),
             "matches_task": bool(model) and resources.matches_model(device, model),
         }
-        for device in resources.detect_devices()
+        for device in detected
     ]
     lines = [
         f"gpu {device['index']}: {device['name']}, {device['memory_mib']:.0f} MiB, "
@@ -1112,7 +1112,7 @@ def _capture_profile(args: argparse.Namespace) -> tuple[dict[str, Any], list[str
         artifact=args.artifact,
         inputs=args.inputs,
         output=args.output,
-        device=args.device,
+        device=profile_mod.capture_device(args.device, getattr(args, "work_dir", None)),
         steps=args.steps,
         warmup=args.warmup,
         top=args.top,
@@ -1181,7 +1181,7 @@ def _cmd_kernel(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
         artifact=args.artifact,
         inputs=args.inputs,
         output=args.output,
-        device=args.device,
+        device=profile_mod.capture_device(args.device, root),
         warmup=args.warmup,
         invocation=f"loop-{loop_id}-step-1" if loop_id else None,
     )
@@ -1332,8 +1332,10 @@ def _cmd_analyze(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
         documents["artifact"] = document
         reports["artifact"] = render_report(document)
 
+    from flagmega.analyze.ttgir import supports_ttgir
+
     ttgir_ruleset = rulesets.get("ttgir")
-    if ttgir_ruleset is not None and evidence is not None:
+    if ttgir_ruleset is not None and evidence is not None and supports_ttgir(artifact_facts.target):
         packs, rules = _analysis_selection(ttgir_ruleset)
         ttgir_facts = collect_ttgir_facts(evidence)
         require_matching_artifact(ttgir_facts, artifact_facts)

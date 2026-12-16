@@ -15,9 +15,22 @@ The importer reads `config.json` for directory checkpoints and GGUF metadata for
 It resolves the model family from `architectures` and `model_type`; there is no `--arch`
 flag. Configless ComfyUI component files are recognized by tensor keys.
 
-For a split Qwen4 IQ4_XS checkpoint, pass the first `.gguf` shard as `--model`.
-Keep the remaining numbered shards and the matching `ple-…-IQ4_NL.gguf` in the same directory.
-FlagMega verifies the split order from GGUF metadata and reads the packed PLE rows from the sidecar.
+For a split Qwen4 checkpoint, pass the first `.gguf` shard as `--model` and keep the
+remaining numbered shards in the same directory. FlagMega verifies the split order from GGUF metadata.
+
+For Qwen4 checkpoints with a separate per-layer embedding (PLE) table, FlagMega looks in
+the same directory for `ple-<model>.gguf` or `ple-<model>-<quant>.gguf`. `<model>` is the backbone
+filename stem with the shard numbering and quantization suffix removed. For example,
+`Model-IQ4_XS-00001-of-00003.gguf` prefers `ple-Model-IQ4_NL.gguf`, the legacy pairing.
+FlagMega next checks for a sidecar with the same quantization suffix as the backbone.
+If neither preferred file exists, FlagMega uses a single matching sidecar and reports an
+error when there are multiple matches or no matches. PLE tables support `IQ4_NL`, `Q4_0`,
+and `Q8_0` packed rows.
+
+The Qwen4 and Qwen3.5 dense importers accept `Q4_0` and `Q8_0` GGUF weights for
+embeddings and projections. Torch evaluation can decode both formats in the imported IR.
+Triton code generation rejects `Q4_0` embeddings and matmuls.
+
 The decode graph quantizes activations in 32-element Q8_1 groups for the native IQ4_XS,
 Q4_K, Q5_K, and Q6_K projections. The executable stores the weights in their GGUF encodings.
 IQ4_XS projections retain FP32 activation scales. Q5_K projections use the DS4 layout,

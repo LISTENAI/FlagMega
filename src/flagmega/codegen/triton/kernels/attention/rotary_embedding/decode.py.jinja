@@ -27,17 +27,23 @@ def _flagmega_rotary_embedding(
         inverse_frequency = tl.full((elements_per_program,), inverse_frequencies[0], tl.float32)
         for index in tl.static_range(1, len(inverse_frequencies)):
             inverse_frequency = tl.where(frequency_dimension == index, inverse_frequencies[index], inverse_frequency)
+{% if platform | default("") != "ascend" %}
     elif math_mode == "accurate":
         inverse_frequency = tl.div_rn(1.0, libdevice.pow(theta, 2.0 * frequency_dimension.to(tl.float32) / head_dim))
+{% endif %}
     else:
         inverse_frequency = tl.exp(
             (-2.0 * frequency_dimension.to(tl.float32) / head_dim) * tl.log(theta)
         )
     position = tl.load(sequence_lengths).to(tl.float32) + token.to(tl.float32)
     angle = position * inverse_frequency
+{% if platform | default("") == "ascend" %}
+    cosine_value, sine_value = tl.cos(angle), tl.sin(angle)
+{% else %}
     if math_mode == "accurate":
         cosine_value, sine_value = libdevice.cos(angle), libdevice.sin(angle)
     else:
         cosine_value, sine_value = libdevice.fast_cosf(angle), libdevice.fast_sinf(angle)
+{% endif %}
     tl.store(cosine + linear, cosine_value * attention_scaling, mask=mask)
     tl.store(sine + linear, sine_value * attention_scaling, mask=mask)

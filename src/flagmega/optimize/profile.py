@@ -16,21 +16,25 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib
 import json
 import math
 import os
 import re
 import sys
 import time
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from shutil import rmtree
 from statistics import median
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from flagmega.optimize.errors import StateError
 from flagmega.optimize.task import atomic_write_text
+from flagmega.runtime._device_backend import device_namespace, torch_stream
 
 PROFILE_SCHEMA = "flagmega.profile/v1"
 PROFILE_FILENAME = "profile.json"
@@ -67,7 +71,7 @@ _TOP_KEYS = {
     "graph",
 }
 _ARTIFACT_KEYS = {"path", "sha256"}
-_DEVICE_KEYS = {"model", "uuid", "driver", "torch", "cuda", "triton", "capability"}
+_DEVICE_KEYS = {"model", "uuid", "driver", "torch", "cuda", "npu", "cann", "triton", "capability"}
 _JOB_KEYS = {"id", "dir", "label"}
 _CONTROL_KEYS = {"unprofiled", "profiled", "overhead_pct"}
 _RUNS_KEYS = {"runs", "median_ms", "steps"}
@@ -493,12 +497,25 @@ def _reuse_ttgir(manifest: Path, dump_dir: Path, kernels: Mapping[str, Any]) -> 
     return missing - recovered
 
 
+def capture_device(device: str | None, work_dir: str | Path | None = None) -> str:
+    """Resolve an omitted PyTorch device from the active optimization task."""
+    if device is not None:
+        return device
+
+    from flagmega.optimize import jobs
+    from flagmega.optimize.task import discover_work_dir
+
+    root = work_dir or os.environ.get("FLAGMEGA_WORK_DIR") or discover_work_dir(Path.cwd())
+    hardware = jobs.task_device(root) if root is not None else {}
+    return "npu:0" if hardware.get("vendor") == "ascend" else "cuda:0"
+
+
 def capture(
     *,
     artifact: str | Path,
     inputs: Sequence[str | Path],
     output: str | Path | None = None,
-    device: str = "cuda:0",
+    device: str | None = None,
     steps: int = DEFAULT_STEPS,
     warmup: int = DEFAULT_WARMUP,
     top: int = DEFAULT_TOP,
@@ -558,11 +575,17 @@ def capture(
         f"{manifest}: profile capture needs an executable artifact directory "
         "(`flagmega compile ... --emit-executable --output <dir>`)",
     )
-    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    manifest_bytes = manifest.read_bytes()
+    digest = hashlib.sha256(manifest_bytes).hexdigest()
+    if dump_ttgir:
+        from flagmega.analyze.ttgir import supports_ttgir
+
+        dump_ttgir = supports_ttgir(str(json.loads(manifest_bytes).get("target", "")))
 
     input_paths = [Path(path) for path in inputs]
     _require(bool(input_paths), "profile capture needs at least one --input tensor")
 
+    device = capture_device(device)
     backend = backend or _TorchBackend(device)
     dump_directory: Path | None = None
     previous_env: dict[str, str | None] = {}
@@ -579,9 +602,6 @@ def capture(
     runner_args = (artifact_directory, tuple(str(path) for path in input_paths), device)
     runner: Any = None
     compiled_kernels: dict[str, Any] = {}
-    control_runs: list[float] = []
-    profiled_runs: list[float] = []
-    profiler: Any = None
     recorder: Any = None
     graph_trace: Any = None
     try:
@@ -594,27 +614,26 @@ def capture(
             runner.step()
         backend.synchronize()
 
-        runner.reset()
-        control_runs = [_timed_step(backend, runner) for _ in range(steps)]
-
-        runner.reset()
-        with backend.profiler() as profiler:
-            profiled_runs = [_timed_step(backend, runner) for _ in range(steps)]
-        backend.synchronize()
+        profiler = backend.profiler()
+        control_runs, profiled_runs, profiler = _profile_windows(
+            backend, runner, profiler, steps, eager=isinstance(profiler, _EventProfiler),
+        )
 
         output_directory.mkdir(parents=True, exist_ok=True)
         rows = _profiler_rows(profiler)
-        event_profiler = getattr(backend, "event_profiler", None)
-        if not rows and event_profiler is not None:
-            # CUPTI can be unavailable even though the kernels run (for
-            # example CUPTI_ERROR_INVALID_DEVICE on a driver/wheel mismatch).
-            # CUDA events still time every prepared launch, so re-run the
-            # window and derive the same operator table from event pairs.
-            runner.reset()
-            with event_profiler() as profiler:
-                profiled_runs = [_timed_step(backend, runner) for _ in range(steps)]
-            backend.synchronize()
-            rows = _profiler_rows(profiler)
+        if _rows_underattributed(rows, profiled_runs, steps):
+            # Native profilers may miss kernels inside device graph replays.
+            if not isinstance(profiler, _EventProfiler):
+                control_runs, profiled_runs, profiler = _profile_windows(
+                    backend, runner, backend.profiler(), steps, eager=True,
+                )
+                rows = _profiler_rows(profiler)
+            event_profiler = getattr(backend, "event_profiler", None)
+            if event_profiler is not None and _rows_underattributed(rows, profiled_runs, steps):
+                control_runs, profiled_runs, profiler = _profile_windows(
+                    backend, runner, event_profiler(), steps, eager=True,
+                )
+                rows = _profiler_rows(profiler)
         if trace:
             backend.export_trace(profiler, output_directory / TRACE_FILENAME)
         if graph:
@@ -661,7 +680,7 @@ def capture(
 
     _require(
         bool(rows),
-        "the profiler saw no device work (CUPTI trace and CUDA events); "
+        "the profiler saw no device work; "
         "check --device, the artifact's target, and the input tensor",
     )
     device_info = backend.device_info()
@@ -725,12 +744,51 @@ def capture(
     return document
 
 
+@contextmanager
+def _disable_graph_replay() -> Iterator[None]:
+    key = "FLAGMEGA_DISABLE_DEVICE_GRAPH"
+    previous = os.environ.get(key)
+    os.environ[key] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
+def _profile_windows(
+    backend: Any, runner: Any, profiler: Any, steps: int, *, eager: bool,
+) -> tuple[list[float], list[float], Any]:
+    # Use the same execution mode for the control and profiled windows.
+    with _disable_graph_replay() if eager else nullcontext():
+        runner.reset()
+        control_runs = [_timed_step(backend, runner) for _ in range(steps)]
+        runner.reset()
+        with profiler as active:
+            profiled_runs = [_timed_step(backend, runner) for _ in range(steps)]
+        backend.synchronize()
+    return control_runs, profiled_runs, active
+
+
 def _timed_step(backend: Any, runner: Any) -> float:
     backend.synchronize()
     started = backend.clock()
     runner.step()
     backend.synchronize()
     return (backend.clock() - started) * 1000.0
+
+
+def _rows_underattributed(
+    rows: Sequence[Mapping[str, Any]], profiled_runs: Sequence[float], steps: int,
+) -> bool:
+    if not rows:
+        return True
+    if not profiled_runs or not all(math.isfinite(run) and run > 0 for run in profiled_runs):
+        return False
+    attributed_ms = sum(float(row.get("device_ms", 0.0)) for row in rows)
+    return attributed_ms < 0.05 * (median(profiled_runs) * max(steps, 1))
 
 
 def _profiler_rows(profiler: Any) -> list[dict[str, Any]]:
@@ -742,6 +800,8 @@ def _profiler_rows(profiler: Any) -> list[dict[str, Any]]:
         if not name:
             continue
         microseconds = getattr(row, "self_device_time_total", None)
+        if microseconds is None:
+            microseconds = getattr(row, "self_npu_time_total", None)
         if microseconds is None:
             microseconds = getattr(row, "self_cuda_time_total", 0.0)
         try:
@@ -772,18 +832,36 @@ class _TorchBackend:
         except ImportError as error:  # pragma: no cover - torch ships with FlagTree
             raise StateError("profile capture requires PyTorch") from error
         self.torch = torch
+        try:
+            self.namespace = device_namespace(torch, device)
+        except ImportError as error:
+            raise StateError("NPU profile capture requires torch_npu") from error
         self.device = torch.device(device)
-        if self.device.type != "cuda":
-            raise StateError(f"profile capture needs a CUDA device, got {device!r}")
-        if not torch.cuda.is_available():
+        if self.namespace is None:
+            raise StateError(f"profile capture needs a CUDA or NPU device, got {device!r}")
+        if not self.namespace.is_available():
             raise StateError(
-                "profile capture needs a visible CUDA device; dispatch the capture with --gpu"
+                f"profile capture needs a visible {self.device.type.upper()} device; "
+                "dispatch the capture with --gpu"
             )
 
     def runner(self, artifact: Path, inputs: tuple[str, ...], device: str) -> "_ArtifactRunner":
         return _ArtifactRunner(self.torch, artifact, inputs, device)
 
     def profiler(self) -> Any:
+        if self.device.type == "npu":
+            try:
+                from torch_npu import profiler
+            except ImportError:
+                return self.event_profiler()
+            with redirect_stdout(sys.stderr):
+                native = profiler.profile(
+                    activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
+                    record_shapes=False,
+                )
+            return _NpuProfiler(native)
+
+
         from torch.profiler import ProfilerActivity, profile
 
         return profile(
@@ -792,24 +870,39 @@ class _TorchBackend:
         )
 
     def synchronize(self) -> None:
-        self.torch.cuda.synchronize(self.device)
+        self.namespace.synchronize(self.device)
 
     def clock(self) -> float:
         return time.perf_counter()
 
     def device_info(self) -> dict[str, str]:
         torch = self.torch
-        properties = torch.cuda.get_device_properties(self.device)
-        info = {
-            "model": torch.cuda.get_device_name(self.device),
-            "capability": f"{properties.major}.{properties.minor}",
-            "torch": str(torch.__version__),
-        }
+        properties = self.namespace.get_device_properties(self.device)
+        info = {"model": properties.name, "torch": str(torch.__version__)}
+        if self.device.type == "npu":
+            npu = importlib.import_module("torch_npu")
+            info["npu"] = str(npu.__version__)
+            cube = getattr(properties, "cube_core_num", None)
+            vector = getattr(properties, "vector_core_num", None)
+            if cube is not None and vector is not None:
+                info["capability"] = f"c220-{cube}aic-{vector}aiv"
+            try:
+                from triton.backends.ascend.utils import get_cann_version
+            except ImportError:
+                pass
+            else:
+                cann = get_cann_version()
+                if cann:
+                    info["cann"] = ".".join(map(str, cann))
+        else:
+            major, minor = getattr(properties, "major", None), getattr(properties, "minor", None)
+            if major is not None and minor is not None:
+                info["capability"] = f"{major}.{minor}"
+            if torch.version.cuda:
+                info["cuda"] = str(torch.version.cuda)
         identifier = getattr(properties, "uuid", None)
         if identifier:
             info["uuid"] = str(identifier)
-        if torch.version.cuda:
-            info["cuda"] = str(torch.version.cuda)
         try:
             import triton
         except ImportError:  # pragma: no cover - FlagTree provides triton
@@ -826,7 +919,7 @@ class _TorchBackend:
             profiler.export_chrome_trace(str(path))
 
     def event_profiler(self) -> "_EventProfiler":
-        return _EventProfiler(self.torch)
+        return _EventProfiler(self.torch, self.device)
 
     def graph_clock(self) -> Any:
         from flagmega.runtime import graph_trace
@@ -834,18 +927,80 @@ class _TorchBackend:
         return graph_trace.TorchEventClock(self.torch, self.device)
 
 
+def _npu_kernel_event(event: Mapping[str, Any]) -> bool:
+    # CANN 9.0 exports hardware tasks without a category. Host API events
+    # lack a kernel task type even when the API name mentions a launch.
+    task_type = event.get("args", {}).get("Task Type", "")
+    return (
+        event.get("ph") == "X" and bool(event.get("name")) and "dur" in event
+        and (event.get("cat") == "kernel" or str(task_type).startswith("KERNEL_"))
+    )
+
+
+class _NpuProfiler:
+    """Read kernel durations from torch_npu's exported device timeline."""
+
+    def __init__(self, profiler: Any) -> None:
+        self.profiler = profiler
+        self._trace = b"{}"
+        self._directory: TemporaryDirectory | None = None
+
+    def __enter__(self) -> "_NpuProfiler":
+        self._directory = TemporaryDirectory()
+        key = "ASCEND_WORK_PATH"
+        previous = os.environ.get(key)
+        os.environ[key] = self._directory.name
+        try:
+            with redirect_stdout(sys.stderr):
+                self.profiler.__enter__()
+        except BaseException:
+            self._directory.cleanup()
+            raise
+        finally:
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        assert self._directory is not None
+        directory, self._directory = self._directory, None
+        with directory as scratch, redirect_stdout(sys.stderr):
+            self.profiler.__exit__(*exc)
+            if exc[0] is None:
+                path = Path(scratch) / TRACE_FILENAME
+                self.profiler.export_chrome_trace(str(path))
+                if path.is_file():
+                    self._trace = path.read_bytes()
+        return False
+
+    def key_averages(self) -> list[Any]:
+        document = json.loads(self._trace)
+        events = document if isinstance(document, list) else document.get("traceEvents", [])
+        return [
+            SimpleNamespace(key=event["name"], count=1, self_device_time_total=event["dur"])
+            for event in events
+            if _npu_kernel_event(event)
+        ]
+
+    def export(self, path: Path) -> None:
+        path.write_bytes(self._trace)
+
+
 class _EventProfiler:
-    """Per-launch CUDA-event profile for hosts where CUPTI cannot attach.
+    """Per-launch device-event profile for hosts without profiler attribution.
 
     Some driver/wheel combinations reject CUPTI with
-    ``CUPTI_ERROR_INVALID_DEVICE`` even though the kernels run.  CUDA events
+    ``CUPTI_ERROR_INVALID_DEVICE`` even though the kernels run.  Device events
     need no profiler privilege, so this records one start/end pair around each
     prepared kernel launch and merges the elapsed times by kernel name.  The
     document is the same operator table the profiler path derives.
     """
 
-    def __init__(self, torch: Any) -> None:
-        self.torch = torch
+    def __init__(self, torch: Any, device: Any = None) -> None:
+        self.device = device
+        self.namespace = device_namespace(torch, device)
         self.records: list[tuple[str, Any, Any, float]] = []
         self._original: Any = None
 
@@ -858,8 +1013,8 @@ class _EventProfiler:
 
         def launch(kernel: Any, *arguments: Any, stream: Any = None) -> None:
             target = profiler._stream(stream)
-            start = profiler.torch.cuda.Event(enable_timing=True)
-            end = profiler.torch.cuda.Event(enable_timing=True)
+            start = profiler.namespace.Event(enable_timing=True)
+            end = profiler.namespace.Event(enable_timing=True)
             start.record(target)
             original(kernel, *arguments, stream=stream)
             end.record(target)
@@ -877,14 +1032,11 @@ class _EventProfiler:
         return False
 
     def _stream(self, stream: Any) -> Any:
-        if stream is None:
-            return self.torch.cuda.current_stream()
-        if hasattr(stream, "record_event"):
-            return stream
-        return self.torch.cuda.ExternalStream(int(stream))
+        return torch_stream(self.namespace, self.device, stream)
 
     def key_averages(self) -> list[Any]:
-        self.torch.cuda.synchronize()
+        args = () if self.device is None else (self.device,)
+        self.namespace.synchronize(*args)
         merged: dict[str, list[float]] = {}
         for name, start, end, _ in self.records:
             entry = merged.setdefault(name, [0.0, 0.0])
@@ -896,7 +1048,8 @@ class _EventProfiler:
         ]
 
     def export(self, path: Path) -> None:
-        self.torch.cuda.synchronize()
+        args = () if self.device is None else (self.device,)
+        self.namespace.synchronize(*args)
         base = self.records[0][3] if self.records else 0.0
         events = [
             {

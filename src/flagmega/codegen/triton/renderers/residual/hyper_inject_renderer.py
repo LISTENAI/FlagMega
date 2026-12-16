@@ -4,6 +4,31 @@
 
 from flagmega.codegen.triton.renderers.common import dense_row_abi
 from flagmega.errors import CodegenError
+from flagmega.ir import DistributedType, TensorType, VectorType, local_tensor_type
+
+
+def _ascend_hyper_inject_tile(tokens, gates, width, tile):
+    # On c220, cover three AIVs with each pair of full tiles when that fills
+    # the chip. Preserve the usual tile width for other work sizes.
+    full_tiles = tokens * gates * (width // tile)
+    if tile >= 32 and width % (2 * tile) == 0 and 3 * full_tiles == 2 * 48:
+        return tile // 2
+    return tile
+
+
+def ascend_hyper_inject_tiles(operands, tile):
+    tensors = tuple(local_tensor_type(t) if isinstance(t, DistributedType) else t for t in operands)
+    if any(not isinstance(t, TensorType) or any(not d.is_fixed for d in t.shape) for t in tensors):
+        return 0
+    streams, value, injection = tensors
+    tokens, width = (dim.fixed_value for dim in value.shape)
+    width *= value.dtype.lane_count if isinstance(value.dtype, VectorType) else 1
+    packed = streams.shape[-1].fixed_value
+    packed *= streams.dtype.lane_count if isinstance(streams.dtype, VectorType) else 1
+    gates = injection.shape[-1].fixed_value
+    if width < tile or width % tile or packed != gates * width:
+        return 0
+    return tokens * gates * (width // _ascend_hyper_inject_tile(tokens, gates, width, tile))
 
 
 def hyper_inject_call(raw):
@@ -25,16 +50,20 @@ def hyper_inject_call(raw):
     width *= int(value_abi.get("scalar_lane_count", 1))
     source = _scalar_last_axis_domain(streams["abi"], "lane", owner="HyperInject streams", row_coordinate="token")
     output = _scalar_last_axis_domain(result_abi, "lane", owner="HyperInject output", row_coordinate="token")
-    contribution = _scalar_last_axis_domain(value_abi, f"(global_lane % {width})", owner="HyperInject value",
+    ascend = raw["variant"] == "ascend_tiles"
+    value_lane = "(start + col)" if ascend else f"(global_lane % {width})"
+    contribution = _scalar_last_axis_domain(value_abi, value_lane, owner="HyperInject value",
                                             row_coordinate="token")
     if (tokens != value_tokens or width != contribution["capacity"]
             or source["capacity"] != output["capacity"] or source["global_scalar"] != output["global_scalar"]):
         raise CodegenError("HyperInject must use one replicated value row and matching stream/output owners.")
     tile = min(_next_power_of_two(output["capacity"]), int(raw["parameters"]["elements_per_program"]))
+    ascend_tile = _ascend_hyper_inject_tile(tokens, gates, width, tile) if ascend else tile
     return {
         **{name: _pointer(binding) for name, binding in
            (("streams", streams), ("value", value), ("injection", injection), ("result", result))},
-        "tokens": tokens, "gates": gates, "width": width, "local_width": output["capacity"], "tile": tile,
+        "tokens": tokens, "gates": gates, "width": width, "local_width": output["capacity"],
+        "tile": ascend_tile, "full_tile": tile,
         "global_lane": output["global_scalar"], "active": output["active"],
         "stream_offset": source["offset"], "value_offset": contribution["offset"], "result_offset": output["offset"],
         "writer_active": _canonical_writer_active(result_abi),

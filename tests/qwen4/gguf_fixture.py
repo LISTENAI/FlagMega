@@ -30,7 +30,9 @@ def write_shard(path, tensors, *, number=None, total=None, metadata=None):
     writer.close()
 
 
-def build_split_checkpoint(tmp_path, *, finite_weights=False, random_seed=None):
+def build_split_checkpoint(
+    tmp_path, *, finite_weights=False, random_seed=None, stem=STEM, mixed_k32=False, ple_quant=None,
+):
     rng = None if random_seed is None else np.random.default_rng(random_seed)
     experts = 2 if rng is None else 4
     metadata = {
@@ -44,9 +46,11 @@ def build_split_checkpoint(tmp_path, *, finite_weights=False, random_seed=None):
         "ple.eos_token_id": 0, "embedding_length_per_layer_input": 128, "ple.layer_multipliers": [3, 5, 7],
         "ple.head_offsets": [0, 4], "ple.head_vocab_sizes": [4, 4],
     }
-    iq4, q5, q6, nl = (gguf.GGMLQuantizationType[name] for name in ("IQ4_XS", "Q5_K", "Q6_K", "IQ4_NL"))
+    encodings = ("Q4_0", "Q8_0", "Q8_0") if mixed_k32 else ("IQ4_XS", "Q5_K", "Q6_K")
+    default_encoding, down_encoding, head_encoding = (gguf.GGMLQuantizationType[name] for name in encodings)
+    ple_encoding = gguf.GGMLQuantizationType[ple_quant or ("Q8_0" if mixed_k32 else "IQ4_NL")]
 
-    def packed(name, *shape, encoding=iq4):
+    def packed(name, *shape, encoding=default_encoding):
         block, size = gguf.GGML_QUANT_SIZES[encoding]
         dims = (*shape[:-1], shape[-1] // block * size)
         if rng is None:
@@ -60,11 +64,11 @@ def build_split_checkpoint(tmp_path, *, finite_weights=False, random_seed=None):
             # Encode bounded finite scales in the GGML block headers.
             blocks = values.reshape(-1, size)
             scale = np.array([2**-16], dtype="<f2").view(np.uint8)
-            if encoding == q6:
+            if encoding.name == "Q6_K":
                 blocks[:, -2:] = scale
             else:
                 blocks[:, :2] = scale
-            if encoding == q5:
+            if encoding.name == "Q5_K":
                 blocks[:, 2:4] = scale
         return name, values, encoding
 
@@ -81,7 +85,7 @@ def build_split_checkpoint(tmp_path, *, finite_weights=False, random_seed=None):
         encoding = gguf.GGMLQuantizationType.BF16
         return name, gguf.quantize(values, encoding), encoding
 
-    first = [packed("token_embd.weight", 256, 256), packed("output.weight", 256, 256, encoding=q6),
+    first = [packed("token_embd.weight", 256, 256), packed("output.weight", 256, 256, encoding=head_encoding),
              dense("output_hc_norm.weight", 512), packed("output_hc_down.weight", 256, 512),
              packed("output_hc_up.weight", 512, 256)]
     layers = []
@@ -89,7 +93,7 @@ def build_split_checkpoint(tmp_path, *, finite_weights=False, random_seed=None):
         prefix = f"blk.{index}."
         tensors = [dense("ffn_gate_inp.weight", experts, 256), dense("ffn_gate_inp_shexp.weight", 1, 256)]
         for part in ("gate", "up", "down"):
-            encoding = q5 if part == "down" else iq4
+            encoding = down_encoding if part == "down" else default_encoding
             tensors += [packed(f"ffn_{part}_exps.weight", experts, 256, 256, encoding=encoding),
                         packed(f"ffn_{part}_shexp.weight", 256, 256, encoding=encoding)]
         for part in ("attn", "ffn"):
@@ -97,7 +101,7 @@ def build_split_checkpoint(tmp_path, *, finite_weights=False, random_seed=None):
                         packed(f"hc_{part}_down_inject.weight", 258, 512),
                         packed(f"hc_{part}_up.weight", 512, 256)]
         if index == 0:
-            tensors += [packed("attn_qkv_gate.weight", 768, 256, encoding=q5),
+            tensors += [packed("attn_qkv_gate.weight", 768, 256, encoding=down_encoding),
                         packed("ssm_beta_alpha.weight", 8, 256), dense("ssm_a", 4, value=-2.0),
                         dense("ssm_conv1d.weight", 512, 4), dense("ssm_dt.bias", 4),
                         dense("ssm_norm.weight", 64), packed("ssm_out.weight", 256, 256),
@@ -106,15 +110,15 @@ def build_split_checkpoint(tmp_path, *, finite_weights=False, random_seed=None):
             tensors.extend(dense(f"ple_norm_{name}.weight", 512) for name in ("key", "query", "conv"))
         else:
             tensors += [packed("attn_q.weight", 512, 256), packed("attn_k.weight", 128, 256),
-                        packed("attn_v.weight", 128, 256, encoding=q5), packed("attn_output.weight", 256, 256),
+                        packed("attn_v.weight", 128, 256, encoding=down_encoding), packed("attn_output.weight", 256, 256),
                         dense("attn_q_norm.weight", 64), dense("attn_k_norm.weight", 64),
                         bf16("indexer.q_proj.weight", 128, 256), bf16("indexer.k_proj.weight", 64, 256),
                         dense("indexer.q_norm.weight", 64), dense("indexer.k_norm.weight", 64)]
         layers.append([(prefix + key, values, encoding) for key, values, encoding in tensors])
-    shards = [tmp_path / f"{STEM}-{i:05d}-of-00003.gguf" for i in range(1, 4)]
+    shards = [tmp_path / f"{stem}-{i:05d}-of-00003.gguf" for i in range(1, 4)]
     total = len(first) + sum(map(len, layers))
     for number, tensors in enumerate([first, *layers]):
         write_shard(shards[number], tensors, number=number, total=total, metadata=metadata if number == 0 else None)
-    sidecar = tmp_path / "ple-Qwen4-fixture-IQ4_NL.gguf"
-    write_shard(sidecar, [packed("per_layer_token_embd.weight", 8, 128, encoding=nl)])
+    sidecar = tmp_path / f"ple-Qwen4-fixture-{ple_encoding.name}.gguf"
+    write_shard(sidecar, [packed("per_layer_token_embd.weight", 8, 128, encoding=ple_encoding)])
     return shards, sidecar, total

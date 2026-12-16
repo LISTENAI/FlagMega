@@ -624,3 +624,44 @@ def test_follow_state_timeout_and_terminal_phase(harness) -> None:
     assert report["phase"] == "DONE"
     assert report["state_changed"] is False
     assert report["timed_out"] is False
+
+
+def test_ascend_worker_uses_logic_ids_and_keeps_cann_environment(harness, monkeypatch):
+    h = harness()
+    monkeypatch.setenv("ASCEND_HOME_PATH", "/cann")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/cann/lib64")
+    monkeypatch.setenv("PATH", "/cann/bin", prepend=os.pathsep)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-unrelated")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+    script = """
+import os
+assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
+assert "CUDA_VISIBLE_DEVICES" not in os.environ
+assert os.environ["ASCEND_HOME_PATH"] == "/cann"
+assert os.environ["LD_LIBRARY_PATH"] == "/cann/lib64"
+assert os.environ["PATH"].split(os.pathsep)[0] == "/cann/bin"
+"""
+    job_id = jobs.prepare(
+        h.work, action="command", argv=[sys.executable, "-c", script],
+        gpus=[
+            {"index": index, "name": "Ascend910_9382", "vendor": "ascend", "uuid": f"ascend-{index}"}
+            for index in (4, 5)
+        ],
+    )
+    done = jobs.exec_job(h.work, job_id)
+    assert done["status"] == "succeeded", done
+
+
+def test_ascend_dispatch_uses_the_task_vendor(harness, monkeypatch):
+    h = harness(device={"vendor": "ascend", "model": "Ascend910_9382"})
+    calls = []
+
+    def detect(*, vendor):
+        calls.append(vendor)
+        return [{"index": 0, "name": "Ascend910_9382", "uuid": "ascend-die", "vendor": "ascend"}]
+
+    monkeypatch.setattr(resources, "detect_devices", detect)
+    monkeypatch.setattr(jobs, "launch", lambda *args: 1)
+    record = jobs.dispatch(h.work, {"kind": "command", "argv": ["true"], "gpu": "auto"})
+    assert jobs.exec_job(h.work, record["id"])["status"] == "succeeded"
+    assert calls == ["ascend", "ascend"]

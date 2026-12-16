@@ -567,7 +567,8 @@ def spawn(work_dir: str | Path, **kwargs: Any) -> str:
     return job_id
 
 
-def _task_device_model(work_dir: str | Path) -> str:
+def task_device(work_dir: str | Path) -> Mapping[str, Any]:
+    """Return the device from the frozen task or its state snapshot."""
     state = state_mod.load_state(work_dir)
     device = ((state or {}).get("policy") or {}).get("device") or {}
     if not device:
@@ -575,7 +576,7 @@ def _task_device_model(work_dir: str | Path) -> str:
             device = task_mod.load_frozen(work_dir).get("device") or {}
         except TaskError:
             device = {}
-    return str(device.get("model") or "")
+    return device
 
 
 def dispatch(work_dir: str | Path, spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -585,7 +586,9 @@ def dispatch(work_dir: str | Path, spec: Mapping[str, Any]) -> dict[str, Any]:
     if action not in ACTIONS:
         raise TaskError(f"unknown job kind {action!r}; use one of {', '.join(ACTIONS)}")
 
-    model = _task_device_model(work_dir)
+    task_hardware = task_device(work_dir)
+    model = str(task_hardware.get("model") or "")
+    vendor = task_hardware.get("vendor")
     selection = spec.get("gpu")
     count = int(spec.get("gpus") or 0)
     explicit: list[dict[str, Any]] = []
@@ -594,7 +597,7 @@ def dispatch(work_dir: str | Path, spec: Mapping[str, Any]) -> dict[str, Any]:
         gpu_count = max(count, 1)
         # Fail fast when the host can never satisfy the request; the worker
         # still waits for the cards to become free.
-        detected = resources.detect_devices()
+        detected = resources.detect_devices(vendor=vendor)
         matching = [device for device in detected if resources.matches_model(device, model)]
         if not matching:
             raise ResourceError(f"no detected GPU matches the task device {model!r}")
@@ -607,7 +610,7 @@ def dispatch(work_dir: str | Path, spec: Mapping[str, Any]) -> dict[str, Any]:
             index = int(str(selection))
         except ValueError as error:
             raise TaskError(f"--gpu must be an index or 'auto', not {selection!r}") from error
-        devices = {device["index"]: device for device in resources.detect_devices()}
+        devices = {device["index"]: device for device in resources.detect_devices(vendor=vendor)}
         if index not in devices:
             raise ResourceError(f"GPU {index} is not present")
         if not resources.matches_model(devices[index], model):
@@ -648,7 +651,7 @@ def dispatch(work_dir: str | Path, spec: Mapping[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # worker
 
-def _wait_leases(document: Mapping[str, Any], job_id: str) -> list[resources.Lease]:
+def _wait_leases(document: Mapping[str, Any], job_id: str, *, vendor: str | None = None) -> list[resources.Lease]:
     """Lease the requested cards, waiting up to the job's lease budget."""
 
     timeout = document.get("timeout")
@@ -658,6 +661,11 @@ def _wait_leases(document: Mapping[str, Any], job_id: str) -> list[resources.Lea
     count = int(document.get("gpu_count") or 0)
     model = str(document.get("gpu_model") or "")
 
+    pool = [] if explicit else sorted(
+        (device for device in resources.detect_devices(vendor=vendor)
+         if resources.matches_model(device, model)),
+        key=lambda device: device["index"],
+    )
     while True:
         leases: list[resources.Lease] = []
         if explicit:
@@ -669,12 +677,7 @@ def _wait_leases(document: Mapping[str, Any], job_id: str) -> list[resources.Lea
             if len(leases) == len(explicit):
                 return leases
         else:
-            pool = [
-                device
-                for device in resources.detect_devices()
-                if resources.matches_model(device, model)
-            ]
-            for device in sorted(pool, key=lambda item: item["index"]):
+            for device in pool:
                 if len(leases) == count:
                     break
                 lease = resources.try_lease(device, job=job_id)
@@ -775,7 +778,8 @@ def exec_job(work_dir: str | Path, job_id: str) -> dict[str, Any]:
         waited = 0.0
         if needs_gpu:
             started_wait = time.monotonic()
-            leases = _wait_leases(document, job_id)
+            vendor = task_device(work).get("vendor")
+            leases = _wait_leases(document, job_id, vendor=vendor)
             waited = time.monotonic() - started_wait
             devices = [dict(lease.device) for lease in leases]
         environment = worker_environment(document.get("worktree"))
@@ -794,7 +798,12 @@ def exec_job(work_dir: str | Path, job_id: str) -> dict[str, Any]:
         seed = environment["FLAGMEGA_OPT_TRITON_SEED_DIR"]
         triton = environment["TRITON_CACHE_DIR"]
         cache_paths = ((cwd / seed).resolve(), (cwd / triton).resolve()) if seed and triton else None
-        if leases:
+        if leases and any(lease.device.get("vendor") == "ascend" for lease in leases):
+            if any(lease.device.get("vendor") != "ascend" for lease in leases):
+                raise ResourceError("A job cannot combine Ascend and CUDA device leases.")
+            environment.pop("CUDA_VISIBLE_DEVICES", None)
+            environment["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(str(lease.index) for lease in leases)
+        elif leases:
             environment["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
             environment["CUDA_VISIBLE_DEVICES"] = _visible_devices(leases)
         prompt = Path(str(document.get("prompt") or ""))

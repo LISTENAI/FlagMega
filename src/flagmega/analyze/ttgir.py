@@ -34,7 +34,14 @@ def triton_target(target: str) -> str | None:
         return f"cuda:{arch[2:]}"
     if family == "amd" and arch.startswith("gfx"):
         return f"hip:{arch}"
+    if family == "ascend":
+        return "npu"
     return None
+
+
+def supports_ttgir(target: str) -> bool:
+    """Whether this target uses Triton GPU IR for its compiled kernels."""
+    return triton_target(target) != "npu"
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +299,7 @@ def collect_ttgir_facts(evidence_dir: str | Path) -> TtgirFacts:
     if not _SHA256_RE.match(manifest_sha):
         raise ArtifactError("manifest_sha256 must be a sha256 hex digest.")
     target = _nonempty(manifest.get("target"), "target")
+    _require_ttgir_target(target)
     triton = manifest.get("triton_target")
     if triton is not None:
         triton = _nonempty(triton, "triton_target")
@@ -472,6 +480,11 @@ def _program_symbols(manifest: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(set(symbols)))
 
 
+def _require_ttgir_target(target: str) -> None:
+    if not supports_ttgir(target):
+        raise ArtifactError(f"TTGIR evidence is unavailable for {target!r} (Triton NPU backend).")
+
+
 def collect_ttgir_evidence(
     artifact: str | Path,
     dump_dir: str | Path,
@@ -487,10 +500,11 @@ def collect_ttgir_evidence(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("status") != "executable":
         raise ArtifactError("TTGIR evidence requires an executable artifact.")
+    target = str(manifest.get("target", ""))
+    _require_ttgir_target(target)
     expected = tuple(sorted(set(symbols) if symbols else _program_symbols(manifest)))
     if not expected:
         raise ArtifactError("Executable artifact records no program entry symbols to trace.")
-    target = str(manifest.get("target", ""))
     expected_target = triton_target(target)
 
     dumps = collect_ttgir_dumps(dump_dir)
@@ -596,6 +610,7 @@ __all__ = [
     "collect_ttgir_facts",
     "parse_convert_layouts",
     "require_matching_artifact",
+    "supports_ttgir",
     "triton_target",
     "write_ttgir_evidence",
 ]

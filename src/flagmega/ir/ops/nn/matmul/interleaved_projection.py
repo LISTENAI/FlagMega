@@ -48,8 +48,8 @@ class InterleavedProjection(OpDefinition):
             raise IRSchemaError("InterleavedProjection feature_shape requires positive (heads, width).")
         if attrs["field_count"] != 2 or type(attrs["field_count"]) is not int:
             raise IRSchemaError("InterleavedProjection currently supports exactly two fields.")
-        if attrs["weight_encoding"] not in {"IQ4_XS", "Q4_K"}:
-            raise IRSchemaError("InterleavedProjection requires native IQ4_XS or Q4_K storage.")
+        if attrs["weight_encoding"] not in {"IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}:
+            raise IRSchemaError("InterleavedProjection requires native IQ4_XS, Q4_0, Q4_K or Q8_0 storage.")
         for name in ("weight_block_n", "weight_block_k"):
             if type(attrs[name]) is not int or attrs[name] <= 0:
                 raise IRSchemaError(f"InterleavedProjection {name} must be positive.")

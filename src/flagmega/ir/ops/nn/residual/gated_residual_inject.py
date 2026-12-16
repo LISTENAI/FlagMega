@@ -2,15 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """Gate a shared contribution and inject the merged residual into streams."""
 
+from dataclasses import replace
 from math import isfinite
 
 from flagmega.ir.ops.core import OpCostFactors, _local_cost_type, tensor_elements, tensor_nbytes
 from flagmega.errors import IRSchemaError
 from flagmega.ir.distributed_inference import all_broadcast, placement_of, tensor_of
-from flagmega.ir.ops.core import OpDefinition, attribute_parameter, input_parameter, op_definition
+from flagmega.ir.ops.core import (
+    OpDefinition, attribute_parameter, input_parameter, op_definition, variadic_input_parameter,
+)
+from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
 from flagmega.ir.ops.math.matmul import matmul_value
+from flagmega.ir.ops.nn.quantized.swiglu_block_scaled_matmul import PROJECTION_MODES, project_q4_0_numpy
 from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType
+
+
+def _down_attrs(mode):
+    return {
+        "weight_encoding": "Q4_0", "weight_block_n": 1, "weight_block_k": 32,
+        "activation_quantization": mode, "output_data_type": "float32",
+    }
 
 
 @op_definition("nn.gated_residual_inject", namespace="nn", functional_name="gated_residual_inject",
@@ -22,6 +34,8 @@ class GatedResidualInject(OpDefinition):
     shared_down = input_parameter(is_tensor() & has_rank(2))
     routed_out = input_parameter(is_tensor() & has_rank(2))
     inject_gate = input_parameter(is_tensor() & has_rank(2))
+    down_projection = variadic_input_parameter(is_tensor() & has_rank(2))
+    down_activation_quantization = attribute_parameter(default=None)
     inject_offset = attribute_parameter(default=0)
     apply_inject_scale = attribute_parameter(default=False)
     inject_pre_scale = attribute_parameter(default=0.25)
@@ -42,18 +56,31 @@ class GatedResidualInject(OpDefinition):
             if type(value) not in (float, int) or not isfinite(value):
                 raise IRSchemaError(f"GatedResidualInject {name} must be finite.")
             attrs[name] = float(value)
+        if attrs["down_activation_quantization"] not in (None, *PROJECTION_MODES["Q4_0"][1]):
+            raise IRSchemaError("Invalid Q4_0 down projection activation mode.")
         return attrs
+
+    @classmethod
+    def ir_attrs(cls, attrs):
+        return {name: value for name, value in attrs.items()
+                if name != "down_activation_quantization" or value is not None}
 
     @classmethod
     def infer_type(cls, inputs, attrs):
         types = tuple(node.type for node in inputs)
         if placement_of(*types) is not None and not all(map(all_broadcast, types)):
             raise IRSchemaError("GatedResidualInject requires replicated operands.")
-        tensors = tuple(map(tensor_of, types))
+        tensors = tuple(map(tensor_of, types[:6]))
+        mode = attrs.get("down_activation_quantization")
+        if len(inputs) != (8 if mode else 6):
+            raise IRSchemaError("GatedResidualInject requires both Q4_0 down projection operands when enabled.")
         if any(t.dtype != DType.FLOAT32 or not all(dim.is_fixed for dim in t.shape)
                or t.shape[0].fixed_value != 1 or t.shape[1].fixed_value < 1 for t in tensors):
             raise IRSchemaError("GatedResidualInject requires nonempty, static FP32 rows.")
         streams, activation, weight, shared, routed, injection = (t.shape[1].fixed_value for t in tensors)
+        if mode:
+            projection = (inputs[3], *inputs[6:])
+            shared = tensor_of(BlockScaledMatMul.infer_type(projection, _down_attrs(mode))).shape[1].fixed_value
         gates, leftover = divmod(streams, shared)
         if activation != weight or shared != routed or leftover or attrs["inject_offset"] + gates > injection:
             raise IRSchemaError("GatedResidualInject requires matching projection widths and one gate per stream.")
@@ -79,7 +106,10 @@ class GatedResidualInject(OpDefinition):
 
     @classmethod
     def evaluate(cls, node, arguments, context):
-        streams, activation, weight, shared, routed, injection = arguments
+        streams, activation, weight, shared, routed, injection, *down = arguments
+        if down:
+            projection = replace(node, attrs=_down_attrs(node.attrs["down_activation_quantization"]))
+            shared = BlockScaledMatMul.evaluate(projection, (shared, *down), context)
         if node.attrs["gate_reduction"] == "matmul":
             logit = matmul_value(activation, weight.transpose(-2, -1), None, context)
         else:
@@ -95,7 +125,9 @@ class GatedResidualInject(OpDefinition):
     @classmethod
     def materialize_numpy(cls, node, arguments, context):
         np = context.numpy
-        streams, activation, weight, shared, routed, injection = arguments
+        streams, activation, weight, shared, routed, injection, *down = arguments
+        if down:
+            shared = project_q4_0_numpy(shared, down[0], np)
         logit = (activation @ weight.T if node.attrs["gate_reduction"] == "matmul"
                  else np.sum(activation * weight, axis=-1, keepdims=True))
         count = streams.shape[1] // shared.shape[1]

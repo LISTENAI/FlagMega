@@ -25,15 +25,18 @@ def concat_call(raw):
     if Concat.infer_type(inputs, raw["semantic_attrs"]) != result_type:
         raise CodegenError("Concat call ABI does not match its inferred local-shard contract.")
     axis = normalize_axis(raw["semantic_attrs"]["axis"], tensor_of(result_type).rank)
+    tile = int(raw["parameters"]["elements_per_program"])
     entries = []
     output_start = 0
+    running_tiles = 0
     for source, value_type in zip(sources, input_types):
         abi = source["abi"]
         extent = tensor_of(value_type).shape[axis].fixed_value
         if prod(abi["local_capacity_shape"]):
-            domain = _scalar_local_domain(abi, "_fm_offsets")
+            domain = _scalar_local_domain(abi, "_fm_offsets", bounded=True)
             output_coordinates = list(domain["local_coordinates"])
             output_coordinates[axis] = f"(({output_coordinates[axis]}) + {output_start})"
+            tile_end = running_tiles + -(-domain["capacity"] // tile)
             entries.append({
                 "source":
                 _pointer(source),
@@ -41,13 +44,18 @@ def concat_call(raw):
                 domain["capacity"],
                 "active":
                 domain["active"],
+                "tile_start": running_tiles,
+                "tile_end": tile_end,
                 "input_offset":
-                emit_local_scalar_offset(abi, domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"]),
+                emit_local_scalar_offset(abi, domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"],
+                                         bounded_vars=domain.get("bounded_vars")),
                 "output_offset":
-                emit_local_scalar_offset(result["abi"], output_coordinates, lane_coordinate=domain["lane_coordinate"]),
+                emit_local_scalar_offset(result["abi"], output_coordinates, lane_coordinate=domain["lane_coordinate"],
+                                         bounded_vars=domain.get("bounded_vars")),
             })
+            running_tiles = tile_end
         output_start += extent
     return {
-        "entries": entries, "result": _pointer(result), "tile": int(raw["parameters"]["elements_per_program"]),
+        "entries": entries, "result": _pointer(result), "tile": tile, "total_tiles": running_tiles,
         "writer_active": _canonical_writer_active(result["abi"])
     }

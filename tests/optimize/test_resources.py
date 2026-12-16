@@ -142,3 +142,85 @@ def test_pick_without_devices_explains_itself(monkeypatch) -> None:
     monkeypatch.setattr(resources, "detect_devices", lambda *args, **kwargs: [])
     with pytest.raises(resources.ResourceError, match="no GPU detected"):
         resources.pick()
+
+
+@pytest.mark.parametrize("vendor", [None, "ascend"])
+def test_ascend_discovers_and_leases_individual_dies(monkeypatch, vendor) -> None:
+    def smi(command, **kwargs):
+        if command[0] == "nvidia-smi":
+            return subprocess.CompletedProcess(command, 0, stdout="")
+        assert command[0] == "npu-smi"
+        if command[1:] == ["info", "-m"]:
+            output = """NPU ID  Chip ID  Chip Logic ID  Chip Phy-ID  Chip Name
+0  0  4  6  Ascend910
+0  1  5  7  Ascend910
+0  2  -  -  Mcu
+1  0  9  8  Ascend910
+1  1  10  9  Ascend910
+"""
+        else:
+            _, _, _, query, _, card, _, chip = command
+            assert chip in {"0", "1"}
+            vdie = f"EA612A64 0060D0F1 45752353 9CD00485 144301E{card}"
+            output = (
+                f"NPU Name : 9382\nChip Name : Ascend910\nVDie ID : {vdie}\n"
+                if query == "board" else "DDR Capacity(MB): 0\nHBM Capacity(MB): 65536\n"
+            )
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setattr(resources.subprocess, "run", smi)
+    devices = resources.detect_devices(vendor=vendor)
+    assert [device["index"] for device in devices] == [4, 5, 9, 10]
+    assert all(
+        (device["name"], device["memory_mib"], device["vendor"])
+        == ("Ascend910_9382", 65536.0, "ascend")
+        for device in devices
+    )
+    assert len({device["uuid"] for device in devices}) == 4
+    assert "ea612a640060d0f1457523539cd00485144301e0" in devices[0]["uuid"].lower()
+    with resources.acquire(devices[0]) as first, resources.acquire(devices[1]) as second:
+        assert first.path != second.path
+        assert first.device["vendor"] == "ascend"
+        assert resources.try_lease(devices[0]) is None
+    assert resources.is_free(devices[0])
+
+
+@pytest.mark.parametrize("identity", [
+    None, "", "NA", "EA612A64", "EA612A64 0060D0F1 45752353 9CD00485 144301E",
+    "EA612A6 40060D0F1 45752353 9CD00485 144301E0",
+    "00000000 00000000 00000000 00000000 00000000", "not-hex",
+])
+def test_ascend_omits_a_die_without_a_valid_board_identity(monkeypatch, identity) -> None:
+    board_missing = False
+
+    def smi(command, **kwargs):
+        if command[1:] == ["info", "-m"]:
+            output = "0 0 4 6 Ascend910\n0 1 5 7 Ascend910\n"
+        elif command[3] == "board":
+            if command[-1] == "0" and board_missing:
+                if identity is None:
+                    return subprocess.CompletedProcess(command, 1, stdout="")
+                output = f"Chip Name: Ascend910\nVDie ID: {identity}\n"
+            else:
+                output = f"VDie ID: EA612A64 0060D0F1 45752353 9CD00485 144301E{command[-1]}\n"
+        else:
+            output = "HBM Capacity(MB): 65536\n"
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setattr(resources.subprocess, "run", smi)
+    working, sibling = resources.detect_devices(vendor="ascend")
+    with resources.acquire(working) as held:
+        board_missing = True
+        assert resources.detect_devices(vendor="ascend") == [sibling]
+        board_missing = False
+        recovered, _ = resources.detect_devices(vendor="ascend")
+        assert resources.lease_path(recovered) == held.path
+        assert resources.try_lease(recovered) is None
+
+
+def test_ascend_omits_a_die_without_a_physical_id(monkeypatch) -> None:
+    monkeypatch.setattr(
+        resources, "_query",
+        lambda command: "0 0 4 - Ascend910\n" if command[2] == "-m" else "VDie ID: EA612A64\n",
+    )
+    assert resources.detect_devices(vendor="ascend") == []

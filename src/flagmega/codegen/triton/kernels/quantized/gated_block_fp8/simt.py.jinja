@@ -1,4 +1,7 @@
 # flagmega-kernel: gated_block_fp8/simt platform=generic
+{% if render_calls | selectattr("family", "equalto", "gated_block_fp8") | selectattr("weight_encoding", "in", ("Q4_0", "Q8_0")) | list %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import small_block_dot as _flagmega_small_block_dot
+{% endif %}
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% if platform | default("") == "nvidia" %}
 {% set iq4_calls = render_calls | selectattr("family", "equalto", "gated_block_fp8") | selectattr("iq4_xs_dp4a", "defined") | list %}
@@ -13,7 +16,11 @@
 {% set tn = 16 %}
 {% set warps = num_warps | default(4) %}
 {% set use_iq4_tle = platform | default("") == "nvidia" and use_tle | default(false) and warps >= 4 and warps % 4 == 0 %}
+{% if platform | default("") == "ascend" %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import ascend_q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+{% else %}
 from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+{% endif %}
 {% include "kernels/quantized/block_fp8/_iq4_xs_simt.py.jinja" %}
 
 {% for call in render_calls if call.family == "gated_block_fp8" %}
@@ -51,18 +58,38 @@ def {{ call.symbol }}({{ call.signature }}):
 {% else %}
     if {{ call.writer_active }}:
         for token in tl.range(0, {{ call.local_m }}):
-            for start in tl.range(0, {{ call.logical_n }}, {{ call.tile_n }}):
-{% if use_iq4_tle and call.tile_n <= 16 %}
-                row = start + tle.gpu.set_layout(tl.arange(0, {{ call.tile_n }}), _flagmega_iq4_row_layout)
+{% set row_tasks = platform | default("") == "ascend" and tasks_per_owner | default(1) > 1 %}
+{% if row_tasks %}
+            start = _flagmega_task_index.to(tl.int32) * {{ call.tile_n }}
 {% else %}
-                row = start + tl.arange(0, {{ call.tile_n }})
+            for start in tl.range(0, {{ call.logical_n }}, {{ call.tile_n }}):
 {% endif %}
-                _flagmega_iq4_xs_gated_linear_local_tile(
-                    {{ call.value }} + token * {{ call.k }}, {{ call.weight }},
-                    {{ call.result }} + token * {{ call.logical_n * call.n_gates }},
-                    row * {{ call.row_bytes }}, row, {{ call.gate }} + token * {{ call.n_gates }},
-                    {{ call.logical_n }}, row < {{ call.logical_n }}, {{ call.k }}, True, True, TN={{ call.tile_n }},
-                )
+{% filter indent(4 if not row_tasks else 0, first=True) %}
+{% if use_iq4_tle and call.tile_n <= 16 %}
+            row = start + tle.gpu.set_layout(tl.arange(0, {{ call.tile_n }}), _flagmega_iq4_row_layout)
+{% else %}
+            row = start + tl.arange(0, {{ call.tile_n }})
+{% endif %}
+{% if call.weight_encoding in ("Q4_0", "Q8_0") %}
+            mask = row < {{ call.logical_n }}
+            projected = _flagmega_small_block_dot(
+                {{ call.value }} + token * {{ call.k }}, {{ call.weight }},
+                row * {{ call.row_bytes }}, mask, {{ call.k }}, {{ call.tile_n }},
+                {{ call.weight_encoding == "Q4_0" }},
+            )
+            for field in tl.static_range({{ call.n_gates }}):
+                factor = tl.load({{ call.gate }} + token * {{ call.n_gates }} + field)
+                tl.store({{ call.result }} + (token * {{ call.n_gates }} + field) * {{ call.logical_n }} + row,
+                         projected * factor, mask=mask)
+{% else %}
+            _flagmega_iq4_xs_gated_linear_local_tile(
+                {{ call.value }} + token * {{ call.k }}, {{ call.weight }},
+                {{ call.result }} + token * {{ call.logical_n * call.n_gates }},
+                row * {{ call.row_bytes }}, row, {{ call.gate }} + token * {{ call.n_gates }},
+                {{ call.logical_n }}, row < {{ call.logical_n }}, {{ call.k }}, True, True, TN={{ call.tile_n }},
+            )
+{% endif %}
+{% endfilter %}
 {% endif %}
 
 {% endfor %}

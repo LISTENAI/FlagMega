@@ -1,0 +1,68 @@
+{# The task stride and the program cut cover each output tile exactly once. #}
+{% set tile_n = call.tile_n %}
+{% set tasks = tasks_per_owner | default(1) %}
+{% set stride = tasks if call.persistent_ascend else 1 %}
+{% set burst = call.weight_encoding == "Q4_0" and call.k % 512 == 0 %}
+{% set source = call.value_row | default(call.value) %}
+{% if call.planar_q4_layout is defined %}
+    x_lo, x_hi = _flagmega_planar_q4_source({{ source }}, {{ call.k }})
+{% elif call.k <= 8192 %}
+    {{ "x0, x1, x2, x3" if burst else "activation" }} = _flagmega_wide_proj_source({{ source }}, {{ call.k }}, {{ burst }})
+{% endif %}
+{% if call.persistent_ascend or tasks == 1 %}
+    for local_n_start in tl.range({{ "_flagmega_task_index.to(tl.int32) * " ~ tile_n if tasks > 1 else "0" }}, {{ call.local_n_capacity }}, {{ stride * tile_n }}):
+{% else %}
+    local_n_start = _flagmega_task_index.to(tl.int32) * {{ tile_n }}
+{% endif %}
+{% filter indent(4 if call.persistent_ascend or tasks == 1 else 0, first=True) %}
+    local_n_offsets = local_n_start + tl.arange(0, {{ tile_n }})
+{% if call.wide_proj_full_tiles %}
+    n_mask = tl.full(({{ tile_n }},), True, tl.int1)
+{% else %}
+    n_mask = ({{ call.n_mask }}) & (local_n_offsets < {{ call.local_n_capacity }})
+{% endif %}
+{% if call.planar_q4_layout | default("") in ("tiled_k_major", "tiled_transposed_f16_codes") %}
+    projected = _flagmega_planar_q4_k_major(
+        x_lo, x_hi, {{ call.weight }}, local_n_start, {{ call.local_n_capacity }}, {{ call.k }},
+        {{ tile_n }}, {{ call.planar_q4_tile_k }}, {{ call.planar_q4_expand_scales }},
+        {{ call.parameters.planar_q4_loop_stages | default(none) }},
+{% if call.planar_q4_layout == "tiled_transposed_f16_codes" %}
+        FP16_CODES=True,
+{% endif %}
+    )
+{% elif call.planar_q4_layout is defined %}
+    projected = _flagmega_planar_q4_matrix(
+        x_lo, x_hi, {{ call.weight }}, local_n_offsets, n_mask, {{ call.local_n_capacity }}, {{ call.k }},
+        {{ call.planar_q4_tile_k }}, {{ call.planar_q4_layout == "row" }},
+        {{ call.parameters.planar_q4_loop_stages | default(none) }},
+    )
+{% elif call.k <= 8192 and burst %}
+    projected = _flagmega_wide_q4_burst_dot(
+        x0, x1, x2, x3, {{ call.weight }}, {{ call.weight_row_offset }}, n_mask, {{ call.k }},
+    )
+{% elif call.k <= 8192 %}
+    projected = _flagmega_wide_proj_dot(
+        activation, {{ call.weight }}, {{ call.weight_row_offset }}, n_mask,
+        {{ call.k }}, {{ call.weight_encoding == "Q4_0" }},
+    )
+{% else %}
+    projected = _flagmega_small_block_dot(
+        {{ source }}, {{ call.weight }}, {{ call.weight_row_offset }}, n_mask,
+        {{ call.k }}, {{ tile_n }}, {{ call.weight_encoding == "Q4_0" }},
+    )
+{% endif %}
+{% if call.fused_down_gate is defined %}
+{% set gate = call.fused_down_gate %}
+{% if gate.inject_result is defined %}
+    if local_n_start >= {{ gate.up_rank }}:
+        injected = (1.0 / (1.0 + tl.exp(-(projected * {{ gate.inject_in_scale }})))) * {{ gate.inject_out_scale }}
+        tl.store({{ gate.inject_result }} + local_n_offsets - {{ gate.up_rank }}, injected{% if not call.wide_proj_full_tiles %}, mask=n_mask{% endif %})
+    else:
+{% endif %}
+{% set pad = "    " if gate.inject_result is defined else "" %}
+{{ pad }}    scaled = projected * {{ gate.down_scale }}
+{{ pad }}    tl.store({{ gate.up_result }} + local_n_offsets, scaled * (1.0 / (1.0 + tl.exp(-scaled))){% if not call.wide_proj_full_tiles %}, mask=n_mask{% endif %})
+{% else %}
+    tl.store({{ call.result }} + ({{ call.destination_offset }}), projected{% if not call.wide_proj_full_tiles %}, mask=n_mask{% endif %})
+{% endif %}
+{% endfilter %}

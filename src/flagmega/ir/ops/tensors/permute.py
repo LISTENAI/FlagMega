@@ -41,6 +41,8 @@ class Permute(OpDefinition):
         output = tensor_type(value.dtype, tuple(value.shape[axis] for axis in axes), layout=value.layout)
         if not isinstance(source, DistributedType):
             return output
+        if source.partial is not None:
+            raise IRSchemaError("Permute of a partial tensor requires an explicit reduction.")
         return replace(source, tensor=output, axis_policies=tuple(source.axis_policies[axis] for axis in axes))
 
     @classmethod

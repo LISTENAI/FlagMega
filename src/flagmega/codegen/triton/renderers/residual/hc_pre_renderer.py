@@ -5,7 +5,7 @@
 from collections.abc import Mapping
 from math import prod
 
-from flagmega.codegen.triton.renderers.common import dense_row_abi
+from flagmega.codegen.triton.renderers.common import _buffer, _parameter, _pointer, _static_shape, dense_row_abi
 from flagmega.errors import CodegenError
 
 
@@ -15,8 +15,8 @@ def _is_dynamic_task(raw):
 
 
 def hc_pre_norm_call(raw):
-    from flagmega.codegen.triton.renderers.common import _buffer, _pointer, _static_shape
-
+    if raw["variant"] == "norm_down_gate":
+        return _hc_pre_norm_call(raw)
     attrs = raw["semantic_attrs"]
     streams = _buffer(raw, "inputs", "streams")
     weight = _buffer(raw, "inputs", "norm_weight")
@@ -51,8 +51,6 @@ def hc_pre_norm_call(raw):
 
 
 def hc_pre_down_gate_call(raw):
-    from flagmega.codegen.triton.renderers.common import _buffer, _pointer
-
     attrs = raw["semantic_attrs"]
     down = _buffer(raw, "inputs", "down")
     tokens, rank = dense_row_abi(down["abi"], "float32")
@@ -74,8 +72,8 @@ def hc_pre_down_gate_call(raw):
 
 
 def hc_pre_collapse_call(raw):
-    from flagmega.codegen.triton.renderers.common import _buffer, _pointer
-
+    if raw["variant"] == "up_collapse":
+        return _hc_pre_collapse_call(raw)
     attrs = raw["semantic_attrs"]
     norm = _buffer(raw, "inputs", "norm_x")
     up = _buffer(raw, "inputs", "up")
@@ -91,3 +89,55 @@ def hc_pre_collapse_call(raw):
         "tokens": tokens, "packed": packed, "width": width, "tile": tile,
         "tiles_per_token": (width + tile - 1) // tile, "dynamic_grid": _is_dynamic_task(raw),
     }
+
+
+def _hc_pre_norm_call(raw):
+    rows, row_bytes = dense_row_abi(_buffer(raw, "inputs", "down_weight")["abi"], "uint8")
+    layout = raw["semantic_attrs"].get("weight_layout", "legacy")
+    block_bytes = 34 if layout == "tiled_transposed_f16_codes" else 18
+    if row_bytes != 8192 // 32 * block_bytes or rows not in (256, 260):
+        raise CodegenError("HC down projection requires dense packed rows.")
+    packed = 8192
+    has_gates = rows > 256
+    residual = bool(_parameter(raw, "inputs", "residual")["buffers"])
+    result_names = ["norm", "head", *(("gates",) if has_gates else ()), *(("updated",) if residual else ())]
+    result_widths = {"norm": packed, "head": 256, "gates": 4, "updated": packed}
+    fields = {}
+    for index, name in enumerate(result_names):
+        binding = _buffer(raw, "outputs", f"result_{index}")
+        if dense_row_abi(binding["abi"], "float32") != (1, result_widths[name]):
+            raise CodegenError("HC normalization and down projection require dense result rows.")
+        fields[name] = _pointer(binding)
+    affine = _buffer(raw, "inputs", "norm_weight")["abi"]
+    affine_shape = _static_shape(affine, "logical_shape")
+    affine_strides = tuple(prod(affine_shape[i + 1:]) for i in range(len(affine_shape)))
+    if (prod(affine_shape) != packed or affine["scalar_dtype"] not in ("float32", "bfloat16")
+            or tuple(affine["scalar_storage_strides"]) != affine_strides
+            or _static_shape(affine, "local_capacity_shape") != affine_shape):
+        raise CodegenError("HC normalization requires dense packed affine weights.")
+    for name in ("streams", "norm_weight", "down_weight", *(("residual",) if residual else ())):
+        binding = _buffer(raw, "inputs", name)
+        if name in ("streams", "residual") and dense_row_abi(binding["abi"], "float32") != (1, packed):
+            raise CodegenError("HC normalization requires dense input streams.")
+        fields[name] = _pointer(binding)
+    return {**raw["semantic_attrs"], **fields, "rows": rows, "has_residual": residual,
+            "legacy_layout": layout == "legacy", "f16_codes": block_bytes == 34}
+
+
+def _hc_pre_collapse_call(raw):
+    layout = raw["semantic_attrs"].get("weight_layout", "legacy")
+    block_bytes = 34 if layout == "tiled_transposed_f16_codes" else 18
+    fields = {}
+    for group, name, dtype, shape in (
+        ("inputs", "norm_x", "float32", (1, 8192)),
+        ("inputs", "head", "float32", (1, 256)),
+        ("inputs", "up_weight", "uint8", (8192, 256 // 32 * block_bytes)),
+        ("outputs", "result", "float32", (1, 2048)),
+    ):
+        binding = _buffer(raw, group, name)
+        if dense_row_abi(binding["abi"], dtype) != shape:
+            raise CodegenError("HC up projection and collapse require dense packed rows.")
+        fields[name] = _pointer(binding)
+    return {**raw["semantic_attrs"], **fields, "tile": raw["parameters"]["elements_per_program"],
+            "vector_cores": raw["parameters"].get("vector_cores", 48), "legacy_layout": layout == "legacy",
+            "f16_codes": block_bytes == 34}

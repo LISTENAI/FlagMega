@@ -1,0 +1,101 @@
+# flagmega-kernel: dsa_paged_attention/decode platform=ascend architecture=c220
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "dsa_paged_attention" and call.variant == "decode" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    query_dim = tl.arange(0, {{ call.padded_head_dim }})
+    dim_active = query_dim < {{ call.head_dim }}
+    query_position = tl.load({{ call.slot_mapping }}).to(tl.int32)
+    for head in tl.range(0, {{ call.num_query_heads }}):
+{% if call.head_sharded %}
+        query_value = tl.load({{ call.query }} + {{ call.simt_query_offset }}, mask=dim_active & (head < ({{ call.head_active }})), other=0.0).to(tl.float32)
+        kv_head = ({{ call.global_head }}) // ({{ call.global_query_heads }} // {{ call.num_kv_heads }})
+{% else %}
+        query_value = tl.load({{ call.query }} + head * {{ call.query_head_stride }} + query_dim, mask=dim_active, other=0.0).to(tl.float32)
+        kv_head = head // ({{ call.num_query_heads }} // {{ call.num_kv_heads }})
+{% endif %}
+        running_max = 0.0
+        running_sum = 0.0
+        accumulator = tl.zeros(({{ call.padded_head_dim }},), tl.float32)
+{% if call.probability_rounding == "online_bf16" %}
+        # Preserve the semantic operator's 64-slot rounding boundary.
+        for tile_start in tl.range(0, {{ call.topk_width }}, 64):
+            tile_end = tl.minimum(tile_start + 64, {{ call.topk_width }})
+            updated_max = running_max
+            has_score = running_sum > 0.0
+            for index in tl.range(tile_start, tile_end):
+                token = tl.load({{ call.topk }} + index * {{ call.topk_stride }}).to(tl.int32)
+                if (token >= 0) & (token <= query_position):
+                    page = tl.load({{ call.block_table }} + token // {{ call.block_size }}).to(tl.int32)
+                    base = (page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                            + (token % {{ call.block_size }}) * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }})
+                    key = tl.load({{ call.kv_cache }} + base + query_dim, mask=dim_active, other=0.0).to(tl.float32)
+                    score = tl.sum(key * query_value, 0) * {{ call.scale }}
+                    updated_max = tl.where(has_score, tl.maximum(updated_max, score), score)
+                    has_score = True
+            previous_delta = tl.where(running_sum > 0.0, running_max - updated_max, 0.0)
+            previous_scale = tl.where(running_sum > 0.0, tl.exp(previous_delta), 0.0)
+            running_sum *= previous_scale
+            accumulator *= previous_scale
+            for index in tl.range(tile_start, tile_end):
+                token = tl.load({{ call.topk }} + index * {{ call.topk_stride }}).to(tl.int32)
+                if (token >= 0) & (token <= query_position):
+                    page = tl.load({{ call.block_table }} + token // {{ call.block_size }}).to(tl.int32)
+                    base = (page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                            + (token % {{ call.block_size }}) * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }})
+                    key = tl.load({{ call.kv_cache }} + base + query_dim, mask=dim_active, other=0.0).to(tl.float32)
+                    score = tl.sum(key * query_value, 0) * {{ call.scale }}
+                    probability = tl.exp(score - updated_max)
+                    value = tl.load({{ call.kv_cache }} + base + {{ call.cache_strides[2] }} + query_dim, mask=dim_active, other=0.0).to(tl.float32)
+                    # Ascend's implicit BF16 narrowing can truncate. Round the FP32
+                    # bit pattern to nearest-even before the exact narrowing.
+                    probability_bits = probability.to(tl.int32, bitcast=True)
+                    rounded_bits = (probability_bits + 32767 + ((probability_bits >> 16) & 1)) & -65536
+                    rounded_probability = rounded_bits.to(tl.float32, bitcast=True)
+                    accumulator += rounded_probability * value
+                    running_sum += probability
+            running_max = updated_max
+{% else %}
+        for index in tl.range(0, {{ call.topk_width }}):
+            token = tl.load({{ call.topk }} + index * {{ call.topk_stride }}).to(tl.int32)
+            if (token >= 0) & (token <= query_position):
+                page = tl.load({{ call.block_table }} + token // {{ call.block_size }}).to(tl.int32)
+                base = (page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                        + (token % {{ call.block_size }}) * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }})
+                key = tl.load({{ call.kv_cache }} + base + query_dim, mask=dim_active, other=0.0).to(tl.float32)
+                score = tl.sum(key * query_value, 0) * {{ call.scale }}
+                updated_max = tl.where(running_sum > 0.0, tl.maximum(running_max, score), score)
+                previous_delta = tl.where(running_sum > 0.0, running_max - updated_max, 0.0)
+                previous_scale = tl.where(running_sum > 0.0, tl.exp(previous_delta), 0.0)
+                probability = tl.exp(score - updated_max)
+                running_sum = running_sum * previous_scale + probability
+                running_max = updated_max
+{% endif %}
+        denominator = tl.where(running_sum > 0.0, running_sum, 1.0)
+{% if call.probability_rounding == "online_bf16" %}
+        accumulator = accumulator / denominator
+        result_bits = accumulator.to(tl.int32, bitcast=True)
+        rounded_bits = (result_bits + 32767 + ((result_bits >> 16) & 1)) & -65536
+        accumulator = rounded_bits.to(tl.float32, bitcast=True)
+{% else %}
+        for index in tl.range(0, {{ call.topk_width }}):
+            token = tl.load({{ call.topk }} + index * {{ call.topk_stride }}).to(tl.int32)
+            if (token >= 0) & (token <= query_position):
+                page = tl.load({{ call.block_table }} + token // {{ call.block_size }}).to(tl.int32)
+                base = (page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                        + (token % {{ call.block_size }}) * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }})
+                key = tl.load({{ call.kv_cache }} + base + query_dim, mask=dim_active, other=0.0).to(tl.float32)
+                score = tl.sum(key * query_value, 0) * {{ call.scale }}
+                probability = (tl.exp(score - running_max) / denominator).to({{ call.query_value_type }}).to(tl.float32)
+                value = tl.load({{ call.kv_cache }} + base + {{ call.cache_strides[2] }} + query_dim, mask=dim_active, other=0.0).to(tl.float32)
+                accumulator += probability * value
+{% endif %}
+{% if call.head_sharded %}
+        tl.store({{ call.result }} + {{ call.simt_result_offset }}, accumulator,
+                 mask=dim_active & ({{ call.writer_active }}) & (head < ({{ call.head_active }})))
+{% else %}
+        tl.store({{ call.result }} + head * {{ call.result_head_stride }} + query_dim, accumulator, mask=dim_active)
+{% endif %}
+
+{% endfor %}

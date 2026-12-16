@@ -9,6 +9,7 @@ from flagmega.codegen.triton.layout.physical_access import (
 )
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, type_from_data
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
 from flagmega.ir.distributed_type import SBPBroadCast, SBPSplit, scale_split_units
 
 
@@ -31,8 +32,8 @@ def interleaved_projection_call(raw):
     x, w, s, first, second = (bindings[n] for n in bindings)
     attrs = raw["semantic_attrs"]
     encoding = attrs.get("weight_encoding")
-    if encoding not in {"IQ4_XS", "Q4_K"}:
-        raise CodegenError("InterleavedProjection requires native IQ4_XS or Q4_K rows.")
+    if encoding not in {"IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}:
+        raise CodegenError("InterleavedProjection requires supported native GGUF rows.")
     try:
         heads, width = tuple(attrs["feature_shape"])
         declared_lanes = tuple(tuple(lanes) for lanes in attrs.get("output_lanes", ((), ())))
@@ -54,10 +55,11 @@ def interleaved_projection_call(raw):
         raise CodegenError(
             f"TIR InterleavedProjection supports at most {_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {tokens}."
         )
-    payload = (136 if encoding == "IQ4_XS" else 144) * (k // 256)
-    if (k <= 0 or k % 256 or shape["weight"] != (heads * 2 * width, payload)
+    elements = block_elements(encoding)
+    payload = BLOCK_BYTES[encoding] * (k // elements)
+    if (k <= 0 or k % elements or shape["weight"] != (heads * 2 * width, payload)
             or local["value"] != (tokens, k) or local["weight"][1:] != (payload,)):
-        raise CodegenError("InterleavedProjection requires complete K256 blocks and original whole native rows.")
+        raise CodegenError("InterleavedProjection requires complete quantization blocks and original whole native rows.")
     if (x["abi"].get("scalar_dtype") not in {"bfloat16", "float32"}
             or w["abi"].get("scalar_dtype") != "uint8"
             or s["abi"].get("scalar_dtype") != "float32"
@@ -71,6 +73,8 @@ def interleaved_projection_call(raw):
         raise CodegenError("InterleavedProjection scales must retain the logical N/K placeholder shape.")
     output_dtype = attrs.get("output_data_type", "bfloat16")
     activation_quantization = attrs.get("activation_quantization", "none")
+    if encoding in {"Q4_0", "Q8_0"} and activation_quantization != "none":
+        raise CodegenError(f"Interleaved {encoding} requires unquantized activations.")
     for index, result in enumerate((first, second)):
         name = f"result_{index}"
         if (shape[name] != (tokens, heads, width // lane_counts[index])
@@ -112,7 +116,7 @@ def interleaved_projection_call(raw):
     # owner. Let its ABI map that row into canonical or compact storage;
     # inverting a global coordinate would obscure this proof and introduce
     # unnecessary floor divisions into the C++ expression contract.
-    local_row = f"(({local_head} * 2 + {field}) * {width} + {scalar_d})"
+    local_row = "interleaved_offsets"
     mask = f"(interleaved_offsets < {local['result_0'][1] * 2 * width}) & ({local_head} < ({emit_active_extent(first['abi'], 1)})) & (interleaved_m < ({emit_active_extent(first['abi'], 0)}))"
     parameters = raw["parameters"]
     dp4a = {}

@@ -164,6 +164,28 @@ def _source_digest(source, cache):
     return value
 
 
+def _integrity_digests(path, checkpoint, resolve_source):
+    """Reuse local SHA-256 audit evidence only for unchanged source files."""
+    report_path = Path(path)
+    report = json.loads(report_path.read_text())
+    if (report.get("ok") is not True or Path(report.get("checkpoint", "")).resolve() != checkpoint
+            or not isinstance(report.get("shards"), list)):
+        raise ImporterError("Checkpoint integrity report does not describe this verified input.")
+    audited_at = report_path.stat().st_mtime_ns
+    bound = {}
+    for record in report["shards"]:
+        source = resolve_source(str(record.get("file", "")))
+        stat = source.stat()
+        digest = record.get("sha256")
+        if (source in bound or record.get("ok") is not True or record.get("size") != stat.st_size
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(char not in "0123456789abcdef" for char in digest)
+                or record.get("expected_sha256", digest) != digest
+                or max(stat.st_mtime_ns, stat.st_ctime_ns) > audited_at):
+            raise ImporterError(f"Checkpoint integrity report is stale or invalid for {source}.")
+        bound[source] = (_file_identity(stat), digest)
+    return bound
+
 class DirectoryCheckpoint:
     """A metadata-first checkpoint reader that never instantiates a model."""
 
@@ -194,31 +216,7 @@ class DirectoryCheckpoint:
             self.attach_integrity_report(integrity_report)
 
     def attach_integrity_report(self, path: str | Path) -> None:
-        """Bind a previously completed local SHA-256 audit to unchanged inputs.
-
-        Reports are trusted producer evidence, like the private materialization
-        cache. Both mtime and ctime must precede the report. Reuse is bound to
-        the file's device, inode, size and both timestamps.
-        """
-        report_path = Path(path)
-        report = json.loads(report_path.read_text())
-        if (report.get("ok") is not True or Path(report.get("checkpoint", "")).resolve() != self.root
-                or not isinstance(report.get("shards"), list)):
-            raise ImporterError("Checkpoint integrity report does not describe this verified input.")
-        audited_at = report_path.stat().st_mtime_ns
-        bound = {}
-        for record in report["shards"]:
-            source = self._resolve_shard(str(record.get("file", "")))
-            stat = source.stat()
-            digest = record.get("sha256")
-            if (record.get("ok") is not True or record.get("size") != stat.st_size
-                    or not isinstance(digest, str) or len(digest) != 64
-                    or any(char not in "0123456789abcdef" for char in digest)
-                    or record.get("expected_sha256", digest) != digest
-                    or max(stat.st_mtime_ns, stat.st_ctime_ns) > audited_at):
-                raise ImporterError(f"Checkpoint integrity report is stale or invalid for {source}.")
-            bound[source] = (self._source_identity(stat), digest)
-        self._source_digests.update(bound)
+        self._source_digests.update(_integrity_digests(path, self.root, self._resolve_shard))
 
     @staticmethod
     def _source_identity(stat) -> tuple[int, ...]:
@@ -573,6 +571,7 @@ class GGUFCheckpoint:
     supports_source_layout = False
     _QWEN_PREFIX = "model.language_model."
     _SPLIT_NAME = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf")
+    _QUANT_SUFFIX = re.compile(r"-(?:[IT]?Q[0-9]+(?:_[A-Z0-9]+)*|(?:BF|F|MXFP|NVFP)[0-9]+)$", re.IGNORECASE)
     _QUANTIZED = frozenset({
         "Q4_0",
         "Q4_1",
@@ -658,8 +657,7 @@ class GGUFCheckpoint:
         if arch == "qwen4exp" and self._metadata("qwen4exp.ple.layers"):
             table = "per_layer_token_embd.weight"
             if table not in self._raw:
-                suffix = "-IQ4_XS"
-                sidecar = self.path.with_name(f"ple-{stem.removesuffix(suffix)}-IQ4_NL.gguf")
+                sidecar = self._find_ple_sidecar(stem)
                 reader = read(sidecar)
                 if [tensor.name for tensor in reader.tensors] != [table]:
                     raise ImporterError(f"Qwen4 PLE sidecar must contain only {table!r}: {sidecar}.")
@@ -692,6 +690,26 @@ class GGUFCheckpoint:
         self._infos: dict[str, TensorInfo] = {}
         self._config = self._build_config()
 
+    def _find_ple_sidecar(self, stem: str) -> Path:
+        model_name = self._QUANT_SUFFIX.sub("", stem)
+        base = f"ple-{model_name}"
+        suffix = stem[len(model_name):]
+        if suffix:
+            preferred_suffixes = ("-IQ4_NL", suffix) if suffix.upper() == "-IQ4_XS" else (suffix,)
+            for preferred_suffix in preferred_suffixes:
+                preferred = self.path.with_name(f"{base}{preferred_suffix}.gguf")
+                if preferred.is_file():
+                    return preferred
+        candidates = sorted(path for path in self.path.parent.glob("ple-*.gguf")
+                            if path.is_file() and base in {path.stem, self._QUANT_SUFFIX.sub("", path.stem)})
+        if not candidates:
+            raise ImporterError(f"Missing GGUF PLE sidecar for {self.path.name}; expected {base}.gguf "
+                                f"or {base}-<quant>.gguf in {self.path.parent}.")
+        if len(candidates) > 1:
+            names = ", ".join(path.name for path in candidates)
+            raise ImporterError(f"Ambiguous GGUF PLE sidecars for {self.path.name}: {names}.")
+        return candidates[0]
+
     @property
     def config(self) -> Mapping[str, Any]:
         return self._config
@@ -723,6 +741,9 @@ class GGUFCheckpoint:
             # dimensions.  The importer contract is HF's [out, 1, kernel].
             shape = (shape[0], 1, shape[1])
         physical_shape = tuple(int(value) for value in tensor.data.shape)
+        if key.endswith(".mlp.shared_expert_gate.weight") and len(shape) == 1:
+            shape = (1, *shape)
+            physical_shape = (1, *physical_shape)
         if (rows := self._row_slices.get(key)) is not None:
             shape = (rows.stop - rows.start, *shape[1:])
             physical_shape = (shape[0], *physical_shape[1:])
@@ -819,6 +840,16 @@ class GGUFCheckpoint:
             offset += rows.start * row_bytes
             size = (rows.stop - rows.start) * row_bytes
         return TensorByteRange(self._tensor_files[raw], offset, size, info.quant_type)
+
+    def attach_integrity_report(self, path: str | Path) -> None:
+        sources = {source.name: source for source in self._digest_sources}
+
+        def resolve_source(name):
+            if name not in sources:
+                raise ImporterError(f"Integrity report names an unknown GGUF shard: {name!r}.")
+            return sources[name]
+
+        self._source_digests.update(_integrity_digests(path, self.path, resolve_source))
 
     def source_file_digest(self, path: str | Path) -> str:
         source = Path(path).resolve()

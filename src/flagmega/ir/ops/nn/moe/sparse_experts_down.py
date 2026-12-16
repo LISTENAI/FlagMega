@@ -55,6 +55,7 @@ class SparseExpertsDown(OpDefinition):
     weight_block_n = attribute_parameter(default=128)
     weight_block_k = attribute_parameter(default=128)
     activation_quantization = attribute_parameter(default="dynamic_fp8")
+    weight_encoding = attribute_parameter(default=None)
     reduction_order = attribute_parameter(default="relaxed")
 
     @classmethod
@@ -72,9 +73,12 @@ class SparseExpertsDown(OpDefinition):
         validate_projection_order(attrs, types["activations"], types["down_weight"])
         verify_sparse_quantization(activation, down, tensors["down_proj_scale"], attrs)
         experts, hidden, intermediate = down.shape
-        if down.dtype not in {element_type(activation.dtype), DType.FLOAT8_E4M3FN}:
+        encoding = attrs.get("weight_encoding")
+        if encoding and tensors["down_input_scale"].rank != 2:
+            raise IRSchemaError("Native sparse experts require per-expert scales.")
+        if encoding is None and down.dtype not in {element_type(activation.dtype), DType.FLOAT8_E4M3FN}:
             raise IRSchemaError("SparseExpertsDown weights must be BF16/FP8 and match each other.")
-        if activation.shape[2] * lanes(activation.dtype) != intermediate:
+        if encoding is None and activation.shape[2] * lanes(activation.dtype) != intermediate:
             raise IRSchemaError("SparseExpertsDown activation intermediate extent does not match weights.")
         check_routes(ids, activation.shape[0], experts)
         require_shape(ids, activation.shape[:2], "router_expert_ids")
@@ -94,6 +98,8 @@ class SparseExpertsDown(OpDefinition):
             return output
         broadcast = SBP.broadcast()
         token, route, intermediate_policy = types["activations"].axis_policies
+        if encoding and intermediate_policy != broadcast:
+            raise IRSchemaError("Native sparse expert down projections require complete packed rows.")
         scalar_intermediate = scale_policy(intermediate_policy, lanes(activation.dtype), 1)
         scalar_output = types["down_weight"].axis_policies[1]
         output_policy = scale_policy(scalar_output, 1, lanes(output.dtype))
@@ -140,7 +146,8 @@ def evaluate_down(values, activation_type, output_type, attrs, context):
                                            block_n=int(attrs["weight_block_n"]),
                                            block_k=int(attrs["weight_block_k"]),
                                            activation_quantization=attrs.get("activation_quantization", "dynamic_fp8"),
-                                           reduction_order=attrs.get("reduction_order", "relaxed"))
+                                           reduction_order=attrs.get("reduction_order", "relaxed"),
+                                           weight_encoding=attrs.get("weight_encoding"))
             if attrs["round_projection"]:
                 projection = projection.to(dtype).float()
             output[token, route] = projection

@@ -2,7 +2,13 @@
 {% if gdn_native_dense_rows is defined %}
 {% include gdn_native_dense_rows %}
 {% endif %}
+{% if gdn_dense_rows | default(true) %}
+{% if platform | default("") == "ascend" %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import ascend_q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+{% else %}
 from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+{% endif %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import decode_small_block_k_tile as _flagmega_decode_small_block_k_tile
 
 @triton.jit
 def _flagmega_dense_rows(
@@ -33,7 +39,9 @@ def _flagmega_dense_rows(
         weight_u8 = weight.to(tl.pointer_type(tl.uint8))
         weight_f16 = weight.to(tl.pointer_type(tl.float16))
         if FORMAT == "IQ4_XS":
+{% if platform | default("") != "ascend" %}
             weight_u16 = weight.to(tl.pointer_type(tl.uint16))
+{% endif %}
             block_bytes: tl.constexpr = 136
         else:
             block_bytes: tl.constexpr = 144
@@ -50,23 +58,29 @@ def _flagmega_dense_rows(
             active_matrix = tl.expand_dims(active, REDUCE_AXIS) & km
             d = tl.load(weight_f16 + base // 2, mask=active_matrix, other=0.0).to(tl.float32)
             if FORMAT == "IQ4_XS":
-                sl = tl.load(weight_u8 + base + 4 + group // 2, mask=active_matrix, other=0)
+                sl = tl.load(weight_u8 + base + 4 + group // 2, mask=active_matrix, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
+{% if platform | default("") == "ascend" %}
+                scale_high_lo = tl.load(weight_u8 + base + 2, mask=active_matrix, other=0).to(tl.int32)
+                scale_high_hi = tl.load(weight_u8 + base + 3, mask=active_matrix, other=0).to(tl.int32)
+                sh = scale_high_lo | (scale_high_hi << 8)
+{% else %}
                 sh = tl.load(weight_u16 + (base + 2) // 2, mask=active_matrix, other=0)
+{% endif %}
                 sc = ((sl >> ((group % 2) * 4)) & 0xF) | (((sh >> (group * 2)) & 0x3) * 16)
-                packed = tl.load(weight_u8 + base + 8 + group * 16 + (lane % 16), mask=active_matrix, other=0)
+                packed = tl.load(weight_u8 + base + 8 + group * 16 + (lane % 16), mask=active_matrix, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
                 code = tl.where((lane // 16) == 0, packed & 0xF, packed >> 4)
                 cv = tl.where(code == 0, -127.0, tl.where(code == 1, -104.0, tl.where(code == 2, -83.0, tl.where(code == 3, -65.0, tl.where(code == 4, -49.0, tl.where(code == 5, -35.0, tl.where(code == 6, -22.0, tl.where(code == 7, -10.0, tl.where(code == 8, 1.0, tl.where(code == 9, 13.0, tl.where(code == 10, 25.0, tl.where(code == 11, 38.0, tl.where(code == 12, 53.0, tl.where(code == 13, 69.0, tl.where(code == 14, 89.0, 113.0)))))))))))))))
                 decoded = d * (sc.to(tl.float32) - 32.0) * cv
             else:
                 dmin = tl.load(weight_f16 + (base + 2) // 2, mask=active_matrix, other=0.0).to(tl.float32)
                 scales = weight_u8 + base + 4
-                s0 = tl.load(scales + group % 4, mask=active_matrix, other=0)
-                s1 = tl.load(scales + 4 + group % 4, mask=active_matrix, other=0)
-                s2 = tl.load(scales + 8 + group % 4, mask=active_matrix, other=0)
+                s0 = tl.load(scales + group % 4, mask=active_matrix, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
+                s1 = tl.load(scales + 4 + group % 4, mask=active_matrix, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
+                s2 = tl.load(scales + 8 + group % 4, mask=active_matrix, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
                 low_group = group < 4
                 sc = tl.where(low_group, s0 & 0x3F, (s2 & 0xF) | ((s0 >> 2) & 0x30))
                 mn = tl.where(low_group, s1 & 0x3F, (s2 >> 4) | ((s1 >> 2) & 0x30))
-                packed = tl.load(weight_u8 + base + 16 + (group // 2) * 32 + lane, mask=active_matrix, other=0)
+                packed = tl.load(weight_u8 + base + 16 + (group // 2) * 32 + lane, mask=active_matrix, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
                 q = tl.where(group % 2 == 0, packed & 0xF, packed >> 4).to(tl.float32)
                 decoded = d * sc.to(tl.float32) * q - dmin * mn.to(tl.float32)
             source_value = tl.load(source + k, mask=km, other=0.0).to(tl.float32)
@@ -75,7 +89,7 @@ def _flagmega_dense_rows(
             accumulator += tl.sum(decoded * source_value, axis=REDUCE_AXIS)
         if Q8_1:
             return tl.where(lane_active, accumulator, 0.0)
-        return tl.where(lane_active, accumulator.to(tl.bfloat16).to(tl.float32), 0.0)
+        return tl.where(lane_active, accumulator.to({{ "source.dtype.element_ty" if platform | default("") == "ascend" else "tl.bfloat16" }}).to(tl.float32), 0.0)
     accumulator = tl.full(rows.shape, 0, tl.float32)
     compensation = tl.full(rows.shape, 0, tl.float32)
     for k_start in tl.range(0, K, TILE_K):
@@ -83,19 +97,36 @@ def _flagmega_dense_rows(
         source_value = tl.load(
             source + k_offsets, mask=k_offsets < K, other=0.0,
         ).to(tl.float32)
-        weight_value = tl.load(
-            weight + tl.expand_dims(rows, REDUCE_AXIS) * K + k_offsets,
-            mask=tl.expand_dims(active, REDUCE_AXIS) & (k_offsets < K),
-            other=0.0,
-        ).to(tl.float32)
+        row = tl.expand_dims(rows, REDUCE_AXIS)
+        active_matrix = tl.expand_dims(active, REDUCE_AXIS) & (k_offsets < K)
+        if FORMAT == "Q4_0" or FORMAT == "Q8_0":
+            small_block_bytes: tl.constexpr = 18 if FORMAT == "Q4_0" else 34
+            if REDUCE_AXIS == 0:
+                row_offsets = tl.full((1,), rows * ((K // 32) * small_block_bytes), tl.int64)
+                row_mask = tl.full((1,), active, tl.int1)
+            else:
+                row_offsets = rows * ((K // 32) * small_block_bytes)
+                row_mask = active
+            weight_value = _flagmega_decode_small_block_k_tile(
+                weight, row_offsets, k_start, row_mask, K, TILE_K, FORMAT == "Q4_0",
+            )
+            if REDUCE_AXIS == 0:
+                weight_value = tl.reshape(weight_value, (TILE_K,))
+            if Q8_1:
+                source_value = _flagmega_ggml_q8_1_dequantize(source_value, TILE_K)
+        else:
+            weight_value = tl.load(weight + row * K + k_offsets, mask=active_matrix, other=0.0).to(tl.float32)
         partial = tl.sum(weight_value * source_value, axis=REDUCE_AXIS)
         corrected = partial - compensation
         updated = accumulator + corrected
         compensation = (updated - accumulator) - corrected
         accumulator = updated
-    return tl.where(lane_active, accumulator.to(tl.bfloat16).to(tl.float32), 0.0)
+    if Q8_1 and (FORMAT == "Q4_0" or FORMAT == "Q8_0"):
+        return tl.where(lane_active, accumulator, 0.0)
+    return tl.where(lane_active, accumulator.to({{ "source.dtype.element_ty" if platform | default("") == "ascend" else "tl.bfloat16" }}).to(tl.float32), 0.0)
 
 
+{% endif %}
 @triton.jit
 def _flagmega_gdn_head_gates(
     beta_projection, a_projection, value_head, active,
@@ -116,12 +147,13 @@ def _flagmega_gdn_head_gates(
         decay_log = -tl.exp(log_value) * softplus
         decay = tl.exp(decay_log)
     else:
-        softplus = tl.where(decay_input > 20.0, decay_input, libdevice.log1p(libdevice.exp(decay_input)))
-        decay_log = -libdevice.exp(log_value) * softplus
-        decay = libdevice.exp(decay_log)
+        softplus = tl.where(decay_input > 20.0, decay_input, {% if platform | default("") == "ascend" %}tl.maximum(decay_input, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(decay_input))){% else %}libdevice.log1p(libdevice.exp(decay_input)){% endif %})
+        decay_log = -{{ "tl" if platform | default("") == "ascend" else "libdevice" }}.exp(log_value) * softplus
+        decay = {{ "tl" if platform | default("") == "ascend" else "libdevice" }}.exp(decay_log)
     return beta, decay
 
 
+{% if not gdn_projection_only | default(false) %}
 @triton.jit
 def _flagmega_gdn_recurrent_local_core_tile(
     qkv, beta, decay, recurrent_state, core_scratch,
@@ -233,8 +265,9 @@ def _flagmega_gdn_recurrent_local_norm_tile(
     if OUTPUT_GATE == "sigmoid":
         activated = tl.sigmoid(gate)
     elif ACCURATE_SILU:
-        activated = gate / (1.0 + libdevice.exp(-gate))
+        activated = gate / (1.0 + {{ "tl" if platform | default("") == "ascend" else "libdevice" }}.exp(-gate))
     else:
         activated = _flagmega_silu(gate)
     result = core * inverse_rms * norm * activated
     tl.store(destination + result_offsets, result, mask=active)
+{% endif %}

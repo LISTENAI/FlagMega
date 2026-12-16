@@ -101,9 +101,11 @@ def test_hip_occupancy_query_is_the_default():
 def _prepared(compiled, grid, admission):
     """A prepared instance as PreparedKernel.__init__ leaves it, without a device."""
     from flagmega.runtime import prepared as prepared_module
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.prepared import PreparedKernel, ResourceContract
 
     prepared = object.__new__(PreparedKernel)
+    prepared.contract = ResourceContract(compute_num_warps=4, resident_blocks_per_sm=2)
+    prepared._allocation_device = None
     prepared.compiled_kernel, prepared.grid = compiled, grid
     prepared._arguments, prepared._dynamic_indices, prepared._pointer_alignments = (), (), {}
     prepared._global_scratch, prepared._scratch_stream = None, None

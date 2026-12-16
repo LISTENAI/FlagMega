@@ -46,6 +46,7 @@ class DsaPagedAttention(OpDefinition):
     lanes = attribute_parameter(default=8)
     probability_rounding = attribute_parameter(default="normalized")
     index_traversal = attribute_parameter(default="slots")
+    prefix_topk = attribute_parameter(default=False)
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
@@ -62,13 +63,16 @@ class DsaPagedAttention(OpDefinition):
             raise IRSchemaError("DSA probability_rounding must be normalized or online_bf16.")
         if not isinstance(attrs["index_traversal"], str) or attrs["index_traversal"] not in {"slots", "compact"}:
             raise IRSchemaError("DSA index_traversal must be slots or compact.")
+        if not isinstance(attrs["prefix_topk"], bool):
+            raise IRSchemaError("DSA prefix_topk must be a bool.")
         return attrs
 
     @classmethod
     def ir_attrs(cls, attrs):
         return {key: value for key, value in attrs.items()
                 if not (key == "probability_rounding" and value == "normalized")
-                and not (key == "index_traversal" and value == "slots")}
+                and not (key == "index_traversal" and value == "slots")
+                and not (key == "prefix_topk" and value is False)}
 
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:

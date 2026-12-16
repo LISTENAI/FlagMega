@@ -55,8 +55,16 @@ def _flagmega_rope(
     sin_value = tl.load(
         sine + frequency_offset, mask=rotary_mask, other=0.0
     ).to(tl.float32)
+{% if platform | default("") == "ascend" %}
+    cosine_product = value * cos_value
+{% else %}
     cosine_product = libdevice.mul_rn(value, cos_value)
+{% endif %}
+{% if platform | default("") == "ascend" %}
+    sine_product = rotated * sin_value
+{% else %}
     sine_product = libdevice.mul_rn(rotated, sin_value)
+{% endif %}
     tl.store(
         destination + source_offset,
         tl.where(dimension < extent, (cosine_product + sine_product).to(raw_value.dtype), raw_value),

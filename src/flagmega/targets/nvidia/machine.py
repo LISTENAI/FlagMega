@@ -55,7 +55,7 @@ class NvidiaSm90Machine:
         implementation_model=None,
     ) -> None:
         self.capability = capability or Sm90Capability()
-        self.topology = resolve_device_topology(topology, default=H800_SXM_132SM)
+        self.topology = resolve_device_topology(topology, default=H800_SXM_132SM, expected_platform="nvidia")
         if implementation_model is not None:
             verify_shared_workspaces(implementation_model)
         self._implementation_model = implementation_model
@@ -342,7 +342,7 @@ class NvidiaSm89Machine(NvidiaSm90Machine):
     ) -> None:
         super().__init__(
             capability or Sm89Capability(),
-            topology=resolve_device_topology(topology, default=RTX_4090_128SM),
+            topology=resolve_device_topology(topology, default=RTX_4090_128SM, expected_platform="nvidia"),
             implementation_model=implementation_model,
         )
 

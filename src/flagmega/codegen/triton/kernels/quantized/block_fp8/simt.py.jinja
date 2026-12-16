@@ -1,4 +1,7 @@
 # flagmega-kernel: block_fp8/simt platform={{ block_fp8_simt_platform | default("generic") }}
+{% if render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | selectattr("weight_encoding", "in", ("Q4_0", "Q8_0")) | list %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import small_block_dot as _flagmega_small_block_dot
+{% endif %}
 {% if platform | default("") == "nvidia" %}
 {% if render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | selectattr("iq4_schedule", "defined") | list %}
 from flagmega.codegen.triton.renderers.quantized.iq4_xs_dp4a import iq4_xs_dp4a_rows as _flagmega_iq4_xs_dp4a_rows
@@ -6,6 +9,19 @@ from flagmega.codegen.triton.renderers.quantized.iq4_xs_dp4a import iq4_xs_dp4a_
 from flagmega.codegen.triton.renderers.quantized.iq4_xs_dp4a import _flagmega_iq4_k256_collapse_fp32
 {% endif %}
 {% endif %}
+{% endif %}
+{% if platform | default("") == "ascend" and render_calls | selectattr("wide_schedule", "defined") | selectattr("wide_schedule", "equalto", "proj") | list %}
+from flagmega.codegen.triton.renderers.quantized.ascend_small_block_proj import (
+    planar_q4_k_major as _flagmega_planar_q4_k_major,
+    planar_q4_matrix as _flagmega_planar_q4_matrix,
+    planar_q4_source as _flagmega_planar_q4_source,
+    wide_proj_dot as _flagmega_wide_proj_dot,
+    wide_proj_source as _flagmega_wide_proj_source,
+    wide_q4_burst_dot as _flagmega_wide_q4_burst_dot,
+)
+{% endif %}
+{% if render_calls | default(()) | selectattr("wide_schedule", "defined") | selectattr("wide_schedule", "equalto", "vocab") | list %}
+{% include "kernels/quantized/block_fp8/platforms/ascend/c220/vocab_gemv.py.jinja" %}
 {% endif %}
 {% set block_fp8_variant = "simt" %}
 {% if platform | default("") == "nvidia" %}
@@ -50,8 +66,16 @@ from flagmega.codegen.triton.renderers.quantized.iq4_xs_dp4a import _flagmega_iq
 {% include "kernels/quantized/block_fp8/_q5_k_dp4a_v4.py.jinja" %}
 {% endif %}
 {% endif %}
+{% if platform | default("") == "ascend" %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import ascend_q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+{% else %}
 from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+{% endif %}
+{% if platform | default("") == "ascend" %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import ascend_q8_1_quantize as _flagmega_ggml_q8_1_quantize
+{% else %}
 from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_quantize as _flagmega_ggml_q8_1_quantize
+{% endif %}
 
 {% set use_native_tle = platform | default("") == "nvidia" and use_tle | default(false) %}
 {% set warps = num_warps | default(4) %}
@@ -182,16 +206,16 @@ def _flagmega_q4_q5_k_linear_local_tile(
         d = tl.load(weight_f16 + base // 2, mask=active, other=0.0).to(tl.float32)
         dmin = tl.load(weight_f16 + (base + 2) // 2, mask=active, other=0.0).to(tl.float32)
         scales = weight_u8 + base + 4
-        s0 = tl.load(scales + group[None, :] % 4, mask=active, other=0)
-        s1 = tl.load(scales + 4 + group[None, :] % 4, mask=active, other=0)
-        s2 = tl.load(scales + 8 + group[None, :] % 4, mask=active, other=0)
+        s0 = tl.load(scales + group[None, :] % 4, mask=active, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
+        s1 = tl.load(scales + 4 + group[None, :] % 4, mask=active, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
+        s2 = tl.load(scales + 8 + group[None, :] % 4, mask=active, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
         lo = group[None, :] < 4
         sc = tl.where(lo, s0 & 0x3F, (s2 & 0xF) | ((s0 >> 2) & 0x30)).to(tl.float32)
         mn = tl.where(lo, s1 & 0x3F, (s2 >> 4) | ((s1 >> 2) & 0x30)).to(tl.float32)
-        packed = tl.load(weight_u8 + base + low_offset + (group[None, :] // 2) * 32 + lane[None, :], mask=active, other=0)
+        packed = tl.load(weight_u8 + base + low_offset + (group[None, :] // 2) * 32 + lane[None, :], mask=active, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
         code = tl.where(group[None, :] % 2 == 0, packed & 0xF, packed >> 4)
         if Q5:
-            high = tl.load(weight_u8 + base + 16 + lane[None, :], mask=active, other=0)
+            high = tl.load(weight_u8 + base + 16 + lane[None, :], mask=active, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
             code |= ((high >> group[None, :]) & 1) << 4
         source_value = tl.load(source + k, mask=km, other=0.0).to(tl.float32)
         if Q8_1_FP32 or Q8_1_DS4:
@@ -245,6 +269,29 @@ def _flagmega_q8_0_linear_local_tile(
         accumulator += tl.sum((scale[:, None] * codes) * value[None, :], axis=1)
     tl.store(destination + destination_offsets, accumulator.to(destination.dtype.element_ty), mask=n_mask)
 
+{% if platform | default("") == "ascend" and render_calls | selectattr("weight_encoding", "defined") | selectattr("weight_encoding", "equalto", "IQ4_NL") | list %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import iq4_value as _flagmega_iq4_value
+
+@triton.jit
+def _flagmega_iq4_nl_linear_local_tile(
+    source, weight, destination, weight_row_offsets, destination_offsets,
+    n_mask, K: tl.constexpr, TN: tl.constexpr,
+):
+    lane = tl.arange(0, 32)
+    weight_u8 = weight.to(tl.pointer_type(tl.uint8))
+    weight_f16 = weight.to(tl.pointer_type(tl.float16))
+    accumulator = tl.zeros((TN,), tl.float32)
+    for block in tl.range(0, K // 32):
+        base = weight_row_offsets + block * 18
+        scale = tl.load(weight_f16 + base // 2, mask=n_mask, other=0.0).to(tl.float32)
+        packed = tl.load(weight_u8 + base[:, None] + 2 + lane[None, :] % 16,
+                         mask=n_mask[:, None], other=0).to(tl.int32)
+        code = tl.where(lane[None, :] < 16, packed & 15, packed >> 4)
+        value = tl.load(source + block * 32 + lane).to(tl.float32)
+        accumulator += tl.sum(scale[:, None] * _flagmega_iq4_value(code) * value[None, :], axis=1)
+    tl.store(destination + destination_offsets, accumulator, mask=n_mask)
+
+{% endif %}
 {% if render_calls is defined and render_calls | selectattr("q8_schedule", "defined") | selectattr("q8_schedule", "equalto", "vectorized") | list %}
 @triton.jit
 def _flagmega_q8_0_k256_local_tile(
@@ -318,8 +365,8 @@ def _flagmega_q6_k_linear_local_tile(
     for block in tl.range(0, K // 256):
         base = weight_row_offsets[:, None] + block * 210
         active = n_mask[:, None]
-        low = tl.load(weight_u8 + base + half * 64 + (part % 2) * 32 + lane, mask=active, other=0)
-        high = tl.load(weight_u8 + base + 128 + half * 32 + lane, mask=active, other=0)
+        low = tl.load(weight_u8 + base + half * 64 + (part % 2) * 32 + lane, mask=active, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
+        high = tl.load(weight_u8 + base + 128 + half * 32 + lane, mask=active, other=0){{ ".to(tl.int32)" if platform | default("") == "ascend" else "" }}
         code = ((low >> (4 * (part // 2))) & 15) | (((high >> (2 * part)) & 3) << 4)
         scale = tl.load(weight_i8 + base + 192 + k // 16, mask=active, other=0).to(tl.float32)
         delta = tl.load(weight_f16 + (base + 208) // 2, mask=active, other=0).to(tl.float32)
@@ -329,7 +376,7 @@ def _flagmega_q6_k_linear_local_tile(
         accumulator += tl.sum(((delta * scale) * (code.to(tl.float32) - 32.0)) * value[None, :], axis=1)
     tl.store(destination + destination_offsets, accumulator, mask=n_mask)
 
-{% if tasks_per_owner | default(1) > 1 and render_calls | selectattr("weight_encoding", "defined") | selectattr("weight_encoding", "equalto", "Q6_K") | list %}
+{% if platform | default("") != "ascend" and tasks_per_owner | default(1) > 1 and render_calls | selectattr("weight_encoding", "defined") | selectattr("weight_encoding", "equalto", "Q6_K") | list %}
 @triton.jit
 def _flagmega_q6_k_load_words(weight_u32, byte_offsets, active):
     index = byte_offsets // 4

@@ -1,3 +1,11 @@
+{% macro and_mask(predicate) -%}
+{% if predicate != "True" %} & ({{ predicate }}){% endif %}
+{%- endmacro %}
+
+{% macro vector_offset(expression, offsets, other_vector=none) -%}
+({{ expression }}){% if offsets not in expression and (other_vector is none or other_vector not in expression) %} + tl.zeros_like({{ offsets }}){% endif %}
+{%- endmacro %}
+
 {% macro mesh_coordinates() -%}
 {% if single_owner_cta_tasks | default(false) %}
     _flagmega_task_index = tl.program_id(0).to(tl.int64)
@@ -124,7 +132,7 @@ def {{ call.symbol }}({{ call.signature }}):
    noinline=True call boundary (0.119ms), but does when the same callee is
    force-inlinable (0.098ms) -- a ~17% win on that operator alone, with the
    two forms measured bitwise-identical in output. #}
-{% if (call.internal_grid_barriers | default(0)) == 0 and not prefer_inline %}
+{% if (call.internal_grid_barriers | default(0)) == 0 and not prefer_inline and platform | default("") != "ascend" %}
 @triton.jit(noinline=True)
 {% else %}
 @triton.jit

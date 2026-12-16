@@ -3,6 +3,7 @@
 """Form execution programs from edited IR, before allocation and scheduling."""
 from collections.abc import Mapping
 from dataclasses import replace
+from functools import cache
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir import DistributedType, TupleType, local_tensor_type
@@ -59,7 +60,7 @@ def _tile_one_owner_programs(module, target, kernels):
             tasks[node.id] = cut
             phased |= (implementation.facts.get('phased_whole_head') is True
                        or implementation.facts.get('phased_qsa') is True
-                       or cut.symbol_kind == 'greedy_sample')
+                       or cut.symbol_kind in ('greedy_sample', 'ascend_greedy_sample'))
             if q8_vectorized:
                 vectorized.add(node.id)
     if not tasks:
@@ -71,7 +72,14 @@ def _tile_one_owner_programs(module, target, kernels):
     changed = False
     for request in requests:
         calls = tuple(request['calls'])
-        tiled_calls = {call for call in calls if call in tasks and request['num_warps'] in (4, tasks[call].num_warps)}
+        tiled_calls = {
+            call for call in calls if call in tasks and (
+                tasks[call].symbol_kind in (
+                    "ascend_rows", "ascend_greedy_sample", "rms_norm_rope", "gqa_split_kv", "qsa",
+                ) and request["num_warps"] == 32 and getattr(target, "codegen_platform", None) == "ascend"
+                or request["num_warps"] in (4, tasks[call].num_warps)
+            )
+        }
         if ('tasks_per_owner' in request or 'launch_recipe' in request
                 or tuple(request.get('grid', ())) != (1, 1, 1)
                 or request.get('requires_grid_wide_sync') is not None
@@ -105,7 +113,7 @@ def _tile_one_owner_programs(module, target, kernels):
             if cut.symbol_kind == 'recurrent':
                 symbol = node.metadata.get('kernel_program_symbol') or symbol
                 cap = node.metadata.get('kernel_maxnreg', cap)
-            elif cut.symbol_kind == 'greedy_sample' and len(calls) == 1:
+            elif cut.symbol_kind in ('greedy_sample', 'ascend_greedy_sample') and len(calls) == 1:
                 symbol = request['symbol']
             compile_fields = {'maxnreg': cap} if cap is not None and 'maxnreg' not in request else {}
             programs.append(dict(request, symbol=symbol, calls=(call,),
@@ -206,7 +214,7 @@ def _execution_policy(module, node, default):
     parameters = dispatch.parameters if dispatch is not None else node.attrs.get('parameters', {})
     standalone_geometry = parameters.get('family') in (
         'routed_bank_gate_up', 'swiglu_block_scaled_matmul', 'gated_residual_inject',
-    )
+    ) or parameters.get('persistent_grid', False)
     phased_qsa = dispatch is not None and dispatch.facts.get('phased_qsa') is True
     default_warps = parameters.get('compute_num_warps') if standalone_geometry or phased_qsa else None
     warps = node.metadata.get('kernel_num_warps', default_warps)
@@ -277,6 +285,151 @@ def _root_unit(module, node, kernels, default, function_name=None, *, structured
     # the complete region, its backedge and its invocation count; no unrolling.
     identity = f'{function_name or module.entry}.{node.id}_iv' if node.op == 'control.for' else node.id
     return identity, first, members
+
+
+# These Ascend templates use vector operations and no workspace.
+_ASCEND_SIBLING_KERNELS = {
+    ("norm_stats", "local"), ("norm_apply", "local"), ("rms_norm", "local"), ("dense_matmul", "warp_gemv"),
+}
+_ASCEND_SIBLING_OPERAND_BYTES = 48 * 1024
+
+
+def _ascend_sibling_accesses(module, node, function):
+    from flagmega.ir import TensorType, kernel_dispatch_for_call
+    from flagmega.ir.ops.core import tensor_nbytes
+
+    dispatch = kernel_dispatch_for_call(module, node)
+    if dispatch is None or dispatch.microkernel is None:
+        return None
+    kernel = dispatch.microkernel
+    if ((kernel.family, kernel.variant) not in _ASCEND_SIBLING_KERNELS
+            or dispatch.effect_kind != "pure" or not node.effect.is_pure
+            or dispatch.workspaces or dispatch.shared_workspace_buffers
+            or dispatch.inplace_alias_candidates is None
+            or dispatch.resolved_facts.get("internal_grid_barriers") or kernel.requires
+            or node.attrs.get("pre_ops") or node.attrs.get("post_ops")):
+        return None
+
+    operands = dict(zip(dispatch.arguments, node.inputs, strict=True))
+    if not set(dispatch.reads).issubset(operands) or dispatch.writes != dispatch.outputs:
+        return None
+
+    # Short-lived input or output allocations can reuse the same pool offset
+    # across the two calls, which would require a barrier between them.
+    persistent = set(function.parameters) | set(function.outputs)
+    if node.id not in persistent:
+        return None
+
+    @cache
+    def roots(value):
+        source = module.node_map[value]
+        producer = kernel_dispatch_for_call(module, source)
+        if producer is not None:
+            if source.id not in persistent or producer.inplace_alias_candidates is None:
+                return None
+            arguments = dict(zip(producer.arguments, source.inputs, strict=True))
+            inherited = [roots(arguments[alias.input]) for alias in producer.inplace_alias_candidates]
+        elif source.op in {"distributed.sharded_view", "tir.buffer_view", "builtin.get_item"}:
+            inherited = [roots(value) for value in source.inputs]
+        elif source.id in persistent or source.metadata.get("constant_recipe"):
+            inherited = []
+        else:
+            return None
+        if any(root is None for root in inherited):
+            return None
+        return {value}.union(*inherited)
+
+    reads = [roots(operands[name]) for name in dispatch.reads]
+    writes = [roots(node.id)]
+    if any(root is None for root in (*reads, *writes)):
+        return None
+
+    size = 0
+    for value in (node, *(module.node_map[item] for item in node.inputs)):
+        tensor = local_tensor_type(value.type) if isinstance(value.type, DistributedType) else value.type
+        nbytes = tensor_nbytes(tensor) if isinstance(tensor, TensorType) else None
+        if nbytes is None:
+            return None
+        size += nbytes
+    parameters = dispatch.resolved_parameters
+    if parameters.get("persistent_ascend") or "ascend_npu_options" in parameters:
+        return None
+    tasks = 1
+    if (kernel.family, kernel.variant) == ("dense_matmul", "warp_gemv"):
+        result = local_tensor_type(node.type) if isinstance(node.type, DistributedType) else node.type
+        tasks, tail = divmod(result.shape[-1].fixed_value, parameters["tile_n"])
+        if not tasks or tail:
+            return None
+    from flagmega.codegen.triton.programs.kernel_programs import ascend_program_options
+    options = ascend_program_options("ascend", ({"parameters": parameters},))
+    return set().union(*reads), set().union(*writes), size, tasks, options
+
+
+def ascend_sibling_tasks(module, calls, function):
+    """Prove the two calls have independent storage and matching launch options."""
+    if len(calls) != 2:
+        return None
+    a, b = (_ascend_sibling_accesses(module, module.node_map[call], function) for call in calls)
+    if a is None or b is None:
+        return None
+    reads_a, writes_a, bytes_a, tasks_a, options_a = a
+    reads_b, writes_b, bytes_b, tasks_b, options_b = b
+    if (bytes_a + bytes_b > _ASCEND_SIBLING_OPERAND_BYTES or options_a != options_b
+            or writes_a & (reads_b | writes_b) or writes_b & reads_a):
+        return None
+    return tasks_a, tasks_b
+
+
+def _merge_ascend_siblings(module):
+    """Pair adjacent independent calls before the buffer planner assigns storage."""
+    from flagmega.ir.program_execution import ProgramExecution, ProgramInvocation
+
+    requests = {request["symbol"]: request for request in module.metadata["kernel_program_partition"]}
+    execution = ProgramExecution.from_data(module.metadata["kernel_program_execution"])
+    merged = {}
+
+    def can_merge(request, tasks):
+        mesh = request["execution_mesh"]
+        return (len(request["calls"]) == 1 and request["program_kind"] == "ordinary"
+                and tuple(request["grid"]) == (tasks, 1, 1) and mesh["kind"] == "fixed"
+                and mesh["mapping"] == "row_major" and tuple(mesh["shape"]) == (1,)
+                and "launch_recipe" not in request and not request.get("requires_grid_wide_sync")
+                and request.get("tasks_per_owner", 1) == tasks)
+
+    def compatible(first, second):
+        if len(first["calls"]) != 1 or len(second["calls"]) != 1:
+            return None
+        settings = ("num_warps", "maxnreg", "enable_static_shared", "execution_mesh", "data_placement")
+        if any(first.get(key) != second.get(key) for key in settings):
+            return None
+        tasks = ascend_sibling_tasks(module, (*first["calls"], *second["calls"]),
+                                     module.function_map[first["function"]])
+        if tasks is None or not (can_merge(first, tasks[0]) and can_merge(second, tasks[1])):
+            return None
+        return max(tasks)
+
+    functions = []
+    for function in execution.functions:
+        steps = []
+        for step in function.steps:
+            if (steps and isinstance(steps[-1], ProgramInvocation) and isinstance(step, ProgramInvocation)
+                    and steps[-1].symbol not in merged):
+                first, second = requests[steps[-1].symbol], requests[step.symbol]
+                tasks = compatible(first, second)
+                if tasks is not None:
+                    merged[first["symbol"]] = {**first, "calls": (*first["calls"], *second["calls"]),
+                                               "grid": (tasks, 1, 1), "requires_grid_wide_sync": False}
+                    if tasks > 1:
+                        merged[first["symbol"]]["tasks_per_owner"] = tasks
+                    del requests[second["symbol"]]
+                    continue
+            steps.append(step)
+        functions.append(replace(function, steps=tuple(steps)))
+    if not merged:
+        return module
+    requests.update(merged)
+    return replace(module, metadata={**module.metadata, "kernel_program_partition": tuple(requests.values()),
+                                    "kernel_program_execution": replace(execution, functions=tuple(functions)).to_data()})
 
 
 def plan_execution_programs(module, target, kernels):
@@ -369,7 +522,8 @@ def plan_execution_programs(module, target, kernels):
                 kind = KernelProgramKind.ORDINARY
             # Native phase entries and independent tiles own their launches.
             # Compatible fixed single-CTA calls can share the entry launch.
-            single_cta_entry = (ordinary_decode and name == module.entry and identity not in isolated
+            single_cta_entry = (ordinary_decode and target.codegen_platform != "ascend"
+                                and name == module.entry and identity not in isolated
                                 and mesh.fixed_size == 1 and geometry in (None, (1, 1, 1)))
             if single_cta_entry:
                 geometry = (1, 1, 1)
@@ -410,7 +564,10 @@ def plan_execution_programs(module, target, kernels):
     else:
         # Uniform fixed regions retain their existing flat invocation ABI.
         metadata['kernel_program_partition'] = [{k: v for k, v in p.items() if k != 'function'} for p in programs]
-    return _tile_one_owner_programs(replace(module, metadata=metadata), target, kernels)
+    module = _tile_one_owner_programs(replace(module, metadata=metadata), target, kernels)
+    if ordinary_decode and target.codegen_platform == "ascend" and target.codegen_architecture == "c220":
+        module = _merge_ascend_siblings(module)
+    return module
 
 
 def verify_program_mesh(module, request):

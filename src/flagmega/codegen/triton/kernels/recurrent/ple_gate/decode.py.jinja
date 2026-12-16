@@ -10,7 +10,7 @@ def {{ call.symbol }}({{ call.signature }}):
         x = tl.load({{ call.value }} + index, mask=index < {{ call.count }}, other=0.).to(tl.float32)
         root = tl.sqrt(tl.maximum(tl.abs(x), 1e-6))
         signed = tl.where(x > 0., root, tl.where(x < 0., -root, 0.)).to({{ call.value }}.dtype.element_ty).to(tl.float32)
-        gate = 1.0 / (1.0 + libdevice.exp(-signed))
+        gate = 1.0 / (1.0 + {{ "tl" if platform | default("") == "ascend" else "libdevice" }}.exp(-signed))
         tl.store({{ call.result }} + index, gate, mask=index < {{ call.count }})
 {% endif %}
 {% endfor %}

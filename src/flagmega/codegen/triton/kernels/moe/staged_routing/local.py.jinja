@@ -1,5 +1,6 @@
 # flagmega-kernel: staged_routing/local platform=generic pair-order-v44
 {% if render_calls is defined %}
+{% set ascend = platform | default("") == "ascend" %}
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 @triton.jit
 def _flagmega_staged_routing_pair_max(a, ai, b, bi):
@@ -20,13 +21,13 @@ def {{ call.symbol }}({{ call.signature }}):
         _fm_mask = (_fm_offsets < {{ call.capacity }}) & ({{ call.active }})
         _fm_values = tl.load({{ call.source }} + ({{ call.source_offset }}), mask=_fm_mask, other=-float("inf")).to(tl.float32)
 {% if call.scoring == "sigmoid" %}
-{% if call.arithmetic == "tanh_scaled_reciprocal" %}
+{% if call.arithmetic == "tanh_scaled_reciprocal" and not ascend %}
         _fm_probabilities = tl.fma(libdevice.tanh(_fm_values * 0.5), 0.5, 0.5)
 {% else %}
         _fm_probabilities = tl.sigmoid(_fm_values)
 {% endif %}
 {% else %}
-{% if call.arithmetic == "exp_grouped_reciprocal" %}
+{% if call.arithmetic == "exp_grouped_reciprocal" and not ascend %}
         _fm_numerator = libdevice.exp(_fm_values - tl.max(_fm_values, 0))
         _fm_groups = tl.reshape(_fm_numerator, ({{ call.score_groups }}, 8))
         _fm_columns = tl.arange(0, 8)
@@ -52,7 +53,9 @@ def {{ call.symbol }}({{ call.signature }}):
         _fm_available = _fm_mask
         _fm_selected_offsets = tl.arange(0, {{ call.selected_tile }})
         _fm_selected_values = tl.full(({{ call.selected_tile }},), 0, tl.float32)
+{% if not ascend %}
         _fm_selected_indices = tl.full(({{ call.selected_tile }},), 0, tl.int64)
+{% endif %}
 {% if call.arithmetic == "exp_grouped_reciprocal" %}
         _fm_selected_sum = tl.full((), 0., tl.float32)
 {% endif %}
@@ -60,25 +63,54 @@ def {{ call.symbol }}({{ call.signature }}):
             # Stable total order (NaNs first, descending score, lower id).
             # A single value/index reduction carries the original winner bits.
             _fm_candidate_values = tl.where(_fm_available, _fm_candidates, -float("inf"))
+{% if ascend %}
+            _fm_winner_index = tl.argmax(
+                tl.where(_fm_candidate_values != _fm_candidate_values, float("inf"), _fm_candidate_values),
+                axis=0,
+            ).to(tl.int32)
+{% else %}
             _fm_candidate_indices = tl.where(_fm_available, _fm_offsets, 2147483647)
             _fm_candidate_score, _fm_winner_index = tl.reduce((_fm_candidate_values, _fm_candidate_indices), 0, _flagmega_staged_routing_pair_max)
+{% endif %}
             _fm_score = tl.max(tl.where(_fm_offsets == _fm_winner_index, _fm_probabilities, -float("inf")), 0)
             _fm_selected_values = tl.where(_fm_selected_offsets == _fm_selection, _fm_score, _fm_selected_values)
+{% if ascend %}
+{% set index_offset = call.indices_offset | replace("_fm_selected_offsets", "_fm_selection") %}
+            tl.store({{ call.indices_pointer }} + ({{ index_offset }}), _fm_winner_index,
+                     mask=({{ call.outer_active }}) & ({{ call.indices_active }}))
+{% else %}
             _fm_selected_indices = tl.where(_fm_selected_offsets == _fm_selection, _fm_winner_index.to(tl.int64), _fm_selected_indices)
+{% endif %}
             _fm_available = _fm_available & (_fm_offsets != _fm_winner_index)
 {% if call.arithmetic == "exp_grouped_reciprocal" %}
+{% if ascend %}
+            _fm_selected_sum = _fm_selected_sum + _fm_score
+{% else %}
             _fm_selected_sum = libdevice.add_rn(_fm_selected_sum, _fm_score)
+{% endif %}
 {% endif %}
 {% if call.normalize %}
 {% if call.arithmetic == "exp_grouped_reciprocal" %}
         _fm_denominator = tl.where(_fm_selected_sum > 0., _fm_selected_sum, 1.)
+{% if ascend %}
+        _fm_weights = _fm_selected_values * ({{ call.scaling }} / _fm_denominator)
+{% else %}
         _fm_weights = _fm_selected_values * tl.div_rn({{ call.scaling }}, _fm_denominator)
+{% endif %}
 {% elif call.arithmetic == "tanh_scaled_reciprocal" %}
         _fm_denominator = tl.sum(_fm_selected_values, 0) + 1e-20
+{% if ascend %}
+        _fm_weights = _fm_selected_values * ({{ call.scaling }} / _fm_denominator)
+{% else %}
         _fm_weights = _fm_selected_values * tl.div_rn({{ call.scaling }}, _fm_denominator)
+{% endif %}
 {% else %}
         _fm_denominator = tl.full((), 0, tl.float32) + tl.sum(_fm_selected_values, 0)
+{% if ascend %}
+        _fm_weights = _fm_selected_values / _fm_denominator
+{% else %}
         _fm_weights = tl.div_rn(_fm_selected_values, _fm_denominator)
+{% endif %}
 {% endif %}
 {% else %}
         _fm_weights = _fm_selected_values
@@ -88,7 +120,9 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
         _fm_write_mask = (_fm_selected_offsets < {{ call.k }}) & ({{ call.outer_active }})
         tl.store({{ call.values_pointer }} + ({{ call.values_offset }}), _fm_weights, mask=_fm_write_mask & ({{ call.values_active }}))
+{% if not ascend %}
         tl.store({{ call.indices_pointer }} + ({{ call.indices_offset }}), _fm_selected_indices, mask=_fm_write_mask & ({{ call.indices_active }}))
+{% endif %}
 
 
 {% endif %}

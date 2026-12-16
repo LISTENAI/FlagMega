@@ -1,0 +1,13 @@
+# flagmega-kernel: hc_pre_collapse/up_collapse platform=ascend
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+from flagmega.codegen.triton.renderers.residual.ascend_hc_prologue import up_collapse as _flagmega_hc_up_collapse
+
+{% for call in render_calls if call.family == "hc_pre_collapse" and call.variant == "up_collapse" %}
+{{ entry.kernel_decorator(call, prefer_inline=True) }}
+def {{ call.symbol }}({{ call.signature }}):
+    _flagmega_hc_up_collapse(
+        {{ call.norm_x }}, {{ call.head }}, {{ call.up_weight }}, {{ call.result }}, tl.program_id(0),
+        4, 2048, 256, {{ call.tile }}, {{ call.stream_scale }}, {{ call.vector_cores }},
+        {{ call.legacy_layout }}, {{ call.f16_codes }},
+    )
+{% endfor %}

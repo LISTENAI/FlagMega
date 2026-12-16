@@ -1,0 +1,130 @@
+# flagmega-kernel: gdn_convolution/contiguous
+{% if render_calls is defined %}
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% set tasks = tasks_per_owner | default(1) %}
+{% for call in render_calls if call.family == "gdn_convolution" and call.variant == "contiguous" %}
+{% set num_tiles = (call.local_capacity + call.tile - 1) // call.tile %}
+{% set channel_groups = (call.local_capacity + 15) // 16 %}
+{% set groups_per_task = channel_groups // tasks %}
+{% set extra_groups = channel_groups % tasks %}
+{% set channel_span = ((channel_groups + tasks - 1) // tasks) * 16 %}
+{% set balanced = call.tokens == 1 and tasks > 1 and num_tiles > tasks and channel_span <= 2 * call.tile %}
+{% set tile = channel_span if balanced else call.tile %}
+{% set packed_history = balanced and call.history == 3 %}
+{% if packed_history %}
+import triton.experimental.tle.language as tle
+{% endif %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    TILE_C: tl.constexpr = {{ tile }}
+    TILE_GROUPS: tl.constexpr = {{ tile // 8 }}
+    HISTORY: tl.constexpr = {{ call.history }}
+    ROUND_PRODUCTS: tl.constexpr = {{ call.round_products }}
+    ROUND_BEFORE_ACTIVATION: tl.constexpr = {{ call.round_before_activation }}
+    CURRENT_FIRST: tl.constexpr = {{ call.current_first }}
+    active_channels = {{ call.active_channels }}
+    writer_active = {{ call.writer_active }}
+    group_origin = ({{ call.global_channel_origin }}) // 8
+    active_channels = tl.where(writer_active, active_channels, 0)
+{% if balanced %}
+    # Give every vector core one contiguous, DMA-aligned channel interval.
+    for _ in tl.static_range(1):
+        task = _flagmega_task_index.to(tl.int32)
+        channel_start = (task * {{ groups_per_task }} + tl.minimum(task, {{ extra_groups }})) * 16
+        channel_count = ({{ groups_per_task }} + (task < {{ extra_groups }}).to(tl.int32)) * 16
+        active_channels = tl.minimum(active_channels, channel_start + channel_count)
+{% elif tasks > 1 %}
+    for tile_index in tl.range(_flagmega_task_index.to(tl.int32), {{ num_tiles }}, {{ tasks }}):
+        channel_start = tile_index * TILE_C
+{% else %}
+    for tile_index in tl.range(0, {{ num_tiles }}):
+        channel_start = tile_index * TILE_C
+{% endif %}
+        channel = tl.arange(0, TILE_C)
+        local_channels = channel_start + channel
+        channel_mask_1d = local_channels < active_channels
+        state_base = (group_origin + channel_start // 8) * (HISTORY * 8)
+{% if not packed_history %}
+        group_index = tl.arange(0, TILE_GROUPS)[:, None]
+        # Assessed on whole groups, this is the channel mask in state layout.
+        # Ascend lowers a rectangular mask to a slice instead of a locked store.
+        channel_mask_2d = group_index < ((active_channels - channel_start) // 8)
+        lane = tl.arange(0, 8)[None, :]
+        state_offsets = state_base + group_index * (HISTORY * 8) + lane
+{% endif %}
+{% if call.kernel == 4 and call.weight_channel_stride == 4 and call.weight_kernel_stride == 1 %}
+        weight_index = tl.arange(0, TILE_C * 4)
+        packed_weights = tl.load(
+            {{ call.weight }} + {{ call.weight_base_offset }} + weight_index,
+            mask=weight_index < (active_channels - channel_start) * 4, other=0.0,
+        ).to(tl.float32)
+        even_weights, odd_weights = tl.split(tl.reshape(packed_weights, (TILE_C, 2, 2)))
+        weight_0, weight_2 = tl.split(even_weights)
+        weight_1, weight_3 = tl.split(odd_weights)
+{% else %}
+        weight_offsets = {{ call.weight_base_offset }} + channel * {{ call.weight_channel_stride }}
+{% for tap in range(call.kernel) %}
+        weight_{{ tap }} = tl.load(
+            {{ call.weight }} + weight_offsets + {{ tap * call.weight_kernel_stride }},
+            mask=channel_mask_1d, other=0.0,
+        ).to(tl.float32)
+{% endfor %}
+{% endif %}
+        for token_index in range({{ call.tokens }}):
+            source_offsets = {{ call.source_base_offset }} + channel * {{ call.source_channel_stride }}
+            result_offsets = {{ call.result_base_offset }} + channel * {{ call.result_channel_stride }}
+            current = tl.load({{ call.qkv }} + source_offsets, mask=channel_mask_1d, other=0.0).to(tl.float32)
+{% if packed_history %}
+            history_index = tl.arange(0, TILE_C * HISTORY)
+            history_ptrs = {{ call.state }} + state_base + history_index
+            history_mask = history_index < ((active_channels - channel_start) // 8) * (8 * HISTORY)
+            history = tl.reshape(tl.load(history_ptrs, mask=history_mask, other=0.0), (TILE_GROUPS, HISTORY, 8))
+{% for tap in range(call.history) %}
+            old_{{ tap }}_raw = tle.dsa.extract_slice(history, offsets=(0, {{ tap }}, 0), sizes=(TILE_GROUPS, 1, 8))
+{% endfor %}
+{% else %}
+{% for tap in range(call.history) %}
+            old_{{ tap }}_raw = tl.load(
+                {{ call.state }} + state_offsets + {{ tap * 8 }},
+                mask=channel_mask_2d, other=0.0,
+            )
+{% endfor %}
+{% endif %}
+            accumulator = tl.full((TILE_C,), 0.0, tl.float32)
+            if CURRENT_FIRST:
+                accumulator = current * weight_{{ call.history }}
+                if ROUND_PRODUCTS:
+                    accumulator = accumulator.to(tl.bfloat16).to(tl.float32)
+{% for tap in range(call.history) %}
+            old_{{ tap }} = tl.reshape(old_{{ tap }}_raw, (TILE_C,)).to(tl.float32)
+            if ROUND_PRODUCTS:
+                accumulator += (old_{{ tap }} * weight_{{ tap }}).to(tl.bfloat16).to(tl.float32)
+            else:
+                accumulator = tl.fma(old_{{ tap }}, weight_{{ tap }}, accumulator)
+{% endfor %}
+{% if packed_history %}
+{% for tap in range(call.history - 1) %}
+            history = tle.dsa.insert_slice(history, old_{{ tap + 1 }}_raw, offsets=(0, {{ tap }}, 0))
+{% endfor %}
+            current_raw = tl.reshape(current, (TILE_GROUPS, 1, 8)).to(history_ptrs.dtype.element_ty)
+            history = tle.dsa.insert_slice(history, current_raw, offsets=(0, HISTORY - 1, 0))
+            tl.store(history_ptrs, tl.reshape(history, (TILE_C * HISTORY,)), mask=history_mask)
+{% else %}
+{% for tap in range(call.history - 1) %}
+            tl.store({{ call.state }} + state_offsets + {{ tap * 8 }}, old_{{ tap + 1 }}_raw, mask=channel_mask_2d)
+{% endfor %}
+            tl.store({{ call.state }} + state_offsets + (HISTORY - 1) * 8,
+                     tl.reshape(current, (TILE_GROUPS, 8)), mask=channel_mask_2d)
+{% endif %}
+            if not CURRENT_FIRST:
+                if ROUND_PRODUCTS:
+                    accumulator += (current * weight_{{ call.history }}).to(tl.bfloat16).to(tl.float32)
+                else:
+                    accumulator = tl.fma(current, weight_{{ call.history }}, accumulator)
+            if ROUND_BEFORE_ACTIVATION:
+                accumulator = accumulator.to(tl.bfloat16).to(tl.float32)
+            tl.store({{ call.result }} + result_offsets, _flagmega_silu(accumulator), mask=channel_mask_1d)
+
+{% endfor %}
+{% endif %}

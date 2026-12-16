@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""An IQ4_XS projection with four independently scaled output segments."""
+"""A native quantized projection with four independently scaled output segments."""
 
 from dataclasses import replace
 
@@ -14,6 +14,7 @@ from flagmega.ir.ops.math._matmul_cost import matmul_cost_factors
 from flagmega.ir.ops.math._quantized import BLOCK_BYTES, aligned_quantized_split
 from flagmega.ir.ops.core import OpDefinition, attribute_parameter, input_parameter, op_definition
 from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
 from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType
 
@@ -52,11 +53,14 @@ class GatedBlockScaledMatMul(OpDefinition):
         output = BlockScaledMatMul.infer_type(logical_inputs, attrs)
         value = tensor_of(value_type)
         gate = tensor_of(gate_type)
-        if (attrs.get("weight_encoding") != "IQ4_XS" or attrs["weight_block_n"] != 1
-                or attrs["weight_block_k"] != 256 or attrs.get("activation_quantization") != "ggml_q8_1_fp32"
+        encoding = attrs.get("weight_encoding")
+        quantization = "ggml_q8_1_fp32" if encoding == "IQ4_XS" else "none"
+        if (encoding not in {"IQ4_XS", "Q4_0", "Q8_0"} or attrs["weight_block_n"] != 1
+                or attrs["weight_block_k"] != block_elements(encoding)
+                or attrs.get("activation_quantization") != quantization
                 or value.dtype != DType.FLOAT32 or output.dtype != DType.FLOAT32
                 or gate.dtype != DType.FLOAT32 or gate.shape != tensor_type(DType.FLOAT32, (value.shape[0], 4)).shape):
-            raise IRSchemaError("GatedBlockScaledMatMul requires an FP32 IQ4_XS/Q8_1 projection and four FP32 gates.")
+            raise IRSchemaError("GatedBlockScaledMatMul requires a supported native FP32 projection and four FP32 gates.")
         result = tensor_type(output.dtype, (output.shape[0], output.shape[1] * 4))
         placement = placement_of(*types)
         if placement is None:
@@ -100,7 +104,18 @@ class GatedBlockScaledMatMul(OpDefinition):
     def materialize_numpy(cls, node, arguments, context):
         np = context.numpy
         value, weight, _, gate = arguments
-        projected = project_iq4_xs_q8_1_numpy(value, weight, np)
+        encoding = node.attrs["weight_encoding"]
+        if encoding == "IQ4_XS":
+            projected = project_iq4_xs_q8_1_numpy(value, weight, np)
+        else:
+            blocks = weight.reshape(weight.shape[0], -1, BLOCK_BYTES[encoding])
+            delta = np.ascontiguousarray(blocks[..., :2]).view("<f2").astype(np.float32)
+            codes = blocks[..., 2:]
+            if encoding == "Q4_0":
+                codes = np.concatenate((codes & 15, codes >> 4), axis=-1).astype(np.float32) - 8
+            else:
+                codes = codes.view(np.int8).astype(np.float32)
+            projected = value @ (delta * codes).reshape(weight.shape[0], -1).T
         return (projected[:, None, :] * gate[:, :, None]).reshape(value.shape[0], -1)
 
 

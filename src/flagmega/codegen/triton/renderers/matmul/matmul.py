@@ -150,6 +150,13 @@ def _split_n_gemv_call(raw):
         rhs, packed_layout=None, transpose_b=transpose_b, local_n="_fm_n", local_k="_fm_k",
         global_n=output["global_scalar"], global_k=source["global_scalar"],
     )
+    local_n, local_k = "_fm_n[:, None]", "_fm_k[None, :]"
+    n_axis = _scalar_last_axis_domain(result_abi, local_n, owner="Split-N GEMV result")
+    k_axis = _scalar_last_axis_domain(lhs_abi, local_k, owner="Split-N GEMV lhs")
+    _, weight_offset_2d = _dense_weight_access(
+        rhs, packed_layout=None, transpose_b=transpose_b, local_n=local_n, local_k=local_k,
+        global_n=n_axis["global_scalar"], global_k=k_axis["global_scalar"],
+    )
     epilogue = {}
     if glu:
         up = _buffer(raw, "inputs", "up_weight")
@@ -168,6 +175,7 @@ def _split_n_gemv_call(raw):
         }
     return {
         **epilogue,
+        "weight_offset_2d": weight_offset_2d,
         "source": _pointer(lhs), "weight": weight, "result": _pointer(result),
         "source_offset": source["offset"], "weight_offset": weight_offset, "result_offset": output["offset"],
         "source_active": source["active"], "result_active": output["active"],

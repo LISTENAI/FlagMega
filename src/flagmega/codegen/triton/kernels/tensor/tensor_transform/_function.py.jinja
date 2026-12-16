@@ -4,19 +4,20 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-{% if call.task_partition is defined and tasks_per_owner | default(1) > 1 %}
-    for start in tl.range(_flagmega_task_index * {{ call.tile }}, {{ call.capacity }}, {{ tasks_per_owner * call.tile }}):
+{% if tasks_per_owner | default(1) > 1 and (call.task_partition is defined or platform | default("") == "ascend") %}
+{% set task_index = "_flagmega_task_index.to(tl.int32)" if platform | default("") == "ascend" else "_flagmega_task_index" %}
+    for start in tl.range({{ task_index }} * {{ call.tile }}, {{ call.capacity }}, {{ tasks_per_owner * call.tile }}):
 {% else %}
     for start in tl.range(0, {{ call.capacity }}, {{ call.tile }}):
 {% endif %}
         offsets = start + tl.arange(0, {{ call.tile }})
-        mask = (offsets < {{ call.capacity }}) & ({{ call.active }})
+        mask = (offsets < {{ call.capacity }}){{ entry.and_mask(call.active) }}
         value = tl.load(
-            {{ call.source }} + ({{ call.source_offset }}),
-            mask=mask & ({{ call.input_active }}),
+            {{ call.source }} + ({{ entry.vector_offset(call.source_offset, "offsets") }}),
+            mask=mask{{ entry.and_mask(call.input_active) }},
             other={{ call.pad_value }},
         )
-        tl.store({{ call.result }} + ({{ call.result_offset }}), value, mask=mask)
+        tl.store({{ call.result }} + ({{ entry.vector_offset(call.result_offset, "offsets") }}), value, mask=mask)
 
 
 {% endif %}

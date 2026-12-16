@@ -1,0 +1,26 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: routed_bank_gate_up/q4_0_planar platform=ascend architecture=c220
+from flagmega.codegen.triton.renderers.moe.ascend_q4_0_routed import (
+    q4_0_kmajor_gate_up as _flagmega_q4_0_kmajor_gate_up, q4_0_planar_gate_up as _flagmega_q4_0_planar_gate_up, q4_0_scheduled_gate_up as _flagmega_q4_0_scheduled_gate_up,
+    q4_0_gate_up_reduce_silu as _flagmega_q4_0_gate_up_reduce_silu,
+)
+
+{% for call in render_calls if call.family == "routed_bank_gate_up" and call.variant == "q4_0_planar" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.get("routed_phase") == "reduce" %}
+    _flagmega_q4_0_gate_up_reduce_silu({{ call.routed_partials }}, {{ call.pointers[-1] }}, {{ call.routed_reduce_elements }},
+                    {{ call.routed_partial_count }}, {{ call.routed_reduce_tile }})
+{% elif call.routed_k_splits is defined %}
+    _flagmega_q4_0_scheduled_gate_up({{ call.pointers[:-1] | join(", ") }}, {{ call.routed_partials | default(call.pointers[-1]) }},
+                        {{ call.expert_rows }}, {{ call.hidden_size }}, {{ call.routes }},
+                        {{ call.planar_tile_n }}, {{ call.blk_blocks * 32 }}, {{ call.num_stages }},
+                        {{ call.routed_k_splits }}, {{ call.routed_fp16_codes }}, False)
+{% elif call.planar_tile_n %}
+    _flagmega_q4_0_kmajor_gate_up({{ call.pointers | join(", ") }}, {{ call.expert_rows }}, {{ call.hidden_size }},
+                       {{ call.routes }}, {{ call.planar_tile_n }}, {{ call.blk_blocks * 32 }}, {{ call.num_stages }})
+{% else %}
+    _flagmega_q4_0_planar_gate_up({{ call.pointers | join(", ") }}, {{ call.expert_rows }}, {{ call.hidden_size }},
+                   {{ call.routes }}, {{ call.tile_n }}, {{ call.blk_blocks * 32 }}, {{ call.hoist_x }}, {{ call.num_stages }})
+{% endif %}
+{% endfor %}

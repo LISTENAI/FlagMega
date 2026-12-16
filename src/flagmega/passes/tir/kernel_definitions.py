@@ -110,6 +110,9 @@ def _native_formal_alignment(node, name):
         return 16
     if op == "nn.swiglu_block_scaled_matmul":
         return 8 if name in ("gate_weight", "up_weight") else 4
+    if (node.attrs.get("parameters", {}).get("variant") in {"q4_0_persistent", "q4_0_planar"}
+            and op in {"nn.routed_bank_gate_up", "nn.routed_bank_down"}):
+        return 2 if name in {"gate_weight", "up_weight", "down_weight"} else None
     if op == "nn.gated_residual_inject":
         return 4
     if op == Fp32RouterLogits.op_name:

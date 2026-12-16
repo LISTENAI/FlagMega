@@ -42,6 +42,11 @@ RELOCATED_MODULE_ALIASES: Mapping[str, str] = MappingProxyType({
         ("codegen.triton", {
             "amd_prefetch": "layout.amd_prefetch",
             "amd_uniform_parameters": "layout.amd_uniform_parameters",
+            "ascend_hc_prologue": "renderers.residual.ascend_hc_prologue",
+            "ascend_q4_0_routed": "renderers.moe.ascend_q4_0_routed",
+            "ascend_shared_expert_planar": "renderers.quantized.ascend_shared_expert_planar",
+            "ascend_small_block_proj": "renderers.quantized.ascend_small_block_proj",
+            "ascend_vocab_gemv": "renderers.quantized.ascend_vocab_gemv",
             "block_fp8_cooperative_renderer": "renderers.quantized.block_fp8_cooperative_renderer",
             "block_fp8_geometry": "renderers.quantized.block_fp8_geometry",
             "broadcast_renderer": "renderers.tensor.broadcast_renderer",

@@ -217,6 +217,7 @@ def verify_heterogeneous_topology_compilation() -> dict[str, Any]:
     from flagmega import CompileOptions, Compiler, verify_module
     from flagmega.errors import FlagMegaError, IRVerificationError
     from flagmega.targets import (
+        ASCEND_910B_20AIC, ASCEND_910C_24AIC, Ascend910Target,
         H800_SXM_132SM, RTX_5060TI_36SM, RTX_5090_170SM, NvidiaSm90Target, NvidiaSm120Target,
     )
 
@@ -224,6 +225,8 @@ def verify_heterogeneous_topology_compilation() -> dict[str, Any]:
         (NvidiaSm120Target(topology=RTX_5060TI_36SM), (4, 8), 36),
         (NvidiaSm90Target(topology=H800_SXM_132SM), (8, 16), 132),
         (NvidiaSm120Target(topology=RTX_5090_170SM), (10, 16), 170),
+        (Ascend910Target(topology=ASCEND_910C_24AIC), (6, 4), 24),
+        (Ascend910Target(topology=ASCEND_910B_20AIC), (4, 4), 20),
     )
     profiles = []
     for target, expected_grid, expected_count in targets:

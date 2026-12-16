@@ -17,7 +17,7 @@
     dot = tl.sum(((key * key_norm) * key_scale) * ((query * query_norm) * query_scale), 0) * {{ call.dot_scale }}
     sign = tl.where(dot > 0., 1., tl.where(dot < 0., -1., 0.))
     root = sign * tl.sqrt(tl.maximum(tl.abs(dot), 1e-6))
-    tl.store({{ call.result }} + group, 1. / (1. + libdevice.exp(-root)))
+    tl.store({{ call.result }} + group, 1. / (1. + {{ "tl" if platform | default("") == "ascend" else "libdevice" }}.exp(-root)))
 {%- endmacro %}
 {% for call in render_calls %}
 {% if call.family == "ple_grouped_gate" and call.variant == "decode" %}

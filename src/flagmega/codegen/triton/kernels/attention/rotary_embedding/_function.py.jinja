@@ -31,7 +31,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% for value in call.inverse_frequencies[1:] %}
         rotary_inverse_frequency = tl.where(rotary_frequency_dimension == {{ loop.index }}, {{ value }}, rotary_inverse_frequency)
 {% endfor %}
-{% elif call.math_mode == "accurate" %}
+{% elif call.math_mode == "accurate" and platform | default("") != "ascend" %}
         rotary_inverse_frequency = tl.div_rn(1.0, libdevice.pow(
             {{ call.theta }}, 2.0 * rotary_frequency_dimension.to(tl.float32) / {{ call.head_dim }}))
 {% else %}
@@ -47,12 +47,12 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
         tl.store(
             {{ call.cosine }} + ({{ call.cosine_offset }}),
-            {% if platform | default("") == "nvidia" and call.bounded_accurate %}rotary_cosine{% else %}{{ "libdevice.cos" if call.math_mode == "accurate" else "libdevice.fast_cosf" }}(rotary_angle){% endif %} * {{ call.attention_scaling }},
+            {% if platform | default("") == "nvidia" and call.bounded_accurate %}rotary_cosine{% elif platform | default("") == "ascend" %}tl.cos(rotary_angle){% else %}{{ "libdevice.cos" if call.math_mode == "accurate" else "libdevice.fast_cosf" }}(rotary_angle){% endif %} * {{ call.attention_scaling }},
             mask=rotary_mask & ({{ call.cosine_writer_active }}),
         )
         tl.store(
             {{ call.sine }} + ({{ call.sine_offset }}),
-            {% if platform | default("") == "nvidia" and call.bounded_accurate %}rotary_sine{% else %}{{ "libdevice.sin" if call.math_mode == "accurate" else "libdevice.fast_sinf" }}(rotary_angle){% endif %} * {{ call.attention_scaling }},
+            {% if platform | default("") == "nvidia" and call.bounded_accurate %}rotary_sine{% elif platform | default("") == "ascend" %}tl.sin(rotary_angle){% else %}{{ "libdevice.sin" if call.math_mode == "accurate" else "libdevice.fast_sinf" }}(rotary_angle){% endif %} * {{ call.attention_scaling }},
             mask=rotary_mask & ({{ call.sine_writer_active }}),
         )
 {% endif %}

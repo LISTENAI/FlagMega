@@ -13,8 +13,8 @@ from flagmega.targets.nvidia import Sm90Capability
 from flagmega.targets.nvidia.machine import NvidiaSm90Machine
 from flagmega.targets.topology import (
     DeviceTopologyProfile,
-    _rebind_nvidia_tir_selection_policy,
-    _reconfigure_nvidia_target,
+    _rebind_tir_selection_policy,
+    _reconfigure_topology_target,
 )
 
 
@@ -106,7 +106,7 @@ class NvidiaSm90Target(PyFttTarget):
             options=options,
             triton_implementation_model=self.triton_implementation_model,
         )
-        return _rebind_nvidia_tir_selection_policy(self, configured)
+        return _rebind_tir_selection_policy(self, configured)
 
     def with_topology(self, topology: DeviceTopologyProfile | str) -> "NvidiaSm90Target":
-        return _reconfigure_nvidia_target(self, topology)
+        return _reconfigure_topology_target(self, topology)

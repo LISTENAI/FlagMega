@@ -37,8 +37,16 @@ def {{ call.symbol }}({{ call.signature }}):
             mask=rotary_mask,
             other=0.0,
         ).to(tl.float32)
+{% if platform | default("") == "ascend" %}
+        rope_cosine_product = rope_value * rope_cosine
+{% else %}
         rope_cosine_product = libdevice.mul_rn(rope_value, rope_cosine)
+{% endif %}
+{% if platform | default("") == "ascend" %}
+        rope_sine_product = rope_rotated * rope_sine
+{% else %}
         rope_sine_product = libdevice.mul_rn(rope_rotated, rope_sine)
+{% endif %}
         tl.store(
             {{ call.result }} + ({{ call.result_offset }}),
             tl.where(rope_dimension < {{ call.rotary_dim }},

@@ -71,6 +71,7 @@ from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine, 
 from flagmega.ir.ops.nn.moe.sparse_experts_dispatch import SparseExpertsDispatch
 from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
+from flagmega.ir.ops.nn.moe.router_staged_topk import RouterStagedTopK
 from flagmega.ir.ops.nn.moe.staged_routing import StagedRouting
 from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache import (
     UpdatePagedAttentionKVCache,

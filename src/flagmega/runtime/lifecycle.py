@@ -7,6 +7,7 @@ from __future__ import annotations
 from enum import Enum
 
 from flagmega.errors import RuntimeContractError
+from flagmega.runtime._device_backend import ACCELERATOR_TYPES, device_namespace, synchronize_device
 
 
 class RuntimeState(str, Enum):
@@ -56,19 +57,20 @@ class RuntimeModule:
         self._launch_external(external_arguments, stream=stream)
 
     def _synchronize_device(self, torch) -> None:
-        if self._device is not None and torch.device(self._device).type == "cuda":
-            torch.cuda.synchronize(torch.device(self._device))
+        if self._device is not None:
+            synchronize_device(torch, self._device)
 
     def close(self, *, synchronize: bool = True) -> None:
         if self._runtime_state is RuntimeState.CLOSED:
             return
-        if synchronize and self._device is not None and self._device.startswith("cuda"):
+        if synchronize and self._device is not None and self._device.partition(":")[0] in ACCELERATOR_TYPES:
             try:
                 import torch
             except ImportError as error:
-                raise RuntimeContractError("Closing a CUDA runtime module requires PyTorch.") from error
-            if torch.cuda.is_available():
-                torch.cuda.synchronize(torch.device(self._device))
+                raise RuntimeContractError("Closing an accelerator runtime module requires PyTorch.") from error
+            namespace = device_namespace(torch, self._device)
+            if namespace.is_available():
+                namespace.synchronize(self._device)
         self._release_resources()
         self._device = None
         self._runtime_state = RuntimeState.CLOSED

@@ -120,6 +120,7 @@ from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache import (
 from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache_pair import UpdatePagedAttentionKVCachePair
 from flagmega.ir.ops.nn.norm.vectorized_rms_norm import VectorizedRMSNorm
 from flagmega.ir.ops.tensors.bitcast import Bitcast
+from flagmega.ir.ops.tensors.encode_u8_as_f16 import EncodeU8AsF16
 from flagmega.ir.ops.tensors.broadcast_to import BroadcastTo
 from flagmega.ir.ops.tensors.cast import Cast
 from flagmega.ir.ops.tensors.concat import Concat
@@ -488,9 +489,10 @@ class _nn:
         return SwigluBlockScaledMatMul.construct(activation, gate_weight, gate_scale, up_weight, up_scale, **kwargs)
 
     @_op_function(GatedResidualInject)
-    def gated_residual_inject(streams, activation, gate_weight, shared_down, routed_out, inject_gate, **kwargs):
+    def gated_residual_inject(streams, activation, gate_weight, shared_down, routed_out, inject_gate,
+                              *down_projection, **kwargs):
         return GatedResidualInject.construct(streams, activation, gate_weight, shared_down, routed_out, inject_gate,
-                                             **kwargs)
+                                             *down_projection, **kwargs)
 
     @_op_function(HyperInject)
     def hyper_inject(streams: Node, value: Node, injection: Node, **kwargs) -> Node:
@@ -2075,6 +2077,12 @@ class _tensors:
     swap_nibbles = _op_constructor(SwapNibbles)
     unswizzle_block_scale = _op_constructor(UnswizzleBlockScale)
 
+
+    @staticmethod
+    @_op_function(EncodeU8AsF16)
+    def encode_u8_as_f16(value: Node, *, name: str | None = None, metadata: Metadata = None) -> Node:
+        """Store exact UINT8 codes under a common FP16 exponent."""
+        return EncodeU8AsF16.construct(value, name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(Slice)

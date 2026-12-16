@@ -18,6 +18,7 @@ from flagmega.passes.graph.residual.form_hyper_inject import form_hyper_inject, 
 from flagmega.passes.graph.matmul.interleaved_projection import form_interleaved_projection
 from flagmega.passes.shape_bucket import bind_shape_buckets
 from flagmega.passes.target_independent import decompose_complex_ops
+from flagmega.passes.graph.moe.form_router_staged_topk import form_router_staged_topk
 from flagmega.passes.graph.moe.form_dense_routing import form_dense_routing
 from flagmega.passes.graph.recurrent.form_parallel_ple import form_parallel_ple
 from flagmega.ir.execution_mesh import (
@@ -52,6 +53,7 @@ from flagmega.passes.constants import (
     thaw_constant_islands,
 )
 from flagmega.passes.tir.lower_tensor_subspans import lower_tensor_subspans
+from flagmega.passes.tir.canonicalize_planar_routed_q4_weights import canonicalize_planar_routed_q4_weights
 from flagmega.passes.graph.matmul.packed_qkv_combine import (
     fold_materialized_packed_qkv_parallel_linear_combine,
     lower_packed_qkv_parallel_linear_combine,
@@ -64,6 +66,9 @@ from flagmega.passes.tir import (
     lower_transfer_pipeline_regions,
     lower_tuple_boxing,
     materialize_execution_functions,
+)
+from flagmega.passes.tir.canonicalize_planar_q4_weights import (
+    canonicalize_planar_q4_weights, is_planar_q4_weight_candidate,
 )
 from flagmega.rules import DataflowRewriter
 from flagmega.rules.neutral import auto_packing_neutral_rules
@@ -273,6 +278,15 @@ def _propose_tir(module: IRModule, target: Target) -> IRModule:
     # A direct stage call can resume a pre-normalization Python checkpoint.
     # The grouped pipeline exposes the transformation and its own dumps.
     module = lower_tuple_boxing(module)
+    catalog = getattr(target, "triton_implementation_model", None)
+    if (module.metadata.get("router_topk_fusion", True) and catalog is not None
+            and getattr(target, "codegen_backend", None) in (None, "triton")):
+        router_shapes = {
+            (impl.parameters["elements_per_program"], impl.parameters["router_k"])
+            for impl in catalog.find("staged_routing", indexing="local", fused_projection=True)
+        }
+        if router_shapes:
+            module = form_router_staged_topk(module, router_shapes)
     # Packed function-boundary rewrites can also sink the gate after qkvz.
     return target.propose_tir(hoist_gated_projection_gates(module))
 
@@ -284,7 +298,9 @@ def _lower_to_tir(module: IRModule, target: Target) -> IRModule:
 def _canonicalize_packed_qkv_weights(module: IRModule, _target: Target) -> IRModule:
     # A loop body reads its weights from a parameter bank, so fuse those three
     # fields first; the canonicalizer then sees one already fused RHS.
-    return fuse_bank_qkv_weights(canonicalize_packed_qkv_weights(module))
+    module = fuse_bank_qkv_weights(canonicalize_packed_qkv_weights(module))
+    module = canonicalize_planar_routed_q4_weights(module)
+    return canonicalize_planar_q4_weights(module)
 
 
 def _propose_microkernels(module: IRModule, target: Target) -> IRModule:
@@ -294,7 +310,8 @@ def _propose_microkernels(module: IRModule, target: Target) -> IRModule:
 
 
 def _select_microkernels(module: IRModule, target: Target) -> IRModule:
-    return target.select_microkernels(module)
+    # New checkpoints select the physical kernel after the canonical TIR stage.
+    return canonicalize_planar_q4_weights(target.select_microkernels(module))
 
 
 def _finalize_tir_package(module: IRModule, target: Target) -> IRModule:
@@ -396,20 +413,33 @@ register_stage(Stage(
 
 def _fuse_routed_expert_banks(module: IRModule, target: Target) -> IRModule:
     from flagmega.codegen.triton.candidates.moe.routed_bank_down import supports_routed_bank_down
+    from flagmega.codegen.triton.candidates.moe.routed_bank_gate_up import supports_routed_bank_gate_up
     from flagmega.passes.graph.moe.routed_bank_down import fuse_routed_bank_down
     from flagmega.passes.graph.moe.routed_bank_gate_up import fuse_routed_bank_gate_up
 
     catalog = getattr(target, "triton_implementation_model", None)
-    if (target.codegen_architecture == "sm90"
-            and getattr(target, "codegen_backend", None) in (None, "triton")
-            and catalog is not None):
-        catalog = catalog() if callable(catalog) else catalog
-        down_impls = catalog.find("routed_bank_down")
-        if down_impls and catalog.find("routed_bank_gate_up"):
-            def admit_down(encoding, routes, width, rows):
-                return any(supports_routed_bank_down(impl, encoding, routes, width, rows) for impl in down_impls)
+    if getattr(target, "codegen_backend", None) not in (None, "triton") or catalog is None:
+        return module
+    catalog = catalog() if callable(catalog) else catalog
+    arch = target.codegen_architecture
+    gate_impls = catalog.find("routed_bank_gate_up")
+    down_impls = catalog.find("routed_bank_down")
 
-            return fuse_routed_bank_down(fuse_routed_bank_gate_up(module), admit=admit_down)
+    if gate_impls:
+        def admit_gate(encoding, routes, width, rows):
+            return any(impl.contract.get("architecture", arch) == arch
+                       and rows % impl.contract.get("fusion_row_alignment", 1) == 0
+                       and supports_routed_bank_gate_up(impl, encoding, routes, width, rows)
+                       for impl in gate_impls)
+
+        module = fuse_routed_bank_gate_up(module, admit=admit_gate)
+    if down_impls:
+        def admit_down(encoding, routes, width, rows):
+            return any(impl.contract.get("architecture", arch) == arch
+                       and supports_routed_bank_down(impl, encoding, routes, width, rows)
+                       for impl in down_impls)
+
+        module = fuse_routed_bank_down(module, admit=admit_down)
     return module
 
 
@@ -427,8 +457,13 @@ register_stage(Stage(
 def _fuse_shared_expert_and_inject(module: IRModule, target: Target) -> IRModule:
     from flagmega.passes.graph.residual.fuse_shared_expert_and_inject import fuse_shared_expert_and_inject
 
-    if getattr(target, "codegen_backend", None) in (None, "triton") and target.codegen_architecture == "sm90":
-        return fuse_shared_expert_and_inject(module)
+    if getattr(target, "codegen_backend", None) in (None, "triton"):
+        if target.codegen_architecture == "sm90":
+            return fuse_shared_expert_and_inject(module)
+        if target.codegen_architecture == "c220":
+            return fuse_shared_expert_and_inject(
+                module, encoding="Q4_0", readonly=lambda value: is_planar_q4_weight_candidate(module, value),
+            )
     return module
 
 
@@ -444,6 +479,9 @@ def _hoist_call_invariants(module: IRModule, target: Target) -> IRModule:
     if module.stage not in {"routed_expert_banks_fused", "hc_pre_formed", "shared_expert_and_inject_fused"}:
         # Keep explicit stage calls and generic backend entry points working.
         module = _fuse_routed_expert_banks(module, target)
+    pack = getattr(target, "pack_sibling_projections", None)
+    if pack is not None:
+        module = pack(module)
     return hoist_call_invariant_expressions(module)
 
 
@@ -843,7 +881,9 @@ register_stage(Stage(
 register_stage(Stage(
     "form-hyper-inject", "dense_routing_formed", "hyper_inject_formed",
     lambda module, _target: form_hyper_inject(module),
-    compatible_input_stages=frozenset({"decomposed", "iq4_q8_prepared"}),
+    compatible_input_stages=frozenset({
+        "decomposed", "iq4_q8_prepared", "dense_linear_formed", "routed_expert_banks_fused",
+    }),
     target_extension=True,
 ))
 
@@ -871,9 +911,21 @@ register_stage(Stage(
     target_extension=True,
 ))
 
+def _form_hc_pre(module, target):
+    catalog = getattr(target, "triton_implementation_model", None)
+    cofusion = (
+        module.metadata.get("hc_prologue_cofusion") is True
+        and getattr(target, "codegen_backend", None) in (None, "triton")
+        and catalog is not None
+        and any(impl.variant == "norm_down_gate" for impl in catalog.find("hc_pre_norm"))
+        and any(impl.variant == "up_collapse" for impl in catalog.find("hc_pre_collapse"))
+    )
+    return form_hc_pre(module, cofusion=cofusion)
+
+
 register_stage(Stage(
     "form-hc-pre", "decomposed", "hc_pre_formed",
-    lambda module, _target: form_hc_pre(module),
+    _form_hc_pre,
     compatible_input_stages=frozenset({
         "dense_routing_formed", "iq4_q8_prepared", "hyper_inject_formed",
         "dsa_attention_formed", "interleaved_projection_formed",

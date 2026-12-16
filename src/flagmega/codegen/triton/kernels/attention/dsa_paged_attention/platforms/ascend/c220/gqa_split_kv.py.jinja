@@ -1,0 +1,190 @@
+# flagmega-kernel: dsa_paged_attention/gqa_split_kv platform=ascend architecture=c220
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "dsa_paged_attention" and call.variant == "gqa_split_kv" %}
+{% if call.whole_head_phase == "partial" and call.cube_tile %}
+@triton.jit
+def {{ call.symbol }}__tile(key, value, query, query_low, valid, running_max, running_sum, acc):
+    # A second term recovers the FP32 bits lost to rounding the query
+    # and softmax weights before the Cube dot products.
+    scores_t = tl.dot(key, query, tl.dot(key, query_low)) * {{ call.scale }}
+    scores = tl.trans(tl.where(valid[:, None], scores_t, -float("inf")))
+    next_max = tl.maximum(running_max, tl.max(scores, axis=1))
+    origin = tl.where(next_max == -float("inf"), 0., next_max)
+    alpha = tl.where(running_sum > 0., tl.exp(running_max - origin), 0.)
+    prob = tl.where(valid[None, :], tl.exp(scores - origin[:, None]), 0.)
+    prob_hi = prob.to({{ call.cache_triton_dtype }})
+    prob_low = (prob - prob_hi.to(tl.float32)).to({{ call.cache_triton_dtype }})
+    pv = tl.dot(prob_hi, value, tl.dot(prob_low, value))
+    return next_max, running_sum * alpha + tl.sum(prob, axis=1), acc * alpha[:, None] + pv
+
+
+{% endif %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.whole_head_phase == "partial" %}
+    _fm_task = _flagmega_task_index.to(tl.int32)
+    _fm_split = _fm_task % {{ call.num_splits }}
+    _fm_group = _fm_task // {{ call.num_splits }}
+    _fm_kv_head = _fm_group // {{ call.q_groups }}
+    _fm_first_head = (_fm_group % {{ call.q_groups }}) * {{ call.q_group_size }} + _fm_kv_head * {{ call.num_query_heads // call.num_kv_heads }}
+    _fm_local_head = tl.arange(0, {{ call.padded_q_group }})
+    _fm_head = _fm_first_head + _fm_local_head
+    _fm_head_valid = _fm_local_head < {{ call.q_group_size }}
+{% if (call.num_query_heads // call.num_kv_heads) % call.q_group_size %}
+    _fm_head_valid &= _fm_head < (_fm_kv_head + 1) * {{ call.num_query_heads // call.num_kv_heads }}
+{% endif %}
+    _fm_d = tl.arange(0, {{ call.padded_head_dim }})
+    _fm_dim_valid = _fm_d < {{ call.head_dim }}
+{% if not call.cube_tile %}
+    _fm_query = tl.load({{ call.query }} + _fm_head[:, None] * {{ call.query_head_stride }}
+                    + _fm_d[None, :] * {{ call.query_dim_stride }}, _fm_head_valid[:, None] & _fm_dim_valid[None, :], 0).to(tl.float32)
+
+{% endif %}
+    _fm_position = tl.load({{ call.slot_mapping }}).to(tl.int32)
+    _fm_n_slots = {{ call.topk_width }}
+{% if call.prefix_topk %}
+    # The indexer emits an uninterrupted prefix. Check for its padding at
+    # position + 1 so independently advanced caches still work correctly.
+    _fm_candidate = _fm_position + 1
+    _fm_following = tl.load({{ call.topk }} + _fm_candidate * {{ call.topk_stride }},
+                        (_fm_candidate >= 0) & (_fm_candidate < {{ call.topk_width }}), 0)
+    _fm_n_slots = tl.where(_fm_following < 0, _fm_candidate, _fm_n_slots)
+{% endif %}
+{% if call.cube_tile %}
+    _fm_per_split = tl.cdiv(_fm_n_slots, {{ call.num_splits * call.cube_tile }}) * {{ call.cube_tile }}
+    _fm_start = _fm_split * _fm_per_split
+    _fm_end = tl.minimum(_fm_start + _fm_per_split, _fm_n_slots)
+    _fm_running_max = tl.full(({{ call.padded_q_group }},), -float("inf"), tl.float32)
+    _fm_running_sum = tl.full(({{ call.padded_q_group }},), 0.0, tl.float32)
+    _fm_acc = tl.full(({{ call.padded_q_group }}, {{ call.padded_head_dim }}), 0.0, tl.float32)
+    _fm_stats = _fm_head * {{ call.num_splits }} + _fm_split
+    if _fm_start < _fm_end:
+{% set live_split %}
+    _fm_query_fp32 = tl.load({{ call.query }} + _fm_head[:, None] * {{ call.query_head_stride }}
+                        + _fm_d[None, :] * {{ call.query_dim_stride }},
+                        _fm_head_valid[:, None] & _fm_dim_valid[None, :], 0.)
+    _fm_query_hi = _fm_query_fp32.to({{ call.cache_triton_dtype }})
+    _fm_query = tl.trans(_fm_query_hi)
+    _fm_query_low = tl.trans((_fm_query_fp32 - _fm_query_hi.to(tl.float32)).to({{ call.cache_triton_dtype }}))
+    _fm_head_base = {{ call.layer_id }} * {{ call.cache_strides[1] }} + _fm_kv_head * {{ call.cache_strides[4] }}
+{% if call.prefix_check_tile %}
+    # Independently advanced caches can leave a sparse selection followed by
+    # padding. Check this split's indices once before using contiguous pages.
+    _fm_prefix = _fm_following < 0
+    if _fm_prefix:
+        _fm_check = _fm_start + tl.arange(0, {{ call.prefix_check_tile }})
+        _fm_check_live = _fm_check < _fm_end
+        _fm_index = tl.load({{ call.topk }} + _fm_check * {{ call.topk_stride }}, _fm_check_live, -1)
+        _fm_prefix = tl.sum((_fm_check_live & (_fm_index != _fm_check)).to(tl.int32), axis=0) == 0
+    if _fm_prefix:
+        for _fm_slot in tl.range(_fm_start, _fm_end, {{ call.cube_tile }}):
+            _fm_slots = _fm_slot + tl.arange(0, {{ call.cube_tile }})
+            _fm_logical_page = _fm_slot // {{ call.block_size }}
+            _fm_page = tl.load({{ call.block_table }} + _fm_logical_page).to(tl.int64)
+            _fm_page_base = _fm_page * {{ call.cache_strides[0] }} + _fm_head_base
+            _fm_rows = tl.minimum({{ call.block_size }}, _fm_end - _fm_logical_page * {{ call.block_size }})
+            _fm_in_page = _fm_slot % {{ call.block_size }}
+{% for name, offset in [("key", 0), ("value", call.cache_strides[2])] %}
+            _fm_{{ name }}_ptr = tl.make_block_ptr(
+                {{ call.kv_cache }} + _fm_page_base + {{ offset }}, (_fm_rows, {{ call.head_dim }}),
+                ({{ call.cache_strides[3] }}, 1), (_fm_in_page, 0),
+                ({{ call.cube_tile }}, {{ call.padded_head_dim }}), (1, 0))
+            _fm_{{ name }} = tl.load(_fm_{{ name }}_ptr, boundary_check={{ "(0,)" if call.head_dim == call.padded_head_dim else "(0, 1)" }}, padding_option="zero")
+{% endfor %}
+            _fm_running_max, _fm_running_sum, _fm_acc = {{ call.symbol }}__tile(
+                _fm_key, _fm_value, _fm_query, _fm_query_low, _fm_slots < _fm_end,
+                _fm_running_max, _fm_running_sum, _fm_acc)
+    else:
+{% endif %}
+{% set sparse_tile = [call.cube_tile, 32] | min %}
+{% set sparse_loop %}
+{% if call.sparse_page_tile %}
+    # Stage the page table once. Each sparse tile gathers page IDs from UB.
+    _fm_pages = tl.arange(0, {{ call.sparse_page_tile }})
+    _fm_page_ids = tl.load({{ call.block_table }} + _fm_pages, _fm_pages < {{ call.table_pages }}, 0)
+{% endif %}
+    for _fm_slot in tl.range(_fm_start, _fm_end, {{ sparse_tile }}):
+        _fm_slots = _fm_slot + tl.arange(0, {{ sparse_tile }})
+        _fm_token = tl.load({{ call.topk }} + _fm_slots * {{ call.topk_stride }}, _fm_slots < _fm_end, -1).to(tl.int32)
+        _fm_live = (_fm_token >= 0) & (_fm_token <= _fm_position)
+        _fm_safe_token = tl.where(_fm_live, _fm_token, 0)
+        _fm_logical_page = _fm_safe_token // {{ call.block_size }}
+{% if call.sparse_page_tile %}
+        _fm_page = tl.gather(_fm_page_ids, _fm_logical_page, 0).to({{ call.gather_offset_type }})
+{% else %}
+        _fm_page = tl.load({{ call.block_table }} + _fm_logical_page, _fm_live, 0).to({{ call.gather_offset_type }})
+{% endif %}
+        _fm_base = (_fm_page * {{ call.cache_strides[0] }} + _fm_head_base
+                    + (_fm_safe_token % {{ call.block_size }}) * {{ call.cache_strides[3] }})
+        _fm_mask = _fm_live[:, None] & _fm_dim_valid[None, :]
+        _fm_offsets = _fm_base[:, None] + _fm_d[None, :]
+        _fm_key = tl.load({{ call.kv_cache }} + _fm_offsets, mask=_fm_mask, other=0.)
+        _fm_value = tl.load({{ call.kv_cache }} + {{ call.cache_strides[2] }} + _fm_offsets, mask=_fm_mask, other=0.)
+        _fm_running_max, _fm_running_sum, _fm_acc = {{ call.symbol }}__tile(
+            _fm_key, _fm_value, _fm_query, _fm_query_low, _fm_live,
+            _fm_running_max, _fm_running_sum, _fm_acc)
+{% endset %}
+{{ sparse_loop | indent(4, true) if call.prefix_check_tile else sparse_loop }}
+    tl.store({{ call.partial_acc }} + _fm_stats[:, None] * {{ call.head_dim }} + _fm_d[None, :],
+             _fm_acc, _fm_head_valid[:, None] & _fm_dim_valid[None, :])
+{% endset %}
+{{ live_split | indent(4, true) }}
+    tl.store({{ call.partial_max }} + _fm_stats, _fm_running_max, _fm_head_valid)
+    tl.store({{ call.partial_sum }} + _fm_stats, _fm_running_sum, _fm_head_valid)
+{% else %}
+    _fm_per_split = tl.cdiv(_fm_n_slots, {{ call.num_splits }})
+    _fm_start = _fm_split * _fm_per_split
+    _fm_end = tl.where(_fm_start + _fm_per_split < _fm_n_slots, _fm_start + _fm_per_split, _fm_n_slots)
+    _fm_running_max = tl.full(({{ call.padded_q_group }},), 0.0, tl.float32)
+    _fm_running_sum = tl.full(({{ call.padded_q_group }},), 0.0, tl.float32)
+    _fm_acc = tl.full(({{ call.padded_q_group }}, {{ call.padded_head_dim }}), 0.0, tl.float32)
+    for _fm_slot in tl.range(_fm_start, _fm_end):
+        _fm_token = tl.load({{ call.topk }} + _fm_slot * {{ call.topk_stride }}).to(tl.int32)
+        _fm_live = (_fm_token >= 0) & (_fm_token <= _fm_position)
+        _fm_token = tl.where(_fm_live, _fm_token, 0)
+        _fm_page = tl.load({{ call.block_table }} + _fm_token // {{ call.block_size }}, _fm_live, 0).to(tl.int64)
+        _fm_base = (_fm_page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                + (_fm_token % {{ call.block_size }}) * {{ call.cache_strides[3] }}
+                + _fm_kv_head * {{ call.cache_strides[4] }})
+        _fm_key = tl.load({{ call.kv_cache }} + _fm_base + _fm_d, _fm_live & _fm_dim_valid, 0).to(tl.float32)
+        _fm_value = tl.load({{ call.kv_cache }} + _fm_base + {{ call.cache_strides[2] }} + _fm_d,
+                        _fm_live & _fm_dim_valid, 0).to(tl.float32)
+        _fm_score = tl.sum(_fm_query * _fm_key[None, :], 1) * {{ call.scale }}
+        _fm_updated = tl.where(_fm_live & ((_fm_running_sum == 0.) | (_fm_score > _fm_running_max)), _fm_score, _fm_running_max)
+        _fm_rescale = tl.where(_fm_running_sum > 0., tl.exp(_fm_running_max - _fm_updated), 0.)
+        _fm_prob = tl.where(_fm_live, tl.exp(tl.where(_fm_live, _fm_score - _fm_updated, 0.)), 0.)
+        _fm_acc = _fm_acc * _fm_rescale[:, None] + _fm_prob[:, None] * _fm_value[None, :]
+        _fm_running_sum = _fm_running_sum * _fm_rescale + _fm_prob
+        _fm_running_max = _fm_updated
+    _fm_stats = _fm_head * {{ call.num_splits }} + _fm_split
+    tl.store({{ call.partial_max }} + _fm_stats, _fm_running_max, _fm_head_valid)
+    tl.store({{ call.partial_sum }} + _fm_stats, _fm_running_sum, _fm_head_valid)
+    tl.store({{ call.partial_acc }} + _fm_stats[:, None] * {{ call.head_dim }} + _fm_d[None, :],
+             _fm_acc, _fm_head_valid[:, None] & _fm_dim_valid[None, :])
+{% endif %}
+{% else %}
+    _fm_head = _flagmega_task_index // {{ call.d_chunks }}
+    _fm_d = _flagmega_task_index % {{ call.d_chunks }} * {{ call.d_chunk }} + tl.arange(0, {{ call.d_chunk }})
+    _fm_split = tl.arange(0, {{ call.padded_splits }})
+    _fm_split_valid = _fm_split < {{ call.num_splits }}
+    _fm_stats = _fm_head * {{ call.num_splits }} + _fm_split
+    _fm_partial_sum = tl.load({{ call.partial_sum }} + _fm_stats, _fm_split_valid, 0.)
+    _fm_partial_max = tl.load({{ call.partial_max }} + _fm_stats, _fm_split_valid, 0.)
+    _fm_live = _fm_partial_sum > 0.
+    _fm_global_max = tl.max(tl.where(_fm_live, _fm_partial_max, -float("inf")), 0)
+    _fm_weights = tl.where(_fm_live, tl.exp(tl.where(_fm_live, _fm_partial_max - _fm_global_max, 0.)), 0.)
+    _fm_mass = tl.sum(_fm_weights * _fm_partial_sum, 0)
+    _fm_acc = tl.load({{ call.partial_acc }} + _fm_stats[:, None] * {{ call.head_dim }} + _fm_d[None, :],
+                  _fm_live[:, None] & (_fm_d[None, :] < {{ call.head_dim }}), 0.)
+    _fm_result = tl.sum(_fm_acc * _fm_weights[:, None], 0) / tl.where(_fm_mass > 0., _fm_mass, 1.)
+{% if call.gate %}
+    _fm_gate = tl.load({{ call.gate }} + _fm_head * {{ call.gate_strides[-2] }} + _fm_d * {{ call.gate_strides[-1] }},
+                   _fm_d < {{ call.head_dim }}, 0.).to(tl.float32)
+    _fm_result *= tl.sigmoid(_fm_gate)
+{% endif %}
+    tl.store({{ call.result }} + _fm_head * {{ call.result_head_stride }} + _fm_d * {{ call.result_dim_stride }},
+             _fm_result, _fm_d < {{ call.head_dim }})
+{% endif %}
+
+{% endfor %}

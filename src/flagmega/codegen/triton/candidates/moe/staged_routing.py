@@ -9,9 +9,31 @@ from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
 
 
 class StagedRoutingCandidateProvider:
-    op_names = frozenset({"nn.staged_routing"})
+    op_names = frozenset({"nn.staged_routing", "nn.router_staged_topk"})
 
     def propose(self, node, context):
+        if node.op == "nn.router_staged_topk":
+            implementations = context.implementations("staged_routing", indexing="local", fused_projection=True)
+            # An explicit opt-in can replay the original single-launch schedule.
+            # New router invocations publish logits through the stream boundary.
+            replay_legacy = context.module.metadata.get("router_topk_fusion") is True
+            vector_cores = getattr(context.target.capability, "vector_core_num", 0)
+            weights = tensor_of(context.module.node_map[node.inputs[1]].type)
+            width, hidden = (dim.fixed_value for dim in weights.shape)
+            candidates = tuple(context.configure_implementation(
+                implementation, semantic_parameters=(
+                    {"task_mapping": TaskLaunchRecipe(
+                        int(implementation.parameters["elements_per_program"]),
+                        int(implementation.parameters["router_tile_n"]), "ordinary").to_data()}
+                    if replay_legacy else {"router_stream_ordered": True}))
+                for implementation in implementations
+                if (width, hidden) == (implementation.parameters["elements_per_program"],
+                                       implementation.parameters["router_k"])
+                and int(implementation.parameters["elements_per_program"])
+                // int(implementation.parameters["router_tile_n"]) <= vector_cores)
+            if not candidates:
+                raise CodegenError("Fused router requires a complete single-wave Ascend vector launch.")
+            return TritonCandidateProposal(candidates, candidates[0].id)
         if node.attrs.get("arithmetic", "standard") in {"tanh_scaled_reciprocal", "exp_grouped_reciprocal"}:
             capability = getattr(getattr(context.target, "machine", None), "capability", None)
             if (getattr(context.target, "codegen_platform", None) != "nvidia"
@@ -26,9 +48,16 @@ class StagedRoutingCandidateProvider:
         warp = dynamic and single_row and node.attrs.get("arithmetic", "standard") == "standard"
         mapping = {"task_mapping": TaskLaunchRecipe(1, 1, "ordinary").to_data()} if dynamic and single_row else {}
         implementations = context.implementations("staged_routing", indexing="local")
+        softmax = single_row and node.attrs["scoring"] == "softmax" and node.attrs["k"] <= 8 and (
+            context.module.node_map[node.inputs[1]].op == "builtin.none"
+        )
         candidates = []
         for implementation in implementations:
+            if implementation.contract.get("fused_projection"):
+                continue
             tile = int(implementation.parameters["elements_per_program"])
+            if implementation.contract.get("single_row_softmax") and not (softmax and tile == extent):
+                continue
             if tile >= extent and (implementation.variant != "warp" or warp):
                 candidates.append(context.configure_implementation(implementation, semantic_parameters=mapping))
         if not candidates:

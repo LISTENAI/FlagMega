@@ -171,6 +171,37 @@ def test_dense_gguf_imports_all_layers_with_exact_packed_storage(checkpoint, tmp
             assert tuple(d.fixed_value for d in traced.node_map[output].type.shape) == (6, width)
 
 
+def test_dense_gguf_imports_mixed_q4_0_q8_0_weights(checkpoint, tmp_path):
+    from flagmega.importer.model import import_model
+
+    path = tmp_path / "mixed-Q4_0.gguf"
+    writer = gguf.GGUFWriter(path, arch="qwen35")
+    for key, value in {
+        "embedding_length": 256, "feed_forward_length": 512, "block_count": 1,
+        "ssm.inner_size": 256, "ssm.group_count": 2, "ssm.time_step_rank": 2, "ssm.conv_kernel": 4,
+        "attention.head_count": 4, "attention.head_count_kv": 2, "attention.key_length": 64,
+        "rope.dimension_count": 16,
+    }.items():
+        writer.add_uint32("qwen35." + key, value)
+    for name, tensor in checkpoint._raw.items():
+        if tensor.tensor_type.name in {"IQ4_XS", "Q4_K"}:
+            encoding = gguf.GGMLQuantizationType.Q4_0 if name == "token_embd.weight" else gguf.GGMLQuantizationType.Q8_0
+            width, rows = map(int, tensor.shape)
+            block, size = gguf.GGML_QUANT_SIZES[encoding]
+            writer.add_tensor(name, np.zeros((rows, width // block * size), dtype=np.uint8), raw_dtype=encoding)
+        else:
+            writer.add_tensor(name, tensor.data, raw_dtype=tensor.tensor_type)
+    writer.add_tensor("output_norm.weight", np.ones(256, dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    graph = import_model(GGUFCheckpoint(path))
+    assert graph.node_map["token_embedding"].attrs["weight_encoding"] == "Q4_0"
+    assert graph.node_map["decode_linear_0_in_proj_qkv"].attrs["weight_encoding"] == "Q8_0"
+
+
 def test_mtp_kv_sync_imports_only_the_shifted_attention_path(tmp_path):
     from flagmega.importer.qwen3_5_mtp import Qwen35MTPImporter
 

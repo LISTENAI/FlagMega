@@ -32,13 +32,15 @@ def tensor_transform_call(raw):
     input_tensor, output_tensor = tensor_of(source_type), tensor_of(result_type)
     if input_tensor.dtype != output_tensor.dtype or input_tensor.rank != output_tensor.rank:
         raise CodegenError("Pad/Slice require matching scalar/vector dtype and rank.")
-    domain = _scalar_local_domain(output_abi, "offsets")
+    domain = _scalar_local_domain(output_abi, "offsets", bounded=True)
     coordinates = list(domain["local_coordinates"])
     attrs = raw["semantic_attrs"]
     starts, steps = [0] * input_tensor.rank, [1] * input_tensor.rank
     if raw["semantic_op"] == "tensors.slice":
         for axis, indices in Slice.ranges(input_tensor, attrs):
             starts[axis], steps[axis] = indices.start, indices.step
+    forward_slice = (raw["semantic_op"] in {"tensors.slice", "tensors.slice_to_shape"}
+                     and all(step >= 1 for step in steps))
     masks = []
     for axis, (start, step) in enumerate(zip(starts, steps)):
         changed = input_tensor.shape[axis] != output_tensor.shape[axis] or start != 0 or step != 1
@@ -53,6 +55,10 @@ def tensor_transform_call(raw):
         if changed:
             coordinate = f"({start} + ({coordinates[axis]}) * {step})"
             bound = input_tensor.shape[axis].fixed_value
+            extent = output_abi["local_capacity_shape"][axis]
+            if forward_slice and start >= 0 and start + (extent - 1) * step < bound:
+                coordinates[axis] = coordinate
+                continue
             mask = f"(({coordinate}) >= 0) & (({coordinate}) < {bound})"
             masks.append(f"({mask})")
             coordinates[axis] = f"tl.where({mask}, {coordinate}, 0)"
@@ -73,9 +79,11 @@ def tensor_transform_call(raw):
         "input_active":
         " & ".join(masks) or "True",
         "source_offset":
-        emit_local_scalar_offset(input_abi, coordinates, lane_coordinate=domain["lane_coordinate"]),
+        emit_local_scalar_offset(input_abi, coordinates, lane_coordinate=domain["lane_coordinate"],
+                                 bounded_vars=domain.get("bounded_vars")),
         "result_offset":
-        emit_local_scalar_offset(output_abi, domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"]),
+        emit_local_scalar_offset(output_abi, domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"],
+                                 bounded_vars=domain.get("bounded_vars")),
         "pad_value":
         _transform_fill(input_abi, attrs.get("pad_value", 0)),
         "tile":
@@ -113,7 +121,7 @@ def vector_relayout_call(raw):
     lane_count = len(attrs["lanes"]) if packing else len(input_lanes)
     axes = normalize_axes(attrs.get("axes", (attrs.get("axis", -1), ) * lane_count), tensor_of(source_type).rank)
     lanes = tuple(attrs["lanes"]) if packing else input_lanes[:len(axes)]
-    domain = _scalar_local_domain(output_abi, "offsets")
+    domain = _scalar_local_domain(output_abi, "offsets", bounded=True)
     coordinates = list(domain["local_coordinates"])
     output_lane = domain["lane_coordinate"] or "0"
     if packing:
@@ -144,9 +152,11 @@ def vector_relayout_call(raw):
         "input_active":
         "True",
         "source_offset":
-        emit_local_scalar_offset(input_abi, coordinates, lane_coordinate=source_lane),
+        emit_local_scalar_offset(input_abi, coordinates, lane_coordinate=source_lane,
+                                 bounded_vars=domain.get("bounded_vars")),
         "result_offset":
-        emit_local_scalar_offset(output_abi, domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"]),
+        emit_local_scalar_offset(output_abi, domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"],
+                                 bounded_vars=domain.get("bounded_vars")),
         "pad_value":
         _transform_fill(input_abi, 0),
         "tile":
@@ -182,7 +192,7 @@ def gather_call(raw):
         ), attrs)
     if actual_type != result_type:
         raise CodegenError("Gather call ABI disagrees with its inferred gather contract.")
-    domain = _scalar_local_domain(result["abi"], "_fm_offsets")
+    domain = _scalar_local_domain(result["abi"], "_fm_offsets", bounded=True)
     axis = normalize_axis(attrs["axis"], tensor_of(source_type).rank)
     index_coordinates = list(domain["local_coordinates"])
     value_coordinates = list(domain["local_coordinates"])
@@ -200,12 +210,15 @@ def gather_call(raw):
         domain["active"],
         "index_offset":
         emit_local_scalar_offset(
-            index_buffer["abi"], index_coordinates, lane_coordinate=domain["lane_coordinate"]),
+            index_buffer["abi"], index_coordinates, lane_coordinate=domain["lane_coordinate"],
+            bounded_vars=domain.get("bounded_vars")),
         "source_offset":
-        emit_local_scalar_offset(source["abi"], value_coordinates, lane_coordinate=domain["lane_coordinate"]),
+        emit_local_scalar_offset(source["abi"], value_coordinates, lane_coordinate=domain["lane_coordinate"],
+                                 bounded_vars=domain.get("bounded_vars")),
         "result_offset":
         emit_local_scalar_offset(
-            result["abi"], domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"]),
+            result["abi"], domain["local_coordinates"], lane_coordinate=domain["lane_coordinate"],
+            bounded_vars=domain.get("bounded_vars")),
         "writer_active":
         _canonical_writer_active(result["abi"]),
         "tile":

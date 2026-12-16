@@ -461,9 +461,10 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             checkpoint = None if checkpoint_path is None else checkpoint_from_path(checkpoint_path)
             integrity_report = getattr(args, "checkpoint_integrity_report", None)
             if integrity_report is not None:
-                if not isinstance(checkpoint, DirectoryCheckpoint):
-                    raise CheckpointError("Checkpoint integrity reports require a safetensors directory.")
-                checkpoint.attach_integrity_report(integrity_report)
+                attach_report = getattr(checkpoint, "attach_integrity_report", None)
+                if attach_report is None:
+                    raise CheckpointError("Checkpoint integrity reports require a safetensors or GGUF checkpoint.")
+                attach_report(integrity_report)
             rdata_cache_dir = _rdata_cache_dir(args, checkpoint)
             artifact = write_artifact(
                 result.module,
@@ -506,17 +507,22 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         except ImportError as error:
             raise RuntimeContractError("Artifact CLI run requires PyTorch tensor serialization.") from error
         dump_ttgir = getattr(args, "dump_ttgir", None)
-        if dump_ttgir is not None:
-            import os
-
-            os.environ["TRITON_KERNEL_DUMP"] = "1"
-            os.environ["TRITON_DUMP_DIR"] = str((Path(dump_ttgir) / "raw").resolve())
         device = _artifact_run_device(args.device, torch)
         inputs = tuple(torch.load(path, map_location=device, weights_only=True) for path in args.inputs)
         if args.steps <= 0:
             raise RuntimeContractError("Artifact run --steps must be positive.")
         runtime = load_runtime(args.path, device=device)
         try:
+            if dump_ttgir is not None:
+                import os
+
+                from flagmega.analyze.ttgir import supports_ttgir
+
+                target = str(runtime.manifest.get("target", ""))
+                if not supports_ttgir(target):
+                    raise ArtifactError(f"TTGIR evidence is unavailable for {target!r} (Triton NPU backend).")
+                os.environ["TRITON_KERNEL_DUMP"] = "1"
+                os.environ["TRITON_DUMP_DIR"] = str((Path(dump_ttgir) / "raw").resolve())
             if hasattr(runtime, "run_cli_steps"):
                 if len(inputs) not in {1, args.steps}:
                     raise RuntimeContractError(
@@ -628,16 +634,22 @@ def _run_raw_tir_artifact(runtime, inputs, torch):
 
 
 def _artifact_run_device(requested: str, torch) -> str:
-    """Resolve each torchrun worker to its local CUDA device.
-
-    ``artifact run`` remains a single-process command by default.  Under
-    torchrun, the default ``cuda:0`` means "the worker's local GPU" so a
-    four-rank launch does not accidentally bind every process to GPU zero.
-    Explicit non-default device selections are preserved for advanced users.
-    """
+    """Resolve the default accelerator device to each torchrun worker's local rank."""
     import os
 
-    if _artifact_run_rank() is None or requested != "cuda:0":
+    from flagmega.runtime._device_backend import device_namespace
+
+    kind = requested.partition(":")[0]
+    if kind == "npu":
+        try:
+            namespace = device_namespace(torch, requested)
+        except ImportError as error:
+            raise RuntimeContractError("Running an NPU artifact requires torch_npu.") from error
+    elif kind == "cuda":
+        namespace = torch.cuda
+    else:
+        return requested
+    if _artifact_run_rank() is None or requested != f"{kind}:0":
         return requested
     local_rank = os.environ.get("LOCAL_RANK")
     if local_rank is None:
@@ -648,12 +660,13 @@ def _artifact_run_device(requested: str, torch) -> str:
         raise RuntimeContractError(
             f"LOCAL_RANK must be an integer, got {local_rank!r}."
         ) from error
-    if index < 0 or index >= int(torch.cuda.device_count()):
+    count = int(namespace.device_count())
+    if index < 0 or index >= count:
         raise RuntimeContractError(
-            f"LOCAL_RANK {index} is outside the visible CUDA device range "
-            f"[0, {int(torch.cuda.device_count())})."
+            f"LOCAL_RANK {index} is outside the visible {kind.upper()} device range "
+            f"[0, {count})."
         )
-    return f"cuda:{index}"
+    return f"{kind}:{index}"
 
 
 def _run_analyze(args: argparse.Namespace) -> dict[str, Any]:

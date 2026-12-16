@@ -24,6 +24,8 @@ def sparse_experts_down_call(raw):
             or output_tile_n < 64 or output_tile_n & (output_tile_n - 1)):
         raise CodegenError("output_tile_n must be a power of two of at least 64.")
     context, operands, result = stage_context(raw, definition, "down_weight", partitioned=partitioned)
+    weight_n = "_fm_n" if context["weight_encoding"] else "_fm_n[:, None]"
+    weight_k = "0" if context["weight_encoding"] else "_fm_k[None, :]"
     tasks = raw["parameters"].get("tasks_per_owner", 1)
     if (type(tasks) is not int or tasks < 1
             or tasks > 1 and (not partitioned or raw["variant"] != "wgmma"
@@ -45,8 +47,8 @@ def sparse_experts_down_call(raw):
                          ("_fm_token", "_fm_route", "_fm_partition") if partitioned else ("_fm_token", "_fm_route"), "_fm_k"),
         "weight_offset":
         emit_local_scalar_offset(operands["down_weight"]["abi"],
-            ("_fm_expert", "_fm_partition", "_fm_n[:, None]", "_fm_k[None, :]") if partitioned
-            else ("_fm_expert", "_fm_n[:, None]", "_fm_k[None, :]")),
+            ("_fm_expert", "_fm_partition", weight_n, weight_k) if partitioned
+            else ("_fm_expert", weight_n, weight_k)),
         "probability_offset":
         emit_local_scalar_offset(operands["router_expert_weights"]["abi"], ("_fm_token", "_fm_route")) if fused else None,
         "result_offset":

@@ -1,0 +1,365 @@
+# flagmega-kernel: gdn_recurrent/contiguous platform=ascend architecture=c220
+{% if render_calls is defined %}
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% set calls = render_calls | selectattr("family", "equalto", "gdn_recurrent") | selectattr("variant", "equalto", "contiguous") | list %}
+{% with gdn_projection_only=true, gdn_dense_rows=(calls | rejectattr("paired_projection") | list | length > 0) %}
+{% include "kernels/recurrent/gdn_recurrent/_helpers.py.jinja" %}
+{% endwith %}
+import triton.experimental.tle.language as tle
+
+{% if calls | selectattr("paired_projection") | list %}
+
+@triton.jit
+def _flagmega_ascend_q8_1_half(x, denominator, scale):
+    normalized = x / denominator[:, None]
+    magnitude = tl.abs(normalized)
+    integer = tl.floor(magnitude)
+    rounded = integer + (magnitude - integer >= 0.5).to(tl.float32)
+    return tl.where(normalized < 0.0, -rounded, rounded) * scale[:, None]
+
+
+@triton.jit
+def _flagmega_ascend_gate_inputs(source, start, K: tl.constexpr, BLOCKS: tl.constexpr,
+                                Q8_1: tl.constexpr, CONTIGUOUS: tl.constexpr):
+    if CONTIGUOUS:
+        # Load each activation block once. Both gate projections use both halves.
+        offsets = start * 32 + tl.arange(0, BLOCKS * 32)
+        x = tl.reshape(tl.load(source + offsets, mask=offsets < K, other=0.0).to(tl.float32), (BLOCKS, 32))
+        if Q8_1:
+            scale = tl.max(tl.abs(x), axis=1) * (1.0 / 127.0)
+            denominator = tl.where(scale > 0.0, scale, 1.0)
+            x = _flagmega_ascend_q8_1_half(x, denominator, scale.to(tl.float16).to(tl.float32))
+        return (tle.dsa.extract_slice(x, offsets=(0, 0), sizes=(BLOCKS, 16)),
+                tle.dsa.extract_slice(x, offsets=(0, 16), sizes=(BLOCKS, 16)))
+    else:
+        blocks = start + tl.arange(0, BLOCKS)
+        offsets = blocks[:, None] * 32 + tl.arange(0, 16)[None, :]
+        mask = blocks[:, None] < K // 32
+        x_lo = tl.load(source + offsets, mask=mask, other=0.0).to(tl.float32)
+        x_hi = tl.load(source + offsets + 16, mask=mask, other=0.0).to(tl.float32)
+        if Q8_1:
+            maximum = tl.maximum(tl.max(tl.abs(x_lo), axis=1), tl.max(tl.abs(x_hi), axis=1))
+            scale = maximum * (1.0 / 127.0)
+            denominator = tl.where(scale > 0.0, scale, 1.0)
+            scale_q = scale.to(tl.float16).to(tl.float32)
+            x_lo = _flagmega_ascend_q8_1_half(x_lo, denominator, scale_q)
+            x_hi = _flagmega_ascend_q8_1_half(x_hi, denominator, scale_q)
+        return x_lo, x_hi
+
+
+@triton.jit
+def _flagmega_ascend_packed_gate_dot(weight, block_offsets, bmask, x_lo, x_hi, Q4: tl.constexpr):
+    lo = tl.load(weight + block_offsets, mask=bmask, other=0).to(tl.int32)
+    signed_weight = weight.to(tl.pointer_type(tl.int8))
+    hi = tl.load(signed_weight + block_offsets + 1, mask=bmask, other=0).to(tl.int32)
+    w_scale = (lo | (hi << 8)).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
+    offsets = block_offsets[:, None] + 2 + tl.arange(0, 16)[None, :]
+    if Q4:
+        packed = tl.load(weight + offsets, mask=bmask[:, None], other=0).to(tl.int32)
+        w_lo = ((packed & 15) - 8).to(tl.float32)
+        w_hi = ((packed >> 4) - 8).to(tl.float32)
+    else:
+        w_lo = tl.load(signed_weight + offsets, mask=bmask[:, None], other=0).to(tl.float32)
+        w_hi = tl.load(signed_weight + offsets + 16, mask=bmask[:, None], other=0).to(tl.float32)
+    return tl.sum(w_scale * tl.sum(w_lo * x_lo + w_hi * x_hi, axis=1), axis=0)
+
+
+@triton.jit
+def _flagmega_ascend_pair_dense_row(
+    source, b_weight, a_weight, head_id,
+    K: tl.constexpr, TILE_P: tl.constexpr, BLK_BLOCKS: tl.constexpr,
+    FORMAT: tl.constexpr, Q8_1: tl.constexpr, CONTIGUOUS: tl.constexpr,
+):
+    b_proj = tl.full((), 0.0, tl.float32)
+    a_proj = tl.full((), 0.0, tl.float32)
+    if FORMAT == "Q4_0" or FORMAT == "Q8_0":
+        BLOCK_BYTES: tl.constexpr = 18 if FORMAT == "Q4_0" else 34
+        for start in tl.range(0, K // 32, BLK_BLOCKS):
+            blocks = start + tl.arange(0, BLK_BLOCKS)
+            bmask = blocks < K // 32
+            x_lo, x_hi = _flagmega_ascend_gate_inputs(source, start, K, BLK_BLOCKS, Q8_1, CONTIGUOUS)
+            block_offsets = (head_id * (K // 32) + blocks) * BLOCK_BYTES
+            b_proj += _flagmega_ascend_packed_gate_dot(b_weight, block_offsets, bmask, x_lo, x_hi, FORMAT == "Q4_0")
+            a_proj += _flagmega_ascend_packed_gate_dot(a_weight, block_offsets, bmask, x_lo, x_hi, FORMAT == "Q4_0")
+    else:
+        b_compensation = tl.full((), 0.0, tl.float32)
+        a_compensation = tl.full((), 0.0, tl.float32)
+        for start in tl.range(0, K, TILE_P):
+            k = start + tl.arange(0, TILE_P)
+            mask = k < K
+            x = tl.load(source + k, mask=mask, other=0.0).to(tl.float32)
+            b = tl.load(b_weight + head_id * K + k, mask=mask, other=0.0).to(tl.float32)
+            a = tl.load(a_weight + head_id * K + k, mask=mask, other=0.0).to(tl.float32)
+            b_partial = tl.sum(b * x, axis=0) - b_compensation
+            a_partial = tl.sum(a * x, axis=0) - a_compensation
+            b_updated = b_proj + b_partial
+            a_updated = a_proj + a_partial
+            b_compensation = (b_updated - b_proj) - b_partial
+            a_compensation = (a_updated - a_proj) - a_partial
+            b_proj = b_updated
+            a_proj = a_updated
+    if Q8_1 and FORMAT != "":
+        return b_proj, a_proj
+    return b_proj.to(source.dtype.element_ty).to(tl.float32), a_proj.to(source.dtype.element_ty).to(tl.float32)
+
+{% endif %}
+
+{% if calls | selectattr("gdn_q4_gates", "defined") | list %}
+
+@triton.jit
+def _flagmega_ascend_q4_gate_dot(weight, block_offsets, block_mask, x_lo, x_hi, BLOCKS: tl.constexpr):
+    # Transfer each packed Q4_0 block once. Transposition puts the two
+    # header bytes and the payload in separately aligned UB slices.
+    byte = tl.arange(0, 32)
+    packed_rows = tl.load(weight + block_offsets[:, None] * 2 + byte[None, :],
+                          mask=block_mask[:, None] & (byte[None, :] < 18), other=0)
+    planes = tl.trans(packed_rows.to(tl.int16))
+    lo = tle.dsa.extract_slice(planes, offsets=(0, 0), sizes=(1, BLOCKS)).reshape((BLOCKS,))
+    hi = tle.dsa.extract_slice(planes, offsets=(1, 0), sizes=(1, BLOCKS)).reshape((BLOCKS,))
+    scales = (lo | (hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    packed = tl.trans(tle.dsa.extract_slice(planes, offsets=(2, 0), sizes=(16, BLOCKS)))
+    w_lo = ((packed & 15) - 8).to(tl.float32)
+    w_hi = ((packed >> 4) - 8).to(tl.float32)
+    return tl.sum(scales * tl.sum(w_lo * x_lo + w_hi * x_hi, axis=1), axis=0)
+
+
+@triton.jit
+def _flagmega_ascend_pair_q4_gate_rows(source, b_weight, a_weight, head, K: tl.constexpr,
+                                      BLOCKS: tl.constexpr, Q8_1: tl.constexpr):
+    b_proj = tl.full((), 0.0, tl.float32)
+    a_proj = tl.full((), 0.0, tl.float32)
+    for start in tl.range(0, K // 32, BLOCKS):
+        x_lo, x_hi = _flagmega_ascend_gate_inputs(source, start, K, BLOCKS, Q8_1, True)
+        blocks = start + tl.arange(0, BLOCKS)
+        words = (head * (K // 32) + blocks) * 9
+        mask = blocks < K // 32
+        b_proj += _flagmega_ascend_q4_gate_dot(b_weight, words, mask, x_lo, x_hi, BLOCKS)
+        a_proj += _flagmega_ascend_q4_gate_dot(a_weight, words, mask, x_lo, x_hi, BLOCKS)
+    if Q8_1:
+        return b_proj, a_proj
+    return b_proj.to(source.dtype.element_ty).to(tl.float32), a_proj.to(source.dtype.element_ty).to(tl.float32)
+
+{% endif %}
+
+{% macro head_inputs(call, contiguous_projection) %}
+{% if call.gdn_q4_gates is defined %}
+    beta_proj, a_proj = _flagmega_ascend_pair_q4_gate_rows(
+        {{ call.projection_input }}, {{ call.b_weight }}, {{ call.a_weight }}, head_id,
+        {{ call.projection_dim }}, {{ call.projection_blocks }}, {{ call.packed_projection_q8_1 }},
+    )
+{% elif call.paired_projection %}
+    beta_proj, a_proj = _flagmega_ascend_pair_dense_row(
+        {{ call.projection_input }}, {{ call.b_weight }}, {{ call.a_weight }}, head_id,
+        {{ call.projection_dim }}, {{ call.projection_tile }}, {{ call.projection_blocks }},
+        "{{ call.b_weight_encoding or '' }}", {{ call.packed_projection_q8_1 }}, {{ contiguous_projection }},
+    )
+{% else %}
+    rows = tl.full((1,), head_id, tl.int64)
+    row_mask = tl.full((1,), active, tl.int1)
+    beta_proj = tl.sum(_flagmega_dense_rows(
+        {{ call.projection_input }}, {{ call.b_weight }}, rows, row_mask,
+        {{ call.projection_dim }}, {{ call.projection_tile }},
+        False, "{{ call.b_weight_encoding or '' }}", {{ call.packed_projection_q8_1 }},
+    ), 0)
+    a_proj = tl.sum(_flagmega_dense_rows(
+        {{ call.projection_input }}, {{ call.a_weight }}, rows, row_mask,
+        {{ call.projection_dim }}, {{ call.projection_tile }},
+        False, "{{ call.a_weight_encoding or '' }}", {{ call.packed_projection_q8_1 }},
+    ), 0)
+{% endif %}
+    beta, decay = _flagmega_gdn_head_gates(
+        beta_proj, a_proj, head_id, active,
+        {{ call.a_log }}, {{ call.dt_bias }}, {{ call.round_beta }},
+        GATE_MATH_MODE="{{ call.gate_math_mode }}",
+    )
+    qkv = {{ call.qkv }}
+    qk_offsets = key_head * {{ call.key_dim }} + key_offsets
+    q_raw = tl.load(qkv + qk_offsets, mask=active & key_mask, other=0.0).to(tl.float32)
+    k_raw = tl.load(qkv + {{ call.key_heads * call.key_dim }} + qk_offsets,
+                    mask=active & key_mask, other=0.0).to(tl.float32)
+    q_squared = tl.sum(q_raw * q_raw, axis=0)
+    k_squared = tl.sum(k_raw * k_raw, axis=0)
+{% if call.qk_norm_add %}
+    q_norm = tl.sqrt(q_squared + {{ call.qk_norm_epsilon }})
+    k_norm = tl.sqrt(k_squared + {{ call.qk_norm_epsilon }})
+{% else %}
+    q_norm = tl.maximum(tl.sqrt(q_squared), {{ call.qk_norm_epsilon }})
+    k_norm = tl.maximum(tl.sqrt(k_squared), {{ call.qk_norm_epsilon }})
+{% endif %}
+    normalized_query = q_raw / q_norm
+    normalized_key = k_raw / k_norm
+{% if call.round_normalized_qk %}
+    normalized_query = normalized_query.to(qkv.dtype.element_ty).to(tl.float32)
+    normalized_key = normalized_key.to(qkv.dtype.element_ty).to(tl.float32)
+{% endif %}
+    normalized_query *= {{ call.query_scale }}
+{% endmacro %}
+
+{% macro finish_head(call) %}
+    core_active = tl.where(z_mask, core_full, 0.0)
+    inv_rms = tl.rsqrt(tl.sum(core_active * core_active, axis=0) / {{ call.value_dim }} + {{ call.epsilon }})
+    norm = tl.load({{ call.norm_weight }} + head_v, mask=head_v_mask, other=0.0).to(tl.float32)
+    gate = tl.load({{ call.z }} + ({{ call.z_offset }}), mask=z_mask, other=0.0).to(tl.float32)
+{% if call.output_gate == "sigmoid" %}
+    activated = tl.sigmoid(gate)
+{% elif call.accurate_norm_silu %}
+    activated = gate / (1.0 + tl.exp(-gate))
+{% else %}
+    activated = _flagmega_silu(gate)
+{% endif %}
+    tl.store({{ call.result }} + ({{ call.result_offset }}), core_active * inv_rms * norm * activated, mask=z_mask)
+{% endmacro %}
+
+{% macro split_update(call) %}
+    qkv = {{ call.qkv }}
+{% if call.gdn_prepare_heads %}
+    qk_workspace = {{ call.head_qk }} + head_id * {{ call.head_block }}
+    normalized_query = tl.load(qk_workspace + key_offsets)
+    normalized_key = tl.load(qk_workspace + {{ call.value_heads * call.head_block }} + key_offsets)
+    beta = tl.load({{ call.head_gates }} + head_id)
+    decay = tl.load({{ call.head_gates }} + {{ call.value_heads }} + head_id)
+{% else %}
+{{ head_inputs(call, true) }}
+{% endif %}
+    lane = tl.arange(0, {{ call.gdn_split_tile }})
+    v_start = split_id * {{ call.split_line_rows }} + tl.minimum(split_id, {{ call.split_extra_lines }}) * {{ call.split_rows_per_line }}
+    split_rows = {{ call.split_line_rows }} + (split_id < {{ call.split_extra_lines }}).to(tl.int32) * {{ call.split_rows_per_line }}
+    state_rows = tl.minimum(split_rows, {{ call.value_dim }} - v_start)
+    v_offsets = v_start + lane
+    v_mask = lane < state_rows
+{% if call.key_dim == call.head_block %}
+    # Flatten each contiguous state tile for a single bounded GM copy.
+    flat = tl.arange(0, {{ call.gdn_split_tile * call.key_dim }})
+    state_mask = flat < state_rows * {{ call.key_dim }}
+    state_ptrs = {{ call.state }} + (recurrent_head_start + v_start) * {{ call.key_dim }} + flat
+    old_state = tl.reshape(tl.load(state_ptrs, mask=state_mask, other=0.0),
+                           ({{ call.gdn_split_tile }}, {{ call.head_block }})).to(tl.float32)
+{% else %}
+    state_mask = v_mask[:, None] & key_mask[None, :]
+    state_ptrs = {{ call.state }} + (recurrent_head_start + v_offsets[:, None]) * {{ call.key_dim }} + key_offsets[None, :]
+    old_state = tl.load(state_ptrs, mask=state_mask, other=0.0).to(tl.float32)
+{% endif %}
+    decayed = old_state * decay
+    recalled = tl.sum(decayed * normalized_key[None, :], axis=1)
+    target = tl.load(qkv + {{ 2 * call.key_heads * call.key_dim }} + recurrent_head_start + v_offsets,
+                     mask=v_mask, other=0.0).to(tl.float32)
+    delta = (target - recalled) * beta
+    new_state = tl.fma(normalized_key[None, :], delta[:, None], decayed)
+{% if call.key_dim == call.head_block %}
+    tl.store(state_ptrs, tl.reshape(new_state, ({{ call.gdn_split_tile * call.key_dim }},)), mask=state_mask)
+{% else %}
+    tl.store(state_ptrs, new_state, mask=state_mask)
+{% endif %}
+    core_tile = tl.sum(new_state * normalized_query[None, :], axis=1)
+{% if call.round_core %}
+    core_tile = core_tile.to(({{ call.z }}).dtype.element_ty).to(tl.float32)
+{% endif %}
+    tl.store({{ call.split_core }} + head_id * {{ call.head_value_block }} + v_offsets, core_tile, mask=v_mask)
+{% endmacro %}
+
+{% for call in calls %}
+{% set chunk_state = call.local_m == 1 and call.num_stages == 1 and call.key_dim == 128
+                     and call.value_dim == 128 and call.value_tile == call.value_dim %}
+{% set contiguous_projection = chunk_state and call.b_weight_encoding == "Q4_0"
+                              and call.projection_dim % (32 * call.projection_blocks) == 0 %}
+{{ entry.kernel_decorator(call, prefer_inline=true) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.gdn_phase | default("") == "update" %}
+    for wave in tl.static_range({{ call.value_heads * call.gdn_v_splits // call.gdn_vector_cores }}):
+        task = _flagmega_task_index + wave * {{ call.gdn_vector_cores }}
+        head_id = task // {{ call.gdn_v_splits }}
+        split_id = task % {{ call.gdn_v_splits }}
+        recurrent_head_start = head_id * {{ call.value_dim }}
+        key_head = head_id {{ "%" if call.tiled_value_heads else "//" }} {{ call.key_heads if call.tiled_value_heads else call.repeats }}
+        key_offsets = tl.arange(0, {{ call.head_block }})
+        key_mask = key_offsets < {{ call.key_dim }}
+        active = True
+{{ split_update(call) | indent(4, first=True) }}
+{% else %}
+    head_id = _flagmega_task_index
+    recurrent_head_start = head_id * {{ call.value_dim }}
+    key_head = head_id {{ "%" if call.tiled_value_heads else "//" }} {{ call.key_heads if call.tiled_value_heads else call.repeats }}
+    key_offsets = tl.arange(0, {{ call.head_block }})
+    key_mask = key_offsets < {{ call.key_dim }}
+    head_v = tl.arange(0, {{ call.head_value_block }})
+    head_v_mask = head_v < {{ call.value_dim }}
+    local_values = recurrent_head_start + head_v
+    active = (recurrent_head_start < ({{ call.active_values }})) & ({{ call.writer_active }})
+    z_mask = head_v_mask & (local_values < ({{ call.active_values }})) & ({{ call.writer_active }})
+{% if call.gdn_phase | default("") == "finish" %}
+    core_offset = head_id * {{ call.head_value_block }} + head_v
+    core_full = tl.load({{ call.split_core }} + core_offset, mask=z_mask, other=0.0)
+{{ finish_head(call) }}
+{% elif call.gdn_phase | default("") == "prepare" %}
+{{ head_inputs(call, true) }}
+    qk_workspace = {{ call.head_qk }} + head_id * {{ call.head_block }}
+    tl.store(qk_workspace + key_offsets, normalized_query)
+    tl.store(qk_workspace + {{ call.value_heads * call.head_block }} + key_offsets, normalized_key)
+    tl.store({{ call.head_gates }} + head_id, beta)
+    tl.store({{ call.head_gates }} + {{ call.value_heads }} + head_id, decay)
+{% else %}
+{% if call.local_m != 1 %}
+    for recurrent_token in tl.range(0, {{ call.local_m }}):
+{% endif %}
+{% filter indent(4 if call.local_m != 1 else 0, first=True) %}
+{{ head_inputs(call, contiguous_projection) }}
+
+{% set value_tile = call.value_tile // 2 if chunk_state else call.value_tile %}
+{% set tiled = value_tile < call.head_value_block %}
+{% if tiled %}
+    core_full = tl.zeros(({{ call.head_value_block }},), tl.float32)
+    # Constant offsets let the compiler reuse UB across disjoint state tiles.
+    for v_start in tl.static_range(0, {{ call.value_dim }}, {{ value_tile }}):
+{% else %}
+    v_start = 0
+{% endif %}
+{% filter indent(4 if tiled else 0, first=True) %}
+    v_offsets = v_start + tl.arange(0, {{ value_tile }})
+{% if call.value_dim % value_tile %}
+    v_mask = v_offsets < {{ call.value_dim }}
+{% else %}
+    v_mask = tl.full(({{ value_tile }},), True, tl.int1)
+{% endif %}
+{% if chunk_state %}
+    # Value rows are contiguous and always include the full key dimension.
+    state_ptrs = {{ call.state }} + head_id * {{ call.value_dim * call.key_dim }} + v_start * {{ call.key_dim }} + tl.arange(0, {{ value_tile * call.key_dim }})
+    old_state = tl.reshape(tl.load(state_ptrs), ({{ value_tile }}, {{ call.head_block }})).to(tl.float32)
+{% else %}
+    state_mask = v_mask[:, None] & key_mask[None, :]
+    state_ptrs = {{ call.state }} + head_id * {{ call.value_dim * call.key_dim }} + v_offsets[:, None] * {{ call.key_dim }} + key_offsets[None, :]
+    old_state = tl.load(state_ptrs, mask=state_mask, other=0.0).to(tl.float32)
+{% endif %}
+    decayed_state = old_state * decay
+    recalled = tl.sum(decayed_state * normalized_key[None, :], axis=1)
+    target = tl.load(qkv + {{ 2 * call.key_heads * call.key_dim }} + recurrent_head_start + v_offsets,
+                     mask=v_mask, other=0.0).to(tl.float32)
+    delta = (target - recalled) * beta
+{% if chunk_state %}
+    new_state = tl.fma(normalized_key[None, :], delta[:, None], decayed_state)
+    tl.store(state_ptrs, tl.reshape(new_state, ({{ value_tile * call.key_dim }},)))
+{% else %}
+    new_state = decayed_state + normalized_key[None, :] * delta[:, None]
+    tl.store(state_ptrs, new_state, mask=state_mask)
+{% endif %}
+    core_tile = tl.sum(new_state * normalized_query[None, :], axis=1)
+{% if call.round_core %}
+    core_tile = core_tile.to(({{ call.z }}).dtype.element_ty).to(tl.float32)
+{% endif %}
+{% if tiled %}
+    core_full = tle.dsa.insert_slice(core_full, core_tile, offsets=(v_start,))
+{% else %}
+    core_full = core_tile
+{% endif %}
+{% endfilter %}
+
+{{ finish_head(call) }}
+{% if call.local_m != 1 %}
+    if recurrent_token + 1 < {{ call.local_m }}:
+        tl.debug_barrier()
+{% endif %}
+{% endfilter %}
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}

@@ -43,6 +43,7 @@ class QsaIndexer(OpDefinition):
     rotary_dim = attribute_parameter()
     theta = attribute_parameter()
     epsilon = attribute_parameter()
+    selection_order = attribute_parameter(default="score")
 
     @classmethod
     def normalize_attrs(cls, attributes):
@@ -52,12 +53,19 @@ class QsaIndexer(OpDefinition):
                 raise IRSchemaError(f"QSA {name} must be a positive integer.")
         if attrs["token_budget"] % attrs["compress_ratio"]:
             raise IRSchemaError("QSA token budget must contain whole groups.")
+        if attrs["selection_order"] not in ("score", "index"):
+            raise IRSchemaError("QSA selection_order must be score or index.")
         RoPE.validate_rotary_dim(attrs["rotary_dim"])
         for name in ("theta", "epsilon"):
             attrs[name] = float(attrs[name])
             if not isfinite(attrs[name]) or attrs[name] <= 0:
                 raise IRSchemaError(f"QSA {name} must be positive and finite.")
         return attrs
+
+    @classmethod
+    def ir_attrs(cls, attrs):
+        return {key: value for key, value in attrs.items()
+                if key != "selection_order" or value != "score"}
 
     @classmethod
     def infer_type(cls, inputs, attrs):
@@ -121,6 +129,8 @@ class QsaIndexer(OpDefinition):
         pooled = RoPE.apply_rotary(pooled, phase.cos(), phase.sin(), rotary_dim, torch)
         scores = (query[0].float() @ pooled.float().T).relu().sum(dim=0) * dim**-0.5
         selected = scores.argsort(descending=True, stable=True)[:budget // ratio]
+        if node.attrs.get("selection_order") == "index":
+            selected = selected.sort().values
         tokens = selected[:, None] * ratio + torch.arange(ratio, device=query.device)[None, :]
         output[0, :budget] = tokens.flatten()
         output[0, budget:budget + tail] = torch.arange(length - tail, length, device=query.device)

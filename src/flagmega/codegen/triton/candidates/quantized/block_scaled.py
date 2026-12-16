@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
+
+from math import prod
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, DType, Node, TupleType, VectorType
 from flagmega.ir.distributed_inference import tensor_of
+from flagmega.passes.tir.canonicalize_planar_q4_weights import is_planar_q4_weight_candidate, planar_q4_0_weight_layout
 from flagmega.ir.ops.math._block_scaled import (
     block_scaled_mma_supports_precision,
     block_scaled_precision_supports_target,
@@ -19,7 +22,12 @@ def _is_gguf_block_scaled(attrs):
     ))
 
 
-def _matches_block_scaled_storage(implementation, gguf, target):
+def _matches_block_scaled_storage(implementation, gguf, target, attrs):
+    encodings = implementation.contract.get("weight_encodings")
+    if encodings is not None and any(attrs[key] not in encodings for key in (
+        "weight_encoding", "gate_weight_encoding", "up_weight_encoding",
+    ) if attrs.get(key) is not None):
+        return False
     storage = implementation.contract.get("weight_storage")
     if not gguf:
         return storage != "gguf"
@@ -43,15 +51,55 @@ class BlockFp8CandidateProvider:
                 getattr(context.target, "codegen_architecture", None)):
             raise CodegenError("SM90 reciprocal activation quantization requires the NVIDIA SM90 target.")
         value_dtype = tensor_of(context.module.node_map[node.inputs[0]].type).dtype
+        output = tensor_of(node.type)
+        width = output.shape[-1].value
+        if width is not None and isinstance(output.dtype, VectorType):
+            width *= prod(output.dtype.lanes)
         mma_legal = block_scaled_mma_supports_precision(node.attrs, value_dtype,
                                                        block_k=int(node.attrs["weight_block_k"]))
+        encoding = node.attrs.get("weight_encoding")
+        k = tensor_of(context.module.node_map[node.inputs[0]].type).shape[-1].value
+        wide_parameters = None
+        if getattr(context.target, "codegen_platform", None) == "ascend":
+            wide_parameters = {"ascend_vector_cores": context.target.capability.vector_core_num}
+            weight = context.module.node_map[node.inputs[1]]
+            if (encoding == "Q4_0" and width is not None and k is not None and 0 < k <= 8192
+                    and is_planar_q4_weight_candidate(context.module, weight.id)):
+                from flagmega.targets.ascend.machine import ascend_planar_q4_parameters
+
+                wide_parameters.update(ascend_planar_q4_parameters(width, k, wide_parameters["ascend_vector_cores"]))
         candidates = tuple(
             context.configure_implementation(
                 implementation,
+                semantic_parameters=(
+                    wide_parameters if implementation.parameters.get("wide_schedule") == "proj" else
+                    {"planar_q4_0_layout": planar_layout} if implementation.parameters.get("planar_q4_0") else None
+                ),
                 facts={"explicit_only": True} if gguf and implementation.contract.get("weight_storage") == "fp8" else None,
             )
             for implementation in context.implementations("block_fp8")
-            if _matches_block_scaled_storage(implementation, gguf, context.target)
+            if _matches_block_scaled_storage(implementation, gguf, context.target, node.attrs)
+            and ("min_output_width" not in implementation.contract
+                 or width is not None and width >= implementation.contract["min_output_width"])
+            and ("max_output_width" not in implementation.contract
+                 or width is not None and width <= implementation.contract["max_output_width"])
+            and (implementation.parameters.get("wide_schedule") != "vocab"
+                 or _supports_ascend_vocab_gemv(node, context))
+            and (not implementation.parameters.get("planar_q4_0_split_k") or (
+                value_dtype in (DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32)
+                and output.dtype == DType.FLOAT32
+                and k is not None and k >= 256 and k & (k - 1) == 0
+                and width is not None and width // implementation.parameters["tile_n"] >= context.target.capability.vector_core_num
+            ))
+            and (not implementation.parameters.get("planar_q4_0")
+                 or (node.op == "math.block_scaled_matmul" and encoding == "Q4_0"
+                     and value_dtype in (DType.FLOAT32, DType.FLOAT16, DType.BFLOAT16)
+                     and k is not None and k % 32 == 0
+                     and (planar_layout := planar_q4_0_weight_layout(
+                         context.module, node.inputs[1], implementation.contract.get("weight_layout", "row"),
+                         implementation.parameters["tile_n"],
+                     )) is not None
+                     and planar_layout == implementation.contract.get("weight_layout", "row")))
             and (implementation.variant != "mma" or mma_legal)
             and (not implementation.parameters.get("iq4_xs_dp4a")
                  or _supports_iq4_xs_dp4a(node, context, implementation.parameters))
@@ -82,6 +130,20 @@ class GatedBlockFp8CandidateProvider:
                            if not implementation.parameters.get("iq4_xs_dp4a")
                            or _supports_iq4_xs_dp4a(node, context, implementation.parameters))
         return _default_proposal(context, node, "gated_block_fp8", candidates)
+
+
+def _supports_ascend_vocab_gemv(node, context):
+    result = tensor_of(node.type)
+    value = tensor_of(context.module.node_map[node.inputs[0]].type)
+    if result.rank != 2 or value.rank != 2 or result.shape[0].value != 1 or value.shape[0].value != 1:
+        return False
+    for operand in (node.type, *(context.module.node_map[name].type for name in node.inputs)):
+        if isinstance(operand, DistributedType) and operand.placement.physical_level_size("b") != 1:
+            return False
+    # The persistent loop keeps the full activation row resident in UB.
+    k = value.shape[1]
+    lanes = value.dtype.lanes if isinstance(value.dtype, VectorType) else ()
+    return k.is_fixed and 0 < k.fixed_value * prod(lanes) <= 4096
 
 
 def _supports_iq4_xs_dp4a(node, context, parameters):
@@ -221,7 +283,7 @@ class MatmulGluCandidateProvider:
                 facts={"explicit_only": True} if gguf and implementation.contract.get("weight_storage") == "fp8" else None,
             )
             for implementation in context.implementations("matmul_glu")
-            if _matches_block_scaled_storage(implementation, gguf, context.target)
+            if _matches_block_scaled_storage(implementation, gguf, context.target, node.attrs)
             and (not implementation.contract.get("requires_chip_glu_blocks", False)
                  or _supports_chip_glu_blocks(node, context)))
         if not candidates:

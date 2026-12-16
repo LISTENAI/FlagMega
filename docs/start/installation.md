@@ -15,7 +15,7 @@ console script may resolve to a bundled copy instead of this checkout's package.
 
 | Requirement | Notes |
 | --- | --- |
-| Linux | x86-64. The examples and CI assume Linux. |
+| Linux | x86-64 for the NVIDIA and AMD examples. The Ascend example also supports aarch64. |
 | Python 3.10–3.12 | `requires-python = ">=3.10,<3.13"`. |
 | PyTorch | A build matching your GPU and FlagTree backend. Install it separately. |
 | FlagTree | A build with TLE at the pinned revision (below). |
@@ -54,6 +54,14 @@ python -m pip install ./FlagTree
 
 ROCm's `gfx1100` (RDNA3) and `gfx1201` (RDNA4) are the validated targets. See
 [Targets](../concepts/targets.md) for the mapping.
+
+### Ascend
+
+Use CANN and matching builds of PyTorch and torch-npu. Build FlagTree with
+`FLAGTREE_BACKEND=ascend` and the TLE mesh support from
+[FlagTree PR #1968](https://github.com/flagos-ai/FlagTree/pull/1968).
+See the [Ascend example](https://github.com/flagos-ai/FlagMega/tree/main/examples/04-qwen4-35b-a3b/ascend-910-q4_0)
+for the checkpoint and compile command.
 
 ### Distributed (NVIDIA)
 
@@ -111,6 +119,7 @@ target's codegen. The first compile is slower because FlagTree compiles kernels 
 | --- | --- | --- | --- |
 | NVIDIA | `nvidia-sm90`, `nvidia-sm89`, `nvidia-sm120` | H100/H800, L40S/RTX 4090, RTX 50 series | CUDA build |
 | AMD | `amd-gfx1100`, `amd-gfx1201` | RDNA3 (RX 7900 / W7900), RDNA4 (RX 9070) | ROCm build |
+| Ascend | `ascend-910` | Ascend 910B / 910C | CANN with torch-npu |
 | Iluvatar | `iluvatar-bi-v150` | BI-V150 | Vendor build |
 
 The CLI defaults to `--target nvidia-sm90`. Always pass `--target` explicitly in scripts;

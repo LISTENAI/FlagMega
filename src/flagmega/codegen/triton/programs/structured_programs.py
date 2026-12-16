@@ -13,7 +13,7 @@ from math import prod
 
 from flagmega.codegen.triton.abi.function_pool_abi import CALL_RECORD, OFFSET_TABLE, ROW_INDEX, pool_parameter
 from flagmega.codegen.triton.programs.function_programs import _constant
-from flagmega.codegen.triton.programs.kernel_programs import _describe_program_partition, _entry_item_id
+from flagmega.codegen.triton.programs.kernel_programs import _describe_program_partition, _entry_item_id, ascend_program_options
 from flagmega.codegen.triton.programs.loop_carry import loop_copy
 from flagmega.codegen.triton.renderers.norm.norm_q8_sm120_metadata import native_norm_entry
 from flagmega.codegen.triton.package_plan import plain_package_value
@@ -122,7 +122,8 @@ class _StructuredPrograms:
                 p['calls'][0]: p['symbol'] for p in local
                 if p.get('execution_mesh', {}).get('kind') == 'dynamic'
                 or (len(p['calls']) == 1 and p['calls'][0] in split_calls)
-                or (len(p['calls']) == 1 and p.get('tasks_per_owner', 1) > 1 and p['program_kind'] == 'ordinary')
+                or (p.get('tasks_per_owner', 1) > 1 and p['program_kind'] == 'ordinary'
+                    and (len(p['calls']) == 1 or descriptor.get('platform') == 'ascend'))
             }
             projected_events, pending = [], []
             for event in descriptor['entry_events']:
@@ -350,6 +351,7 @@ class _StructuredPrograms:
 
     def invoke_program(self, name, program, launch, environment, path):
         from flagmega.codegen.triton.candidates.recurrent.gdn_sm120 import CONVOLUTION, RECURRENT, VARIANTS
+        launch = {**launch, **ascend_program_options(self.descriptor.get("platform"), program["render_calls"])}
         calls = [call for call in program["render_calls"] if call["variant"] in (*VARIANTS, "sm120_two_pass")
                  or call["family"] in {"gqa_decode_attn", "gdn_fused_q8"}
                  or native_norm_entry(call)]

@@ -12,6 +12,7 @@ from flagmega.importer.qwen4_moe.config import Qwen4MoeConfig
 from flagmega.importer.qwen4_moe.decoder import (
     dense_shared_expert, full_attention, hyper_inject, hyper_mix, linear, linear_attention, packed_moe, ple,
 )
+from flagmega.importer.qwen4_moe.ple_staging import packed_ple_row_bytes
 from flagmega.importer.source import attach_import_source_locations
 from flagmega.ir import DType, F, Module, TupleType, effect, tensor_type, verify_module
 from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
@@ -176,22 +177,23 @@ class Qwen4MoeImporter:
                 paged = self.input("paged_attention_state", importer.paged_config.ref_type, id="paged_state")
                 index = self.input("qsa_index_state", importer.index_config.ref_type, id="qsa_index_state")
                 params = [ids, gdn, paged, index]
+                prefix = importer.model_prefix
                 ple_inputs = {}
-                rows_type = tensor_type("bfloat16", (1, c.ple_embed_dim))
-                if importer.gguf and importer.ple_layers:
-                    width = c.ple_embed_dim // c.ngram_heads
-                    block = block_elements("IQ4_NL")
-                    if width % block:
-                        raise ImporterError("Qwen4 PLE requires complete IQ4_NL blocks per n-gram head.")
-                    rows_type = tensor_type("uint8", (c.ngram_heads, width // block * BLOCK_BYTES["IQ4_NL"]))
                 for layer in importer.ple_layers:
+                    rows_type = tensor_type("bfloat16", (1, c.ple_embed_dim))
+                    encoding = None
+                    if importer.gguf:
+                        key = f"{prefix}layers.{layer}.ple.ple_embedding.weight"
+                        info = importer.checkpoint.tensor_info(key)
+                        row_bytes = packed_ple_row_bytes(info, c.ple_embed_dim // c.ngram_heads)
+                        rows_type = tensor_type("uint8", (c.ngram_heads, row_bytes))
+                        encoding = info.quant_type
                     rows = self.input(f"ple_rows_{layer}", rows_type, id=f"ple_rows_{layer}")
                     history = self.input(f"ple_history_{layer}", tensor_type(importer.activation_dtype, (c.ple_history, c.hc_width)),
                                          id=f"ple_history_{layer}")
-                    ple_inputs[layer] = rows, history
+                    ple_inputs[layer] = rows, history, encoding
                     params.extend((rows, history))
 
-                prefix = importer.model_prefix
                 embedding = self.weight_at(prefix + "embed_tokens.weight", tensor_type("bfloat16", (c.vocab_size,
                                                                                                     c.hidden_size)))
                 hidden = F.nn.embedding(ids, embedding, padding_idx=c.padding_idx, name="token_embedding",
@@ -215,12 +217,12 @@ class Qwen4MoeImporter:
                     kind = c.layer_types[layer]
                     layer_prefix = f"{prefix}layers.{layer}."
                     if layer in ple_inputs:
-                        rows, history = ple_inputs[layer]
-                        if importer.gguf:
+                        rows, history, encoding = ple_inputs[layer]
+                        if encoding is not None:
                             head_ids = [F.builtin.splat_const(tensor_type("int32", (1,)), i)
                                         for i in range(c.ngram_heads)]
                             head_ids = head_ids[0] if len(head_ids) == 1 else F.tensors.concat(*head_ids, axis=0)
-                            rows = F.tensors.reshape(F.nn.embedding(head_ids, rows, weight_encoding="IQ4_NL",
+                            rows = F.tensors.reshape(F.nn.embedding(head_ids, rows, weight_encoding=encoding,
                                                                                  output_data_type=importer.activation_dtype),
                                                      (1, c.ple_embed_dim))
                         weights = {key: self.weight_at(layer_prefix + key, type_) for key, type_ in c.ple_types().items()}

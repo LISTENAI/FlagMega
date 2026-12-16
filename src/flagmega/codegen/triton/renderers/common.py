@@ -11,6 +11,7 @@ from flagmega.codegen.triton.descriptors.descriptor_abi import device_descriptor
 from flagmega.codegen.triton.layout.dimension_expression import emit_dimension
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
+    simplify_active_predicate,
     emit_buffer_pointer,
     emit_global_scalar_offset,
     emit_local_scalar_offset,
@@ -782,6 +783,7 @@ def _scalar_local_domain(
     *,
     row_coordinate: str | None = None,
     reduction_axis: int | None = None,
+    bounded: bool = False,
 ) -> dict[str, object]:
     """Build an owner-local domain whose induction variable counts scalars.
 
@@ -798,6 +800,8 @@ def _scalar_local_domain(
     single-axis suffix, so the default stays byte-identical to the last-axis form.
     """
 
+    # Only use the flat capacity as a proof when the caller guards every
+    # access with an explicit flat tail mask.
     shape = _static_shape(abi, "local_capacity_shape")
     lane_count = int(abi.get("scalar_lane_count", 1))
     if lane_count <= 0:
@@ -841,12 +845,15 @@ def _scalar_local_domain(
         emit_logical_coordinate(abi, axis, local_coordinates)
         for axis in range(len(shape))
     )
+    capacity = prod(shape) * lane_count
+    bounds = {flat_coordinate: capacity} if bounded else None
     return {
-        "capacity": prod(shape) * lane_count,
+        "capacity": capacity,
+        "bounded_vars": bounds,
         "local_coordinates": local_coordinates,
         "logical_coordinates": logical_coordinates,
         "lane_coordinate": lane_coordinate,
-        "active": active,
+        "active": simplify_active_predicate(active, bounded_vars=bounds, _truncating=True) if bounded else active,
     }
 
 
@@ -968,6 +975,7 @@ def _access_in_result_domain(
             operand_abi,
             domain["logical_coordinates"],
             lane_coordinate=lane_coordinate,
+            bounded_vars=domain.get("bounded_vars"),
         )
     if not _same_local_mapping(operand_abi, result_abi):
         distributed = operand_abi.get("distributed_type")
@@ -982,6 +990,7 @@ def _access_in_result_domain(
             # by logical coordinates; it does not require a communication op.
             return emit_local_scalar_offset(
                 operand_abi, domain["logical_coordinates"], lane_coordinate=lane_coordinate,
+                bounded_vars=domain.get("bounded_vars"),
             )
         raise CodegenError(
             "Elementwise local operands use different owner mappings; insert "
@@ -991,6 +1000,7 @@ def _access_in_result_domain(
         operand_abi,
         domain["local_coordinates"],
         lane_coordinate=lane_coordinate,
+        bounded_vars=domain.get("bounded_vars"),
     )
 
 
@@ -1167,6 +1177,22 @@ def _encoder_arguments(raw, family, owned_pool_origins, readonly_device_views):
         if device_views:
             encoder_raw = {**encoder_raw, "readonly_device_views": device_views}
     return encoder_raw
+
+
+def _ascend_encoder_arguments(raw):
+    # Wide byte-pool views on C220 require a conversion through the address.
+    arguments = {**raw, "platform": "ascend"}
+    for group in ("inputs", "outputs", "workspaces"):
+        if group in raw:
+            arguments[group] = [
+                {**formal, "buffers": [
+                    {**binding, "abi": {**binding["abi"], "address_cast": True}}
+                    if binding["abi"]["scalar_dtype"] == "int64" else binding
+                    for binding in formal["buffers"]
+                ]}
+                for formal in raw[group]
+            ]
+    return arguments
 
 
 def _bind_rendered_operands(call, raw, family):

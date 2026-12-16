@@ -1,0 +1,9 @@
+# flagmega-kernel: block_fp8/vocab_gemv platform=ascend architecture=c220
+from flagmega.codegen.triton.renderers.quantized.ascend_vocab_gemv import (
+    planar_q4_0_gemv as _flagmega_ascend_planar_q4_0_gemv,
+    prepare_planar_q4_0_gemv as _flagmega_ascend_prepare_planar_q4_0_gemv,
+    reduce_planar_q4_0_tail as _flagmega_ascend_reduce_planar_q4_0_tail,
+    split_k_planar_q4_0_gemv as _flagmega_ascend_split_k_planar_q4_0_gemv,
+    tiled_planar_q4_0_gemv as _flagmega_ascend_tiled_planar_q4_0_gemv,
+    vocab_gemv as _flagmega_ascend_vocab_gemv,
+)

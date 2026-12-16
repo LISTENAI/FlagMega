@@ -11,6 +11,7 @@ from flagmega.codegen.triton.layout.physical_access import (
 from flagmega.codegen.triton.renderers.tensor.tensor_transform_renderers import _tensor_type
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, Node, local_shard_descriptor
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
 
 
 def last_axis_offset(abi, prefix, scalar):
@@ -56,7 +57,16 @@ def stage_context(raw, definition, weight_parameter, *, partitioned=False):
     weight_k_axis = 3 if partitioned else 2
     scalar_n = int(output["local_capacity_shape"][-1]) * int(output["scalar_lane_count"])
     scalar_k = int(activation["local_capacity_shape"][-1]) * int(activation["scalar_lane_count"])
-    if tuple(weight["local_capacity_shape"][-2:]) != (scalar_n, scalar_k):
+    encoding = attrs.get("weight_encoding")
+    weight_k = scalar_k
+    if encoding is not None:
+        elements = block_elements(encoding)
+        if (partitioned or raw["variant"] != "simt" or scalar_k % elements
+                or any(tuple(binding["abi"]["scalar_storage_strides"])[-1] != 1
+                       for name, binding in operands.items() if name.endswith("_weight"))):
+            raise CodegenError("Native sparse experts require SIMT, complete rows and contiguous packed bytes.")
+        weight_k = scalar_k // elements * BLOCK_BYTES[encoding]
+    if tuple(weight["local_capacity_shape"][-2:]) != (scalar_n, weight_k):
         raise CodegenError("Sparse expert local scalar N/K extents disagree with the weight ABI.")
     block_n, block_k = (int(raw["parameters"][name]) for name in ("block_n", "block_k"))
     weight_block_n = int(attrs["weight_block_n"])
@@ -107,6 +117,9 @@ def stage_context(raw, definition, weight_parameter, *, partitioned=False):
                                        f"tl.load({_pointer(binding)} + ({scale_offset}), mask={{slot_active}}, other=1)[:, None]")
         else:
             raise CodegenError(f"Sparse expert scale {name!r} must have rank 2 or 3.")
+    if raw.get("platform") == "ascend" and (
+            block_scale_loads or weight["scalar_dtype"] == "float8_e4m3fn"):
+        raise CodegenError("Ascend sparse expert SIMT projections require materialized floating-point weights and scales.")
     context = {
         "pointers": {name: _pointer(binding)
                      for name, binding in operands.items()},
@@ -130,6 +143,7 @@ def stage_context(raw, definition, weight_parameter, *, partitioned=False):
         "expert_offset": emit_local_scalar_offset(operands["router_expert_ids"]["abi"], ("_fm_token", "_fm_route")),
         "scale_offsets": scale_offsets,
         "block_scale_loads": block_scale_loads,
+        "weight_encoding": encoding,
         "weight_block_k": weight_block_k,
         "groups_per_tile": groups_per_tile,
     }

@@ -6,11 +6,11 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir.types import DType
 from flagmega.ir.model import tensor_type
 
-BLOCK_BYTES = {"IQ4_NL": 18, "IQ4_XS": 136, "Q4_K": 144, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34}
+BLOCK_BYTES = {"IQ4_NL": 18, "IQ4_XS": 136, "Q4_0": 18, "Q4_K": 144, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34}
 
 
 def block_elements(encoding):
-    return 32 if encoding in {"IQ4_NL", "Q8_0"} else 256
+    return 32 if encoding in {"IQ4_NL", "Q4_0", "Q8_0"} else 256
 
 
 def matrix_width(weight, encoding):
@@ -75,10 +75,12 @@ def decode_native_rows(weight, encoding, *, logical_k=None, return_group_minima=
     if encoding in ("IQ4_NL", "IQ4_XS"):
         values = torch.tensor([-127, -104, -83, -65, -49, -35, -22, -10,
                                1, 13, 25, 38, 53, 69, 89, 113], device=weight.device, dtype=torch.float32)
-    if encoding == "IQ4_NL":
+    if encoding in {"Q4_0", "IQ4_NL"}:
         packed = blocks[..., 2:].long()
+        # Low nibbles occupy the first half of each block, high nibbles the second.
         codes = torch.cat((packed & 15, packed >> 4), dim=-1)
-        return (d * values[codes]).reshape(weight.shape[0], k)
+        decoded = codes.float() - 8 if encoding == "Q4_0" else values[codes]
+        return (d * decoded).reshape(weight.shape[0], k)
     group = torch.arange(8, device=weight.device)
     if encoding == "IQ4_XS":
         low = (blocks[..., 4:8].long()[..., group // 2] >> (4 * (group % 2))) & 15

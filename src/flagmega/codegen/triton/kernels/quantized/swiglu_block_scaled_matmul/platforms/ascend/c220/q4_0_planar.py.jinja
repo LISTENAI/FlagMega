@@ -1,0 +1,78 @@
+{# Copyright 2026 FlagOS Contributors. SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: swiglu_block_scaled_matmul/q4_0_planar platform=ascend architecture=c220
+from flagmega.codegen.triton.renderers.quantized.ascend_small_block_proj import planar_q4_matrix as _flagmega_planar_q4_matrix, planar_q4_source as _flagmega_planar_q4_source
+from flagmega.codegen.triton.renderers.quantized.ascend_shared_expert_planar import shared_expert_source as _flagmega_shared_expert_source, shared_expert_split_k as _flagmega_shared_expert_split_k, shared_expert_tile as _flagmega_shared_expert_tile
+
+{% for call in render_calls if call.family == "swiglu_block_scaled_matmul" and call.variant == "q4_0_planar" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% set activation, gate_weight, up_weight, result = call.pointers %}
+    program = tl.program_id(0)
+{% if call.swiglu_phase == "partials" %}
+{% set plan = call.swiglu_split_k %}
+    sibling = program // {{ plan.tiles * plan.splits }}
+    tile = program // {{ plan.splits }} % {{ plan.tiles }}
+    split = program % {{ plan.splits }}
+{% if plan.weight_base %}
+    offset = tl.where(sibling == 0, {{ plan.weight_offsets[0] }}, {{ plan.weight_offsets[1] }})
+    weight = {{ plan.weight_base }}.to(tl.pointer_type(tl.float16)) + offset
+    value = _flagmega_shared_expert_split_k({{ activation }}, weight, tile, split,
+                                 {{ call.n }}, {{ call.k }}, {{ call.tile_n }}, {{ plan.splits }})
+{% else %}
+    if sibling == 0:
+        value = _flagmega_shared_expert_split_k({{ activation }}, {{ gate_weight }}, tile, split,
+                                     {{ call.n }}, {{ call.k }}, {{ call.tile_n }}, {{ plan.splits }})
+    else:
+        value = _flagmega_shared_expert_split_k({{ activation }}, {{ up_weight }}, tile, split,
+                                     {{ call.n }}, {{ call.k }}, {{ call.tile_n }}, {{ plan.splits }})
+{% endif %}
+    cols = tile * {{ call.tile_n }} + tl.arange(0, {{ call.tile_n }})
+    tl.store({{ plan.partials }} + (sibling * {{ plan.splits }} + split) * {{ call.n }} + cols, value)
+{% elif call.swiglu_phase == "finalize" %}
+{% set plan = call.swiglu_split_k %}
+    cols = program * {{ call.tile_n }} + tl.arange(0, {{ call.tile_n }})
+    splits = tl.arange(0, triton.next_power_of_2({{ plan.splits }}))
+    addresses = {{ plan.partials }} + splits[:, None] * {{ call.n }} + cols[None, :]
+    active = splits[:, None] < {{ plan.splits }}
+    gate = tl.sum(tl.load(addresses, active, 0), 0)
+    up = tl.sum(tl.load(addresses + {{ plan.splits * call.n }}, active, 0), 0)
+    tl.store({{ result }} + cols, (gate * tl.sigmoid(gate)) * up)
+{% elif call.tiled %}
+{% set tiles = call.n // call.tile_n %}
+{% if tiles < call.tasks %}
+    if program < {{ tiles }}:
+        lo, hi, bias = _flagmega_shared_expert_source({{ activation }}, {{ call.k }}, {{ call.fp16_codes }})
+{% else %}
+    lo, hi, bias = _flagmega_shared_expert_source({{ activation }}, {{ call.k }}, {{ call.fp16_codes }})
+{% if tiles > call.tasks %}
+    for tile in tl.range(program, {{ tiles }}, {{ call.tasks }}):
+{% endif %}
+{% endif %}
+{% filter indent(4 if tiles != call.tasks else 0, first=True) %}
+    offset = {{ "tile" if tiles > call.tasks else "program" }} * {{ call.tile_n }}
+    gate = _flagmega_shared_expert_tile(lo, hi, bias, {{ gate_weight }}, offset,
+                              {{ call.n }}, {{ call.k }}, {{ call.tile_n }}, {{ call.block_k }}, {{ call.fp16_codes }})
+    up = _flagmega_shared_expert_tile(lo, hi, bias, {{ up_weight }}, offset,
+                            {{ call.n }}, {{ call.k }}, {{ call.tile_n }}, {{ call.block_k }}, {{ call.fp16_codes }})
+    tl.store({{ result }} + offset + tl.arange(0, {{ call.tile_n }}), (gate * tl.sigmoid(gate)) * up)
+{% endfilter %}
+{% else %}
+    base = {{ call.n // call.tasks }}
+    remainder = {{ call.n % call.tasks }}
+    start = program * base + tl.minimum(program, remainder)
+    end = start + base + (program < remainder).to(tl.int32)
+    lo, hi = _flagmega_planar_q4_source({{ activation }}, {{ call.k }})
+{% if call.tile < call.chunk %}
+    for offset in tl.range(start, end, {{ call.tile }}):
+{% else %}
+    offset = start
+{% endif %}
+{% filter indent(4 if call.tile < call.chunk else 0, first=True) %}
+    rows = offset + tl.arange(0, {{ call.tile }})
+    active = rows < end
+    gate = _flagmega_planar_q4_matrix(lo, hi, {{ gate_weight }}, rows, active, {{ call.n }}, {{ call.k }}, {{ call.block_k }}, False)
+    up = _flagmega_planar_q4_matrix(lo, hi, {{ up_weight }}, rows, active, {{ call.n }}, {{ call.k }}, {{ call.block_k }}, False)
+    tl.store({{ result }} + rows, (gate * tl.sigmoid(gate)) * up, active)
+{% endfilter %}
+{% endif %}
+{% endfor %}
