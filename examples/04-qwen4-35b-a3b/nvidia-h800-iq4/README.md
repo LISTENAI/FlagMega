@@ -153,30 +153,30 @@ python "$WORK_DIR/benchmark.py" "$WORK_DIR/.local/repro-artifact" \
   --output "$WORK_DIR/.local/repro-benchmark.json"
 ```
 
-### Synthetic decode performance gate
+### Full-model random-weight decode performance gate
 
-The decode gate uses a two-layer Qwen4 GGUF fixture with seeded local random weights. It
-covers native IQ4_XS routed experts, GDN, QSA and the PLE sidecar. A fresh checkout can
-compile and verify the fixture without model files, a tokenizer, or a published IR.
+The gate generates the 40-layer Qwen4-35B-A3B IQ4_XS GGUF and its IQ4_NL PLE
+sidecar locally with seed 2026. The checkpoint uses the same tensor shapes and
+quantization layout as the example and needs no model download.
 
 From the repository root with the NVIDIA FlagTree build and `flagmega[gguf]` installed:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   python -m tests.qwen4.performance_gate \
-  --baseline tests/qwen4/performance_baseline_h800.json \
   --candidate-revision "$FLAGTREE_REVISION" \
   --candidate-flagmega "$(git rev-parse HEAD)"
 ```
 
-The gate checks finite logits and greedy token selection for 228 steps before timing.
-Each of five runs measures 100 batch-one greedy decode steps after 128 warmup steps,
-including runtime PLE staging and GPU synchronization. The gate fails if the median is
-more than 10% above the median for the matching GPU.
-FlagTree runs the gate on its existing H100 runner with the
-[H100 baseline](../../../tests/qwen4/performance_baseline.json).
-The command above uses the [local H800 baseline](../../../tests/qwen4/performance_baseline_h800.json),
-recorded at 1980 MHz SM and 2619 MHz memory application clocks.
+The default [H100 baseline](../../../tests/qwen4/performance_baseline.json) is
+measured on the FlagTree CI runner. To measure a matching baseline on an H800,
+use `--record-baseline /path/to/baseline.json --flagtree-build "build details"`
+and then pass the recorded file to `--baseline`.
+
+The gate checks finite logits and greedy token selection for 228 steps before
+timing. Each of five runs measures 100 batch-one decode steps after 128 warmup
+steps, including PLE staging and GPU synchronization. The gate fails if the
+candidate median exceeds the matching baseline by more than 10%.
 
 ---
 

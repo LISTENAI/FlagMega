@@ -1,7 +1,9 @@
 {
-  "source": "https://github.com/flagos-ai/FlagTree/actions/runs/49108152560",
+  "source": "https://github.com/flagos-ai/FlagTree/actions/runs/49951240927",
   "workload": {
-    "model": "Qwen4 IQ4_XS two-layer GGUF fixture v1",
+    "model": "Qwen4-35B-A3B IQ4_XS 40-layer random GGUF v1",
+    "target": "nvidia-sm90",
+    "topology": null,
     "weight_seed": 2026,
     "prompt_token": 17,
     "warmup_tokens": 128,
@@ -16,15 +18,15 @@
     null,
     null
   ],
-  "flagtree_revision": "f1228b4b55766a8e876e0b590c9a550893022a85",
-  "flagtree_build": "NVIDIA CI wheel (COMPILE_KERNEL=1, DIST_DEV=1)",
-  "flagmega_revision": "e000621be4a54c9e3209abb4e6e42735fa1229a4",
-  "artifact_semantic_hash": "190849a42898fc2faa5ff671f18b77869f7553b51db289bb8a893d29430c8b2f",
+  "flagtree_revision": "009b9247837d7eab2d2a4eefe5df87bf626acc20",
+  "flagtree_build": "NVIDIA CI (COMPILE_KERNEL=1, DIST_DEV=1, FLAGCX_RECOMPILE=ON)",
+  "flagmega_revision": "e7ff36d94950f7312a75643028fa4bf4e81b5865",
+  "artifact_semantic_hash": "47fb4dea5df8b0ae7a0b45e6a869d39faf3ba80de6b0ce5faa6d974c7d310872",
   "samples_ms_per_token": [
-    3.4960806742310524,
-    3.5592360142618418,
-    3.5237658116966486,
-    3.511982085183263,
-    3.569329585880041
+    3.9255777467042208,
+    3.908975049853325,
+    3.92041920684278,
+    3.914691498503089,
+    3.9038075413554907
   ]
 }

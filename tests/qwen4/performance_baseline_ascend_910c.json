@@ -1,0 +1,31 @@
+{
+  "source": "https://github.com/flagos-ai/FlagTree/actions/runs/49951240927",
+  "workload": {
+    "model": "Qwen4-35B-A3B Q4_0 40-layer random GGUF v1",
+    "target": "ascend-910",
+    "topology": "ascend-910c-24aic",
+    "weight_seed": 2026,
+    "prompt_token": 17,
+    "warmup_tokens": 128,
+    "timed_tokens": 100,
+    "metric": "synchronized greedy decode ms/token"
+  },
+  "gpu": "Ascend910_9382",
+  "driver": "25.5.0",
+  "pytorch": "2.10.0+cpu",
+  "torch_npu": "2.10.0.post2",
+  "cann": "9.1.0",
+  "cube_cores": 24,
+  "vector_cores": 48,
+  "flagtree_revision": "009b9247837d7eab2d2a4eefe5df87bf626acc20",
+  "flagtree_build": "Ascend CI (FLAGTREE_BACKEND=ascend, ASCEND_CUSTOM_OPS_ARCH_FAMILIES=c220)",
+  "flagmega_revision": "e7ff36d94950f7312a75643028fa4bf4e81b5865",
+  "artifact_semantic_hash": "4a239233b3b5050bef07642b69e2502780e2d748d9a17d06db8a0d8b9ef5ca14",
+  "samples_ms_per_token": [
+    14.799420102499425,
+    15.404529799707234,
+    14.964812998659909,
+    14.861151799559593,
+    14.962989799678326
+  ]
+}

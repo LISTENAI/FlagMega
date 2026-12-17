@@ -38,16 +38,17 @@ def test_runs_all_selected_gates_and_writes_one_table(tmp_path, monkeypatch, cap
         return SimpleNamespace(returncode=status)
 
     monkeypatch.setattr(run_gates.__globals__["subprocess"], "run", run)
-    args = SimpleNamespace(model=["qwen3", "qwen4"], candidate_revision="tree", candidate_flagmega="mega")
+    args = SimpleNamespace(model=["qwen3", "qwen4", "qwen4-ascend"], candidate_revision="tree", candidate_flagmega="mega")
     assert run_gates(args) == bool(first_status)
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert calls[0][1] == "examples/02-qwen3-1.7b/benchmark/performance_gate.py"
     assert (SCRIPT.parents[1] / calls[0][1]).is_file()
     assert calls[1][1:3] == ["-m", "tests.qwen4.performance_gate"]
+    assert calls[2][1:5] == ["-m", "tests.qwen4.performance_gate", "--target", "ascend-910"]
     table = summary.read_text()
     assert table in capsys.readouterr().out
     assert table.count("| Model |") == 1
-    assert ("| Qwen4 IQ4_XS | NVIDIA H100 80GB HBM3 (`nvidia-sm90`) | "
+    assert ("| Qwen4-35B-A3B IQ4_XS | NVIDIA H100 80GB HBM3 (`nvidia-sm90`) | "
             "1.000000 | 1.000000 | +0.00% | 10% | Pass |") in table
     qwen3 = next(line for line in table.splitlines() if line.startswith("| Qwen3"))
     assert qwen3.endswith(("Pass |", "Fail |", "Error |")[first_status])
