@@ -1,3 +1,5 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Check structural shape contracts and the derived kernel geometry."""
 
 import re
@@ -86,6 +88,42 @@ def test_router_geometry(tmp_path, hidden, experts, tile):
     result, source = render(graph(build), tmp_path)
     assert result["kernels"][0]["grid"] == [experts, 1, 1]
     assert f", {hidden}, {tile})" in source
+
+
+def test_bf16_router_uses_four_rows_per_cta(tmp_path):
+    def build(module):
+        x = module.input("x", fm.tensor_type("float32", (1, 2048)))
+        w = module.input("w", fm.tensor_type("bfloat16", (256, 2048)))
+        y = fm.F.nn.fp32_router_logits(x, w, name="router", metadata={"execution_mesh": (1,)})
+        module.function("main", (x, w), (fm.F.math.add(y, y),))
+
+    result, source = render(graph(build), tmp_path)
+    assert result["kernels"][0]["grid"] == [64, 1, 1]
+    assert "router_four_rows_k256(" in source
+
+
+@pytest.mark.gpu
+def test_bf16_router_preserves_fp32_reduction_and_expert_ids():
+    import torch
+
+    from flagmega.codegen.triton.renderers.moe.fp32_router_logits_renderer import (
+        router_four_rows_k256, router_row_k256,
+    )
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires NVIDIA SM120")
+    generator = torch.Generator(device="cuda").manual_seed(170)
+    weights = torch.randn((256, 2048), device="cuda", dtype=torch.bfloat16, generator=generator)
+    legacy_weights = weights.float()
+    reference = torch.empty(256, device="cuda")
+    actual = torch.empty_like(reference)
+    for _ in range(4):
+        x = torch.randn(2048, device="cuda", generator=generator)
+        router_row_k256[(256,)](x, legacy_weights, reference, 2048, 256, num_warps=4, enable_fp_fusion=False)
+        kernel = router_four_rows_k256[(64,)](x, weights, actual, 2048, num_warps=4, enable_fp_fusion=False)
+        assert kernel.n_spills == 0
+        assert torch.equal(reference.view(torch.int32), actual.view(torch.int32))
+        assert torch.equal(reference.topk(8).indices, actual.topk(8).indices)
 
 
 @pytest.mark.nvidia

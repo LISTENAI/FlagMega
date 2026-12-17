@@ -9,13 +9,14 @@ from flagmega import ir as fm
 from flagmega.codegen.triton import render_triton_package
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagmega.options import CompileOptions
 from flagmega.selection import apply_plan, override_plan
-from tests.codegen.triton.kernels.block_fp8.test_dequantized_runtime import _artifact, _require_sm90, _run
+from tests.codegen.triton.kernels.block_fp8.test_dequantized_runtime import _artifact, _run
 
 CANDIDATE = "tir.block_fp8.q6_k_dp4a_q8"
 
 
-def projection(k=512, n=32):
+def projection(k=512, n=32, *, paired=False):
     class Projection(fm.Module):
         def forward(self):
             value = self.input("value", fm.tensor_type("float32", (1, k)), id="value")
@@ -23,7 +24,8 @@ def projection(k=512, n=32):
             scale = self.input("scale", fm.tensor_type("float32", (n, k // 256)), id="scale")
             result = fm.F.math.block_scaled_matmul(
                 value, weight, scale, weight_encoding="Q6_K", weight_block_n=1, weight_block_k=256,
-                activation_quantization="ggml_q8_1", name="projection", metadata={"execution_mesh": (1,)},
+                activation_quantization="ggml_q8_1", paired_swiglu=paired, name="projection",
+                metadata={"execution_mesh": (1,)},
             )
             self.function("main", (value, weight, scale), (result,))
 
@@ -52,11 +54,15 @@ def test_prepared_q6_k_geometry(tmp_path, warps, cap):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("k,n", [(512, 32), (2048, 256)])
-@pytest.mark.parametrize("offset", [0, 1])
-def test_prepared_q6_k_parity(tmp_path, k, n, offset):
-    _require_sm90()
-    module = projection(k, n)
+@pytest.mark.parametrize(("k", "n", "offset", "paired"), [
+    (512, 32, 0, False), (512, 32, 1, False), (2048, 256, 0, False), (2048, 256, 1, False),
+    pytest.param(2048, 32, 0, True, id="paired-swiglu"),
+])
+def test_prepared_q6_k_parity(tmp_path, k, n, offset, paired):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((9, 0), (12, 0)):
+        pytest.skip("CUDA SM90 or SM120 is required")
+    target = "nvidia-sm120" if torch.cuda.get_device_capability() == (12, 0) else "nvidia-sm90"
+    module = projection(k, n, paired=paired)
     generator = torch.Generator().manual_seed(621)
     value = torch.randn((1, k), generator=generator)
     value[:, :32] = 0
@@ -69,5 +75,7 @@ def test_prepared_q6_k_parity(tmp_path, k, n, offset):
     packed = storage[offset:].reshape(n, -1)
     packed.copy_(values["weight"])
     values["weight"] = packed
-    actual = _run(_artifact(tmp_path, module, CANDIDATE), values, (1, n), "float32")
+    options = CompileOptions(target=target, codegen_backend="triton")
+    actual = _run(_artifact(tmp_path, module, CANDIDATE, options=options, target=target),
+                  values, (1, n // 2 if paired else n), "float32")
     torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-4)

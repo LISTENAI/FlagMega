@@ -9,6 +9,9 @@ from flagmega.ir.launch_recipe import TaskLaunchRecipe
 
 PERSISTENT_ROW_SCHEMA = 'flagmega.r006-glu-persistent-row/v1'
 
+# Sealed single-CTA GDN launches from before channel tiling was introduced.
+UNTILED_GDN_NUMERICAL_CONTRACTS = frozenset({"qwen4-modelopt-nvfp4-decode"})
+
 # Explicit shape/mode and launch qualifications. The GLU entry preserves R038.
 # Entries are (family, N, K, MODE, max_ctas, ctas_per_sm).
 STATIC_PREFETCH_QUALIFICATIONS = {

@@ -93,7 +93,10 @@ def _workload(context, family):
             width = weight[-2]
         elif family == "dense_matmul_glu" and len(inputs) > 2:
             weight_bytes += _bytes(inputs[2], rows)
-        projections = 2 if family in ("routed_bank_gate_up", "dense_matmul_glu", "swiglu_block_scaled_matmul") else 1
+        projections = 2 if (
+            family in ("routed_bank_gate_up", "dense_matmul_glu", "swiglu_block_scaled_matmul")
+            or attrs.get("paired_swiglu")
+        ) else 1
         return Workload(read_bytes, write_bytes, rows * width * reduction * routes * projections,
                         rows, width, reduction, routes, activation, weight_bytes)
     if family == "gdn_recurrent" and inputs and isinstance(inputs[0], RefType):
@@ -176,6 +179,13 @@ def _grid(context, impl, params, work, topology, geometry):
     if isinstance(context, CostContext):
         mesh = effective_execution_mesh(context.module, context.node)
         owners = mesh.fixed_size if mesh is not None else None
+        if params.get("int8_reuse_rows") and owners in (None, 1):
+            from flagmega.codegen.triton.programs.kernel_programs import int8_gemv_task_geometry
+
+            tasks = int8_gemv_task_geometry(work.rows, work.width, work.reduction,
+                                           reuse_rows=True, shape_tuning=params.get("int8_shape_tuning", False))
+            if tasks is not None:
+                return tasks[0]
         tile = params.get("dp4a_tile_n") or (params["tile_n"] if params.get("q6_k_dp4a") else None)
         if tile and owners in (None, 1):
             return ceil(work.width / tile) * work.routes
@@ -502,6 +512,11 @@ def choose_best_launch_geometry(module, node, target, base_candidate, candidates
                 ))):
             cost = score_implementation(context, impl, geometry=geometry, workload=workload)
             if isfinite(cost):
+                if (module.metadata.get("dense_projection_encoding") == "Q6_K"
+                        and base_candidate.parameters.get("prequantize_q8_1")
+                        and (geometry.num_warps, geometry.maxnreg) == (4, 64)):
+                    # Two-warps at 64 registers spills in the QSA call frame.
+                    return candidate.id
                 alternatives.append((cost, candidate.id))
     if alternatives:
         cost, winner = min(alternatives)

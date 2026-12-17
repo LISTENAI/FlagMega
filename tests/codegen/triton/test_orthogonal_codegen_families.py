@@ -1,3 +1,5 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Regression coverage for independent format, launch, and transport dimensions."""
 
 from pathlib import Path
@@ -62,6 +64,46 @@ def test_routed_hidden_q8_shape():
     assert RoutedExpertsHiddenQ8.infer_type(
         (SimpleNamespace(type=tensor_type("float32", (1, 2048))),), {}
     ) == tensor_type("uint8", (1, 64, 36))
+
+
+def test_nvfp4_routed_stages_share_one_buffer_owner_on_sm120():
+    from flagmega import ir
+    from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout
+    from flagmega.ir.execution_mesh import ExecutionMesh, node_execution_mesh, placement_for_execution_mesh
+    from flagmega.ir.ops.core import construction_scope
+    from flagmega.passes.auto_distributed.independent_task_domain import apply_independent_task_domains
+    from flagmega.targets import NvidiaSm120Target
+
+    layout = NVFP4ExpertLayout(1, 3, 2, 256, 32, 1)
+    builder = ir.IRBuilder(dialect="high_level", stage="imported")
+    cold = builder.var("cold", ir.tensor_type("uint8", (layout.slot_bytes * 2,)))
+    resident = builder.var("resident", ir.tensor_type("uint8", (layout.slot_bytes,)))
+    layers = builder.var("layers", ir.tensor_type("int64", (1, 18)))
+    offsets = builder.var("offsets", ir.tensor_type("int64", (1, 3, 2)))
+    ids = builder.var("ids", ir.tensor_type("int32", (1, 2)))
+    hidden = builder.var("hidden", ir.tensor_type("float32", (1, 256)))
+    scores = builder.var("scores", ir.tensor_type("float32", (1, 2)))
+    with construction_scope(builder):
+        stage = ir.F.nn.routed_experts_gather(
+            cold, layers, offsets, ids, layer_id=0, stage_slot_bytes=layout.slot_bytes,
+            hidden_dim=256, intermediate_dim=32, gate_weight_encoding="NVFP4", down_weight_encoding="NVFP4",
+        )
+        common = (resident, stage, layers, offsets, ids)
+        gate_up = ir.F.nn.routed_experts_nvfp4_gate_up(*common, hidden, layer_id=0, intermediate_dim=32)
+        down = ir.F.nn.routed_experts_nvfp4_down(*common, gate_up, layer_id=0, hidden_dim=256)
+        result = ir.F.nn.routed_experts_combine(down, scores)
+    builder.function("main", (cold, resident, layers, offsets, ids, hidden, scores), (result,))
+
+    target = NvidiaSm120Target()
+    placement, = target.options.placements
+    assert placement.physical_level_size("b") > 1
+    module = apply_independent_task_domains(builder.build(entry="main"), target)
+    for routed in (stage, gate_up, down, result):
+        node = module.node_map[routed.id]
+        mesh = node_execution_mesh(node)
+        assert mesh == ExecutionMesh.dynamic()
+        assert node.metadata["kernel_program_kind"] == "ordinary"
+        assert placement_for_execution_mesh(placement, mesh).physical_level_size("b") == 1
 
 
 def test_channel_driven_template():

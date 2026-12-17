@@ -1,6 +1,7 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "rms_norm_rope" %}
+{% set input_round_dtype = call.input_round_dtype | default(none) %}
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
@@ -10,6 +11,9 @@ def {{ call.symbol }}({{ call.signature }}):
     valid = dim < {{ call.head_dim }}
     value = tl.load({{ call.value }} + head * {{ call.value_strides[-2] }} + dim * {{ call.value_strides[-1] }},
                     valid, 0).to(tl.float32)
+{% if input_round_dtype %}
+    value = value.to({{ input_round_dtype }}).to(tl.float32)
+{% endif %}
     squares = value * value
 {% if call.compute_profile == "ggml_f32_v1" %}
     variance = (tl.sum(squares.to(tl.float64)) / {{ call.head_dim }}).to(tl.float32)
@@ -21,7 +25,7 @@ def {{ call.symbol }}({{ call.signature }}):
     weight = tl.load({{ call.weight }} + dim * {{ call.weight_stride }}, valid, 0).to(tl.float32)
     norm = value * inverse
 {% if call.round_before_scale %}
-    norm = norm.to({{ call.value }}.dtype.element_ty).to(tl.float32)
+    norm = norm.to({{ input_round_dtype or call.value ~ ".dtype.element_ty" }}).to(tl.float32)
 {% endif %}
     norm *= weight + {{ call.weight_bias }}
 {% if call.bias %}

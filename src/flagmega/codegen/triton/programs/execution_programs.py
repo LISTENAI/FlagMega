@@ -4,6 +4,7 @@
 from collections.abc import Mapping
 from dataclasses import replace
 from functools import cache
+from math import prod
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir import DistributedType, TupleType, local_tensor_type
@@ -80,8 +81,12 @@ def _tile_one_owner_programs(module, target, kernels):
                 or request["num_warps"] in (4, tasks[call].num_warps)
             )
         }
+        base_grid = tuple(request.get('grid', ()))
+        owner_count = base_grid[0] if len(base_grid) == 3 and base_grid[1:] == (1, 1) else 0
+        if owner_count != 1:
+            tiled_calls = {call for call in tiled_calls if tasks[call].symbol_kind in ('int8_gemv', 'nvfp4_gemv')}
         if ('tasks_per_owner' in request or 'launch_recipe' in request
-                or tuple(request.get('grid', ())) != (1, 1, 1)
+                or not owner_count
                 or request.get('requires_grid_wide_sync') is not None
                 or not tiled_calls):
             programs.append(dict(request))
@@ -89,8 +94,8 @@ def _tile_one_owner_programs(module, target, kernels):
         mesh_fields = {}
         if 'execution_mesh' in request:
             mesh, placement = verify_program_mesh(module, request)
-            if (mesh.kind is not ExecutionMeshKind.FIXED or mesh.fixed_size != 1 or mesh.mapping != 'row_major'
-                    or placement.physical_level_size('b') != 1):
+            if (mesh.kind is not ExecutionMeshKind.FIXED or mesh.fixed_size != owner_count
+                    or mesh.mapping != 'row_major' or placement.physical_level_size('b') != owner_count):
                 programs.append(dict(request))
                 continue
             mesh_fields['program_kind'] = KernelProgramKind.ORDINARY.value
@@ -117,7 +122,7 @@ def _tile_one_owner_programs(module, target, kernels):
                 symbol = request['symbol']
             compile_fields = {'maxnreg': cap} if cap is not None and 'maxnreg' not in request else {}
             programs.append(dict(request, symbol=symbol, calls=(call,),
-                                 grid=(cut.task_count, 1, 1), num_warps=cut.num_warps,
+                                 grid=(owner_count * cut.task_count, 1, 1), num_warps=cut.num_warps,
                                  tasks_per_owner=cut.task_count, **call_fields, **compile_fields))
             if call in vectorized:
                 vectorized_calls.append(call)
@@ -241,6 +246,10 @@ def _execution_policy(module, node, default):
                 or geometry != expected or parameters.get('program_owner_mapping') != 'x-fast'):
             raise IRVerificationError('Explicit fixed grid differs from its declared physical mesh/mapping.',
                                       stage=module.stage, node_id=node.id)
+    from flagmega.codegen.triton.renderers.moe.routed import NATIVE_FAMILIES, launch_grid
+    family = dispatch.microkernel.family if dispatch is not None and dispatch.microkernel is not None else None
+    if family in NATIVE_FAMILIES:
+        return mesh, KernelProgramKind.ORDINARY, 4, None, launch_grid(family, dispatch, node, module.node_map), None
     static_shared = node.metadata.get("kernel_enable_static_shared")
     from flagmega.codegen.triton.renderers.quantized.iq4_q8_sm120 import ORDINARY_VARIANTS
     if parameters.get("variant") in ORDINARY_VARIANTS:
@@ -253,13 +262,41 @@ def _execution_policy(module, node, default):
 
 
 def _isolated_native(node):
+    from flagmega.codegen.triton.renderers.moe.routed import NATIVE_FAMILIES
     from flagmega.codegen.triton.candidates.recurrent.gdn_sm120 import VARIANTS
     from flagmega.codegen.triton.renderers.norm.norm_q8_sm120_metadata import native_norm_entry
 
     parameters = node.attrs.get("parameters", {})
     return (parameters.get("variant") in (*VARIANTS, "sm120_two_pass")
             or parameters.get("family") in {"gqa_decode_attn", "gdn_fused_q8", "paged_attention_split"}
+            or parameters.get("family") in NATIVE_FAMILIES
             or native_norm_entry(parameters) is not None)
+
+
+def _has_tiled_weight_only_gemv(module, members):
+    from flagmega.codegen.triton.programs.kernel_programs import int8_gemv_task_geometry, nvfp4_gemv_task_geometry
+    from flagmega.ir import VectorType
+
+    for node in members:
+        parameters = node.attrs.get("parameters", {})
+        nvfp4 = parameters.get("nvfp4_gemv", False)
+        if not nvfp4 and not parameters.get("int8_chunk_k"):
+            continue
+        value = module.node_map[node.inputs[0]].type
+        source = local_tensor_type(value) if isinstance(value, DistributedType) else value
+        output = local_tensor_type(node.type) if isinstance(node.type, DistributedType) else node.type
+        owners = node.type.placement.physical_level_size('b') if isinstance(node.type, DistributedType) else 1
+        if not all(dim.is_fixed for dim in (*source.shape, *output.shape)):
+            continue
+        lanes = output.dtype.lanes if isinstance(output.dtype, VectorType) else ()
+        rows, width = (dim.fixed_value for dim in output.shape)
+        k, width = source.shape[-1].fixed_value, width * prod(lanes)
+        if (nvfp4_gemv_task_geometry(rows, width, k) if nvfp4
+                else int8_gemv_task_geometry(rows, width, k, owners,
+                                             shape_tuning=parameters.get("int8_shape_tuning", False),
+                                             reuse_rows=parameters.get("int8_reuse_rows", False))):
+            return True
+    return False
 
 
 def _root_unit(module, node, kernels, default, function_name=None, *, structured=False):
@@ -277,6 +314,7 @@ def _root_unit(module, node, kernels, default, function_name=None, *, structured
         raise IRVerificationError('Execution region policy differs from its call closure; replan distribution.',
                                   stage=module.stage, node_id=node.id)
     if (structured or first[0].fusion_key is None or any(policy != first for policy in policies[1:])
+            or _has_tiled_weight_only_gemv(module, members)
             or any(_isolated_native(member) for member in members)):
         from flagmega.ir.program_execution import CallInvocation, loop_invocation
         return (loop_invocation(module, node) if node.op == 'control.for'
@@ -555,6 +593,9 @@ def plan_execution_programs(module, target, kernels):
             for dispatch in (kernel_dispatch_for_call(module, module.node_map[node.id]),)
         )
     metadata = {**module.metadata, 'kernel_program_partition': programs}
+    if (getattr(target, 'codegen_architecture', None) == 'sm120'
+            and metadata.get('expert_bank', {}).get('nvfp4') is not None):
+        metadata.update(nvfp4_expert_cache=True, nvfp4_routed_full_k=True)
     if ordinary_decode:
         metadata['sm120_ordinary_decode'] = True
     if launch.get('grid_mesh') is None and (ordinary_decode or isolated):

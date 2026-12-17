@@ -666,6 +666,28 @@ def test_artifact_runner_profiles_the_qwen4_logits_token_state_abi(monkeypatch):
     assert ran == [(logits, next_token, token_input, state)]
 
 
+def test_artifact_runner_resets_host_staged_buffers_in_place(monkeypatch):
+    token, state, logits, next_token = object(), object(), object(), object()
+    calls = []
+
+    def allocate():
+        calls.append("allocate")
+        return state
+
+    runtime = SimpleNamespace(
+        result_kind="host_staged_logits_token_state",
+        create_state=allocate,
+        reset_state=lambda value: calls.append(("reset", value)),
+        create_outputs=lambda: (logits, next_token),
+        prepare=lambda ids, value, **kw: calls.append((ids, value, kw)),
+    )
+    runner = artifact_runner(monkeypatch, runtime, {"input.pt": token})
+    runner.reset()
+    runner.reset()
+    prepare = (token, state, {"logits": logits, "next_token": next_token})
+    assert calls == ["allocate", prepare, ("reset", state), prepare]
+
+
 def test_artifact_runner_refuses_a_bundle_missing_an_argument(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

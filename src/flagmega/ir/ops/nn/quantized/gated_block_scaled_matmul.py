@@ -11,10 +11,9 @@ from flagmega.ir.distributed_type import SBPSplit
 from flagmega.ir.distributed_type import scale_split_units
 from flagmega.ir.ops.core import _local_cost_type
 from flagmega.ir.ops.math._matmul_cost import matmul_cost_factors
-from flagmega.ir.ops.math._quantized import BLOCK_BYTES, aligned_quantized_split
 from flagmega.ir.ops.core import OpDefinition, attribute_parameter, input_parameter, op_definition
 from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
-from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES, aligned_quantized_split, block_elements
 from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType
 

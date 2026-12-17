@@ -72,23 +72,30 @@ def plan_function_memory(
         )
 
     promoted: list[str] = []
+    partition = module.metadata.get("kernel_program_partition", ())
     programs_by_call = {
         call: program["symbol"]
-        for program in module.metadata.get("kernel_program_partition", ())
+        for program in partition
         for call in program["calls"]
+    }
+    persistent_programs = {
+        program["symbol"] for program in partition
+        if program.get("program_kind") == "persistent"
+        and program.get("execution_mesh", {}).get("kind") == "fixed"
+        and program.get("tasks_per_owner", 1) == 1
+        and "launch_recipe" not in program
     }
     _nodes = {node.id: node for node in module.nodes}
     for function in module.functions:
         local_nodes = function_nodes(module, function)
-        # Independent tiles share full tensors in chip storage. Keeping their
-        # surrounding one-owner temporaries in the same arena also lets the
-        # allocator reuse space between a tiled launch and its scalar stages.
-        if any(
-            (call := kernel_dispatch_for_call(module, node)) is not None
-            and (call.facts.get("compact_tensor_tasks") is True or "fixed_tensor_tile" in call.resolved_parameters)
+        # A separate tiled launch needs chip-scoped backing for its arguments.
+        # It does not change owner-local dependencies inside a fixed program.
+        tiled_programs = {
+            programs_by_call.get(node.id)
             for node in local_nodes
-        ):
-            continue
+            if (call := kernel_dispatch_for_call(module, node)) is not None
+            and (call.facts.get("compact_tensor_tasks") is True or "fixed_tensor_tile" in call.resolved_parameters)
+        }
         local_ids = {node.id for node in local_nodes}
         users: dict[str, list[tuple[object, int]]] = {}
         for user in local_nodes:
@@ -97,6 +104,10 @@ def plan_function_memory(
                     users.setdefault(input_id, []).append((user, index))
         outputs = set(function.outputs)
         for node in local_nodes:
+            if tiled_programs:
+                program = programs_by_call.get(node.id)
+                if None in tiled_programs or program not in persistent_programs or program in tiled_programs:
+                    continue
             if MEMORY_SPACE_METADATA in node.metadata:
                 continue
             if _can_place_block_local(

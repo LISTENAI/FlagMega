@@ -148,6 +148,20 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
         workspace("projection_partials", DType.FLOAT32, geometry.partial_shape)
         workspace("activation_scales", DType.FLOAT32, geometry.scale_shape)
 
+    if family == "block_fp8" and node.attrs.get("int8_plane_screen"):
+        n = tensor_of(node.type).shape[-1].fixed_value
+        tile = 8
+        lower = -(-n // tile)
+        workspace("screen_upper", DType.FLOAT32, (n,))
+        workspace("screen_lower", DType.FLOAT32, (lower,))
+        workspace("screen_max", DType.FLOAT32, (-(-lower // 1024),))
+        workspace("screen_threshold", DType.FLOAT32, (1,))
+        workspace("screen_candidates", DType.INT32, (n,))
+        workspace("screen_count", DType.INT32, (1,))
+        if module.metadata.get("sm120_decode_tuning") == "seeded":
+            workspace("screen_final_candidates", DType.INT32, (n,))
+            workspace("screen_final_count", DType.INT32, (1,))
+
     if family == "gdn_fused_q8":
         from flagmega.codegen.triton.renderers.recurrent.gdn_fused_q8_metadata import geometry_for_node, workspaces_for
 

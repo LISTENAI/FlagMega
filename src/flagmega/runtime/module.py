@@ -382,12 +382,14 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         if self._expert_bank is not None:
             from flagmega.codegen.triton.package_plan import plain_package_value
             from flagmega.codegen.triton.abi.runtime_binding import describe_function_runtime_binding
+            from flagmega.codegen.triton.programs.structured_programs import KERNEL_PROGRAM_STRUCTURED_SCHEMA
 
             expected = describe_function_runtime_binding(ir_module)
+            bank_schemas = {"flagmega.kernel-programs/v4-functions", "flagmega.kernel-programs/v7-mesh-dag"}
+            if self._expert_bank.nvfp4 is not None:
+                bank_schemas = {KERNEL_PROGRAM_STRUCTURED_SCHEMA}
             if (plain_package_value(expected) != plain_package_value(binding)
-                    or self.codegen.get("kernel_program_schema") not in {
-                        "flagmega.kernel-programs/v4-functions", "flagmega.kernel-programs/v7-mesh-dag"
-                    }
+                    or self.codegen.get("kernel_program_schema") not in bank_schemas
                     or self.codegen.get("distributed_device_dptr")
                     or self.codegen.get("device_window_storage") is not None):
                 raise ArtifactError("Expert bank requires its verified single-device function program ABI.")
@@ -419,6 +421,8 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         # prepared-state check exactly as it was for the single-kernel case.
         self._prepared: tuple | None = None
         self._program_dag = None
+        self._bank_gather_stream = None
+        self._bank_gather_schedule = ()
         self._step_graphs = OrderedDict()
         self._seen_step_graph_keys = OrderedDict()
         self._step_graph_stream = None
@@ -579,12 +583,30 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 raise RuntimeContractError("Expert bank load requires a fresh runtime context.")
             specs = self._kernel_launch_specs()
             self._bank_launch_specs = specs
-            self._bank_external_writes = frozenset(index for spec in specs for index in spec["external_writes"])
+            if self._expert_bank.nvfp4 is None:
+                self._bank_external_writes = frozenset(index for spec in specs for index in spec["external_writes"])
+            else:
+                self._bank_external_writes = self._structured_bank_external_writes()
             try:
                 return self._load(device, shared_rdata=shared_rdata)
             except BaseException:
                 self._release_resources()
                 raise
+
+    def _structured_bank_external_writes(self):
+        from flagmega.passes.functions.graph import function_nodes
+        from flagmega.passes.tir.bufferize.call_accesses import CallAccessResolver
+        from flagmega.passes.tir.bufferize.synchronization import _node_accesses
+
+        module, plan = self.ir_module, self.buffer_plan
+        entry = module.function_map[module.entry]
+        bindings = dict(plan.function_map[entry.name].values)
+        resolver = CallAccessResolver(module, plan, _node_accesses)
+        written = {access.physical_id for node in function_nodes(module, entry)
+                   if node.op in {"tir.call", "tir.kernel", "builtin.call", "control.for"}
+                   for access in resolver.accesses(entry.name, node, bindings) if access.mode != "read"}
+        return frozenset(index for index, binding in enumerate(self.external_arguments)
+                         if str(plan.buffer_map[binding["buffer"]].physical_id) in written)
 
     def _load(self, device, *, shared_rdata, workspace=None):
         torch = _torch()
@@ -702,8 +724,14 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         if getattr(self, "_expert_bank", None) is not None:
             from flagmega.runtime.source_rdata import load_expert_bank
 
+            dynamic_cache = any(spec.get("expert_cache_phase") == "plan"
+                                for spec in self.codegen.get("kernels", ()))
             values, self._bank_mapping = load_expert_bank(
-                self.artifact, self.manifest["expert_bank"], self._expert_bank, device=device)
+                self.artifact, self.manifest["expert_bank"], self._expert_bank, device=device,
+                dynamic_cache=dynamic_cache,
+                extra_resident_experts=self.ir_module.metadata.get("nvfp4_extra_resident_experts"),
+                dynamic_slots=self.ir_module.metadata.get("nvfp4_dynamic_slots"),
+                victim_layers=self.ir_module.metadata.get("nvfp4_cache_victims"))
             pools.update({pool["name"]: values[pool["storage"]] for pool in self.runtime_binding["pools"]
                           if pool.get("expert_bank") is not None})
         self._pool_values = pools
@@ -903,6 +931,12 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             with torch.cuda.device(self._device):
                 stream = torch.cuda.Stream(device=self._device)
                 self._prepare_arguments(external_arguments)
+                schedule = tuple(
+                    (spec.get("stream_index", 0), spec.get("fork_gather", False), spec.get("join_gather", False))
+                    for spec in self.codegen["kernels"])
+                if any(fork for _, fork, _ in schedule):
+                    self._bank_gather_stream = torch.cuda.Stream(device=self._device)
+                    self._bank_gather_schedule = schedule
             self._bank_stream = stream
 
     def _prepare_arguments(self, external_arguments: tuple[object, ...]) -> None:
@@ -1094,6 +1128,11 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 )
                 if default_occupancy:
                     options.pop("ptx_options", None)
+                if dispatch is not None and dispatch.microkernel is not None:
+                    from flagmega.codegen.triton.renderers.moe.routed import NATIVE_FAMILIES
+
+                    if dispatch.microkernel.family in NATIVE_FAMILIES:
+                        options["enable_fp_fusion"] = dispatch.resolved_parameters["enable_fp_fusion"]
                 if target.startswith("ascend-") and "ascend_npu_options" in partition:
                     from flagmega.codegen.triton.implementation import ascend_npu_options
 
@@ -1182,14 +1221,23 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             self._step_graph_compatible = (
                 str(target).startswith("nvidia-") and str(self._device).startswith("cuda")
                 and self._program_dag is None and not self._needs_device_dptr and len(prepared) > 1
-                and getattr(self, "_expert_bank", None) is None
-                and all(not kernel.contract.requires_grid_wide_sync
-                        and not getattr(kernel.compiled_kernel.metadata, "launch_cooperative_grid", False)
-                        and kernel._global_scratch is None for kernel in prepared)
+                and all(self._step_graph_kernel_compatible(kernel) for kernel in prepared)
             )
 
         self.prepare_count += 1
         self._mark_prepared()
+
+    def _step_graph_kernel_compatible(self, kernel):
+        metadata = kernel.compiled_kernel.metadata
+        cooperative = getattr(metadata, "launch_cooperative_grid", False)
+        if getattr(metadata, "profile_scratch_size", 0):
+            return False
+        if getattr(self, "_expert_bank", None) is not None:
+            # Eager launches and replays share the bank stream, keeping the
+            # prepared TLE barrier scratch private and ordered across invocations.
+            return (kernel.contract.requires_grid_wide_sync == cooperative
+                    and getattr(metadata, "num_ctas", 1) == 1)
+        return not kernel.contract.requires_grid_wide_sync and not cooperative and kernel._global_scratch is None
 
     def _launch_external_eager(self, external_arguments: tuple[object, ...], *, stream=None) -> None:
         # C++ and custom adapters can override the launch hook with the older signature.
@@ -1210,26 +1258,80 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         with self._bank_lock:
             self._require_prepared()
             self._validate_external_arguments(external_arguments)
-            torch = _torch()
             with self._bank_submission(stream):
-                # Keep rebound caller buffers live through work on the bank stream.
-                for value in external_arguments:
-                    if isinstance(value, torch.Tensor):
-                        value.record_stream(self._bank_stream)
-                self._enqueue_external(external_arguments, stream=self._bank_stream.cuda_stream)
+                if capture_graph and self._step_graph_compatible and self._replay_bank_step_graph(external_arguments):
+                    return
+                self._enqueue_bank_eager(external_arguments)
+
+    def _enqueue_bank_eager(self, arguments):
+        torch = _torch()
+        # Keep rebound caller buffers live through work on the bank stream.
+        for value in arguments:
+            if isinstance(value, torch.Tensor):
+                value.record_stream(self._bank_stream)
+        self._enqueue_external(arguments, stream=self._bank_stream.cuda_stream)
 
     def _clear_step_graphs(self):
         if not hasattr(self, "_step_graph_lock"):
             return
-        with self._step_graph_lock:
+        bank_lock = getattr(self, "_bank_lock", None)
+        with bank_lock if bank_lock is not None else self._step_graph_lock:
             if self._step_graphs:
-                _torch().cuda.synchronize(self._device)
+                if bank_lock is not None:
+                    self._bank_stream.synchronize()
+                else:
+                    _torch().cuda.synchronize(self._device)
                 self._step_graphs.clear()
             self._seen_step_graph_keys.clear()
             self._step_graph_last_stream = None
 
+    @staticmethod
+    def _step_graph_key(torch, stream, arguments):
+        return (stream.cuda_stream, tuple(
+            (value.data_ptr(), value.dtype, tuple(value.shape), tuple(value.stride()))
+            if isinstance(value, torch.Tensor) else (type(value), repr(value))
+            for value in arguments
+        ))
+
+    @staticmethod
+    def _step_graph_enabled():
+        return (os.environ.get("FLAGMEGA_DISABLE_CUDA_GRAPH") != "1"
+                and PreparedKernel.launch is _BASE_PREPARED_LAUNCH)
+
+    def _replay_bank_step_graph(self, arguments) -> bool:
+        if not self._step_graph_enabled():
+            return False
+        torch = _torch()
+        stream = self._bank_stream
+        key = self._step_graph_key(torch, stream, arguments)
+        cached = self._step_graphs.get(key)
+        if cached is None:
+            if key not in self._seen_step_graph_keys:
+                self._enqueue_bank_eager(arguments)
+                self._seen_step_graph_keys[key] = None
+                if len(self._seen_step_graph_keys) > 8:
+                    self._seen_step_graph_keys.popitem(last=False)
+                return True
+            descriptors = self._materialize_dynamic_tensor_descriptors(arguments)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                self._enqueue_external(arguments, stream=stream.cuda_stream, dynamic_descriptors=descriptors)
+            self._step_graphs[key] = _CapturedCallGraph(graph, (*arguments, *descriptors), stream)
+            del self._seen_step_graph_keys[key]
+        else:
+            graph = cached.graph
+        self._replay_cached_bank_graph(key, graph)
+        return True
+
+    def _replay_cached_bank_graph(self, key, graph):
+        self._step_graphs.move_to_end(key)
+        if len(self._step_graphs) > 8:
+            self._bank_stream.synchronize()
+            self._step_graphs.popitem(last=False)
+        graph.replay()
+
     def _replay_step_graph(self, arguments, stream) -> bool:
-        if os.environ.get("FLAGMEGA_DISABLE_CUDA_GRAPH") == "1" or PreparedKernel.launch is not _BASE_PREPARED_LAUNCH:
+        if not self._step_graph_enabled():
             return False
         torch = _torch()
         with torch.cuda.device(self._device):
@@ -1241,11 +1343,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     return False
             self._require_prepared()
             self._validate_external_arguments(arguments)
-            key = (caller.cuda_stream, tuple(
-                (value.data_ptr(), value.dtype, tuple(value.shape), tuple(value.stride()))
-                if isinstance(value, torch.Tensor) else (type(value), repr(value))
-                for value in arguments
-            ))
+            key = self._step_graph_key(torch, caller, arguments)
             with self._step_graph_lock:
                 previous = self._step_graph_last_stream
                 if previous is not None and caller.cuda_stream != previous.cuda_stream:
@@ -1318,6 +1416,18 @@ class GeneratedTirCallGraphModule(RuntimeModule):
         if self._program_dag is not None:
             self._program_dag.launch(external_arguments, dynamic_descriptors, stream=stream)
             return
+        if self._bank_gather_schedule:
+            caller = self._bank_stream
+            gather = self._bank_gather_stream
+            for prepared, (stream_index, fork, join) in zip(self._prepared, self._bank_gather_schedule, strict=True):
+                if fork:
+                    gather.wait_stream(caller)
+                if join:
+                    caller.wait_stream(gather)
+                prepared.launch(
+                    *external_arguments, *dynamic_descriptors,
+                    stream=(gather if stream_index == 1 else caller).cuda_stream)
+            return
         for prepared in self._prepared:
             prepared.launch(
                 *external_arguments,
@@ -1326,7 +1436,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             )
 
     @contextmanager
-    def _bank_submission(self, stream):
+    def _bank_submission(self, stream, *, skip_idle_wait=False):
         torch = _torch()
         if stream is None:
             stream = torch.cuda.current_stream(self._device)
@@ -1338,7 +1448,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeContractError("Use capture_expert_bank for capture of mapped expert roots.")
             join = stream.cuda_stream != self._bank_stream.cuda_stream
-            if join:
+            if join and (not skip_idle_wait or not stream.query()):
                 self._bank_stream.wait_stream(stream)
             try:
                 with torch.cuda.stream(self._bank_stream):
@@ -2528,10 +2638,18 @@ def _is_composite_model_entry(ir_module) -> bool:
 
 def _is_host_staged_decode_entry(ir_module) -> bool:
     function = ir_module.function_map[ir_module.entry]
-    params = tuple(ir_module.node_map[node].type for node in function.parameters)
+    bank = ir_module.metadata.get("expert_bank")
+    internal = set()
+    if bank is not None:
+        from flagmega.ir.bufferization.memory_pool import ExpertBank
+
+        internal = ExpertBank.from_data(bank).roots.keys() - {"stage_base"}
+    params = tuple(ir_module.node_map[node].type for node in function.parameters if node not in internal)
     outputs = tuple(ir_module.node_map[node].type for node in function.outputs)
-    table_count, extra = divmod(len(params) - 4, 2)
-    if table_count < 1 or extra or len(outputs) != 5 + table_count:
+    embedding = ir_module.metadata.get("host_token_embedding") is not None
+    ple_end = len(params) - embedding
+    table_count, extra = divmod(ple_end - 4, 2)
+    if table_count < 0 or not (table_count or embedding) or extra or len(outputs) != 5 + table_count:
         return False
     gdn, paged, index = params[1:4]
     logits = logical_type(outputs[0])
@@ -2546,7 +2664,7 @@ def _is_host_staged_decode_entry(ir_module) -> bool:
         and all(isinstance(cache, RefType) and cache.name == "paged_attention_kv_cache" for cache in (paged, index))
         and outputs[2:5] == params[1:4]
         and all(isinstance(logical_type(value), TensorType) for value in (*params[4:], *outputs[5:]))
-        and tuple(map(logical_type, params[5::2])) == tuple(map(logical_type, outputs[5:]))
+        and tuple(map(logical_type, params[5:ple_end:2])) == tuple(map(logical_type, outputs[5:]))
     )
 
 

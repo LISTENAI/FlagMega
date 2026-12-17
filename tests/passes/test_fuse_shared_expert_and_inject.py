@@ -18,7 +18,7 @@ from flagmega.targets import NvidiaSm90Target
 from tests.codegen.triton.kernels.block_fp8.test_dequantized_runtime import _require_sm90, _run
 
 
-def _layer(encoding, *, scaled=False, matmul=False, expanded_silu=False):
+def _layer(encoding, *, scaled=False, matmul=False, expanded_silu=False, router=False):
     class Layer(ir.Module):
         def forward(self):
             inputs = []
@@ -46,8 +46,10 @@ def _layer(encoding, *, scaled=False, matmul=False, expanded_silu=False):
                          if expanded_silu else ir.F.math.silu(gate))
             intermediate = ir.F.math.mul(up, activated, name="swiglu")
             down = project("down", intermediate, 2048, 512, encoding)
-            shared_weight = arg("shared_weight", (1, 2048))
-            if matmul:
+            shared_weight = arg("shared_weight", (1, 2048), "bfloat16" if router else "float32")
+            if router:
+                logit = ir.F.nn.fp32_router_logits(x, shared_weight)
+            elif matmul:
                 logit = ir.F.math.matmul(x, shared_weight, transpose_b=True)
             else:
                 expanded = ir.F.tensors.broadcast_to(x, shape=(1, 2048))
@@ -68,6 +70,14 @@ def _layer(encoding, *, scaled=False, matmul=False, expanded_silu=False):
             self.function("main", tuple(inputs), (output,))
 
     return Layer(dialect="high_level", stage="decomposed", entry="main").build()
+
+
+def test_bf16_router_weight_fuses_without_a_cast():
+    graph = fuse_shared_expert_and_inject(_layer("IQ4_XS", router=True))
+    output = graph.node_map["output"]
+    assert output.op == "nn.gated_residual_inject"
+    assert output.inputs[2] == "shared_weight"
+    assert graph.node_map["shared_weight"].type.dtype == ir.DType.BFLOAT16
 
 
 def _values(graph, encoding):

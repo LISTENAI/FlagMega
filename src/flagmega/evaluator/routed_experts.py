@@ -144,7 +144,7 @@ def validate_ids(ids, num_experts):
 def _routes(layer, descriptors, offsets, ids, slot, expected_extent=None):
     desc = descriptors[layer]
     extent = int(desc[1])
-    if (desc[0] != 1 or not 0 < extent <= slot or extent % 4
+    if (desc[0] not in (1, 2) or not 0 < extent <= slot or extent % 4
             or expected_extent is not None and extent != expected_extent):
         raise EvaluationError("Invalid routed expert layer descriptor.")
     for rank, expert in enumerate(validate_ids(ids, offsets.shape[1])):
@@ -192,6 +192,47 @@ def project(resident, stage, descriptors, offsets, ids, packets, layer, *, gate_
                 raise EvaluationError("Projection encoding or shape disagrees with the layer descriptor.")
             weights = _span(arena, start + offset, size).reshape(rows, stride)
             _, result[i, rank] = project_rows(weights, packets[0 if gate_up else rank], encoding, grid)
+    return result if gate_up else result[0]
+
+
+def project_nvfp4(resident, stage, descriptors, offsets, ids, activation, layer, *, gate_up, rows,
+                  preactivated=False):
+    from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout, NVFP4_ENCODING_ID, NVFP4_GROUP_SIZE
+    from flagmega.runtime.host_fp8 import _e4m3fn_values
+
+    width = activation.shape[-1]
+    planes = (0, 1) if gate_up else (2,)
+    row_bytes = width // 2
+    code_bytes = rows * row_bytes
+    scale_bytes = rows * (width // NVFP4_GROUP_SIZE)
+    component_bytes = NVFP4ExpertLayout.component_bytes(rows, width)
+    size = int(descriptors[layer, 1])
+    if descriptors[layer, 0] != 2:
+        raise EvaluationError("NVFP4 projection requires a ModelOpt layer descriptor.")
+    result = np.empty((len(planes), ids.size, rows), dtype=np.float32)
+    slot = len(stage) // ids.size
+    magnitudes = np.asarray((0, 0.5, 1, 1.5, 2, 3, 4, 6), dtype=np.float32)
+    for rank, hit, source in _routes(layer, descriptors, offsets, ids, slot):
+        arena, start = (resident, source) if hit else (stage, rank * slot)
+        for i, plane in enumerate(planes):
+            offset, nbytes, stride, fmt = map(int, descriptors[layer, 6 + 4 * plane:10 + 4 * plane])
+            if ((nbytes, stride, fmt) != (component_bytes, row_bytes, NVFP4_ENCODING_ID)
+                    or offset < 0 or nbytes > size - offset):
+                raise EvaluationError("NVFP4 component differs from its projection geometry.")
+            raw = _span(arena, start + offset, nbytes)
+            codes = raw[:code_bytes].reshape(rows, row_bytes)
+            nibbles = np.stack((codes & 15, codes >> 4), axis=-1).reshape(rows, width)
+            decoded = np.where(nibbles & 8, -1.0, 1.0).astype(np.float32) * magnitudes[nibbles & 7]
+            scales = _e4m3fn_values()[raw[code_bytes:code_bytes + scale_bytes]].reshape(rows, -1)
+            global_scale, = raw[code_bytes + scale_bytes:code_bytes + scale_bytes + 4].view("<f4")
+            weights = decoded * np.repeat(scales, NVFP4_GROUP_SIZE, axis=1) * global_scale
+            x = activation[0] if gate_up else activation[0, rank]
+            if not gate_up and activation.shape[0] == 2:
+                x = x / (1.0 + np.exp(-x)) * activation[1, rank]
+            result[i, rank] = (weights * x).sum(axis=1)
+    if gate_up and preactivated:
+        gate, up = result
+        return (gate / (1.0 + np.exp(-gate)) * up)[None, ...]
     return result if gate_up else result[0]
 
 
@@ -243,6 +284,11 @@ def evaluate(node, arguments, context):
         result = gather(*args, layer, stage_slot_bytes=slot, expected_extent=extent)
     elif stage == "combine":
         result = ordered_combine(*args)
+    elif stage in ("nvfp4_gate_up", "nvfp4_down"):
+        gate_up = stage == "nvfp4_gate_up"
+        rows = node.attrs["intermediate_dim" if gate_up else "hidden_dim"]
+        result = project_nvfp4(*args, layer, gate_up=gate_up, rows=rows,
+                               preactivated=node.attrs.get("preactivated", False))
     else:
         gate_up = stage == "gate_up"
         encoding = node.attrs["gate_weight_encoding" if gate_up else "down_weight_encoding"]

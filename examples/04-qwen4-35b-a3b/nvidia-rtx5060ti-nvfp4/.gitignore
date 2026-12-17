@@ -1,0 +1,7 @@
+/.local
+/artifacts/**/*.py
+/figures/**/*.json
+**/assets/*.bin
+.flagmega-rdata-cache/
+__pycache__/
+*.pyc

@@ -16,6 +16,10 @@ def block_elements(encoding):
 def matrix_width(weight, encoding):
     if encoding is None:
         return weight.shape[1]
+    if encoding == "NVFP4":
+        if weight.dtype != DType.UINT8:
+            raise IRSchemaError("NVFP4 weights require UINT8 code storage.")
+        return weight.shape[1] * 2
     if encoding not in BLOCK_BYTES or weight.dtype != DType.UINT8:
         raise IRSchemaError("Native GGUF weights require supported encoding and UINT8 storage.")
     width = weight.shape[1]
@@ -35,6 +39,12 @@ def verify_native_scale_type(value, weight, scale, *, encoding, block_n, block_k
     k = matrix_width(weight, encoding)
     if not k.is_fixed or not weight.shape[0].is_fixed:
         raise IRSchemaError(f"{opname} native dimensions must be fixed.")
+    if encoding == "NVFP4":
+        n, width = weight.shape[0].fixed_value, k.fixed_value
+        if (block_n != 1 or block_k != 16 or width % 16
+                or scale != tensor_type(DType.UINT8, (n, width // 16)) or value.shape[-1] != k):
+            raise IRSchemaError(f"{opname} NVFP4 requires UINT8 E4M3FN scales for blocks of 16.")
+        return
     expected = tensor_type(DType.FLOAT32, ((weight.shape[0].fixed_value + block_n - 1)//block_n,
                                          (k.fixed_value + block_k - 1)//block_k))
     if scale != expected or value.shape[-1] != k:

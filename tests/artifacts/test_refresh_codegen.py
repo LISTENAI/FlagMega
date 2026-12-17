@@ -148,3 +148,15 @@ def test_kernel_refresh_rejects_an_edit_to_the_buffer_signature(tmp_path):
     with pytest.raises(ArtifactError, match="kernel.*(signature|ABI)"):
         artifact_module.refresh_artifact_codegen(root, kernel_rewrite=change_signature)
     assert (root / "artifact.json").read_bytes() == before
+
+
+def test_refresh_rejects_an_ir_checkpoint_from_a_different_model_revision(tmp_path):
+    root = artifact(tmp_path)
+    before = (root / "artifact.json").read_bytes()
+    _, module = load_artifact(root)
+    replacement = replace(module, metadata={**module.metadata, "revision": "different"})
+    source = fm.emit_module(replacement, tmp_path / "replacement.py")
+
+    with pytest.raises(ArtifactError, match="readonly metadata 'revision'"):
+        artifact_module.refresh_artifact_codegen(root, input_ir=source)
+    assert (root / "artifact.json").read_bytes() == before

@@ -73,6 +73,8 @@ def completion_lifetime_ends(module, plan, *, include_chip_local=False):
 
 def expert_bank_epochs(module, plan):
     """Prove the fixed stage bank's byte users and inter-launch completion."""
+    if plan.expert_bank.nvfp4 is not None:
+        return _nvfp4_epochs(module, plan)
     from flagmega.artifacts.source_layout import expert_pack_layer_encodings
 
     programs = module.metadata.get("kernel_program_partition")
@@ -184,6 +186,113 @@ def expert_bank_epochs(module, plan):
     for previous, following in zip(ordered, ordered[1:]):
         require_edge(previous[3], following[1])
     return ordered
+
+
+def _nvfp4_epochs(module, plan):
+    """Prove the shared slot's gather, projection and reuse ordering in the entry."""
+    from flagmega.ir.program_execution import ProgramExecution, ProgramInvocation
+    from flagmega.ir.tir.kernel_dispatch import kernel_dispatch_for_call
+
+    execution = module.metadata.get("kernel_program_execution")
+    if execution is None:
+        raise IRVerificationError("ModelOpt expert bank requires structured execution.")
+    schedule = ProgramExecution.from_data(execution)
+    entry = next(function for function in schedule.functions if function.function == module.entry)
+    order = {step.symbol: i for i, step in enumerate(entry.steps) if isinstance(step, ProgramInvocation)}
+    programs = module.metadata["kernel_program_partition"]
+    program_for = {program["calls"][0]: order[program["symbol"]] for program in programs
+                   if program["symbol"] in order and len(program["calls"]) == 1}
+
+    layout = plan.expert_bank.nvfp4
+    roots = plan.expert_bank.roots
+    values = dict(plan.function_map[module.entry].values)
+    buffers = plan.buffer_map
+    resolver = CallAccessResolver(module, plan, _node_accesses)
+    contracts = {
+        "gather": ("cold_mapped_base", "layer_desc", "expert_offsets"),
+        "nvfp4_gate_up": ("resident_base", "stage_base", "layer_desc", "expert_offsets"),
+        "nvfp4_down": ("resident_base", "stage_base", "layer_desc", "expert_offsets"),
+        "combine": (),
+    }
+    stages, producers = {}, {}
+    for node in function_nodes(module, module.function_map[module.entry]):
+        if node.op not in {"tir.call", "tir.kernel", "builtin.call", "control.for"}:
+            continue
+        dispatch = kernel_dispatch_for_call(module, node)
+        tag = None if dispatch is None else dispatch.semantic_op.removeprefix("nn.routed_experts_")
+        fused_combine = tag == "nn.gated_residual_inject" and len(node.inputs) == 7
+        if fused_combine:
+            tag = "combine"
+        accesses = {(a.buffer, a.storage, a.mode) for a in resolver.accesses(module.entry, node, values)
+                    if a.storage in roots}
+        if tag not in contracts:
+            if accesses:
+                raise IRVerificationError(f"Only ModelOpt routed stages may access expert storage ({node.id!r}).")
+            continue
+        if node.id not in program_for:
+            raise IRVerificationError("ModelOpt routed stages require independent launches.")
+        operands = tuple(values[value][0] for value in node.inputs)
+        if fused_combine:
+            # The typed injection consumes the exact same Parts and Scores.
+            # Its other operands may not bind any of the expert bank roots.
+            operands = (operands[4], operands[6])
+        output, = values[node.id]
+        expected = {(value, name, "read") for value, name in zip(operands, contracts[tag])}
+        if tag == "gather":
+            expected.add((output, "stage_base", "write"))
+        if accesses != expected:
+            raise IRVerificationError(f"Routed stage {node.id!r} differs from its expert bank access contract.")
+        attrs = dispatch.semantic_attrs
+        required = {
+            "gather": dict(stage_slot_bytes=layout.slot_bytes, hidden_dim=layout.hidden_dim,
+                           intermediate_dim=layout.intermediate_dim, gate_weight_encoding="NVFP4",
+                           down_weight_encoding="NVFP4"),
+            "nvfp4_gate_up": dict(intermediate_dim=layout.intermediate_dim),
+            "nvfp4_down": dict(hidden_dim=layout.hidden_dim),
+            "combine": {},
+        }[tag]
+        layer = attrs.get("layer_id")
+        if (any(attrs.get(key) != value for key, value in required.items())
+                or tag != "combine" and (type(layer) is not int or not 0 <= layer < layout.num_layers)):
+            raise IRVerificationError(f"Routed stage {node.id!r} differs from its ModelOpt specialization.")
+        stages[node.id] = (tag, layer, operands, output)
+        producers[output] = node.id
+
+    def require_edge(before, after):
+        if program_for[before] >= program_for[after]:
+            raise IRVerificationError("ModelOpt expert stages must complete in their dependency order.")
+
+    def producer(value, tag, consumer):
+        call = producers.get(value)
+        if call is None or stages[call][0] != tag:
+            raise IRVerificationError(f"Routed stage {consumer!r} requires a {tag} result.")
+        require_edge(call, consumer)
+        return call
+
+    epochs, used = [], set()
+    for combine, (tag, _, operands, _) in stages.items():
+        if tag != "combine":
+            continue
+        down = producer(operands[0], "nvfp4_down", combine)
+        _, layer, down_inputs, parts = stages[down]
+        gate_up = producer(down_inputs[5], "nvfp4_gate_up", down)
+        _, gate_layer, gate_inputs, _ = stages[gate_up]
+        gather = producer(gate_inputs[1], "gather", gate_up)
+        _, gather_layer, gather_inputs, stage = stages[gather]
+        if (gather in used or layer != gate_layer or layer != gather_layer or down_inputs[1] != stage
+                or down_inputs[4] != gather_inputs[3] or gate_inputs[4] != gather_inputs[3]):
+            raise IRVerificationError("A ModelOpt epoch must share one gather, layer and set of route IDs.")
+        spans = [buffers[value].physical_access_span for value in (stage, parts, operands[1])]
+        if any(left.may_alias(right) for i, left in enumerate(spans) for right in spans[i + 1:]):
+            raise IRVerificationError("Combine parts and scores must have separate storage from stage and each other.")
+        epochs.append((layer, gather, gate_up, down, combine))
+        used.update((gather, gate_up, down, combine))
+    if not epochs or used != set(stages):
+        raise IRVerificationError("Each ModelOpt expert stage must belong to a complete routed epoch.")
+    epochs.sort(key=lambda epoch: program_for[epoch[1]])
+    for previous, following in zip(epochs, epochs[1:]):
+        require_edge(previous[3], following[1])
+    return tuple(epochs)
 
 
 __all__ = ["completion_lifetime_ends"]

@@ -102,6 +102,9 @@ def _scalar_logit(node, nodes):
             d.is_fixed and d.fixed_value == 1 for d in sigmoid.type.shape):
         return None
     logit = _unary_input(sigmoid, "tensors.reshape", nodes) or sigmoid
+    router = _operands(logit, "nn.fp32_router_logits", nodes)
+    if router and router[0].type.dtype == DType.FLOAT32:
+        return router, "sum"
     matmul = _operands(logit, "math.matmul", nodes)
     if matmul and (not logit.attrs["transpose_a"] and logit.attrs["transpose_b"]
                    and logit.attrs.get("reduction_order", "relaxed") == "relaxed"):
@@ -157,7 +160,7 @@ def _inject_operands(node, nodes, uses):
     return ()
 
 
-def _epilogue(node, nodes, uses, encoding, readonly):
+def _epilogue(node, nodes, uses, encoding, readonly, fuse_routes):
     operands = _inject_operands(node, nodes, uses)
     if not operands:
         return None
@@ -182,8 +185,10 @@ def _epilogue(node, nodes, uses, encoding, readonly):
                     continue
                 attrs["down_activation_quantization"] = down.attrs.get("activation_quantization", "dynamic_fp8")
                 down, *extra = projection
+            parts = _operands(routed, "nn.routed_experts_combine", nodes) if fuse_routes and not extra else ()
+            routed_inputs = (parts[0], gate, parts[1]) if parts else (routed, gate)
             return _replacement(GatedResidualInject.op_name, node,
-                                (streams, activation, weight, down, routed, gate, *extra),
+                                (streams, activation, weight, down, *routed_inputs, *extra),
                                 {**attrs, "gate_reduction": reduction}, ExecutionMesh.fixed((1,)))
     return None
 
@@ -192,9 +197,10 @@ def fuse_shared_expert_and_inject(module, *, encoding="IQ4_XS", readonly=None):
     uses = Counter(value for node in module.nodes for value in node.inputs)
     nodes = dict(module.node_map)
     changed = False
+    fuse_routes = bool(module.metadata.get("sm120_decode_tuning"))
     for node in module.nodes:
         replacement = (_swiglu(node, nodes, encoding, readonly) if node.op == "math.mul"
-                       else _epilogue(node, nodes, uses, encoding, readonly))
+                       else _epilogue(node, nodes, uses, encoding, readonly, fuse_routes))
         if replacement is not None:
             nodes[node.id] = replacement
             changed = True

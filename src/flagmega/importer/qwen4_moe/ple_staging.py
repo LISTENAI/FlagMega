@@ -1,5 +1,5 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """Read checkpoint-native n-gram rows into the Qwen4 decode input."""
 
 from bisect import bisect_right
@@ -7,7 +7,9 @@ from itertools import accumulate
 import os
 
 from flagmega.errors import ImporterError
+from flagmega.importer.qwen4_moe.modelopt import quantized_layers, scalar_range
 from flagmega.ir import DType
+from flagmega.runtime.host_fp8 import dequantize_row
 from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
 
 
@@ -48,6 +50,7 @@ class PleHostTable:
 
         self.config = config
         self._files = {}
+        self.scale_ranges = None
         gguf = checkpoint.config.get("gguf")
         if gguf:
             self.multipliers, self.sizes, self.offsets = (
@@ -71,18 +74,33 @@ class PleHostTable:
             tuple(checkpoint.load_tensor(prefix + name, device="cpu").tolist()) for name in names
         )
         self.row_width = config.ple_embed_dim // config.ngram_heads
-        self.row_bytes = self.row_width * 2
+        embedding = prefix + "ngram_embedding"
+        fp8 = quantized_layers(checkpoint).get(embedding) == {"quant_algo": "FP8"}
+        dtype = DType.FLOAT8_E4M3FN if fp8 else DType.BFLOAT16
+        self.row_bytes = self.row_width * dtype.itemsize
+        shared_scale = None
+        if fp8:
+            keys = frozenset(checkpoint.keys)
+            scale_key = embedding + ".weight_scale"
+            if scale_key in keys:
+                shared_scale = scalar_range(checkpoint, scale_key)
+            self.scale_ranges = []
         self.ranges = []
         counts = []
         for index in range(config.split_ngram_parts):
-            key = f"{prefix}ngram_embedding.shard_{index}.weight"
+            key = f"{embedding}.shard_{index}.weight"
             info = checkpoint.tensor_info(key)
             source = checkpoint.tensor_byte_range(key)
-            if (source is None or info.dtype != DType.BFLOAT16 or len(info.shape) != 2
+            if (source is None or info.dtype != dtype or len(info.shape) != 2
                     or info.shape[0] <= 0 or info.shape[1] != self.row_width
                     or source.nbytes != info.shape[0] * self.row_bytes):
                 raise ImporterError(f"Malformed Qwen4 PLE table shard {key!r}.")
             self.ranges.append(source)
+            if fp8:
+                scale_key = key + "_scale"
+                if shared_scale is not None and scale_key in keys:
+                    raise ImporterError(f"Qwen4 PLE table {embedding!r} has both table and shard scales.")
+                self.scale_ranges.append(shared_scale or scalar_range(checkpoint, scale_key, rows=info.shape[0]))
             counts.append(info.shape[0])
         self.shard_ends = tuple(accumulate(counts))
         self._verify_rows()
@@ -97,6 +115,14 @@ class PleHostTable:
         if max(size + offset for size, offset in zip(self.sizes, self.offsets)) > self.shard_ends[-1]:
             raise ImporterError("Qwen4 PLE n-gram offsets exceed the sharded embedding.")
 
+    def _read(self, source, offset, nbytes):
+        if source.path not in self._files:
+            self._files[source.path] = os.open(source.path, os.O_RDONLY)
+        payload = os.pread(self._files[source.path], nbytes, source.offset + offset)
+        if len(payload) != nbytes:
+            raise ImporterError(f"Short PLE row read from {source.path}.")
+        return payload
+
     def gather(self, token, context):
         if (len(context) != self.config.ngram_size - 1
                 or any(type(value) is not int or not 0 <= value < self.config.vocab_size
@@ -107,13 +133,12 @@ class PleHostTable:
         for head, row in enumerate(rows):
             shard = bisect_right(self.shard_ends, row)
             local = row - (self.shard_ends[shard - 1] if shard else 0)
-            source = self.ranges[shard]
-            if source.path not in self._files:
-                self._files[source.path] = os.open(source.path, os.O_RDONLY)
-            payload = os.pread(self._files[source.path], self.row_bytes, source.offset + local * self.row_bytes)
-            if len(payload) != self.row_bytes:
-                raise ImporterError(f"Short PLE row read from {source.path}.")
-            self._host_bytes[head * self.row_bytes:(head + 1) * self.row_bytes] = payload
+            payload = self._read(self.ranges[shard], local * self.row_bytes, self.row_bytes)
+            if self.scale_ranges is not None:
+                scale, per_row = self.scale_ranges[shard]
+                payload = dequantize_row(payload, self._read(scale, local * 4 if per_row else 0, 4), "bfloat16")
+            start = head * len(payload)
+            self._host_bytes[start:start + len(payload)] = payload
         return self.host
 
     def close(self):

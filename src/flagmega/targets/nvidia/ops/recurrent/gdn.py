@@ -53,17 +53,18 @@ SM90_PHASED_IMPLEMENTATIONS = (SM90_PHASED_V4, SM90_PHASED_V5)
 SM90_WHOLE_HEAD_IMPLEMENTATIONS = (*SM90_DIRECT_IMPLEMENTATIONS, *SM90_PHASED_IMPLEMENTATIONS)
 
 def sm90_direct_views_for(*, key_heads, value_heads, key_dim, value_dim, k,
-                          partials=4, lanes=4, weight_encoding="IQ4_XS"):
+                          partials=4, lanes=4, weight_encoding="IQ4_XS", preprojected=False):
     output_width = value_heads * value_dim
     qkv_width = 2 * key_heads * key_dim + output_width
-    row_bytes = require_block_format_trait(weight_encoding).row_bytes(k)
+    gates = ((DType.FLOAT32, (1, value_heads)) if preprojected else
+             (DType.UINT8, (value_heads, require_block_format_trait(weight_encoding).row_bytes(k))))
     return {
         "recurrent": (VectorType(DType.FLOAT32, (lanes,)), (1, value_heads, value_dim, key_dim // lanes)),
         "qkv": (DType.FLOAT32, (1, qkv_width)),
         "z": (DType.FLOAT32, (1, output_width)),
         "projection_input": (DType.FLOAT32, (1, k)),
-        "b_weight": (DType.UINT8, (value_heads, row_bytes)),
-        "a_weight": (DType.UINT8, (value_heads, row_bytes)),
+        "b_weight": gates,
+        "a_weight": gates,
         "a_log": (DType.FLOAT32, (value_heads,)),
         "dt_bias": (DType.FLOAT32, (value_heads,)),
         "norm_weight": (DType.FLOAT32, (value_dim,)),
@@ -110,6 +111,12 @@ def matches_sm90_direct_arithmetic(attrs):
         "round_normalized_qk": False, "round_core": False, "gate_math_mode": "accurate",
         "phase_plan": None,
     }
+    if attrs.get("preprojected_gates"):
+        for key in ("b_weight_encoding", "a_weight_encoding", "packed_projection_q8_1", "value_head_order"):
+            del required[key]
+        required["round_beta"] = True
+        defaults.update(b_weight_encoding=None, a_weight_encoding=None, packed_projection_q8_1=False,
+                        value_head_order="grouped", qk_norm_epsilon=1e-6)
     return (all(attrs.get(name) == value for name, value in required.items())
             and all(attrs.get(name, value) == value for name, value in defaults.items()))
 
@@ -134,7 +141,7 @@ def matches_sm90_direct(node, module):
     if recurrent is None:
         return False
     views = (logical_type(recurrent), *inputs, logical_type(node.type.fields[0]))
-    expected = sm90_direct_views_for(**geometry, k=k)
+    expected = sm90_direct_views_for(**geometry, k=k, preprojected=node.attrs.get("preprojected_gates", False))
     for value, name in zip(views, ("recurrent", "qkv", "z", "projection_input", "b_weight", "a_weight",
                                    "a_log", "dt_bias", "norm_weight", "result"), strict=True):
         if value != tensor_type(*expected[name]):
@@ -151,6 +158,9 @@ def matches_sm90_direct_kernel(node, module, implementation=None):
         return False
     if implementation is None:
         return True
+    if node.attrs.get("preprojected_gates") and (
+            implementation.id != SM90_PHASED_V5.id or (key_heads, value_heads, key_dim) != (16, 32, 128)):
+        return False
     tile_v = sm90_value_tile(implementation, value_dim)
     k = logical_type(module.node_map[node.inputs[3]].type).shape[1].fixed_value
     return value_dim % tile_v == 0 and (implementation.id != SM90_PHASED_V5.id or k % 512 == 0)

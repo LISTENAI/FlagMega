@@ -109,3 +109,13 @@ def test_single_owner_and_split_count_from_topology():
         assert workspaces["partial_max"].type.shape[1].fixed_value == geometry.num_splits
         counts.append(geometry.num_splits)
     assert len(set(counts)) == len(counts)
+
+
+def test_split_kv_respects_sm120_shared_memory():
+    from flagmega.targets.nvidia.ops.attention.dsa_paged_attention import dsa_gqa_split_kv_geometry
+
+    geometry = dict(num_query_heads=16, num_kv_heads=2, head_dim=256, topk_width=2051, sm_count=36)
+    assert dsa_gqa_split_kv_geometry(**geometry).tokens_per_split > 64
+    bounded = dsa_gqa_split_kv_geometry(**geometry, shared_memory_bytes=101376)
+    assert bounded.tokens_per_split <= 64
+    assert bounded.num_splits * bounded.tokens_per_split >= geometry["topk_width"]

@@ -33,14 +33,15 @@ class Fp32RouterLogits(OpDefinition):
         activation = cls.activation.type_of(inputs)
         weights = cls.weights.type_of(inputs)
         source, weight = map(logical_type, (activation, weights))
-        if any(value.rank != 2 or value.dtype != DType.FLOAT32 or not all(
-                dim.is_fixed for dim in value.shape) for value in (source, weight)):
-            raise IRSchemaError("FP32 router logits require static rank-two float32 operands.")
+        if (source.dtype not in (DType.FLOAT32, DType.BFLOAT16) or weight.dtype not in (DType.FLOAT32, DType.BFLOAT16)
+                or any(value.rank != 2 or not all(dim.is_fixed for dim in value.shape)
+                       for value in (source, weight))):
+            raise IRSchemaError("FP32 router logits require static FP32 or BF16 activation and weights.")
         rows, hidden = (dim.fixed_value for dim in source.shape)
         experts, weight_hidden = (dim.fixed_value for dim in weight.shape)
         if (rows != 1 or hidden < 2 or hidden % 2 or experts < 1 or weight_hidden != hidden
-                or source != tensor_type(DType.FLOAT32, (1, hidden))
-                or weight != tensor_type(DType.FLOAT32, (experts, hidden))):
+                or source != tensor_type(source.dtype, (1, hidden))
+                or weight != tensor_type(weight.dtype, (experts, hidden))):
             raise IRSchemaError("FP32 router logits require one contiguous activation row and aligned weights.")
         result = tensor_type(DType.FLOAT32, (1, experts))
         placement = placement_of(activation, weights)

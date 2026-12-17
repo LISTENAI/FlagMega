@@ -1,14 +1,16 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
 # flagmega-kernel: gated_residual_inject/local platform=nvidia architecture=sm90
-from flagmega.codegen.triton.renderers.residual.gated_residual_inject import gated_residual_inject
+from flagmega.codegen.triton.renderers.residual.gated_residual_inject import gated_residual_inject as _flagmega_gated_residual_inject
 
 {% for call in render_calls if call.family == "gated_residual_inject" %}
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):
-    gated_residual_inject({{ call.streams }}, {{ call.activation }}, {{ call.gate_weight }},
+    _flagmega_gated_residual_inject({{ call.streams }}, {{ call.activation }}, {{ call.gate_weight }},
                           {{ call.shared_down }}, {{ call.routed_out }}, {{ call.inject_gate }}, {{ call.result }},
                           {{ call.k }}, {{ call.d }}, {{ call.full }}, {{ call.chunk }}, {{ call.warps }},
                           {{ call.block_k }}, {{ call.block_d }}, {{ call.inject_offset }},
                           {{ call.apply_inject_scale }}, {{ call.inject_pre_scale }}, {{ call.inject_post_scale }},
-                          VECTOR_DOT={{ call.vector_dot }}, VECTOR_OUTPUT={{ call.vector_output }})
+                          VECTOR_DOT={{ call.vector_dot }}, VECTOR_OUTPUT={{ call.vector_output }},
+                          ROUND_OUTPUT_BF16={{ call.round_output_bf16 | default(false) }}{% if call.route_scores is defined %},
+                          route_scores={{ call.route_scores }}, ROUTES={{ call.routes }}{% endif %})
 {% endfor %}

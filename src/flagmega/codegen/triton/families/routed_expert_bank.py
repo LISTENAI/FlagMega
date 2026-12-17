@@ -1,8 +1,11 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Packed routed-expert geometry derived from tensor extents and formats."""
 
 from dataclasses import dataclass
 
 from flagmega.codegen.triton.formats import require_block_format_trait
+from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,8 @@ class RoutedExpertBankFamily:
 
     @property
     def expert_bytes(self):
+        if self.gate_weight_encoding == self.up_weight_encoding == self.down_weight_encoding == "NVFP4":
+            return self._nvfp4.expert_bytes
         gate = require_block_format_trait(self.gate_weight_encoding)
         up = require_block_format_trait(self.up_weight_encoding)
         down = require_block_format_trait(self.down_weight_encoding)
@@ -26,7 +31,14 @@ class RoutedExpertBankFamily:
                 + down.stage_bytes(self.hidden_dim, self.intermediate_dim))
 
     @property
+    def _nvfp4(self):
+        return NVFP4ExpertLayout(self.num_layers, self.num_experts, self.top_k,
+                                 self.hidden_dim, self.intermediate_dim, 0)
+
+    @property
     def stage_bytes(self):
+        if self.gate_weight_encoding == self.up_weight_encoding == self.down_weight_encoding == "NVFP4":
+            return self.top_k * self._nvfp4.slot_bytes
         return self.top_k * ((self.expert_bytes + 127) // 128 * 128)
 
 

@@ -908,7 +908,7 @@ def _done_checks(state: Mapping[str, Any], checks: list[dict[str, Any]]) -> None
         has_published_state = bool((state.get("artifacts") or {}).get("published"))
         if artifacts_dir.is_dir() or has_published_state:
             artifact_problems = artifacts_mod.verify_published(
-                artifacts_dir, expected_best_sha256=best_digest
+                artifacts_dir, expected_best_sha256=best_digest, allow_superseded=True
             )
             _check(
                 checks,

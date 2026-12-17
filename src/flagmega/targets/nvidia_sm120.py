@@ -94,8 +94,25 @@ class NvidiaSm120Machine(NvidiaSm90Machine):
             for value in (*base.implementations, *implementations(), SM120_IMPLEMENTATION, GDN_HEAD_CTA))
         bounded = tuple(
             replace(value, parameters={**value.parameters, "elements_per_program": 1024})
-            if value.id == "tir.embedding.decode" else value for value in bounded
+            if value.id == "tir.embedding.decode" else
+            replace(value, parameters={**value.parameters, "shared_memory_bytes": self.capability.max_shared_memory_bytes})
+            if value.family == "dsa_paged_attention" and value.variant == "gqa_split_kv" else value
+            for value in bounded
         )
+        int8_projection = TritonImplementation(
+            "tir.block_fp8.sm120_int8", "block_fp8", "simt",
+            {"tile_n": 16, "int8_chunk_k": 512, "int8_shape_tuning": True, "hc_epilogue_fusion": True},
+            {"weight_storage": "int8"}, facts={"required_codegen_backend": "triton"},
+        )
+        int8_reuse = replace(
+            int8_projection, id="tir.block_fp8.sm120_int8_reuse",
+            parameters={**int8_projection.parameters, "int8_reuse_rows": True},
+        )
+        nvfp4_projection = TritonImplementation(
+            "tir.block_fp8.sm120_nvfp4", "block_fp8", "simt", {"tile_n": 4, "nvfp4_gemv": True},
+            {"weight_storage": "nvfp4"}, facts={"required_codegen_backend": "triton"},
+        )
+        bounded += (int8_projection, int8_reuse, nvfp4_projection)
         flash_attention = TritonImplementation(
             "tir.sequence_attention.sm120_flash", "sequence_attention", "sm120_flash",
             {"num_warps": 4, "block_m": 64, "num_stages": 1,
@@ -142,6 +159,7 @@ class NvidiaSm120Target(PyFttTarget):
         )
 
     ordinary_decode = False
+    fp32_residual_fusions = False
 
     def for_module(self, module):
         from flagmega.codegen.triton.candidates import default_triton_candidate_registry
@@ -172,6 +190,7 @@ class NvidiaSm120Target(PyFttTarget):
             return self
         target = copy(self)
         target.ordinary_decode = ordinary
+        target.fp32_residual_fusions = ordinary and metadata.get("fp32_residual_fusions") is True
         target.enable_iq4_q8_preparation = (ordinary or share_preparation) and not (has_q8_prepare or has_gdn_fused)
         if ordinary or has_explicit_native:
             registry = default_triton_candidate_registry(
@@ -191,6 +210,30 @@ class NvidiaSm120Target(PyFttTarget):
         super().register_iq4_q8_preparation_passes(registry)
         if getattr(self, "enable_iq4_q8_preparation", False):
             registry.add("InsertIQ4Q8Preparation", "insert-iq4-q8-preparation")
+        if self.fp32_residual_fusions:
+            registry.add("FormHyperInject", "form-hyper-inject")
+            registry.add("FormDsaAttention", "form-dsa-attention")
+            registry.add("FormHcPre", "form-hc-pre")
+            registry.add("FuseSharedExpertAndInject", "fuse-shared-expert-and-inject")
+
+    def form_dsa_attention(self, module):
+        from flagmega.passes.graph.attention.form_dsa_attention import form_dsa_attention_blocks
+
+        return form_dsa_attention_blocks(module) if self.fp32_residual_fusions else module
+
+    def lower_to_tir(self, module):
+        if module.metadata.get("sm120_bf16_residual_rounding"):
+            from flagmega.ir import verify_module
+
+            module = verify_module(replace(module, nodes=tuple(
+                replace(node, attrs={**node.attrs, "round_output_bf16": True})
+                if node.op in ("nn.hyper_inject", "nn.gated_residual_inject") else node
+                for node in module.nodes)))
+        if module.metadata.get("sm120_nvfp4_overlap_gather"):
+            from flagmega.passes.graph.moe.schedule_expert_gather import schedule_expert_gather
+
+            module = schedule_expert_gather(module)
+        return super().lower_to_tir(module)
 
     def register_auto_distributed_candidate_providers(self, registry):
         from flagmega.codegen.triton.renderers.quantized.iq4_q8_warp_row_renderer import register_distribution

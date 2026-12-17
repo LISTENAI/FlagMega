@@ -38,10 +38,15 @@ def {{ call.symbol }}({{ call.signature }}):
         value_heads = (({{ call.global_projection_value }}) // {{ call.value_dim }}).to(tl.int64)
         projection_active = (recurrent_start < ({{ call.active_values }})) & ({{ call.writer_active }})
         if projection_active & (value_heads != cached_heads):
+{% if call.b_gate_offset is defined %}
+            beta_projection = tl.load({{ call.b_weight }} + {{ call.b_gate_offset }}, projection_active, 0).to(tl.float32)
+            a_projection = tl.load({{ call.a_weight }} + {{ call.a_gate_offset }}, projection_active, 0).to(tl.float32)
+{% else %}
             beta_projection, a_projection = _flagmega_amd_gdn_gate_rows(
                 {{ call.projection_input }}, {{ call.b_weight }}, {{ call.a_weight }}, value_heads,
                 {{ call.projection_dim }}, "{{ call.b_weight_encoding }}", "{{ call.a_weight_encoding }}",
             )
+{% endif %}
             beta, decay = _flagmega_gdn_head_gates(
                 beta_projection, a_projection, value_heads, projection_active,
                 {{ call.a_log }}, {{ call.dt_bias }}, {{ call.round_beta }},

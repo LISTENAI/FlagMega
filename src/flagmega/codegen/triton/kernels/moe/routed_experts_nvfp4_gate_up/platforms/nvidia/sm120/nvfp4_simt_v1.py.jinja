@@ -1,0 +1,4 @@
+# flagmega-kernel: routed_experts_nvfp4_gate_up/nvfp4_simt_v1 platform=nvidia architecture=sm120
+{% with native_family="routed_experts_nvfp4_gate_up", native_variant="nvfp4_simt_v1" %}
+{% include "kernels/moe/routed_experts/_native.py.jinja" %}
+{% endwith %}

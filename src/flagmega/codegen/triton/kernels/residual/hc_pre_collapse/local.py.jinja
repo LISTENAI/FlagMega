@@ -1,6 +1,14 @@
 # flagmega-kernel: hc_pre_collapse/local platform=generic
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% if render_calls | selectattr("q8_result", "defined") | list %}
+from flagmega.codegen.triton.renderers.residual.hc_collapse_q8 import collapse_q8 as _flagmega_collapse_q8
+{% endif %}
 {% macro collapse_tile(call) %}
+{% if call.q8_result is defined %}
+_flagmega_collapse_q8({{ call.norm }}, {{ call.up }}, {{ call.result }}, {{ call.q8_result }},
+                      token, start, {{ call.width }}, {{ call.hc_count }}, {{ call.stream_scale }},
+                      {{ call.tile }}, {{ num_warps }})
+{% else %}
 col = start + tl.arange(0, {{ call.tile }})
 active = col < {{ call.width }}
 accum = tl.full(({{ call.tile }},), 0., tl.float32)
@@ -10,6 +18,7 @@ for stream in tl.static_range({{ call.hc_count }}):
     logit = tl.load({{ call.up }} + offset, active, 0.)
     accum += stream_value * (1.0 / (1.0 + tl.exp(-logit)))
 tl.store({{ call.result }} + token * {{ call.width }} + col, accum * {{ call.stream_scale }}, active)
+{% endif %}
 {% endmacro %}
 {% for call in render_calls if call.family == "hc_pre_collapse" %}
 {{ entry.kernel_decorator(call, prefer_inline=True) }}

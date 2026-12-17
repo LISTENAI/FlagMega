@@ -13,9 +13,11 @@ from triton.compiler import ASTSource
 from flagmega import ir
 from flagmega.analyze import collect_artifact_facts, run_analysis
 from flagmega.artifacts import write_artifact
-from flagmega.codegen.triton.tir_package import describe_tir_package
+from flagmega.codegen.triton.renderer import RENDERER_VERSION
+from flagmega.codegen.triton.tir_package import describe_tir_package, prepare_tir_package
 from flagmega.compiler import Compiler
 from flagmega.ir.execution_mesh import ExecutionMesh
+from flagmega.options import CompileOptions, parse_placement
 from flagmega.runtime import load
 from flagmega.runtime.kernel_programs import verified_kernel_programs
 from flagmega.runtime.module import GeneratedTirCallGraphModule
@@ -29,8 +31,11 @@ def _hc_graph(encoding, inject, *, extra_reader=False, reuse_result=False):
     class HcBlock(ir.Module):
         def forward(self):
             f = ir.F
-            precision, block_bytes = {"IQ4_XS": ("ggml_q8_1_fp32", 136),
-                                      "Q5_K": ("ggml_q8_1_ds4", 176)}[encoding]
+            precision, block_bytes, block_k, scale_dtype = {
+                "IQ4_XS": ("ggml_q8_1_fp32", 136, 256, "float32"),
+                "Q5_K": ("ggml_q8_1_ds4", 176, 256, "float32"),
+                "INT8": ("none", 128, 128, "float16"),
+            }[encoding]
             count, width, rank = 4, 2048, 256
             packed = count * width
             down_n = rank + count * inject
@@ -41,6 +46,12 @@ def _hc_graph(encoding, inject, *, extra_reader=False, reuse_result=False):
                 arguments.append(value)
                 return value
 
+            def codes(name, rows, width):
+                if encoding == "INT8":
+                    return self.weight(name, ir.tensor_type("uint8", (rows, width)), source="memory",
+                                       key=name, id=name)
+                return arg(name, "uint8", (rows, width))
+
             streams = arg("streams", "float32", (1, packed))
             affine = arg("affine", "float32", (packed,))
             ordinary = {"kernel_program_kind": "ordinary"}
@@ -49,17 +60,25 @@ def _hc_graph(encoding, inject, *, extra_reader=False, reuse_result=False):
             norm = f.nn.hc_pre_norm(streams, None, affine, hc_count=count, epsilon=1e-6,
                                     weight_bias=1., output_dtype="float32", metadata=dynamic)
             down = f.math.block_scaled_matmul(
-                norm, arg("dw", "uint8", (down_n, packed // 256 * block_bytes)),
-                arg("ds", "float32", (down_n, packed // 256)), weight_encoding=encoding,
-                weight_block_n=1, weight_block_k=256, activation_quantization=precision,
+                norm, codes("dw", down_n, packed // block_k * block_bytes),
+                arg("ds", scale_dtype, (down_n, packed // block_k)),
+                weight_encoding=None if encoding == "INT8" else encoding,
+                weight_block_n=1, weight_block_k=block_k, activation_quantization=precision,
                 name="reduce_streams", metadata=fixed,
             )
             gate = f.nn.hc_pre_down_gate(down, up_rank=rank, metadata={**fixed, "kernel_num_warps": 4})
             act, *gates = f.tensors.get_items(gate, 0, 1) if inject else (gate,)
-            up = f.math.block_scaled_matmul(
-                act, arg("uw", "uint8", (packed, 136)), arg("us", "float32", (packed, 1)),
-                weight_encoding="IQ4_XS", weight_block_n=1, weight_block_k=256,
-                activation_quantization="ggml_q8_1_fp32", name="expand_streams", metadata=fixed,
+            up = (
+                f.math.block_scaled_matmul(
+                    act, codes("uw", packed, rank),
+                    arg("us", "float16", (packed, rank // 128)), weight_block_n=1,
+                    weight_block_k=128, activation_quantization="none", name="expand_streams", metadata=fixed,
+                ) if encoding == "INT8" else
+                f.math.block_scaled_matmul(
+                    act, codes("uw", packed, 136), arg("us", "float32", (packed, 1)),
+                    weight_encoding="IQ4_XS", weight_block_n=1, weight_block_k=256,
+                    activation_quantization="ggml_q8_1_fp32", name="expand_streams", metadata=fixed,
+                )
             )
             collapsed = f.nn.hc_pre_collapse(norm, up, hc_count=count, stream_scale=1 / count, metadata=dynamic)
             if reuse_result:
@@ -75,9 +94,17 @@ def _hc_graph(encoding, inject, *, extra_reader=False, reuse_result=False):
     return HcBlock(dialect="high_level", stage="decomposed", entry="main").build()
 
 
-def _compile(encoding, inject, *, extra_reader=False, reuse_result=False):
-    compiler = Compiler()
+def _compile(encoding, inject, *, extra_reader=False, reuse_result=False, reuse_rows=False):
+    options = (
+        CompileOptions(target="nvidia-sm120", topology="nvidia-rtx5060ti", placement=parse_placement("x=1/b"))
+        if encoding == "INT8" else None
+    )
+    compiler = Compiler(options)
     proposed = compiler.compile(_hc_graph(encoding, inject, extra_reader=extra_reader, reuse_result=reuse_result), stop_after="propose-tir").module
+    if encoding == "INT8":
+        candidate = "tir.block_fp8.sm120_int8_reuse" if reuse_rows else "tir.block_fp8.sm120_int8"
+        choices = [(name, candidate) for name in ("tir.expand_streams", "tir.reduce_streams")]
+        return compiler.compile(apply_plan(proposed, override_plan(proposed, choices))).module
     choices = [("tir.expand_streams", "tir.block_fp8.iq4_xs_dp4a_fp32_simt_t32w4"),
                ("tir.reduce_streams", "tir.block_fp8." + {
                    "IQ4_XS": "iq4_xs_dp4a_fp32_simt_t1w8", "Q5_K": "q5_k_dp4a_v4_t2w8",
@@ -132,8 +159,9 @@ def test_hc_fusion_preserves_symbols_and_runtime_bindings(tmp_path, monkeypatch,
 
 
 
-def test_hc_fusion_redirects_reused_workspace(monkeypatch):
-    module = _compile("IQ4_XS", True, reuse_result=True)
+@pytest.mark.parametrize("encoding", ("IQ4_XS", "INT8"))
+def test_hc_fusion_redirects_reused_workspace(monkeypatch, encoding):
+    module = _compile(encoding, True, reuse_result=True)
     old = _unfused(module, monkeypatch)
     old_calls = {c["family"]: c for p in old["programs"] for c in p["render_calls"] if c["family"] != "block_fp8"}
     gate = old_calls["hc_pre_down_gate"]
@@ -148,10 +176,30 @@ def test_hc_fusion_redirects_reused_workspace(monkeypatch):
     assert reduce["fused_down_gate"]["up_result"] == expand["value"] == up["result"]
     assert "fused_collapse" in expand
 
+    if encoding == "INT8":
+        program = next(p for p in prepare_tir_package(new, RENDERER_VERSION)["programs"]
+                       if p["render_calls"][0] is expand)
+        dot_arg = program["rendered_source"].split("dot = _flagmega_weight_only_int8_dot(", 1)[1].split(",", 1)[0].strip()
+        assert up["value_row"] != expand["value"]
+        assert dot_arg == expand["value"]
+
+
 def test_hc_fusion_keeps_observable_intermediate():
     module = _compile("IQ4_XS", True, extra_reader=True)
     calls = [c for p in describe_tir_package(module)["programs"] for c in p["render_calls"]]
     assert any(c["family"] == "hc_pre_down_gate" for c in calls)
+
+
+def test_int8_hc_down_fusion_unrolls_the_ordered_k_loop():
+    module = _compile("INT8", True, reuse_rows=True)
+    package = describe_tir_package(module)
+    down = next(p for p in package["programs"] if "fused_down_gate" in p["render_calls"][0])
+    call = down["render_calls"][0]
+    assert down["num_warps"] == 4
+    assert call["fused_down_gate"]["k_unroll"] == 4
+    assert down["grid"] == [65, 1, 1]
+    launches = [launch for launch in package["kernels"] if launch["entry_symbol"] == down["symbol"]]
+    assert launches and all(launch["num_warps"] == 4 for launch in launches)
 
 
 @pytest.mark.gpu

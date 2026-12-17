@@ -1598,7 +1598,7 @@ def _rms_norm_rope_call(raw) -> dict[str, object]:
     dim = shape[-1] * int(result["abi"].get("scalar_lane_count", 1))
     value_pointer, value_strides = _head_window_pointer(value, attrs.get("value_window"))
     tasks = min(shape[-2], int(raw["parameters"].get("vector_cores", shape[-2])))
-    rope_type = _triton_dtype(attrs.get("rope_input_dtype") or result["abi"]["scalar_dtype"])
+    rope_type = _triton_dtype(attrs.get("norm_dtype") or attrs.get("rope_input_dtype") or result["abi"]["scalar_dtype"])
     cos_shape = _static_shape(cos["abi"], "logical_shape")
     sin_shape = _static_shape(sin["abi"], "logical_shape")
     return {
@@ -1617,6 +1617,7 @@ def _rms_norm_rope_call(raw) -> dict[str, object]:
         "result_strides": _contiguous_vector_strides(result),
         "bias_stride": _contiguous_vector_strides(bias)[-1] if bias else 0,
         "epsilon": repr(attrs["epsilon"]), "weight_bias": repr(attrs.get("weight_bias", 0.0)),
+        "input_round_dtype": _triton_dtype(attrs["input_round_dtype"]) if "input_round_dtype" in attrs else None,
         "round_before_scale": attrs.get("round_before_scale", False),
         "compute_profile": attrs.get("compute_profile", "default"),
     }

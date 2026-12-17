@@ -21,7 +21,8 @@ from tests.ir.ops.math.test_dequantized_block_scaled_matmul import (
 from tests.devices import is_nvidia_sm90
 
 
-def _artifact(tmp_path, module, variant, *, options=None, checkpoint=None, dequant_mma_splits=None):
+def _artifact(tmp_path, module, variant, *, options=None, checkpoint=None, dequant_mma_splits=None,
+              target="nvidia-sm90"):
     compiler = Compiler(options) if options is not None else Compiler()
     if dequant_mma_splits is not None:
         from flagmega.targets import NvidiaSm90Target
@@ -38,7 +39,7 @@ def _artifact(tmp_path, module, variant, *, options=None, checkpoint=None, dequa
     assert choices
     selected = apply_plan(proposed, override_plan(proposed, choices))
     path = write_artifact(
-        compiler.compile(selected).module, tmp_path / "dequantized", target="nvidia-sm90", checkpoint=checkpoint,
+        compiler.compile(selected).module, tmp_path / "dequantized", target=target, checkpoint=checkpoint,
         emit_executable=True)
     return path
 

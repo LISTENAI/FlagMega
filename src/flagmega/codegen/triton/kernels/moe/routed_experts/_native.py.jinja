@@ -1,10 +1,10 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
 {% for call in render_calls %}
 {% if call.family == native_family and call.variant == native_variant %}
-from {{ call.jit_module }} import {{ call.jit_entry }} as _{{ native_family }}
+from {{ call.jit_module }} import {{ call.jit_entry }} as _flagmega_{{ native_family }}
 
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):
-    _{{ native_family }}({{ call.pointers | join(", ") }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ value }}{% endfor %})
+    _flagmega_{{ native_family }}({{ call.pointers | join(", ") }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ value }}{% endfor %})
 {% endif %}
 {% endfor %}

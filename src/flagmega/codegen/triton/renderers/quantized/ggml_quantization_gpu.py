@@ -16,9 +16,9 @@ def q8_1_quantize(value, width: tl.constexpr, FP32: tl.constexpr):
         scale = tl.where(maximum > 0.0, tl.div_rn(1.0, inverse), 0.0)
         normalized = lanes * inverse[:, None]
     else:
-        scale = maximum * (1.0 / 127.0)
-        normalized = lanes / tl.where(scale > 0.0, scale, 1.0)[:, None]
-        scale = scale.to(tl.float16).to(tl.float32)
+        scale = _q8_1_encode_scale(maximum)
+        normalized = lanes / _q8_1_divisor(scale)[:, None]
+        scale = _q8_1_store_scale(scale)
     return libdevice.round(normalized), scale
 
 
@@ -42,7 +42,30 @@ def q8_1_dequantize_1d_128(value, group, FP32: tl.constexpr = False):
         scale = tl.where(maximum > 0.0, tl.div_rn(1.0, inverse), 0.0)
         normalized = value * inverse
     else:
-        scale = maximum * (1.0 / 127.0)
-        normalized = value / tl.where(scale > 0.0, scale, 1.0)
-        scale = scale.to(tl.float16).to(tl.float32)
+        scale = _q8_1_encode_scale(maximum)
+        normalized = value / _q8_1_divisor(scale)
+        scale = _q8_1_store_scale(scale)
     return libdevice.round(normalized) * scale
+
+
+@triton.jit
+def _q8_1_encode_scale(maximum):
+    return maximum * (1.0 / 127.0)
+
+
+@triton.jit
+def _q8_1_divisor(scale):
+    return tl.where(scale > 0.0, scale, 1.0)
+
+
+@triton.jit
+def _q8_1_store_scale(scale):
+    return scale.to(tl.float16).to(tl.float32)
+
+
+@triton.jit
+def store_q8_1_group(output, columns, value, WIDTH: tl.constexpr):
+    scale = _q8_1_encode_scale(tl.max(tl.abs(value), 0))
+    codes = libdevice.round(value / _q8_1_divisor(scale))
+    tl.store(output + columns, codes.to(tl.int8).to(tl.uint8))
+    tl.store((output + WIDTH).to(tl.pointer_type(tl.float32)) + tl.program_id(0), _q8_1_store_scale(scale))

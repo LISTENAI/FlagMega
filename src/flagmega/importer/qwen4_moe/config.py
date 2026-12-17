@@ -1,5 +1,5 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 """Configuration and BF16 checkpoint ABI for Qwen4 text decode."""
 
 from dataclasses import asdict, dataclass
@@ -26,12 +26,16 @@ class Qwen4MoeConfig(Qwen35MoeConfig):
     eos_token_id: int
 
     @classmethod
-    def parse(cls, source):
+    def parse(cls, source, *, modelopt=False):
         text = dict(source.get("text_config", source))
         if "layer_types" in text:
             text["layer_types"] = ["full_attention" if kind == "indexed_attention" else kind
                                    for kind in text["layer_types"]]
-        base = Qwen35MoeConfig.parse({**source, "text_config": text})
+        backbone = {**source, "text_config": text}
+        if modelopt:
+            backbone.pop("quantization_config", None)
+            text.pop("quantization_config", None)
+        base = Qwen35MoeConfig.parse(backbone)
         if text.get("output_gate_type") != "sigmoid" or text.get("norm_topk_prob", True) is not True:
             raise ImporterError("Qwen4 BF16 decode requires sigmoid output gating and normalized top-k routing.")
 

@@ -415,7 +415,8 @@ _GENERATED_CODE_NAMES = frozenset({
     "triton", "tl", "tle", "gpu", "sme", "libdevice",
     # Helpers the IQ4/Q8 kernel templates import into the generated module.
     "accumulate_prefetched_group", "batch_partial_store", "batch_typed_reduce", "column_layout", "packets",
-    "packets_cached_tables", "q8_quantize_lanes", "router_row_k256", "transport_t3", "typed_reduce",
+    "packets_cached_tables", "q8_quantize_lanes", "router_four_rows_k256", "router_row_k256",
+    "screened_argmax", "transport_t3", "typed_reduce",
     "vector_group",
     "gated_residual_inject", "iq4_swiglu_rows", "routed_down", "routed_down_v4",
     "routed_gate_up_v2", "routed_gate_up_v3", "routed_gate_up_v4",

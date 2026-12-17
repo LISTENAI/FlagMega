@@ -22,7 +22,7 @@ from flagmega.codegen.triton.renderers.common import (
 )
 from flagmega.codegen.triton.renderers.distributed.boxing import _distributed_unique_writer_active
 from flagmega.errors import CodegenError
-from flagmega.ir import type_from_data
+from flagmega.ir import DType, type_from_data
 from math import prod
 
 
@@ -177,6 +177,7 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
     attrs = raw.get("semantic_attrs", {})
     b_encoding = attrs.get("b_weight_encoding")
     a_encoding = attrs.get("a_weight_encoding")
+    preprojected_gates = attrs.get("preprojected_gates", False)
     for encoding in (b_encoding, a_encoding):
         if encoding not in (None, "IQ4_XS", "Q4_0", "Q4_K", "Q8_0"):
             raise CodegenError(f"Unsupported native GGUF recurrent encoding {encoding!r}.")
@@ -222,6 +223,10 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
         "projection_input": projection_base,
         "b_weight": _pointer(b_weight),
         "a_weight": _pointer(a_weight),
+        **({
+            "b_gate_offset": emit_local_scalar_offset(b_weight["abi"], (*rows, "value_heads")),
+            "a_gate_offset": emit_local_scalar_offset(a_weight["abi"], (*rows, "value_heads")),
+        } if preprojected_gates else {}),
         "a_log": _pointer(a_log),
         "dt_bias": _pointer(dt_bias),
         "norm_weight": _pointer(norm_weight),
@@ -245,6 +250,9 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
         "head_block": int(raw["parameters"]["tile_state"][0]),
         "projection_tile": int(raw["parameters"]["projection_tile"]),
         "uniform_projection_rows": uniform_projection_rows,
+        "complete_local_head": local_shape[-1] == int(attrs["value_head_dim"]) and distributed_data is not None
+        and tiles_stay_within_groups(type_from_data(distributed_data), 1,
+                                    int(attrs["value_head_dim"]), int(attrs["value_head_dim"])),
         "query_scale": repr(1.0 / (int(attrs["key_head_dim"])**0.5)),
         "qk_norm_add": attrs.get("qk_norm_mode", "clamp") == "add",
         "qk_norm_epsilon": repr(float(attrs.get("qk_norm_epsilon", 1e-12))),
@@ -338,6 +346,7 @@ def _bind_gdn_whole_head_sm90(raw, views, implementation):
 
     params = raw["parameters"]
     attrs = raw["semantic_attrs"]
+    preprojected = attrs.get("preprojected_gates", False)
     geometry = sm90_head_geometry(attrs)
     key_heads, value_heads, key_dim, value_dim = geometry.values()
     _, k = _static_shape(views["projection_input"]["abi"], "logical_shape")
@@ -348,9 +357,9 @@ def _bind_gdn_whole_head_sm90(raw, views, implementation):
         raise CodegenError("Invalid SM90 whole-head dimensions.")
     slices = value_dim // tile
     tasks = value_heads * slices
-    prep_grid = 2 * value_heads + 2 * key_heads
+    prep_grid = (1 if preprojected else 2) * value_heads + 2 * key_heads
     partials = slices * params["num_warps"] if implementation is SM90_DIRECT_V3 else slices
-    direct_views = sm90_direct_views_for(**geometry, k=k, partials=partials)
+    direct_views = sm90_direct_views_for(**geometry, k=k, partials=partials, preprojected=preprojected)
     phased_scratch = sm90_phased_scratch_for(**geometry)
     if (raw["semantic_op"] != "nn.gdn_recurrent_core"
             or raw["implementation"] != implementation.id
@@ -361,13 +370,19 @@ def _bind_gdn_whole_head_sm90(raw, views, implementation):
 
     phased = implementation in SM90_PHASED_IMPLEMENTATIONS
     core_v5 = implementation is SM90_PHASED_V5
+    q8 = params.get("q8_1_epilogue", False)
+    result_spec = {}
+    if q8:
+        if not core_v5 or value_dim != 128:
+            raise CodegenError("GDN Q8_1 output requires the 128-channel phased norm.")
+        result_spec["result"] = (DType.UINT8, (1, value_heads * value_dim // 32 * 36))
     if phased and (params["prep_grid"] != prep_grid or any(
             params[key] != expected for key, expected in implementation.parameters.items()
     )):
         raise CodegenError("Invalid SM90 phased recurrence launch parameters.")
     ranges = {}
     for name, binding in views.items():
-        dtype, shape = (phased_scratch | direct_views)[name]
+        dtype, shape = (phased_scratch | direct_views | result_spec)[name]
         lanes = dtype.lanes if isinstance(dtype, VectorType) else ()
         scalar = dtype.elem_type if lanes else dtype
         strides = tuple(prod((*shape[axis + 1:], *lanes)) for axis in range(len(shape)))
@@ -422,6 +437,9 @@ def _bind_gdn_whole_head_sm90(raw, views, implementation):
     return {
         **{name: _pointer(binding) for name, binding in views.items()},
         "whole_head_cta": True,
+        "q8_1_epilogue": q8,
+        "preprojected_gates": preprojected,
+        "grouped_value_heads": attrs.get("value_head_order", "grouped") == "grouped",
         "direct_grid": tasks,
         **geometry, "projection_k": k,
         "direct_warps": params["num_warps"],

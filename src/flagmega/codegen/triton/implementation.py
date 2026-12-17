@@ -12,7 +12,7 @@ from math import prod
 from types import MappingProxyType
 
 from flagmega.errors import CodegenError
-from flagmega.ir import VectorType, logical_type
+from flagmega.ir import DType, VectorType, logical_type
 from flagmega.ir.tir.microkernel_selection import TIRMicroKernelSelection
 from flagmega.ir.tir.shared_workspace_descriptor import (
     TIRSharedWorkspaceDescriptor,
@@ -246,7 +246,7 @@ class TritonImplementation:
         requested_warps=None, q8_vectorized=False, workspaces=(),
     ) -> TaskProgramCut | None:
         """Resolve a selected implementation's independent program geometry."""
-        from flagmega.ir import DistributedType, DType, TensorType, TupleType, VectorType, local_tensor_type
+        from flagmega.ir import DistributedType, TensorType, TupleType, local_tensor_type
         from flagmega.codegen.triton.programs.kernel_programs import native_gemv_task_geometry, q8_k256_tile
 
         params = {**self.parameters, **resolved_parameters}
@@ -347,11 +347,42 @@ class TritonImplementation:
             result = local_tensor_type(result_type) if isinstance(result_type, DistributedType) else result_type
             if not isinstance(result, TensorType) or result.rank != 2 or not result.shape[1].is_fixed:
                 return None
-            geometry = result.shape[1].fixed_value, params["num_warps"]
+            experts = result.shape[1].fixed_value
+            weights = logical_type(input_types[1])
+            rows_per_cta = (4 if weights.dtype == DType.BFLOAT16 and experts % 4 == 0
+                            and weights.shape[-1].fixed_value % 256 == 0 and params["tile_k"] == 256 else 1)
+            geometry = experts // rows_per_cta, params["num_warps"]
             kind = "router_logits"
         elif self.family == "q6_k_q8_1_prepare":
             geometry = semantic_attrs["k"] // 128, params["num_warps"]
             kind = "q8_prepare"
+        elif self.family == "block_fp8" and (params.get("int8_chunk_k") or params.get("nvfp4_gemv")):
+            from flagmega.codegen.triton.programs.kernel_programs import (
+                int8_gemv_task_geometry, nvfp4_gemv_task_geometry,
+            )
+
+            result = local_tensor_type(result_type) if isinstance(result_type, DistributedType) else result_type
+            if (not isinstance(result, TensorType) or result.rank != 2
+                    or any(not dim.is_fixed for dim in result.shape)):
+                return None
+            rows, width = (dim.fixed_value for dim in result.shape)
+            width *= prod(semantic_attrs.get("output_lanes", ()))
+            value = input_types[0]
+            value = local_tensor_type(value) if isinstance(value, DistributedType) else value
+            if not isinstance(value, TensorType) or value.rank != 2 or not value.shape[-1].is_fixed:
+                return None
+            owners = (result_type.placement.physical_level_size("b")
+                      if isinstance(result_type, DistributedType) else 1)
+            if params.get("nvfp4_gemv"):
+                geometry = nvfp4_gemv_task_geometry(rows, width, value.shape[-1].fixed_value)
+                kind = "nvfp4_gemv"
+            else:
+                geometry = int8_gemv_task_geometry(
+                    rows, width, value.shape[-1].fixed_value, owners,
+                    shape_tuning=params.get("int8_shape_tuning", False),
+                    reuse_rows=params.get("int8_reuse_rows", False),
+                )
+                kind = "int8_gemv" if width < 32768 else "gemv"
         elif self.family == "hyper_inject" and self.variant == "ascend_tiles":
             from flagmega.codegen.triton.renderers.residual.hyper_inject_renderer import ascend_hyper_inject_tiles
 

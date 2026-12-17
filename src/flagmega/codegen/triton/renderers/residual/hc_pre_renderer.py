@@ -77,15 +77,24 @@ def hc_pre_collapse_call(raw):
     attrs = raw["semantic_attrs"]
     norm = _buffer(raw, "inputs", "norm_x")
     up = _buffer(raw, "inputs", "up")
-    result = _buffer(raw, "outputs", "result")
+    q8 = raw["parameters"].get("q8_1_epilogue", False)
+    result = _buffer(raw, "outputs", "result_0" if q8 else "result")
     tokens, packed = dense_row_abi(norm["abi"], "float32")
     width = packed // attrs["hc_count"]
     tile = raw["parameters"]["elements_per_program"]
     if (dense_row_abi(up["abi"], "float32") != (tokens, packed)
             or dense_row_abi(result["abi"], "float32") != (tokens, width)):
         raise CodegenError("HcPreCollapse requires matched dense stream and output rows.")
+    optional = {}
+    if q8:
+        quant = _buffer(raw, "outputs", "result_1")
+        if (width % tile or tile % 32
+                or dense_row_abi(quant["abi"], "uint8") != (tokens, width // 32 * 36)
+                or quant["abi"]["alignment_bytes"] % 4):
+            raise CodegenError("HcPreCollapse Q8_1 requires whole tiles and a dense aligned packed result.")
+        optional["q8_result"] = _pointer(quant)
     return {
-        **attrs, "norm": _pointer(norm), "up": _pointer(up), "result": _pointer(result),
+        **attrs, **optional, "norm": _pointer(norm), "up": _pointer(up), "result": _pointer(result),
         "tokens": tokens, "packed": packed, "width": width, "tile": tile,
         "tiles_per_token": (width + tile - 1) // tile, "dynamic_grid": _is_dynamic_task(raw),
     }

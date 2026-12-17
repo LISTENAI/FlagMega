@@ -22,7 +22,7 @@ class DsaGqaSplitKvGeometry:
 
 
 def dsa_gqa_split_kv_geometry(*, num_query_heads, num_kv_heads, head_dim, topk_width, sm_count,
-                              split_tile=32, q_group_max=8, d_chunk=64):
+                              split_tile=32, q_group_max=8, d_chunk=64, shared_memory_bytes=None):
     values = (num_query_heads, num_kv_heads, head_dim, topk_width, sm_count, split_tile, q_group_max, d_chunk)
     if any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in values):
         raise ValueError("GQA split-KV geometry requires positive integer dimensions.")
@@ -33,6 +33,14 @@ def dsa_gqa_split_kv_geometry(*, num_query_heads, num_kv_heads, head_dim, topk_w
     q_groups = _cdiv(heads_per_kv, q_group_size)
     head_blocks = num_kv_heads * q_groups
     num_splits = max(1, min(max(1, sm_count // head_blocks), _cdiv(topk_width, split_tile)))
+    if shared_memory_bytes is not None:
+        padded_dim = 1 << (head_dim - 1).bit_length()
+        padded_heads = 1 << (q_group_size - 1).bit_length()
+        # K and V each use 16-bit storage. Leave space for layout conversions
+        # and the CTA's additional softmax scratch.
+        token_limit = max(1, (shared_memory_bytes - 8192) // (4 * (padded_dim + padded_heads + 1)))
+        token_limit = 1 << (token_limit.bit_length() - 1)
+        num_splits = max(num_splits, _cdiv(topk_width, token_limit))
     chunks = _cdiv(head_dim, d_chunk)
     return DsaGqaSplitKvGeometry(
         q_group_size, q_groups, head_blocks, num_splits, _cdiv(topk_width, num_splits), chunks,
@@ -88,4 +96,5 @@ def dsa_decode_geometry(attrs, input_types, parameters, topology):
     return dsa_gqa_split_kv_geometry(
         **extents, sm_count=cores, split_tile=parameters["split_tile"],
         q_group_max=parameters["q_group_max"], d_chunk=parameters["d_chunk"],
+        shared_memory_bytes=parameters.get("shared_memory_bytes"),
     )

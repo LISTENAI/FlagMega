@@ -53,8 +53,8 @@ def _flagmega_q6_k_q8_block_dot(w0, w1, lane, x0, x1, b0, b1, d0, d1, acc):
 
 
 @triton.jit
-def _flagmega_q6_k_dp4a_q8_tile(
-    source, weight, destination, row_start, active_n,
+def _flagmega_q6_k_dp4a_q8_dot(
+    source, weight, row_start, active_n,
     K: tl.constexpr, TILE_N: tl.constexpr, NUM_WARPS: tl.constexpr, ALIGNED_WORDS: tl.constexpr,
 ):
     """Coalesced K512 pair loads with a full warp owning each output row."""
@@ -73,30 +73,49 @@ def _flagmega_q6_k_dp4a_q8_tile(
     for pair in tl.range(0, K // 512):
         x0 = tl.load(codes + pair * 128 + lane)
         x1 = tl.load(codes + pair * 128 + 32 + lane)
-        x2 = tl.load(codes + pair * 128 + 64 + lane)
-        x3 = tl.load(codes + pair * 128 + 96 + lane)
         d0 = tl.load(scales + pair * 16 + (lane >> 3))
         d1 = tl.load(scales + pair * 16 + 4 + (lane >> 3))
-        d2 = tl.load(scales + pair * 16 + 8 + (lane >> 3))
-        d3 = tl.load(scales + pair * 16 + 12 + (lane >> 3))
         bias = tl.full((32,), -522133280, tl.int32)  # Four signed -32 bytes (0xe0e0e0e0).
         zero = tl.full((32,), 0, tl.int32)
         b0 = _flagmega_dp4a(bias, x0, zero)
         b1 = _flagmega_dp4a(bias, x1, zero)
-        b2 = _flagmega_dp4a(bias, x2, zero)
-        b3 = _flagmega_dp4a(bias, x3, zero)
         offset = base + pair * 420
         w0 = _flagmega_q6_k_pair_word(weight, offset, active[:, None], ALIGNED_WORDS)
         w1 = _flagmega_q6_k_pair_word(weight, offset + 128, active[:, None], ALIGNED_WORDS)
-        w2 = _flagmega_q6_k_pair_word(weight, offset + 256, active[:, None], ALIGNED_WORDS)
-        w3 = _flagmega_q6_k_pair_word(weight, offset + 384, active[:, None] & (lane[None, :] < 9), ALIGNED_WORDS)
         acc = _flagmega_q6_k_q8_block_dot(
             w0, w1, lanes, x0[None, :], x1[None, :], b0[None, :], b1[None, :], d0[None, :], d1[None, :], acc,
         )
+
+        # Keep only the common weight word live across the two block dots.
+        x2 = tl.load(codes + pair * 128 + 64 + lane)
+        x3 = tl.load(codes + pair * 128 + 96 + lane)
+        d2 = tl.load(scales + pair * 16 + 8 + (lane >> 3))
+        d3 = tl.load(scales + pair * 16 + 12 + (lane >> 3))
+        b2 = _flagmega_dp4a(bias, x2, zero)
+        b3 = _flagmega_dp4a(bias, x3, zero)
+        w2 = _flagmega_q6_k_pair_word(weight, offset + 256, active[:, None], ALIGNED_WORDS)
+        w3 = _flagmega_q6_k_pair_word(weight, offset + 384, active[:, None] & (lane[None, :] < 9), ALIGNED_WORDS)
         second_low = _flagmega_q6_k_second_block_words(w1, w2, lanes)
         second_header = _flagmega_q6_k_second_block_words(w2, w3, lanes)
         acc = _flagmega_q6_k_q8_block_dot(
             second_low, second_header, lanes,
             x2[None, :], x3[None, :], b2[None, :], b3[None, :], d2[None, :], d3[None, :], acc,
         )
-    tl.store(destination + row, tl.sum(acc, axis=1), active)
+    return row, active, tl.sum(acc, axis=1)
+
+
+@triton.jit
+def _flagmega_q6_k_dp4a_q8_tile(
+    source, weight, destination, row_start, active_n,
+    K: tl.constexpr, TILE_N: tl.constexpr, NUM_WARPS: tl.constexpr, ALIGNED_WORDS: tl.constexpr,
+    SWIGLU_UP_OFFSET: tl.constexpr = 0,
+):
+    row, active, result = _flagmega_q6_k_dp4a_q8_dot(
+        source, weight, row_start, active_n, K, TILE_N, NUM_WARPS, ALIGNED_WORDS,
+    )
+    if SWIGLU_UP_OFFSET:
+        _, _, up = _flagmega_q6_k_dp4a_q8_dot(
+            source, weight + SWIGLU_UP_OFFSET, row_start, active_n, K, TILE_N, NUM_WARPS, ALIGNED_WORDS,
+        )
+        result = (result * tl.sigmoid(result)) * up
+    tl.store(destination + row, result, active)

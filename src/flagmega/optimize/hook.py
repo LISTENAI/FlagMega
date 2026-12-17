@@ -142,7 +142,7 @@ def find_work_dir(start: os.PathLike[str] | str | None = None) -> Path | None:
         checkout = Path(__file__).absolute().parents[3]
         if Path(os.path.abspath(start or ".")).is_relative_to(checkout):
             project = str(checkout)
-    if project:
+    if project and Path(os.path.abspath(start or ".")).is_relative_to(Path(project).absolute()):
         work = _read_project_pointer(Path(project))
         if work is not None:
             return work

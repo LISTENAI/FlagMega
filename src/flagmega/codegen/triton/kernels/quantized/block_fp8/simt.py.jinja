@@ -34,6 +34,18 @@ from flagmega.codegen.triton.renderers.quantized.ascend_small_block_proj import 
 {% endif %}
 {% endif %}
 {% set native_calls = render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | list %}
+{% if native_calls | selectattr("fused_collapse", "defined") | selectattr("fused_collapse.q8_result", "defined") | list %}
+from flagmega.codegen.triton.renderers.quantized.ggml_quantization import store_q8_1_group as _flagmega_store_q8_1_group
+{% endif %}
+{% if native_calls | selectattr("int8_plane_screen", "defined") | list %}
+from flagmega.codegen.triton.microkernels.quantized.sm120_int8_head import (
+    compact as _flagmega_head_compact, max_blocks as _flagmega_head_max, project as _flagmega_head_project,
+    select_seeds as _flagmega_head_select_seeds,
+)
+{% endif %}
+{% if native_calls | selectattr("nvfp4_weight_only", "defined") | list %}
+from flagmega.codegen.triton.microkernels.quantized.sm120_nvfp4_gemv import nvfp4_gemv_tile as _flagmega_nvfp4_gemv_tile
+{% endif %}
 {% if render_calls is not defined or native_calls | rejectattr("weight_encoding", "defined") | list
       or native_calls | selectattr("weight_encoding", "none") | list %}
 {% include "kernels/_shared/_activation_quantization.py.jinja" %}
@@ -443,6 +455,149 @@ def _flagmega_q6_k_linear_coalesced_tile(
     tl.store(destination + destination_offsets, accumulator, mask=n_mask)
 
 {% endif %}
+{% if native_calls | selectattr("int8_weight_only", "defined") | list %}
+@triton.jit
+def _flagmega_weight_only_int8_dot(
+    source, weight, scales, weight_rows, scale_rows, active,
+    K: tl.constexpr, TN: tl.constexpr, BLOCK_K: tl.constexpr, TILE_K: tl.constexpr,
+    X_STRIDE: tl.constexpr, W_STRIDE: tl.constexpr, S_STRIDE: tl.constexpr,
+    WARPS: tl.constexpr, NVIDIA: tl.constexpr,
+    VECTOR_LOAD: tl.constexpr, NARROW_OFFSETS: tl.constexpr, SHAPE_TUNING: tl.constexpr,
+    REUSE_ROWS: tl.constexpr = False,
+    UP_WEIGHT_OFFSET: tl.constexpr = 0, UP_SCALE_OFFSET: tl.constexpr = 0,
+    PRESERVE_K_FOLD: tl.constexpr = False,
+    K_UNROLL: tl.constexpr = 1,
+):
+    """Keep each scale in a row-by-block tile and accumulate before reducing K."""
+    weight_i8 = weight.to(tl.pointer_type(tl.int8))
+    BLOCKS: tl.constexpr = triton.cdiv(K, BLOCK_K)
+    PACKED_SUBBLOCKS: tl.constexpr = TILE_K > BLOCK_K and TILE_K % BLOCK_K == 0
+    CHUNK_K: tl.constexpr = TILE_K if PACKED_SUBBLOCKS else BLOCK_K
+    CHUNKS: tl.constexpr = triton.cdiv(K, CHUNK_K)
+    SUBTILES: tl.constexpr = triton.cdiv(min(CHUNK_K, K), TILE_K)
+    FULL_BLOCKS: tl.constexpr = TILE_K == 128 and CHUNK_K == 128 and K % 128 == 0
+    ROW_REUSE: tl.constexpr = REUSE_ROWS and VECTOR_LOAD and FULL_BLOCKS and TN >= 4
+    HC_GROUP_WARPS: tl.constexpr = SHAPE_TUNING and VECTOR_LOAD and K == 8192 and TN == 1 and WARPS == 4
+    LONG_K_PAIR: tl.constexpr = SHAPE_TUNING and VECTOR_LOAD and K == 8192 and TN == 2 and WARPS == 1
+    GROUPS: tl.constexpr = (
+        1 if PRESERVE_K_FOLD else
+        min(WARPS, CHUNKS) if ROW_REUSE else
+        8 if LONG_K_PAIR else
+        1 if SHAPE_TUNING and K == 2048 and TN == 8 and WARPS == 2 else
+        2 if SHAPE_TUNING and FULL_BLOCKS and CHUNKS == 2 else
+        4 if NVIDIA and TILE_K == 128 and CHUNK_K == 128 and CHUNKS >= 4 else 1
+    )
+    SHAPE: tl.constexpr = (TN, GROUPS, TILE_K)
+    if NVIDIA and ROW_REUSE:
+        ROW_WARPS: tl.constexpr = min(TN // 4, max(1, WARPS // GROUPS))
+        GROUP_WARPS: tl.constexpr = min(GROUPS, WARPS // ROW_WARPS)
+        K_WARPS: tl.constexpr = WARPS // (ROW_WARPS * GROUP_WARPS)
+        VEC: tl.constexpr = 16 // K_WARPS
+        ROW_THREADS: tl.constexpr = 4
+        K_THREADS: tl.constexpr = 8
+        ROW_GROUP_K_WARPS: tl.constexpr = [ROW_WARPS, GROUP_WARPS, K_WARPS]
+        ORDER: tl.constexpr = [2, 1, 0]
+        weight_rows = tl.multiple_of(weight_rows, 16)
+    elif NVIDIA and HC_GROUP_WARPS:
+        VEC: tl.constexpr = 4
+        ROW_THREADS: tl.constexpr = 1
+        K_THREADS: tl.constexpr = 32
+        ROW_GROUP_K_WARPS: tl.constexpr = [1, WARPS, 1]
+        ORDER: tl.constexpr = [2, 1, 0]
+        weight_rows = tl.multiple_of(weight_rows, 16)
+    elif NVIDIA and VECTOR_LOAD:
+        ROWS: tl.constexpr = min(TN, 4) if SHAPE_TUNING else 4
+        VEC: tl.constexpr = 8 if ROWS == 2 else 16
+        ROW_THREADS: tl.constexpr = ROWS
+        K_THREADS: tl.constexpr = 32 // ROWS
+        ROW_GROUP_K_WARPS: tl.constexpr = [WARPS, 1, 1]
+        ORDER: tl.constexpr = [2, 1, 0] if LONG_K_PAIR else [2, 0, 1]
+        weight_rows = tl.multiple_of(weight_rows, 16)
+    elif NVIDIA and TILE_K == 128:
+        VEC: tl.constexpr = 4
+        ROW_THREADS: tl.constexpr = 4
+        K_THREADS: tl.constexpr = 8
+        ROW_GROUP_K_WARPS: tl.constexpr = [WARPS, 1, 1]
+        ORDER: tl.constexpr = [2, 0, 1]
+    if NVIDIA and TILE_K == 128:
+        layout: tl.constexpr = tle.gpu.BlockEncoding(
+            [1, 1, VEC], [ROW_THREADS, 1, K_THREADS], ROW_GROUP_K_WARPS, ORDER)
+    if NVIDIA and TILE_K == 128 and PACKED_SUBBLOCKS and BLOCK_K == 32:
+        SUB_THREADS: tl.constexpr = min(K_THREADS, BLOCK_K // VEC)
+        subblock_layout: tl.constexpr = tle.gpu.BlockEncoding(
+            [1, 1, 1, VEC], [ROW_THREADS, 1, K_THREADS // SUB_THREADS, SUB_THREADS],
+            [ROW_GROUP_K_WARPS[0], ROW_GROUP_K_WARPS[1], ROW_GROUP_K_WARPS[2], 1],
+            [3, 2, ORDER[1], ORDER[2]])
+        scale_layout: tl.constexpr = tle.gpu.SlicedEncoding(3, subblock_layout)
+    if NARROW_OFFSETS:
+        weight_rows = weight_rows.to(tl.int32)
+    accumulator = tl.zeros(SHAPE, tl.float32)
+    if NVIDIA and TILE_K == 128:
+        accumulator = tle.gpu.set_layout(accumulator, layout)
+    if UP_WEIGHT_OFFSET:
+        up_accumulator = accumulator
+    lane = tl.arange(0, TILE_K)
+    for tile in tl.range(0, triton.cdiv(CHUNKS, GROUPS) * SUBTILES, loop_unroll_factor=K_UNROLL):
+        chunk = (tile // SUBTILES) * GROUPS + tl.arange(0, GROUPS)
+        within_chunk = (tile % SUBTILES) * TILE_K + lane
+        k = chunk[:, None] * CHUNK_K + within_chunk[None, :]
+        k_mask = (k < K) & (within_chunk[None, :] < CHUNK_K)
+        x = tl.load(source + k * X_STRIDE, k_mask, 0).to(tl.float32)
+        offsets = weight_rows[:, None, None] + k[None, :, :] * W_STRIDE
+        mask = active[:, None, None] & k_mask[None, :, :]
+        if NVIDIA and TILE_K == 128:
+            offsets = tle.gpu.set_layout(offsets, layout)
+            mask = tle.gpu.set_layout(mask, layout)
+        codes = tl.load(weight_i8 + offsets, mask, 0, eviction_policy="evict_first").to(tl.float32)
+        if PACKED_SUBBLOCKS:
+            SUBBLOCKS: tl.constexpr = TILE_K // BLOCK_K
+            scale_block = chunk[:, None] * SUBBLOCKS + tl.arange(0, SUBBLOCKS)[None, :]
+            scale_offsets = scale_rows[:, None, None] + scale_block[None, :, :] * S_STRIDE
+            scale_mask = active[:, None, None] & (scale_block[None, :, :] < BLOCKS)
+            if NVIDIA and TILE_K == 128 and BLOCK_K == 32:
+                scale_offsets = tle.gpu.set_layout(scale_offsets, scale_layout)
+                scale_mask = tle.gpu.set_layout(scale_mask, scale_layout)
+            scale = tl.load(scales + scale_offsets, scale_mask, 0.0)
+            scale = tl.reshape(tl.broadcast_to(scale[:, :, :, None], (TN, GROUPS, SUBBLOCKS, BLOCK_K)), SHAPE)
+        else:
+            scale_offsets = scale_rows[:, None] + chunk[None, :] * S_STRIDE
+            scale_mask = active[:, None] & (chunk[None, :] < BLOCKS)
+            scale = tl.load(scales + scale_offsets, scale_mask, 0.0)[:, :, None]
+        accumulator = tl.fma(codes * x[None, :, :], scale, accumulator)
+        if UP_WEIGHT_OFFSET:
+            up_codes = tl.load(weight_i8 + offsets + UP_WEIGHT_OFFSET, mask, 0,
+                               eviction_policy="evict_first").to(tl.float32)
+            up_scale = tl.load(scales + scale_offsets + UP_SCALE_OFFSET, scale_mask, 0.0)
+            if PACKED_SUBBLOCKS:
+                up_scale = tl.reshape(
+                    tl.broadcast_to(up_scale[:, :, :, None], (TN, GROUPS, SUBBLOCKS, BLOCK_K)), SHAPE)
+            else:
+                up_scale = up_scale[:, :, None]
+            up_accumulator = tl.fma(up_codes * x[None, :, :], up_scale, up_accumulator)
+    dot = tl.sum(tl.sum(accumulator, 2), 1)
+    if UP_WEIGHT_OFFSET:
+        return dot, tl.sum(tl.sum(up_accumulator, 2), 1)
+    else:
+        return dot
+
+
+@triton.jit
+def _flagmega_weight_only_int8_tile(
+    source, weight, scales, destination, weight_rows, scale_rows, out_rows, active,
+    K: tl.constexpr, TN: tl.constexpr, BLOCK_K: tl.constexpr, TILE_K: tl.constexpr,
+    X_STRIDE: tl.constexpr, W_STRIDE: tl.constexpr, S_STRIDE: tl.constexpr,
+    WARPS: tl.constexpr, NVIDIA: tl.constexpr,
+    VECTOR_LOAD: tl.constexpr, NARROW_OFFSETS: tl.constexpr, SHAPE_TUNING: tl.constexpr,
+    REUSE_ROWS: tl.constexpr = False, PRESERVE_K_FOLD: tl.constexpr = False,
+):
+    result = _flagmega_weight_only_int8_dot(
+        source, weight, scales, weight_rows, scale_rows, active, K, TN, BLOCK_K, TILE_K,
+        X_STRIDE, W_STRIDE, S_STRIDE, WARPS, NVIDIA, VECTOR_LOAD, NARROW_OFFSETS, SHAPE_TUNING, REUSE_ROWS,
+        PRESERVE_K_FOLD=PRESERVE_K_FOLD,
+    )
+    tl.store(destination + out_rows, result.to(destination.dtype.element_ty), active)
+
+{% endif %}
 @triton.jit
 def _flagmega_block_linear_local_tile(
     source, weight, weight_scale, destination,
@@ -469,8 +624,11 @@ def _flagmega_block_linear_local_tile(
         weight_value = tl.load(
             weight + weight_row_offsets[:, None] + k_offsets[None, :],
             mask=n_mask[:, None] & k_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
+            other=0,
+        )
+        if ACTIVATION_QUANTIZATION == "none" and weight.dtype.element_ty == tl.uint8:
+            weight_value = weight_value.to(tl.int8, bitcast=True)
+        weight_value = weight_value.to(tl.float32)
         if ACTIVATION_QUANTIZATION != "none" and WEIGHT_DEQUANT_DTYPE is None:
             partial = (
                 tl.sum(

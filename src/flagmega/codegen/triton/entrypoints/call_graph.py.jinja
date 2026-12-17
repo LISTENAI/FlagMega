@@ -100,7 +100,7 @@ def {{ call.symbol }}__prefetch({{ call.signature }}):
         {{ core.qkv }}, {{ core.qk_norm_scratch }}, {{ core.gate_scratch }}, {{ core.core_scratch }},
         _fm_state_ptr, _fm_previous, _flagmega_task_index, {{ core.grid }}, {{ core.warps }}, {{ core.store_modifier }},
         KEY_HEADS={{ core.key_heads }}, VALUE_HEADS={{ core.value_heads }},
-        KEY_DIM={{ core.key_dim }}, VALUE_DIM={{ core.value_dim }})
+        KEY_DIM={{ core.key_dim }}, VALUE_DIM={{ core.value_dim }}, GROUPED={{ core.grouped_value_heads }})
 {% elif event.cooperative_tasks is defined %}
 {% if event.cooperative_prefetch is defined %}
     # Issue the next projection's first K256 weight tile while preparing Q8.

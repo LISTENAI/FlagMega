@@ -244,3 +244,68 @@ def test_p2_source_hygiene_and_zero_runtime_importer_imports():
     assert result["ok"] and result["violations"] == []
     strict = scan_source_hygiene(repo, strict=True)
     assert not [item for item in strict["violations"] if item["path"] in regression_paths]
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_q8_batch_decode_matches_row_decode(dtype):
+    import numpy as np
+
+    from flagmega.runtime.host_fp8 import dequantize_q8_0_row, dequantize_q8_0_rows
+
+    rng = np.random.default_rng(59)
+    payload = rng.integers(0, 256, (13, 4, 34), dtype=np.uint8)
+    scales = rng.uniform(-2, 2, (13, 4)).astype("<f2")
+    scales[0, :2] = [0.0, -0.0]
+    payload[..., :2] = scales.view(np.uint8).reshape(13, 4, 2)
+    assert dequantize_q8_0_rows(payload, 13, dtype) == b"".join(
+        dequantize_q8_0_row(row, dtype) for row in payload
+    )
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_q8_staging_batches_unique_misses_and_predecodes_embeddings(tmp_path, monkeypatch, dtype):
+    from flagmega.runtime import host_staging
+    from flagmega.runtime.host_fp8 import dequantize_q8_0_row
+
+    rows = [b"\x00\x38" + bytes([row, 128 + row] * 16) for row in range(6)]
+    weight = tmp_path / "weights"
+    weight.write_bytes(b"".join(rows))
+    desc = {
+        "encoding": "q8_0", "host_dtype": dtype, "host_shape": [1, 128], "row_bytes": 34,
+        "multipliers": [1, 1], "sizes": [2, 3, 2, 1], "offsets": [0, 2, 0, 5],
+        "shards": [{"source": 0, "offset": 0, "row_end": 3},
+                   {"source": 0, "offset": 102, "row_end": 6}],
+    }
+    decode = host_staging.dequantize_q8_0_rows
+    batch_sizes = []
+
+    def record_decode(payload, count, dtype):
+        batch_sizes.append(count)
+        return decode(payload, count, dtype)
+
+    monkeypatch.setattr(host_staging, "dequantize_q8_0_rows", record_decode)
+    decoded = [dequantize_q8_0_row(row, dtype) for row in rows]
+    stride = len(decoded[0])
+    lookup = host_staging.ArtifactHostLookupTable([weight], desc, eos=0, heads_per_ngram=4)
+    try:
+        output = memoryview(bytearray(4 * stride))
+        for _ in range(2):
+            lookup.gather_into(1, (0,), output)
+            assert output == b"".join(decoded[i] for i in (1, 3, 1, 5))
+        assert batch_sizes == [3]
+        lookup.gather_into(2, (0,), output)
+        assert output == b"".join(decoded[i] for i in (0, 4, 0, 5))
+        assert batch_sizes == [3, 2]
+    finally:
+        lookup.close()
+
+    embedding = host_staging.ArtifactHostTokenEmbedding(
+        weight, {**desc, "host_shape": [1, 32], "offset": 0, "nbytes": 204, "padding_idx": 0}, 6, pin_memory=True,
+    )
+    try:
+        assert not embedding._weight.is_pinned()
+        output = bytearray(stride)
+        for token in range(6):
+            embedding.gather_into(token, (), output)
+            assert output == (bytes(stride) if token == 0 else decoded[token])
+        assert batch_sizes == [3, 2, 6]
+    finally:
+        embedding.close()

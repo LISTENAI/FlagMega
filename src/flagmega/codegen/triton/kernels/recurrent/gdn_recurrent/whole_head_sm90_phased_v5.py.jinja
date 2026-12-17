@@ -17,6 +17,7 @@ def {{ call.symbol }}({{ call.signature }}):
         _flagmega_task_index, {{ call.qk_norm_epsilon }}, {{ tasks_per_owner }}, {{ num_warps }},
         KEY_HEADS={{ call.key_heads }}, VALUE_HEADS={{ call.value_heads }},
         KEY_DIM={{ call.key_dim }}, VALUE_DIM={{ call.value_dim }}, PROJ_K={{ call.projection_k }},
+        PREPROJECTED={{ call.preprojected_gates }},
     )
 {% elif call.whole_head_phase == "norm" %}
     whole_head_sm90_norm_v5(
@@ -24,6 +25,7 @@ def {{ call.symbol }}({{ call.signature }}):
         _flagmega_task_index, {{ call.epsilon }}, {{ tasks_per_owner }}, {{ num_warps }}, ".cs", ".cs",
         KEY_HEADS={{ call.key_heads }}, VALUE_HEADS={{ call.value_heads }},
         KEY_DIM={{ call.key_dim }}, VALUE_DIM={{ call.value_dim }}, PROJ_K={{ call.projection_k }},
+        Q8_1={{ call.q8_1_epilogue }},
     )
 {% endif %}
 {% endif %}

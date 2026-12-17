@@ -90,6 +90,8 @@ KERNEL_FAMILY_CATEGORIES: Mapping[str, str] = MappingProxyType({
     "routed_experts_gate_up": "moe",
     "routed_experts_gather": "moe",
     "routed_experts_hidden_q8": "moe",
+    "routed_experts_nvfp4_gate_up": "moe",
+    "routed_experts_nvfp4_down": "moe",
     "routed_experts_swiglu_q8": "moe",
     "sparse_experts_dispatch": "moe",
     "sparse_experts_down": "moe",

@@ -8,10 +8,10 @@ from flagmega.ir.ops.nn.moe.fp32_router_logits import INPUT_ALIGNMENT, Fp32Route
 
 
 def __getattr__(name):
-    if name == "router_row_k256":
-        from flagmega.codegen.triton.renderers.moe.fp32_router_logits_nvidia import router_row_k256
+    if name in ("router_row_k256", "router_four_rows_k256"):
+        from flagmega.codegen.triton.renderers.moe import fp32_router_logits_nvidia
 
-        return router_row_k256
+        return getattr(fp32_router_logits_nvidia, name)
     raise AttributeError(name)
 
 
@@ -29,7 +29,8 @@ def _bind_group(values, specs):
                 or tuple(map(str, abi["active_shape_expressions"])) != tuple(map(str, shape))
                 or tuple(abi["scalar_storage_strides"]) != (shape[1], 1)
                 or tuple(abi["storage_coordinate_expressions"]) != ("local_coord_0", "local_coord_1")
-                or abi["scalar_dtype"] != "float32" or abi["scalar_itemsize"] != 4
+                or (abi["scalar_dtype"], abi["scalar_itemsize"]) not in
+                   ((("float32", 4), ("bfloat16", 2)) if name in ("weights", "activation") else (("float32", 4),))
                 or abi["scalar_lane_count"] != 1 or abi["scalar_lane_shape"]
                 or abi["owner_count"] != 1 or abi.get("placement_owner_count", 1) != 1
                 or abi["component_stride_scalar_elements"] or abi.get("pool_scope_stride_bytes", 0)
@@ -38,7 +39,7 @@ def _bind_group(values, specs):
                 or proven_alignment < alignment or proven_alignment % alignment
                 or offset < 0 or offset % alignment):
             raise CodegenError(f"Invalid FP32 router physical ABI for {name!r}.")
-        yield binding, offset, offset + shape[0] * shape[1] * 4
+        yield binding, offset, offset + shape[0] * shape[1] * abi["scalar_itemsize"]
 
 
 def fp32_router_logits_call(raw):
@@ -77,16 +78,19 @@ def fp32_router_logits_call(raw):
             raise CodegenError("FP32 router logits overlap an input buffer.")
     bindings = (inputs[0][0], inputs[1][0], result)
     pointers = [emit_buffer_pointer(binding["abi"], binding["runtime_argument"]) for binding in bindings]
+    rows_per_cta = (4 if bindings[1]["abi"]["scalar_dtype"] == "bfloat16" and hidden % 256 == 0
+                    and tile_k == 256 and experts % 4 == 0 else 1)
     return {
         "schema": "flagmega.fp32-router-logits/v1",
         "pointers": pointers,
         "hidden_size": hidden,
         "tile_k": tile_k,
         "masked_k": hidden % tile_k != 0 or hidden % INPUT_ALIGNMENT != 0,
+        "rows_per_cta": rows_per_cta,
         "task_partition": {
-            "tasks_per_owner": experts,
+            "tasks_per_owner": experts // rows_per_cta,
             "owner_extent": experts,
-            "task_extent": parameters["tile_n"],
+            "task_extent": rows_per_cta,
             "disjoint_writes": True,
         },
     }

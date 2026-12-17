@@ -4,22 +4,28 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if call.channel_tile_cta | default(false) %}
+    channel_start = tl.program_id(0) * {{ call.tile }}
+{% else %}
     for channel_start in tl.range(0, {{ call.local_capacity }}, {{ call.tile }}):
-        local_channels = channel_start + tl.arange(0, {{ call.tile }})
-        channel_mask = (
-            (local_channels < ({{ call.active_channels }}))
-            & ({{ call.writer_active }})
+{% endif %}
+{% filter indent(0 if call.channel_tile_cta | default(false) else 4, first=True) %}
+    local_channels = channel_start + tl.arange(0, {{ call.tile }})
+    channel_mask = (
+        (local_channels < ({{ call.active_channels }}))
+        & ({{ call.writer_active }})
+    )
+    global_channels = {{ call.global_channel }}
+    for token_index in range({{ call.tokens }}):
+        _flagmega_gdn_convolution_local_tile(
+            {{ call.qkv }}, {{ call.result }}, {{ call.state }}{% if mtp_state_snapshots | default(false) %} + token_index * 1474560{% endif %}, {{ call.weight }},{% if mtp_state_snapshots | default(false) %} {{ call.state }} + (token_index + 1) * 1474560,{% endif %}
+            {{ call.source_offset }}, {{ call.result_offset }}, {{ call.weight_offset }},
+            global_channels, channel_mask,
+            {{ call.history }}, {{ call.weight_kernel_stride }},
+            {{ call.round_products }}, {{ call.round_before_activation }},
+            {{ call.current_first }},
         )
-        global_channels = {{ call.global_channel }}
-        for token_index in range({{ call.tokens }}):
-            _flagmega_gdn_convolution_local_tile(
-                {{ call.qkv }}, {{ call.result }}, {{ call.state }}{% if mtp_state_snapshots | default(false) %} + token_index * 1474560{% endif %}, {{ call.weight }},{% if mtp_state_snapshots | default(false) %} {{ call.state }} + (token_index + 1) * 1474560,{% endif %}
-                {{ call.source_offset }}, {{ call.result_offset }}, {{ call.weight_offset }},
-                global_channels, channel_mask,
-                {{ call.history }}, {{ call.weight_kernel_stride }},
-                {{ call.round_products }}, {{ call.round_before_activation }},
-                {{ call.current_first }},
-            )
+{% endfilter %}
 
 
 {% endif %}

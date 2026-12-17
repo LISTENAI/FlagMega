@@ -91,6 +91,9 @@ from flagmega.ir.ops.nn.moe.partitioned_sparse_experts_down import PartitionedSp
 from flagmega.ir.ops.nn.matmul.qkv_parallel_linear import QKVParallelLinear
 from flagmega.ir.ops.nn.attention.qkv_rope_with_cache import QKVRoPEWithCache
 from flagmega.ir.ops.nn.attention.qwen3_paged_attention import Qwen3PagedAttention
+from flagmega.ir.ops.nn.quantized.pack_int8_weight import PackInt8Weight
+from flagmega.ir.ops.nn.quantized.pack_nvfp4_weight import PackNvfp4Weight
+from flagmega.ir.ops.nn.quantized.pack_q6_k_weight import PackQ6KWeight
 from flagmega.ir.ops.nn.quantized.requantize_block_scaled_fp8 import RequantizeBlockScaledFP8
 from flagmega.ir.ops.nn.norm.rms_norm import RMSNorm
 from flagmega.ir.ops.nn.attention.rms_norm_rope import RMSNormRoPE
@@ -386,6 +389,8 @@ class _math:
         activation_quantization: str = "dynamic_fp8",
         weight_dequant_dtype: DType | str | None = None,
         native_compute_profile: str = "f32",
+        paired_swiglu: bool = False,
+        int8_plane_screen: bool = False,
         name: str | None = None,
         metadata: Metadata = None,
     ) -> Node:
@@ -403,6 +408,8 @@ class _math:
             activation_quantization=activation_quantization,
             weight_dequant_dtype=weight_dequant_dtype,
             native_compute_profile=native_compute_profile,
+            paired_swiglu=paired_swiglu,
+            int8_plane_screen=int8_plane_screen,
             name=name,
             metadata=metadata,
         )
@@ -646,6 +653,27 @@ class _nn:
                                 name=name, metadata=metadata)
 
     @staticmethod
+    @_op_function(PackInt8Weight)
+    def pack_int8_weight(weight: Node, *, block_k: int, scale_dtype: str = "float32", bit_planes: bool = False,
+                         rounding: str = "default", name: str | None = None, metadata: Metadata = None) -> Node:
+        """Produce INT8 codes and floating-point row-block scales in a constant recipe."""
+        return PackInt8Weight.construct(weight, block_k=block_k, scale_dtype=scale_dtype, bit_planes=bit_planes,
+                                        rounding=rounding, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(PackNvfp4Weight)
+    def pack_nvfp4_weight(weight: Node, *, scale_policy: str = "amax", name: str | None = None,
+                          metadata: Metadata = None) -> Node:
+        """Produce E2M1 codes and E4M3FN scale bytes in a constant recipe."""
+        return PackNvfp4Weight.construct(weight, scale_policy=scale_policy, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(PackQ6KWeight)
+    def pack_q6_k_weight(weight: Node, *, name: str | None = None, metadata: Metadata = None) -> Node:
+        """Pack a BF16 matrix into native Q6_K rows in a constant recipe."""
+        return PackQ6KWeight.construct(weight, name=name, metadata=metadata)
+
+    @staticmethod
     @_op_function(RequantizeBlockScaledFP8)
     def requantize_block_scaled_fp8(weight: Node, scale: Node, *, block_n: int, block_k: int,
                                     minimum_amax: float = 1e-4, scale_division: str = "rn", name: str | None = None,
@@ -777,6 +805,9 @@ class _nn:
         return routed_experts.RoutedExpertsHiddenQ8.construct(
             hidden,
             name=name, metadata=metadata)
+
+    routed_experts_nvfp4_gate_up = _op_constructor(routed_experts.RoutedExpertsNVFP4GateUp)
+    routed_experts_nvfp4_down = _op_constructor(routed_experts.RoutedExpertsNVFP4Down)
 
     @staticmethod
     @_op_function(routed_experts.RoutedExpertsGather)
@@ -1815,11 +1846,15 @@ class _nn:
     def rms_norm_rope(value: Node, weight: Node, cos: Node, sin: Node, *bias: Node,
                       epsilon: float, rotary_dim: int | None = None, weight_bias: float = 0.0,
                       compute_profile: str = "default", output_dtype: DType | str | None = None,
+                      norm_dtype: DType | str | None = None,
+                      input_round_dtype: DType | str | None = None,
+                      rope_input_dtype: DType | str | None = None, value_window=None,
                       output_lanes: tuple[int, ...] = (), round_before_scale: bool = False,
                       math_mode: str = "fast", name: str | None = None, metadata: Metadata = None) -> Node:
         return RMSNormRoPE.construct(
             value, weight, cos, sin, *bias, epsilon=epsilon, rotary_dim=rotary_dim, weight_bias=weight_bias,
-            compute_profile=compute_profile, output_dtype=output_dtype, output_lanes=output_lanes,
+            compute_profile=compute_profile, output_dtype=output_dtype, norm_dtype=norm_dtype, output_lanes=output_lanes,
+            input_round_dtype=input_round_dtype, rope_input_dtype=rope_input_dtype, value_window=value_window,
             round_before_scale=round_before_scale, math_mode=math_mode, name=name, metadata=metadata)
 
     @staticmethod
@@ -2033,6 +2068,7 @@ class _nn:
         a_weight_encoding: str | None = None,
         value_head_order: str = "grouped",
         packed_projection_q8_1: bool = False,
+        preprojected_gates: bool = False,
         phase_plan: Mapping[str, object] | None = None,
         name: str | None = None,
         metadata: Metadata = None,
@@ -2067,6 +2103,7 @@ class _nn:
             a_weight_encoding=a_weight_encoding,
             value_head_order=value_head_order,
             packed_projection_q8_1=packed_projection_q8_1,
+            preprojected_gates=preprojected_gates,
             phase_plan=phase_plan,
             name=name,
             metadata=metadata,
@@ -2094,10 +2131,12 @@ class _tensors:
 
     @staticmethod
     @_op_function(BroadcastTo)
-    def broadcast_to(value: Node, *, shape: tuple[int | Dimension, ...], output_lanes: tuple[int, ...] | None = None, name: str | None = None,
+    def broadcast_to(value: Node, *, shape: tuple[int | Dimension, ...], output_lanes: tuple[int, ...] | None = None,
+                     output_dtype: DType | str | None = None, name: str | None = None,
                      metadata: Metadata = None) -> Node:
         """Broadcast logical axes and, optionally, vector element lanes independently."""
-        return BroadcastTo.construct(value, shape=shape, output_lanes=output_lanes, name=name, metadata=metadata)
+        return BroadcastTo.construct(value, shape=shape, output_lanes=output_lanes, output_dtype=output_dtype,
+                                     name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(TopK)

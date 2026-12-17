@@ -17,8 +17,8 @@ from flagmega.targets import NvidiaSm90Target
 from tests.codegen.triton.test_kernel_programs import import_source
 
 
-def compile_peer_programs():
-    mesh = fm.Placement((4, 2, 2), "cyx", "cbb")
+def compile_peer_programs(mesh=None):
+    mesh = mesh or fm.Placement((4, 2, 2), "cyx", "cbb")
     kind = fm.DistributedType(fm.tensor_type("float32", (4, 16)), (fm.SBP.split_contiguous(
         (0, ), 1), fm.SBP.broadcast()), mesh)
 
@@ -80,6 +80,14 @@ def test_peer_completion_cannot_claim_noncooperative_residency(tmp_path):
     source.FLAGMEGA_KERNEL_PROGRAMS = package["kernels"]
     with pytest.raises(ArtifactError, match="device completion"):
         verified_kernel_programs(package, kernels, module)
+
+
+def test_chip_local_boxing_orders_through_the_previous_launch():
+    module = compile_peer_programs(fm.Placement((4, 2), "yx", "bb"))
+    descriptor = describe_tir_package(module)
+    published = descriptor["kernels"][1]
+    assert published["symbol"] == "program_published"
+    assert published["requires_grid_wide_sync"] is False
 
 
 @pytest.mark.parametrize("case,removed", [("completed", True), ("new_writer", False), ("unknown_range", False),

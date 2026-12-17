@@ -48,6 +48,13 @@ def _flagmega_routing_warp_pair(a, ai, av, b, bi, bv):
 
 {% for call in render_calls | default(()) %}
 {% if call.family == "staged_routing" and call.variant == "warp" %}
+{% if call.expert_cache_plan is defined %}
+{% if call.expert_cache_plan.slot_tile %}
+from flagmega.codegen.triton.renderers.moe.routed_kernels import _flagmega_plan_dynamic_experts
+{% else %}
+from flagmega.codegen.triton.renderers.moe.routed_kernels import _flagmega_plan_static_experts
+{% endif %}
+{% endif %}
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
@@ -162,6 +169,17 @@ def {{ call.symbol }}({{ call.signature }}):
     _fm_write_mask = (_fm_selected_offsets < {{ call.k }}) & ({{ call.outer_active }})
     tl.store({{ call.values_pointer }} + ({{ call.values_offset }}), _fm_selected_values * {{ call.scaling }}, mask=_fm_write_mask & ({{ call.values_active }}))
     tl.store({{ call.indices_pointer }} + ({{ call.indices_offset }}), _fm_selected_indices, mask=_fm_write_mask & ({{ call.indices_active }}))
+{% if call.expert_cache_plan is defined %}
+{% set plan = call.expert_cache_plan %}
+{% if plan.slot_tile %}
+    _flagmega_plan_dynamic_experts({{ plan.offsets }}, _fm_selected_indices, _fm_selected_offsets,
+                                  {{ plan.layer }}, {{ call.capacity }}, {{ plan.layers }}, {{ call.k }},
+                                  {{ plan.slot_bytes }}, {{ plan.slot_tile }}, {{ plan.ranked }})
+{% else %}
+    _flagmega_plan_static_experts({{ plan.offsets }}, _fm_selected_indices, _fm_selected_offsets,
+                                 {{ plan.layer }}, {{ call.capacity }}, {{ plan.layers }}, {{ call.k }})
+{% endif %}
+{% endif %}
 
 
 {% endif %}

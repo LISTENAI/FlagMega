@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from flagmega.codegen.triton.implementation import TritonImplementation
 from flagmega.errors import CodegenError, IRSchemaError
-from flagmega.ir.model import tensor_type
+from flagmega.ir.model import logical_type, tensor_type
 from flagmega.ir.ops.nn.moe.routed_experts import (
     DOWN_ENCODINGS, ENCODING_IDS, GATHER_TILE_BYTES, PACKET_K, PACKET_PROFILE, ROUTED_STAGES,
     gather_extent,
@@ -23,12 +23,19 @@ PROGRAMS = {
     "routed_experts_gate_up": ("dp4a_q8_v1", "routed_project"),
     "routed_experts_swiglu_q8": ("cuda_q8_v1", "swiglu_q8_cuda_v1"),
     "routed_experts_down": ("dp4a_q8_v1", "routed_project"),
+    "routed_experts_nvfp4_gate_up": ("nvfp4_simt_v1", "routed_project_nvfp4"),
+    "routed_experts_nvfp4_down": ("nvfp4_simt_v1", "routed_project_nvfp4"),
     "routed_experts_combine": ("ordered_fp32_v1", "routed_combine"),
 }
 PROJECTIONS = {
     "routed_experts_gate_up": ("gate_weight_encoding", tuple(ENCODING_IDS)),
     "routed_experts_down": ("down_weight_encoding", DOWN_ENCODINGS),
 }
+NVFP4_TILE_ROWS = {
+    "routed_experts_nvfp4_gate_up": 4,
+    "routed_experts_nvfp4_down": 8,
+}
+NVFP4_COPY_TILE_BYTES = 16384
 
 
 def implementations():
@@ -36,7 +43,13 @@ def implementations():
         encodings = PROJECTIONS[family][1] if family in PROJECTIONS else (None,)
         for encoding in encodings:
             suffix = f".{encoding.lower()}" if encoding else ""
-            parameters = {"q8_profile": PACKET_PROFILE, "num_warps": 4, "enable_fp_fusion": False}
+            parameters = {"num_warps": 4, "enable_fp_fusion": False}
+            if family in NVFP4_TILE_ROWS:
+                parameters["vectorized"] = True
+            if family == "routed_experts_gather":
+                parameters["copy_tile_bytes"] = NVFP4_COPY_TILE_BYTES
+            if variant != "nvfp4_simt_v1":
+                parameters["q8_profile"] = PACKET_PROFILE
             if encoding:
                 parameters["weight_encoding"] = encoding
             yield TritonImplementation(
@@ -54,10 +67,15 @@ def _validate(raw):
     stage = NATIVE_FAMILIES[family]
     variant, _ = PROGRAMS[family]
     parameters = raw["parameters"]
+    vectorized = parameters.get("vectorized")
+    copy_tile_bytes = parameters.get("copy_tile_bytes")
     if (raw["semantic_op"] != stage.op_name or raw["variant"] != variant
             or raw["execution_kind"] != "local_shard"
-            or parameters.get("q8_profile") != PACKET_PROFILE
-            or parameters.get("num_warps") != 4 or parameters.get("enable_fp_fusion") is not False):
+            or parameters.get("q8_profile") != (None if variant == "nvfp4_simt_v1" else PACKET_PROFILE)
+            or parameters.get("num_warps") != 4 or parameters.get("enable_fp_fusion") is not False
+            or vectorized is not None and (family not in NVFP4_TILE_ROWS or vectorized is not True)
+            or copy_tile_bytes is not None
+            and (family != "routed_experts_gather" or copy_tile_bytes != NVFP4_COPY_TILE_BYTES)):
         raise CodegenError(f"{family} requires its versioned SM120 candidate.")
     inputs = [(parameter.name, dtype, alignment) for parameter, (dtype, _, alignment) in
               zip(stage.input_parameters, stage.operands, strict=True)]
@@ -104,30 +122,69 @@ def _shape(arg):
     return arg["buffers"][0]["abi"]["local_capacity_shape"]
 
 
-def _launch(family, attrs, inputs, output):
+def _launch(family, attrs, inputs, output, parameters):
     if family == "routed_experts_hidden_q8":
-        return (_shape(inputs["hidden"])[1] // 128, 1, 1), {}
+        return (inputs["hidden"][1] // 128, 1, 1), {}
     if family == "routed_experts_swiglu_q8":
-        _, top_k, intermediate = _shape(inputs["gate_up"])
+        _, top_k, intermediate = inputs["gate_up"]
         return (intermediate // 128, top_k, 1), dict(TOP_K=top_k, INTERMEDIATE_DIM=intermediate)
     if family == "routed_experts_combine":
-        top_k, hidden = _shape(inputs["parts"])
+        top_k, hidden = inputs["parts"]
         return ((hidden + 127) // 128, 1, 1), dict(TOP_K=top_k, HIDDEN_DIM=hidden)
 
-    top_k = _shape(inputs["ids"])[1]
-    common = dict(LAYER=attrs["layer_id"], NUM_EXPERTS=_shape(inputs["expert_offsets"])[1])
+    top_k = inputs["ids"][1]
+    common = dict(LAYER=attrs["layer_id"], NUM_EXPERTS=inputs["expert_offsets"][1])
     if family == "routed_experts_gather":
-        tiles = (gather_extent(attrs) + GATHER_TILE_BYTES - 1) // GATHER_TILE_BYTES
+        copy_tile = parameters.get("copy_tile_bytes")
+        if attrs.get("gate_weight_encoding") == "NVFP4" and copy_tile is not None:
+            common["COPY_TILE_BYTES"] = copy_tile
+        tile_bytes = common.get("COPY_TILE_BYTES", GATHER_TILE_BYTES)
+        tiles = (gather_extent(attrs) + tile_bytes - 1) // tile_bytes
         return (tiles, top_k, 1), dict(common, STAGE_SLOT_BYTES=attrs["stage_slot_bytes"])
 
+    if family in NVFP4_TILE_ROWS:
+        gate_up = family == "routed_experts_nvfp4_gate_up"
+        preactivated = attrs.get("preactivated", False) if gate_up else inputs["gate_up"][0] == 1
+        rows, width = (output[2], inputs["hidden"][1]) if gate_up else (output[1], inputs["gate_up"][2])
+        tile_rows = 4
+        if parameters.get("vectorized"):
+            tile_rows = NVFP4_TILE_ROWS[family]
+            common["VECTORIZED"] = True
+            common["BLOCK_K"] = 512 if gate_up else 128
+            common["NATIVE_UNPACK"] = True
+        if preactivated:
+            if not parameters.get("vectorized"):
+                raise CodegenError("Fused NVFP4 SwiGLU requires the native tiled projection.")
+            common["PREACTIVATED"] = True
+            if not gate_up and (rows, width) == (2048, 512):
+                tile_rows = 16
+                common["BLOCK_K"] = 512
+        grid = ((rows + tile_rows - 1) // tile_rows, top_k, 2 if gate_up and not preactivated else 1)
+        return grid, dict(common, GATE_UP=gate_up, TOP_K=top_k, ROWS=rows, WIDTH=width, TILE_ROWS=tile_rows,
+                          TILE_WIDTH=1 << (width - 1).bit_length(),
+                          STAGE_SLOT_BYTES=inputs["stage_base"][0] // top_k)
+
     gate_up = family == "routed_experts_gate_up"
-    packed_width = _shape(inputs["packets"])[1] * PACKET_K
+    packed_width = inputs["packets"][1] * PACKET_K
     hidden, intermediate = (packed_width, output[2]) if gate_up else (output[1], packed_width)
     grid = (intermediate // 4, top_k, 2) if gate_up else (hidden // 4, top_k, 1)
     return grid, dict(
         common, GATE_UP=gate_up, FORMAT=ENCODING_IDS[encoding_for(family, attrs)], TOP_K=top_k,
-        HIDDEN_DIM=hidden, INTERMEDIATE_DIM=intermediate, STAGE_SLOT_BYTES=_shape(inputs["stage_base"])[0] // top_k,
+        HIDDEN_DIM=hidden, INTERMEDIATE_DIM=intermediate, STAGE_SLOT_BYTES=inputs["stage_base"][0] // top_k,
     )
+
+
+def launch_grid(family, dispatch, node, nodes):
+    stage = NATIVE_FAMILIES[family]
+
+    def shape(value):
+        return tuple(dim.fixed_value for dim in logical_type(value).shape)
+
+    inputs = {parameter.name: shape(nodes[value].type)
+              for parameter, value in zip(stage.input_parameters, node.inputs, strict=True)}
+    grid, _ = _launch(family, stage.normalize_attrs(dispatch.semantic_attrs), inputs, shape(node.type),
+                      dispatch.resolved_parameters)
+    return grid
 
 
 def _encode(raw):
@@ -138,13 +195,77 @@ def _encode(raw):
     attrs = NATIVE_FAMILIES[family].normalize_attrs(raw["semantic_attrs"])
     inputs = {arg["formal"]: arg for arg in raw["inputs"]}
     output, = raw["outputs"]
-    grid, constants = _launch(family, attrs, inputs, _shape(output))
+    grid, constants = _launch(family, attrs, {name: _shape(arg) for name, arg in inputs.items()}, _shape(output),
+                              raw["parameters"])
     pointers = [_pointer(arg["buffers"][0]) for arg in inputs.values()]
     if family == "routed_experts_down":
         pointers.append("None")
     pointers.append(_pointer(output["buffers"][0]))
     return {"schema": SCHEMA, "jit_module": JIT_MODULE, "jit_entry": entry,
-            "pointers": pointers, "constexprs": constants, "routed_grid": list(grid)}
+            "pointers": pointers, "constexprs": constants, "routed_grid": list(grid),
+            **({"nvfp4_cache_top_k": _shape(inputs["ids"])[1]}
+               if family == "routed_experts_gather" and attrs.get("gate_weight_encoding") == "NVFP4" else {})}
+
+
+def expert_cache_phases(program, launch, layout, full_k_down, overlap_gather=False, overlap_hits=False,
+                        dynamic_slots=None, ranked_victims=False, decode_tuning=False):
+    calls = program["render_calls"]
+    if full_k_down and len(calls) == 1 and calls[0]["family"] == "routed_experts_nvfp4_down":
+        call, = calls
+        constants = call["constexprs"]
+        if constants.get("BLOCK_K") == 128 and constants["WIDTH"] == 512 and constants["ROWS"] % 16 == 0:
+            geometry = {"grid": [constants["ROWS"] // 16, constants["TOP_K"], 1]}
+            tuned = dict(call, constexprs=dict(constants, BLOCK_K=512, TILE_ROWS=16))
+            program = {**program, **geometry, "render_calls": [tuned]}
+            launch = {**launch, **geometry}
+            calls = [tuned]
+    if overlap_hits and layout is not None and len(calls) == 1 and calls[0]["family"] in NVFP4_TILE_ROWS:
+        call, = calls
+        parent = program["symbol"]
+        if (len(program["entry_events"]) != 1 or program["pipeline_schedule"] is not None
+                or program["device_functions"] or launch["requires_grid_wide_sync"]):
+            raise CodegenError("NVFP4 cache hit and miss phases require isolated projections.")
+        for phase, value in (("hit", 1), ("miss", 2)):
+            geometry = {"symbol": f"{parent}_{phase}"}
+            constants = dict(call["constexprs"], CACHE_LAYERS=layout["num_layers"], CACHE_PHASE=value)
+            if phase == "miss":
+                geometry["grid"] = [launch["grid"][0], 1, launch["grid"][2]]
+            elif (decode_tuning and constants.get("PREACTIVATED")
+                  and constants["WIDTH"] == 512 and constants["TILE_ROWS"] == 16):
+                constants["TILE_ROWS"] = 8
+                geometry.update(grid=[2 * launch["grid"][0], *launch["grid"][1:]], maxnreg=64)
+            elif (decode_tuning and constants.get("PREACTIVATED")
+                  and constants["GATE_UP"] and constants["BLOCK_K"] == 512):
+                geometry["maxnreg"] = 80
+            yield ({**program, **geometry, "phased_parent": parent,
+                    "render_calls": [dict(call, constexprs=constants)]},
+                   {**launch, **geometry, "expert_projection_phase": phase})
+        return
+    if layout is None or len(calls) != 1 or not 0 < calls[0].get("nvfp4_cache_top_k", 0) <= 32:
+        yield program, launch
+        return
+    call, = calls
+    parent = program["symbol"]
+    if (len(program["entry_events"]) != 1 or program["pipeline_schedule"] is not None
+            or program["device_functions"] or launch["requires_grid_wide_sync"]):
+        raise CodegenError("NVFP4 cache planning requires an isolated gather launch.")
+    constants = dict(call["constexprs"], NUM_LAYERS=layout["num_layers"], TOP_K=call["nvfp4_cache_top_k"])
+    plan_constants = {key: value for key, value in constants.items() if key != "COPY_TILE_BYTES"}
+    if dynamic_slots is not None:
+        plan_constants["SLOT_TILE"] = max(32, 1 << (dynamic_slots - 1).bit_length()) if dynamic_slots else 0
+    if ranked_victims:
+        plan_constants["RANKED_VICTIMS"] = True
+    geometry = dict(symbol=f"{parent}_cache_plan", grid=[1, 1, 1], num_warps=1)
+    yield ({**program, **geometry, "phased_parent": parent,
+            "render_calls": [dict(call, jit_entry="plan_expert_cache", constexprs=plan_constants)]},
+           {**launch, **geometry, "expert_cache_phase": "plan"})
+    geometry = {"grid": [launch["grid"][0], 1, 1]}
+    if overlap_gather:
+        geometry = {"grid": [8, 1, 1], "num_warps": 8}
+        constants["COPY_CTAS"] = 8
+        constants["COPY_TILE_BYTES"] = 8192
+    yield ({**program, **geometry, "phased_parent": parent, "render_calls": [dict(call, constexprs=constants)]},
+           {**launch, **geometry, "expert_cache_phase": "copy"})
 
 
 def register():

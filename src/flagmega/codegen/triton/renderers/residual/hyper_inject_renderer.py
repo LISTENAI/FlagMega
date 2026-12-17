@@ -67,4 +67,5 @@ def hyper_inject_call(raw):
         "global_lane": output["global_scalar"], "active": output["active"],
         "stream_offset": source["offset"], "value_offset": contribution["offset"], "result_offset": output["offset"],
         "writer_active": _canonical_writer_active(result_abi),
+        "round_output_bf16": raw["semantic_attrs"].get("round_output_bf16", False),
     }

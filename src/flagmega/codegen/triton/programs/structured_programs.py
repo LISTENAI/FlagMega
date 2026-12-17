@@ -117,6 +117,7 @@ class _StructuredPrograms:
             split_calls = {call["call"] for call in descriptor["render_calls"]
                            if call["variant"] in (*VARIANTS, "sm120_two_pass")
                            or call["family"] in {"gqa_decode_attn", "gdn_fused_q8"}
+                           or "routed_grid" in call
                            or native_norm_entry(call)}
             independent_entries = {
                 p['calls'][0]: p['symbol'] for p in local

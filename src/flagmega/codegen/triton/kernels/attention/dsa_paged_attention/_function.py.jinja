@@ -5,7 +5,7 @@ tle.gpu.set_layout({{ value }}, {{ call.symbol }}__{{ axis }}_layout)
 {{ value }}
 {%- endif %}
 {%- endmacro %}
-{% macro score_tile(call) %}
+{% macro position_tile(call) %}
             token_slot = token_start + topk_offsets
             logical_token = {{ bind(call, "tl.load(" ~ call.topk ~ " + token_slot * " ~ call.topk_stride ~
                 ", mask=token_slot < " ~ call.topk_width ~ ", other=-1)", "tok") }}.to(tl.int32)
@@ -18,6 +18,9 @@ tle.gpu.set_layout({{ value }}, {{ call.symbol }}__{{ axis }}_layout)
                 physical_block * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
                 + block_offset * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }}
             )
+{% endmacro %}
+{% macro score_tile(call) %}
+{{ position_tile(call) }}
 {% set key_load %}
 tl.load(
                 {{ call.kv_cache }} + cache_base[:, None] + query_dim[None, :],
@@ -43,6 +46,12 @@ tl.load(
 {% if call.decode_schedule == "bf16_mma" %}
 {% include "kernels/attention/dsa_paged_attention/platforms/nvidia/sm90/online_mma.py.jinja" %}
 {% else %}
+{% set trim_masked_tail = target_architecture | default("") == "sm120" and
+    call.token_tile * 2 < call.topk_width <= 4096 %}
+{% set cache_scores = trim_masked_tail and platform == "nvidia" and use_tle and
+    call.probability_rounding != "online_bf16" %}
+{% set canonical_heads = target_architecture | default("") == "sm120"
+    and call.head_sharded and call.writer_active != "True" %}
 {% if platform == "nvidia" and use_tle %}
 {% set threads_d = [32, call.head_dim] | min %}
 {% set threads_t = 32 // threads_d %}
@@ -61,7 +70,24 @@ def {{ call.symbol }}({{ call.signature }}):
     query_dim = {{ bind(call, "tl.arange(0, " ~ call.head_dim ~ ")", "dim") }}
     topk_offsets = {{ bind(call, "tl.arange(0, " ~ call.token_tile ~ ")", "tok") }}
     query_position = tl.load({{ call.slot_mapping }}).to(tl.int32)
-    for head in tl.range(0, {{ call.num_query_heads }}):
+{% if canonical_heads %}
+    active_heads = tl.where({{ call.writer_active }}, {{ call.num_query_heads }}, 0)
+{% endif %}
+{% if trim_masked_tail %}
+    # Bound both score walks by the final live slot. Holes and unsorted
+    # logical tokens still use the original per-slot mask and reduction.
+    scan = tl.arange(0, {{ call.compact_topk_capacity }})
+    token = tl.load({{ call.topk }} + scan * {{ call.topk_stride }},
+                    (scan < {{ call.topk_width }}){% if canonical_heads %} & (active_heads > 0){% endif %}, -1)
+    live = (token >= 0) & (token <= query_position)
+    live_end = tl.max(tl.where(live, scan + 1, 0), 0)
+{% endif %}
+{% set token_end = "live_end" if trim_masked_tail else call.topk_width %}
+{% if cache_scores %}
+    score_cache = tle.gpu.alloc(({{ call.compact_topk_capacity }},), tl.float32,
+                                nv_mma_shared_layout=False, alignment_bytes=16)
+{% endif %}
+    for head in tl.range(0, {{ "active_heads" if canonical_heads else call.num_query_heads }}):
 {% if call.head_sharded %}
         query_offset = {{ call.simt_query_offset }}
         query_value = {{ bind(call, "tl.load(" ~ call.query ~ " + query_offset, mask=head < (" ~
@@ -76,7 +102,7 @@ def {{ call.symbol }}({{ call.signature }}):
         running_max = -float("inf")
         running_sum = 0.0
         accumulator = {{ bind(call, "tl.zeros((" ~ call.head_dim ~ ",), tl.float32)", "dim") }}
-        for token_start in tl.range(0, {{ call.topk_width }}, {{ call.token_tile }}):
+        for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
 {{ score_tile(call) }}
             updated_max = tl.maximum(running_max, tl.max(score, axis=0))
             origin = tl.where(updated_max == -float("inf"), 0.0, updated_max)
@@ -100,8 +126,12 @@ def {{ call.symbol }}({{ call.signature }}):
 {% else %}
         running_max = -float("inf")
         running_sum = 0.0
-        for token_start in tl.range(0, {{ call.topk_width }}, {{ call.token_tile }}):
+        for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
 {{ score_tile(call) }}
+{% if cache_scores %}
+            score_pointer = tle.gpu.local_ptr(score_cache, (token_slot,), shape=({{ call.token_tile }},))
+            tl.store({{ bind(call, "score_pointer", "tok") }}, score, token_slot < {{ call.topk_width }})
+{% endif %}
             tile_max = tl.max(score, axis=0)
             updated_max = tl.maximum(running_max, tile_max)
             # Empty leading tiles have no normalization origin yet.
@@ -110,16 +140,26 @@ def {{ call.symbol }}({{ call.signature }}):
             probability = tl.where(valid_token, tl.exp(score - origin), 0.0)
             running_sum = running_sum * previous_scale + tl.sum(probability, axis=0)
             running_max = updated_max
-        # The semantic op rounds globally normalized probabilities to the
-        # query dtype before the value product. A second score walk retains
-        # that boundary with bounded registers and no materialized score tensor.
+        # Round the normalized probabilities before multiplying by values.
+{% if cache_scores %}
+        tl.debug_barrier()
+{% endif %}
         accumulator = {{ bind(call, "tl.zeros((" ~ call.head_dim ~ ",), tl.float32)", "dim") }}
-        for token_start in tl.range(0, {{ call.topk_width }}, {{ call.token_tile }}):
+        for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
+{% if cache_scores %}
+{{ position_tile(call) }}
+            score_pointer = tle.gpu.local_ptr(score_cache, (token_slot,), shape=({{ call.token_tile }},))
+            score = tl.load({{ bind(call, "score_pointer", "tok") }}, valid_token, -float("inf"))
+{% else %}
 {{ score_tile(call) }}
+{% endif %}
             probability = tl.where(valid_token, tl.exp(score - running_max) / tl.maximum(running_sum, 1e-20), 0.0)
             rounded_probability = probability.to({{ call.query_value_type }}).to(tl.float32)
             value = {{ value_tile(call) }}
             accumulator += tl.sum(rounded_probability[:, None] * value, axis=0)
+{% if cache_scores %}
+        tl.debug_barrier()
+{% endif %}
 {% if call.head_sharded %}
         result_offset = {{ call.simt_result_offset }}
 {% else %}

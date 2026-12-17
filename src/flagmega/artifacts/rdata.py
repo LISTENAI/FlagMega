@@ -66,7 +66,7 @@ RDATA_CACHE_SCHEMA = "flagmega.rdata-cache/v2"
 # Writer scheduling, mappings and digest metadata do not change packed bytes.
 # Keep the physical materializer ABI stable so verified v3 cache images remain
 # reusable; the reader independently versions and validates index formats.
-RDATA_MATERIALIZER_ABI = "flagmega.readonly-materialization/v2"
+RDATA_MATERIALIZER_ABI = "flagmega.readonly-materialization/v3"
 _HASH_CHUNK_BYTES = 8 * 1024 * 1024
 _ZERO_HASH_CHUNK = bytes(_HASH_CHUNK_BYTES)
 _FICLONE = 0x40049409
@@ -1189,7 +1189,8 @@ class _StripedImage:
         self.nbytes = nbytes
         self.preallocate = preallocate
         self.part_nbytes = max(256 * 1024**2, ((nbytes + 128 * 4096 - 1) // (128 * 4096)) * 4096)
-        self.directory = tempfile.TemporaryDirectory(prefix=".rdata-extents-", dir=Path(stream.name).parent)
+        scratch = None if require_reflink else os.environ.get("FLAGMEGA_RDATA_EXTENT_TMPDIR")
+        self.directory = tempfile.TemporaryDirectory(prefix=".rdata-extents-", dir=scratch or Path(stream.name).parent)
         self.parts = {}
         self.lock = Lock()
 

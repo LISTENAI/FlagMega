@@ -33,3 +33,14 @@ def test_copy_assembly_needs_only_one_extra_extent(tmp_path, monkeypatch):
             image.assemble()
         stream.seek(0)
         assert stream.read() == payload
+
+
+def test_extent_scratch_directory_is_optional(tmp_path, monkeypatch):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("FLAGMEGA_RDATA_EXTENT_TMPDIR", str(scratch))
+    with (tmp_path / "image.bin").open("w+b") as stream:
+        with rdata._StripedImage(stream, 4096) as image:
+            assert Path(image.directory.name).parent == scratch
+        with rdata._StripedImage(stream, 4096, require_reflink=True) as image:
+            assert Path(image.directory.name).parent == tmp_path

@@ -9,6 +9,7 @@ from flagmega.codegen.triton.renderers.quantized.ascend_vocab_gemv import (
 {% if call.family == "block_fp8" and call.variant == block_fp8_variant %}
 {{ entry.kernel_decorator(call, prefer_inline=(
     (call.q5_k_dp4a_v4 | default(false)) or (call.iq4_xs_dp4a_v2 | default(false)) or call.iq4_schedule is defined
+    or (call.int8_weight_only | default(false)) or (call.nvfp4_weight_only | default(false))
 )) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
@@ -135,7 +136,7 @@ def {{ call.symbol }}({{ call.signature }}):
         {{ call.value }}, {{ call.weight }} + ({{ call.weight_base_offset }}),
         {{ call.result }} + ({{ call.destination_base_offset }}),
         {{ names.local_n_start }}, {{ call.active_n }}, {{ call.k }}, {{ tile_n }}, {{ num_warps }},
-        ALIGNED_WORDS={{ call.q6_k_aligned_words }},
+        ALIGNED_WORDS={{ call.q6_k_aligned_words }}, SWIGLU_UP_OFFSET={{ call.q6_k_swiglu_up_offset }},
     )
 {% elif call.q5_k_dp4a_v4 | default(false) %}
 {% do require_codegen(tiled and tile_n == call.dp4a_tile_n, "Swizzled Q5_K DP4A requires its selected native GEMV tile.") %}
@@ -305,6 +306,146 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
 {% endif %}
 {% endfilter %}
+{% elif call.nvfp4_weight_only | default(false) %}
+{% set tiled = tasks_per_owner | default(1) > 1 %}
+{% set tile = call.nvfp4_tile_n %}
+{% if tiled %}
+    {{ names.local_n_start }} = _flagmega_task_index.to(tl.int32) * {{ tile }}
+{% else %}
+    for {{ names.local_n_start }} in tl.range(0, {{ call.local_n_capacity }}, {{ tile }}):
+{% endif %}
+{% filter indent(0 if tiled else 4, first=True) %}
+    {{ names.local_n_offsets }} = {{ names.local_n_start }} + tl.arange(0, {{ tile }})
+    _flagmega_nvfp4_gemv_tile(
+        {{ call.value_row | default(call.value) }}, {{ call.weight }}, {{ call.scale }}, {{ call.result }},
+        {{ call.weight_row_offset }}, {{ call.scale_row_offset }}, {{ call.destination_offset }}, {{ call.n_mask }},
+        {{ call.k }}, {{ tile }}, {{ call.nvfp4_chunk_k }}, {{ num_warps | default(4) }},
+        {{ call.nvfp4_rows_per_warp }}, {{ call.nvfp4_vec }}, {{ call.nvfp4_value_stride }}, {{ call.nvfp4_global_scale }},
+        {{ call.nvfp4_unroll }},
+    )
+{% endfilter %}
+{% elif call.int8_plane_screen is defined %}
+{% set bounds = call.int8_plane_screen %}
+{% set phase = call.screen_phase | default("screen") %}
+{% set seeded = call.screen_seed_count is defined %}
+{% if phase in ("screen", "tighten", "refine", "seed") %}
+{% set bytes = call.local_n_capacity * call.k %}
+{% set mode = {"screen": "screen4", "refine": "refine_tightened"}.get(phase, phase) if call.screen_tighten_ctas is defined else phase %}
+{% if seeded and phase == "refine" %}
+{% set mode = "refine" %}
+{% endif %}
+    _flagmega_head_project(
+        {{ call.value_row }}, {{ call.weight }}.to(tl.pointer_type(tl.uint32)),
+        ({{ call.weight }} + {{ bytes // 2 }}).to(tl.pointer_type(tl.uint32)),
+        ({{ call.weight }} + {{ 3 * bytes // 4 }}).to(tl.pointer_type(tl.uint32)),
+        {{ call.scale }}, {{ call.result }}, {{ bounds.upper }}, {{ bounds.max if phase == "seed" else bounds.lower }},
+        {{ bounds.threshold }}, {{ bounds.final_candidates if seeded and phase == "refine" else bounds.candidates }},
+        {{ bounds.final_count if seeded and phase == "refine" else bounds.count }},
+        {{ call.local_n_capacity }}, {{ call.k }}, 8, "{{ mode }}",
+        {{ call.screen_seed_count if phase == "seed" else call.screen_tighten_ctas if phase == "tighten" else call.screen_refine_ctas | default(0) }},
+        {{ call.block_k }},
+    )
+{% elif phase == "select_seeds" %}
+    _flagmega_head_select_seeds({{ call.result }}, {{ bounds.candidates }}, {{ call.local_n_capacity }}, 1024)
+{% elif phase == "max" %}
+    _flagmega_head_max({{ bounds.lower }}, {{ bounds.max }}, {{ bounds.count }},
+                       {{ call.screen_lower_size }}, 1024)
+{% elif phase == "threshold" %}
+    _flagmega_head_max({{ bounds.max }}, {{ bounds.threshold }}, {{ bounds.count }},
+                       {{ (call.screen_seed_count + 7) // 8 if seeded else call.screen_partial_size }}, 32, True)
+{% elif phase == "compact" %}
+    _flagmega_head_compact({{ bounds.upper }}, {{ bounds.threshold }}, {{ bounds.candidates }},
+                           {{ bounds.count }}, {{ call.local_n_capacity }}, 1024)
+{% elif phase == "tightened_threshold" %}
+    _flagmega_head_max({{ bounds.lower }}, {{ bounds.threshold }}, {{ bounds.final_count if seeded else bounds.count }},
+                       {{ call.screen_tighten_ctas }}, {{ call.screen_tighten_ctas }}, {{ seeded }})
+{% elif phase == "compact_final" %}
+    _flagmega_head_compact({{ bounds.upper }}, {{ bounds.threshold }}, {{ bounds.final_candidates }},
+                           {{ bounds.final_count }}, {{ call.local_n_capacity }}, 1024,
+                           {{ bounds.candidates }}, {{ bounds.count }})
+{% endif %}
+{% elif call.int8_weight_only | default(false) %}
+{% set tiled = tasks_per_owner | default(1) > 1 %}
+{% set gate = call.fused_down_gate | default(none) %}
+{% set collapse = call.fused_collapse | default(none) %}
+{% set reuse_rows = call.parameters.int8_reuse_rows | default(false) %}
+{% if collapse is not none %}
+    columns = _flagmega_task_index.to(tl.int32) * {{ collapse.tile_c }} + tl.arange(0, {{ collapse.tile_c }})
+    collapsed = tl.full(({{ collapse.tile_c }},), 0.0, tl.float32)
+    for stream in tl.static_range({{ collapse.hc_count }}):
+        {{ names.local_n_offsets }} = stream * {{ collapse.width }} + columns
+        dot = _flagmega_weight_only_int8_dot(
+            {{ call.value_row | default(call.value) }}, {{ call.weight }}, {{ call.scale }},
+            {{ call.weight_row_offset }}, {{ call.scale_row_offset }}, {{ call.n_mask }},
+            {{ call.k }}, {{ collapse.tile_c }}, {{ call.block_k }}, {{ call.int8_tile_k }},
+            {{ call.int8_value_stride }}, {{ call.int8_weight_stride }}, {{ call.int8_scale_stride }},
+            {{ num_warps | default(4) }}, True, {{ call.int8_vector_load }},
+            {{ call.int8_narrow_offsets }}, {{ call.int8_shape_tuning }}, {{ reuse_rows }},
+        )
+        normalized = tl.load({{ collapse.norm }} + {{ names.local_n_offsets }})
+        collapsed += normalized * (1.0 / (1.0 + tl.exp(-dot)))
+    mixed = collapsed * {{ collapse.stream_scale }}
+    tl.store({{ collapse.result }} + columns, mixed)
+{% if collapse.q8_result is defined %}
+    _flagmega_store_q8_1_group({{ collapse.q8_result }}, columns, mixed, {{ collapse.width }})
+{% endif %}
+{% else %}
+{% set tile = call.local_n_capacity // tasks_per_owner if tiled else call.int8_tile_n %}
+{% if gate is not none %}
+{% set tile = gate.rank // tasks_per_owner if tiled else call.int8_tile_n %}
+{% endif %}
+{% if tiled %}
+    {{ names.local_n_start }} = _flagmega_task_index.to(tl.int32) * {{ tile }}
+{% else %}
+    for {{ names.local_n_start }} in tl.range(0, {{ call.local_n_capacity }}, {{ tile }}):
+{% endif %}
+{% filter indent(0 if tiled else 4, first=True) %}
+    {{ names.local_n_offsets }} = {{ names.local_n_start }} + tl.arange(0, {{ tile }})
+{% if gate is not none %}
+    dot = _flagmega_weight_only_int8_dot(
+        {{ call.value_row | default(call.value) }}, {{ call.weight }}, {{ call.scale }},
+        {{ call.weight_row_offset }}, {{ call.scale_row_offset }}, {{ call.n_mask }},
+        {{ call.k }}, {{ tile }}, {{ call.block_k }}, {{ call.int8_tile_k }},
+        {{ call.int8_value_stride }}, {{ call.int8_weight_stride }}, {{ call.int8_scale_stride }},
+        {{ num_warps | default(4) }}, True, {{ call.int8_vector_load }},
+        {{ call.int8_narrow_offsets }}, {{ call.int8_shape_tuning }}, {{ reuse_rows }},
+        K_UNROLL={{ gate.k_unroll | default(1) }},
+    )
+    down = dot * {{ gate.down_scale }}
+    tl.store({{ gate.up_result }} + {{ names.local_n_offsets }}, down * (1.0 / (1.0 + tl.exp(-down))),
+             {{ names.local_n_offsets }} < {{ gate.up_rank }})
+{% if gate.inject_result is defined %}
+    injection = (1.0 / (1.0 + tl.exp(-(dot * {{ gate.inject_in_scale }})))) * {{ gate.inject_out_scale }}
+    tl.store({{ gate.inject_result }} + ({{ names.local_n_offsets }} - {{ gate.up_rank }}), injection,
+             ({{ names.local_n_offsets }} >= {{ gate.up_rank }}) & ({{ names.local_n_offsets }} < {{ gate.rank }}))
+{% endif %}
+{% elif call.int8_swiglu_weight_offset is defined %}
+    active = {{ call.n_mask }}
+    gate_value, up_value = _flagmega_weight_only_int8_dot(
+        {{ call.value_row }}, {{ call.weight }}, {{ call.scale }},
+        {{ call.weight_row_offset }}, {{ call.scale_row_offset }}, active,
+        {{ call.k }}, {{ tile }}, {{ call.block_k }}, {{ call.int8_tile_k }},
+        {{ call.int8_value_stride }}, {{ call.int8_weight_stride }}, {{ call.int8_scale_stride }},
+        {{ num_warps | default(4) }}, {{ platform | default("") == "nvidia" and use_tle | default(false) }},
+        {{ call.int8_vector_load }},
+        {{ call.int8_narrow_offsets }}, {{ call.int8_shape_tuning }}, {{ reuse_rows }},
+        {{ call.int8_swiglu_weight_offset }}, {{ call.int8_swiglu_scale_offset }},
+    )
+    tl.store({{ call.result }} + {{ call.destination_offset }},
+             (gate_value * (1.0 / (1.0 + tl.exp(-gate_value)))) * up_value, active)
+{% else %}
+    _flagmega_weight_only_int8_tile(
+        {{ call.value_row | default(call.value) }}, {{ call.weight }}, {{ call.scale }}, {{ call.result }},
+        {{ call.weight_row_offset }}, {{ call.scale_row_offset }}, {{ call.destination_offset }}, {{ call.n_mask }},
+        {{ call.k }}, {{ tile }}, {{ call.block_k }}, {{ call.int8_tile_k }},
+        {{ call.int8_value_stride }}, {{ call.int8_weight_stride }}, {{ call.int8_scale_stride }},
+        {{ num_warps | default(4) }}, {{ platform | default("") == "nvidia" }},
+        {{ call.int8_vector_load }}, {{ call.int8_narrow_offsets }}, {{ call.int8_shape_tuning }}, {{ reuse_rows }},
+        {{ call.int8_preserve_k_fold | default(false) }},
+    )
+{% endif %}
+{% endfilter %}
+{% endif %}
 {% else %}
     for {{ names.local_n_start }} in tl.range(
         0, {{ call.local_n_capacity }}, {{ call.tile_n }}

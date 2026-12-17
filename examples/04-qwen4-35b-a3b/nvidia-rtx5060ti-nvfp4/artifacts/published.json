@@ -1,0 +1,20 @@
+{
+  "entries": {
+    ".": {
+      "artifact_path": "/mnt/home-nas/flagmega-qwen4-wave12/repro-clean-generalized",
+      "artifact_sha256": "3cfe9a0e7dd042c076777ab90442747d7e2037e410a1810cc4e38c28e67a4519",
+      "files": {
+        "generated/generated_kernels.py": "6bdf217cf94185880b650fb3fea7e321feee25aef4d49f60d4c316ef6edf6ee0",
+        "ir/bufferized_tir/final.script": "d899603dab62c68ff9153eecb5574789ef8f548713e59be1e1734e295cbf946a",
+        "ir/distributed/final.il": "81603141fa05a2fd9c9ef687c666d9ed366f6406cc797ac8d67cc225bf2f36ca",
+        "ir/distributed/final.py": "59f6b0f5b573517d6e2989cfbdabbdc72e34cb2cfeba47e653907f2c33b04eec",
+        "ir/distribution_candidates/final.il": "35d31ecba4e11c98e9e6979475909d0928185f27429a4695a5afb7d374debe03",
+        "ir/distribution_candidates/final.py": "c0759688dda560ffb3dc911ae984b51698ff07271cf94363b4214caa4013b711"
+      },
+      "supersedes_artifact_sha256": "f78223acd8b8308c5d8608c013c729823f087a50a304ac13b725cc47cf7efd15",
+      "supersedes_kernels_sha256": "6bdf217cf94185880b650fb3fea7e321feee25aef4d49f60d4c316ef6edf6ee0",
+      "target": "nvidia-sm120"
+    }
+  },
+  "schema": "flagmega.optimize.published-artifacts/v1"
+}

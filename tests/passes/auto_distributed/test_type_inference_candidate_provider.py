@@ -1,10 +1,16 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
+
+import pytest
+
 from flagmega import ir as fm
+from flagmega.ir.execution_mesh import placement_for_execution_mesh
 from flagmega.passes.auto_distributed import DistributedCandidateContext
 from flagmega.passes.auto_distributed.inference_providers import (
     TypeInferenceCandidateProvider, )
+from flagmega.passes.auto_distributed.search import _provider_candidates
 
 PLACEMENT = fm.Placement((8, 16), "yx", "bb")
 
@@ -207,7 +213,8 @@ def test_stateful_attention_providers_accept_head_split_without_target_geometry(
                for candidate in candidates)
 
 
-def test_stateful_cache_update_costs_the_slots_instead_of_the_reference_handle():
+@pytest.mark.parametrize("one_owner", [False, True])
+def test_stateful_cache_update_costs_slots_in_the_execution_domain(one_owner):
     slots = fm.tensor_type("bfloat16", (1, 8, 128))
     state = fm.RefType("paged_attention_kv_cache")
     layer = fm.tensor_type("int32", ())
@@ -231,15 +238,19 @@ def test_stateful_cache_update_costs_the_slots_instead_of_the_reference_handle()
     )
     provider = TypeInferenceCandidateProvider(frozenset({"nn.update_paged_attention_kv_cache"}))
 
-    candidates = provider.get_candidates(
-        DistributedCandidateContext(
-            module,
-            update,
-            PLACEMENT,
-            ((slots_split, ), (state, ), (layer, ), (advance, )),
-        ))
+    if one_owner:
+        update = fm.with_execution_mesh(update, (1,))
+        module = replace(module, nodes=(*inputs, update))
+    placement = placement_for_execution_mesh(PLACEMENT, fm.node_execution_mesh(update))
+    context = DistributedCandidateContext(
+        module, update, placement, ((slots_split,), (state,), (layer,), (advance,)),
+    )
+    candidates = _provider_candidates(provider, context, state)
     broadcast = next(candidate for candidate in candidates if isinstance(candidate.input_types[0], fm.DistributedType)
                      and isinstance(candidate.input_types[0].axis_policies[1], fm.SBPBroadCast))
-    sharded = next(candidate for candidate in candidates if candidate.input_types[0] == slots_split)
-
-    assert sharded.operation_cost < broadcast.operation_cost
+    if one_owner:
+        assert broadcast.input_types[0].placement == placement
+        assert all(candidate.input_types[0] != slots_split for candidate in candidates)
+    else:
+        sharded = next(candidate for candidate in candidates if candidate.input_types[0] == slots_split)
+        assert sharded.operation_cost < broadcast.operation_cost

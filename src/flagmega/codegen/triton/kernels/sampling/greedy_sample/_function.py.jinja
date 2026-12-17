@@ -1,6 +1,15 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% if render_calls | selectattr("screened_candidates", "defined") | list %}
+from flagmega.codegen.triton.microkernels.quantized.sm120_int8_head import screened_argmax
+{% endif %}
 {% for call in render_calls %}
 {% if call.family == "greedy_sample" and call.variant == "distributed_argmax" %}
+{% if call.screened_candidates is defined %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    screened_argmax({{ call.logits }}, {{ call.screened_candidates }}, {{ call.screened_count }},
+                    {{ call.result }}, {{ call.vocab_size }})
+{% else %}
 {{ "@triton.jit" if platform | default("") == "ascend" else "@triton.jit(noinline=True)" }}
 def {{ call.symbol }}__partials({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
@@ -59,6 +68,7 @@ def {{ call.symbol }}({{ call.signature }}):
     {{ call.symbol }}__finalize({{ call.signature }})
 {% else %}
 {{ entry.phase_schedule(call, ("partials", "finalize")) }}
+{% endif %}
 {% endif %}
 
 

@@ -7,7 +7,7 @@ import triton.language as tl
 
 
 def __getattr__(name):
-    if name in {"q8_1_quantize", "q8_1_dequantize", "q8_1_dequantize_1d_128"}:
+    if name in {"q8_1_quantize", "q8_1_dequantize", "q8_1_dequantize_1d_128", "store_q8_1_group"}:
         from flagmega.codegen.triton.renderers.quantized import ggml_quantization_gpu
 
         return getattr(ggml_quantization_gpu, name)

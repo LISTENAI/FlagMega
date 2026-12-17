@@ -3,7 +3,7 @@
 """Typed inputs, outputs and memory effects of staged routed expert programs."""
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.bufferization.memory_pool import STAGE_SLOT_BYTES
+from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout, NVFP4_GROUP_SIZE, STAGE_SLOT_BYTES
 from flagmega.ir.memory_effect import MemoryEffect
 from flagmega.ir.distributed_inference import all_broadcast, broadcast_ir_type
 from flagmega.ir.model import DType, DistributedType, logical_type, tensor_type
@@ -35,11 +35,20 @@ def gather_extent(attrs):
     down = attrs.get("down_weight_encoding")
     if all(value is None for value in (hidden, intermediate, gate, down)):
         return attrs["stage_slot_bytes"]
+    if gate == down == "NVFP4":
+        return _nvfp4_extent(hidden, intermediate)
     _require_multiple(hidden, BLOCK_K, "Hidden width")
     _require_multiple(intermediate, BLOCK_K, "Intermediate width")
     if down not in DOWN_ENCODINGS:
         raise IRSchemaError("Unsupported routed down encoding.")
     return expert_extent(hidden, intermediate, gate, down)
+
+
+def _nvfp4_extent(hidden, intermediate):
+    _require_multiple(hidden, NVFP4_GROUP_SIZE, "Hidden width")
+    _require_multiple(intermediate, NVFP4_GROUP_SIZE, "Intermediate width")
+    component = NVFP4ExpertLayout.component_bytes
+    return 2 * component(intermediate, hidden) + component(hidden, intermediate)
 
 
 def _require_multiple(value, multiple, name):
@@ -233,6 +242,55 @@ class RoutedExpertsDown(_RoutedStage):
         return top_k, hidden_dim
 
 
+@op_definition("nn.routed_experts_nvfp4_gate_up", namespace="nn", functional_name="routed_experts_nvfp4_gate_up")
+class RoutedExpertsNVFP4GateUp(_RoutedStage):
+    resident_base = _read()
+    stage_base = _read()
+    layer_desc = _read()
+    expert_offsets = _read()
+    ids = _read()
+    hidden = _read()
+    layer_id = attribute_parameter()
+    intermediate_dim = attribute_parameter()
+    preactivated = attribute_parameter(default=False)
+    operands = (ARENA, ARENA, LAYERS, OFFSETS, IDS, (DType.FLOAT32, (1, None), 4))
+    result_dtype = DType.FLOAT32
+
+    @staticmethod
+    def result_shape(_resident, stage, layers, offsets, ids, hidden, *, layer_id, intermediate_dim, preactivated=False):
+        if type(preactivated) is not bool:
+            raise IRSchemaError("NVFP4 preactivated must be boolean.")
+        top_k = _route_shapes(layers, offsets, ids, layer_id)
+        _stage_slot(stage[0], top_k, _nvfp4_extent(hidden[1], intermediate_dim))
+        return (1 if preactivated else 2), top_k, intermediate_dim
+
+    @classmethod
+    def ir_attrs(cls, attrs):
+        return {key: value for key, value in attrs.items() if key != "preactivated" or value}
+
+
+@op_definition("nn.routed_experts_nvfp4_down", namespace="nn", functional_name="routed_experts_nvfp4_down")
+class RoutedExpertsNVFP4Down(_RoutedStage):
+    resident_base = _read()
+    stage_base = _read()
+    layer_desc = _read()
+    expert_offsets = _read()
+    ids = _read()
+    gate_up = _read()
+    layer_id = attribute_parameter()
+    hidden_dim = attribute_parameter()
+    operands = (ARENA, ARENA, LAYERS, OFFSETS, IDS, (DType.FLOAT32, (None, None, None), 4))
+    result_dtype = DType.FLOAT32
+
+    @staticmethod
+    def result_shape(_resident, stage, layers, offsets, ids, gate_up, *, layer_id, hidden_dim):
+        top_k = _route_shapes(layers, offsets, ids, layer_id)
+        if gate_up[0] not in (1, 2) or gate_up[1] != top_k:
+            raise IRSchemaError("NVFP4 down projection requires gate/up activations for every route.")
+        _stage_slot(stage[0], top_k, _nvfp4_extent(hidden_dim, gate_up[2]))
+        return top_k, hidden_dim
+
+
 @op_definition("nn.routed_experts_combine", namespace="nn", functional_name="routed_experts_combine")
 class RoutedExpertsCombine(_RoutedStage):
     parts = _read()
@@ -251,5 +309,6 @@ ROUTED_STAGES = {
     stage.op_name: stage for stage in (
         RoutedExpertsHiddenQ8, RoutedExpertsGather, RoutedExpertsGateUp,
         RoutedExpertsSwiGLUQ8, RoutedExpertsDown, RoutedExpertsCombine,
+        RoutedExpertsNVFP4GateUp, RoutedExpertsNVFP4Down,
     )
 }

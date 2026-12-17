@@ -32,9 +32,11 @@ def attention_module(config, width, *, probability_rounding=None, index_traversa
     return Graph(dialect="high_level", stage="imported", entry="main").build()
 
 
-def prepare(module, directory, inputs, state, output):
-    module = Compiler().compile(module).module
-    artifact = write_artifact(module, directory, target="nvidia-sm90", emit_executable=True)
+def prepare(module, directory, inputs, state, output, *, target="nvidia-sm90"):
+    from flagmega.options import CompileOptions
+
+    module = Compiler(CompileOptions(target=target)).compile(module).module
+    artifact = write_artifact(module, directory, target=target, emit_executable=True)
     runtime = load(artifact, device="cuda:0")
     binding = runtime.buffer_plan.function_map[module.entry]
     values = {}
@@ -51,6 +53,35 @@ def prepare(module, directory, inputs, state, output):
     arguments = tuple(values[str(argument["buffer"])] for argument in runtime.external_arguments)
     runtime.prepare(*arguments)
     return runtime, arguments
+
+
+@pytest.mark.gpu
+def test_sm120_trims_trailing_invalid_slots_without_compacting(tmp_path):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires NVIDIA SM120")
+    width = 259
+    config = PagedAttentionStateConfig(1, 1, 16, num_blocks=2)
+    state = create_paged_attention_state(config, device="cuda")
+    state.seq_lens.fill_(2)
+    state.slot_mapping.fill_(1)
+    state.kv_caches.zero_()
+    state.kv_caches[0, 0, 1, 0].fill_(2)
+    state.kv_caches[0, 0, 1, 1].fill_(6)
+    query = torch.zeros((1, 2, 2, 8), dtype=torch.bfloat16, device="cuda")
+    topk = torch.full((1, width), -1, dtype=torch.int32, device="cuda")
+    output = torch.empty_like(query)
+    runtime, arguments = prepare(attention_module(config, width), tmp_path / "attention",
+                                 {"query": query, "topk": topk}, state, output, target="nvidia-sm120")
+    try:
+        assert "live_end = tl.max" in (tmp_path / "attention/generated_kernels.py").read_text()
+        topk[0, 65], topk[0, 129], topk[0, 258] = 1, 0, 7
+        runtime.run_into(*arguments)
+        torch.testing.assert_close(output, torch.full_like(output, 4), rtol=0, atol=0)
+        topk.fill_(-1)
+        runtime.run_into(*arguments)
+        torch.testing.assert_close(output, torch.zeros_like(output), rtol=0, atol=0)
+    finally:
+        runtime.close()
 
 
 @requires_nvidia_sm90

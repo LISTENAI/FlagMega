@@ -21,6 +21,7 @@ from flagmega.codegen.triton.renderers.common import (
     _MAX_OWNER_LOCAL_ROWS,
     _buffer,
     _call_runtime_arguments,
+    _contiguous_vector_strides,
     _pointer,
     _scalar_last_axis_domain,
     _scalar_logical_axis_extent,
@@ -165,6 +166,8 @@ def _block_fp8_call(raw) -> dict[str, object]:
     global_n = output_domain["global_scalar"]
     global_k_size = _scalar_logical_axis_extent(value_abi, -1)
     global_n_size = _scalar_logical_axis_extent(result_abi, -1)
+    paired_swiglu = raw["semantic_attrs"].get("paired_swiglu", False)
+    weight_n_size = global_n_size * (2 if paired_swiglu else 1)
     activation_extent = global_k_size
     prequantized = raw["parameters"].get("prequantize_q8_1", False)
     if prequantized:
@@ -172,18 +175,18 @@ def _block_fp8_call(raw) -> dict[str, object]:
                 or activation_extent <= 0 or activation_extent % (16 * Q8_1_RECORD_BYTES)
                 or tuple(value_abi["scalar_storage_strides"]) != (activation_extent, 1)
                 or value_abi["alignment_bytes"] < 16 or value_abi["pool_byte_offset"] % 16
-                or tuple(result_abi["scalar_storage_strides"]) != (global_n_size, 1)
+                or tuple(result_abi["scalar_storage_strides"]) != (global_n_size, prod(lanes))
                 or output_dtype != "float32"):
             raise CodegenError("Prepared Q6_K requires dense aligned Q8_1 input and float32 output.")
         global_k_size = activation_extent // Q8_1_RECORD_BYTES * 32
     block_n, block_k = _semantic_weight_block_shape(
         raw,
         scales=(scale_abi, ),
-        global_n=global_n_size,
+        global_n=weight_n_size,
         global_k=global_k_size,
         owner="TIR block-FP8",
     )
-    if (encoding not in (None, "IQ4_XS", "Q4_0", "Q4_K", "Q5_K", "Q8_0", "Q6_K")
+    if (encoding not in (None, "NVFP4", "IQ4_XS", "Q4_0", "Q4_K", "Q5_K", "Q8_0", "Q6_K")
             and not (raw.get("platform") == "ascend" and encoding == "IQ4_NL")):
         raise CodegenError(f"Unsupported native GGUF weight encoding {encoding!r}.")
     try:
@@ -194,13 +197,22 @@ def _block_fp8_call(raw) -> dict[str, object]:
     if q8_activations and (encoding != "IQ4_XS" or value_abi["scalar_dtype"] != "bfloat16"
                            or int(value_abi.get("scalar_lane_count", 1)) != 1):
         raise CodegenError("TIR block-FP8 q8_1_rne activations require scalar BF16 activations and IQ4_XS weights.")
+    int8_weight_only = (encoding is None and weight["abi"]["scalar_dtype"] in {"int8", "uint8"}
+                        and precision == {"activation_quantization": "none"})
+    if paired_swiglu and not (encoding == "Q6_K" and prequantized) and (not int8_weight_only or local_m != 1
+                         or output_domain["capacity"] != global_n_size
+                         or _static_shape(weight["abi"], "local_capacity_shape") != (weight_n_size, global_k_size)
+                         or _contiguous_vector_strides(weight) != (global_k_size, 1)
+                         or _contiguous_vector_strides(scale) != (global_k_size // 128, 1)):
+        raise CodegenError("Paired INT8 SwiGLU requires a single activation row and contiguous gate/up matrices.")
+    scale_dtypes = {"float16", "float32"} if int8_weight_only else {"float32"}
     if precision and encoding is None and (value_abi["scalar_dtype"] not in {"float16", "bfloat16", "float32"}
-                      or weight["abi"]["scalar_dtype"] != "float8_e4m3fn"
-                      or scale_abi["scalar_dtype"] != "float32"
+                      or (weight["abi"]["scalar_dtype"] != "float8_e4m3fn" and not int8_weight_only)
+                      or scale_abi["scalar_dtype"] not in scale_dtypes
                       or int(value_abi.get("scalar_lane_count", 1)) != 1
                       or int(scale_abi.get("scalar_lane_count", 1)) != 1):
         raise CodegenError("TIR block-FP8 precision overrides require scalar F16/BF16/F32 activations, "
-                           "FP8 weights and scalar FP32 scales.")
+                           "FP8 codes with FP32 scales or INT8 codes with FP16 or FP32 scales.")
     if precision.get("activation_quantization") == "dynamic_fp8_sm90" and value_abi["scalar_dtype"] != "bfloat16":
         raise CodegenError("SM90 reciprocal activation quantization requires scalar BF16 input.")
     if raw.get("variant") in {"mma", "cooperative_wgmma"} and not block_scaled_mma_supports_precision(
@@ -214,7 +226,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
             raw.get("variant") != "mma" or precision.get("activation_quantization") != "none"
             or value_domain["capacity"] % (dequant_mma_splits * block_k)):
         raise CodegenError("TIR block-FP8 dequant_mma_splits requires complete dequantized MMA scale blocks.")
-    if encoding is not None:
+    if encoding is not None and encoding != "NVFP4":
         from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
 
         if value_domain["capacity"] != activation_extent:
@@ -229,7 +241,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
             block_bytes = 2 * (block_bytes - 2) + 2
         row_bytes = global_k_size // block_elements_k * block_bytes
         if (global_k_size % block_elements_k or weight_abi["scalar_dtype"] != "uint8"
-                or _static_shape(weight_abi, "logical_shape") != (global_n_size, row_bytes)
+                or _static_shape(weight_abi, "logical_shape") != (weight_n_size, row_bytes)
                 or tuple(weight_abi["scalar_storage_strides"])[-1] != 1):
             raise CodegenError(f"{encoding} GEMV requires complete K{block_elements_k} blocks in contiguous "
                                "UINT8 rows.")
@@ -278,6 +290,83 @@ def _block_fp8_call(raw) -> dict[str, object]:
         "weight_dequant_type": _triton_dtype(precision["weight_dequant_dtype"])
         if precision.get("weight_dequant_dtype") is not None else "None",
     }
+    if encoding == "NVFP4":
+        from flagmega.codegen.triton.programs.kernel_programs import nvfp4_gemv_schedule
+        from flagmega.ir.ops.nn.quantized.pack_nvfp4_weight import NVFP4_GLOBAL_SCALE
+
+        weight_abi = weight["abi"]
+        if (not raw["parameters"].get("nvfp4_gemv") or raw["variant"] != "simt"
+                or value_domain["capacity"] != global_k_size or global_k_size % 32
+                or block_n != 1 or block_k != 16 or weight_abi["scalar_dtype"] != "uint8"
+                or _static_shape(weight_abi, "logical_shape") != (global_n_size, global_k_size // 2)
+                or tuple(weight_abi["scalar_storage_strides"])[-1] != 1
+                or tuple(weight_abi["scalar_storage_strides"])[-2] % 16
+                or scale_abi["scalar_dtype"] != "uint8" or tuple(scale_abi["scalar_storage_strides"])[-1] != 1):
+            raise CodegenError("SM120 NVFP4 GEMV requires aligned packed rows, block-16 scales and unsharded K.")
+        tile, chunk, vec = nvfp4_gemv_schedule(global_k_size, output_domain["capacity"])
+        context.update(nvfp4_weight_only=True, nvfp4_tile_n=tile, nvfp4_chunk_k=chunk, nvfp4_vec=vec,
+                       nvfp4_rows_per_warp=4 if global_k_size > 4096 else tile,
+                       nvfp4_unroll=4 if global_k_size == 8192 and tile == 2 else None,
+                       nvfp4_value_stride=value_abi["scalar_storage_strides"][-1],
+                       nvfp4_global_scale=NVFP4_GLOBAL_SCALE)
+    if int8_weight_only:
+        tile_k = min(block_k, context["k"], 128)
+        weight_abi = weight["abi"]
+        weight_strides = _contiguous_vector_strides(weight)
+        vector_load = (
+            block_k in (32, 128) and context["k"] % 128 == 0
+            and weight_strides == (context["k"], 1)
+            and weight_abi["alignment_bytes"] >= 16
+            and weight_abi["pool_byte_offset"] % 16 == 0
+            and "view_byte_offset" not in weight_abi
+        )
+        if vector_load:
+            tile_k = 128
+        context.update(
+            int8_weight_only=True,
+            int8_shape_tuning=raw["parameters"].get("int8_shape_tuning", False),
+            int8_tile_n=min(context["tile_n"], 1 << (context["local_n_capacity"] - 1).bit_length()),
+            int8_tile_k=1 << (tile_k - 1).bit_length(),
+            int8_weight_stride=weight_strides[-1],
+            int8_scale_stride=scale_abi["scalar_storage_strides"][-1],
+            int8_value_stride=value_abi["scalar_storage_strides"][-1],
+            int8_vector_load=vector_load,
+            int8_narrow_offsets=vector_load and weight_n_size * context["k"] <= (1 << 31),
+        )
+        if paired_swiglu:
+            context.update(int8_swiglu_weight_offset=global_n_size * context["k"],
+                           int8_swiglu_scale_offset=global_n_size * (context["k"] // block_k))
+        # This dispatch parameter also identifies the existing independent LM head task domain.
+        if raw["parameters"].get("int8_chunk_k"):
+            context["int8_chunk_k"] = raw["parameters"]["int8_chunk_k"]
+    if raw["semantic_attrs"].get("int8_plane_screen"):
+        n, k = global_n_size, global_k_size
+        if (not int8_weight_only or not context["int8_vector_load"] or local_m != 1
+                or (n, k) != (248320, 2048) or output_domain["capacity"] != n or value_domain["capacity"] != k
+                or _static_shape(weight["abi"], "local_capacity_shape") != (n, k)
+                or _contiguous_vector_strides(value) != (k, 1)
+                or _contiguous_vector_strides(scale) != (k // block_k, 1)
+                or _contiguous_vector_strides(result) != (n, 1)
+                or scale_abi["scalar_dtype"] != "float16" or result_abi["scalar_dtype"] != "float32"):
+            raise CodegenError("INT8 head screening requires complete aligned contiguous device buffers.")
+        slots = {}
+        lower = n // 8
+        screen_slots = (
+            ("upper", "float32", n), ("lower", "float32", lower),
+            ("max", "float32", -(-lower // 1024)), ("threshold", "float32", 1),
+            ("candidates", "int32", n), ("count", "int32", 1),
+        )
+        if any(value["formal"] == "screen_final_count" for value in raw["workspaces"]):
+            screen_slots += (("final_candidates", "int32", n), ("final_count", "int32", 1))
+        for name, dtype, extent in screen_slots:
+            binding = _buffer(raw, "workspaces", f"screen_{name}")
+            abi = binding["abi"]
+            if (_static_shape(abi, "local_capacity_shape") != (extent,)
+                    or abi["scalar_dtype"] != dtype or tuple(abi["scalar_storage_strides"]) != (1,)):
+                raise CodegenError(f"Invalid INT8 head screen workspace for {name}.")
+            slots[name] = _pointer(binding)
+        context.update(int8_plane_screen=slots, screen_lower_size=lower,
+                       screen_partial_size=-(-lower // 1024))
     parameters = raw["parameters"]
     if raw.get("platform") == "ascend" and parameters.get("wide_schedule") == "proj":
         context["tile_n"], tasks = ascend_wide_proj_geometry(
@@ -436,7 +525,9 @@ def _block_fp8_call(raw) -> dict[str, object]:
             context.update(
                 q6_k_dp4a_prequantized=True,
                 k=global_k_size,
+                active_n=f"({context['active_n']}) * {prod(lanes)}",
                 weight_base_offset=emit_local_scalar_offset(weight["abi"], ("0", "0")),
+                q6_k_swiglu_up_offset=global_n_size * row_bytes if paired_swiglu else 0,
                 destination_base_offset=output_domain["owner_base_offset"],
             )
         else:

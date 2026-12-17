@@ -32,7 +32,7 @@ from flagmega.errors import (
 )
 from flagmega.ir import IRModule, companion_suffix, emit_module, load_module
 from flagmega.importer.registry import EXECUTION_MODES
-from flagmega.importer import Checkpoint, checkpoint_from_path, import_model, import_model_layer
+from flagmega.importer import Checkpoint, DirectoryCheckpoint, checkpoint_from_path, import_model, import_model_layer
 from flagmega.optimize import cli as _optimize_cli
 from flagmega.optimize import stage_ir
 from flagmega.options import CompileOptions
@@ -172,6 +172,13 @@ def _parser() -> argparse.ArgumentParser:
     artifact_verify = artifact_subparsers.add_parser("verify")
     artifact_verify.add_argument("path")
     _json_option(artifact_verify)
+    artifact_refresh = artifact_subparsers.add_parser(
+        "refresh-codegen", help="Recompile a Triton artifact against its existing verified buffer plan")
+    artifact_refresh.add_argument("path")
+    artifact_refresh.add_argument("--target", required=True, choices=target_names())
+    artifact_refresh.add_argument("--codegen-backend", required=True, choices=("triton",))
+    artifact_refresh.add_argument("--input", help="Verified bufferized IR with the same readonly data contract")
+    _json_option(artifact_refresh)
     artifact_run = artifact_subparsers.add_parser("run")
     artifact_run.add_argument("path")
     artifact_run.add_argument("--input", action="append", required=True, dest="inputs")
@@ -501,6 +508,12 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             artifact=manifest,
             module=_summary(module),
         )
+    if args.command == "artifact" and args.artifact_command == "refresh-codegen":
+        from flagmega.artifacts import refresh_artifact_codegen
+
+        artifact = refresh_artifact_codegen(args.path, target=args.target, input_ir=args.input)
+        return _ok("artifact.refresh-codegen", output=str(artifact), target=args.target,
+                   codegen_backend=args.codegen_backend)
     if args.command == "artifact" and args.artifact_command == "run":
         try:
             import torch

@@ -1,6 +1,15 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "gdn_recurrent" and call.variant == "persistent" %}
+{% set full_head = target_architecture | default("") == "sm120" and call.complete_local_head | default(false)
+   and call.local_m == 1 and call.head_block == 128 and call.value_dim == 128
+   and call.output_gate == "sigmoid" and not call.whole_head_cta | default(false) %}
+{% set core_tile = 32 if full_head else call.value_tile %}
+{% set norm_tile = call.value_dim if full_head else call.value_tile %}
+{% set uniform_qk = full_head and call.uniform_projection_rows | default(false) %}
+{% set projection_tile = call.projection_dim if uniform_qk
+    and not call.b_weight_encoding and not call.a_weight_encoding
+    and call.projection_dim in (1024, 2048, 4096) else call.projection_tile %}
 {{ entry.kernel_decorator(call, prefer_inline=call.whole_head_cta | default(false)) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
@@ -28,14 +37,14 @@ def {{ call.symbol }}({{ call.signature }}):
 {% else %}
     # Unproved maps retain the complete lane-wise key. An inactive lane must
     # never validate a later active lane's value.
-    cached_heads = tl.full(({{ call.value_tile }},), -1, tl.int64)
-    beta = tl.zeros(({{ call.value_tile }},), tl.float32)
-    decay = tl.zeros(({{ call.value_tile }},), tl.float32)
+    cached_heads = tl.full(({{ core_tile }},), -1, tl.int64)
+    beta = tl.zeros(({{ core_tile }},), tl.float32)
+    decay = tl.zeros(({{ core_tile }},), tl.float32)
 {% endif %}
     for recurrent_start in tl.range(
-        0, {{ capacity }}, {{ call.value_tile }}
+        0, {{ capacity }}, {{ core_tile }}
     ):
-        local_values = {% if whole_head %}recurrent_head_start + {% endif %}recurrent_start + tl.arange(0, {{ call.value_tile }})
+        local_values = {% if whole_head %}recurrent_head_start + {% endif %}recurrent_start + tl.arange(0, {{ core_tile }})
         recurrent_mask = (
             (local_values < ({{ call.active_values }}))
             & ({{ call.writer_active }})
@@ -49,18 +58,24 @@ def {{ call.symbol }}({{ call.signature }}):
         value_heads = (global_values // {{ call.value_dim }}).to(tl.int64)
         if tl.sum((recurrent_mask & (value_heads != cached_heads)).to(tl.int32), 0) > 0:
 {% endif %}
+{% if call.b_gate_offset is defined %}
+{% set active = 'projection_active' if call.uniform_projection_rows | default(false) else 'recurrent_mask' %}
+            beta_projection = tl.load({{ call.b_weight }} + {{ call.b_gate_offset }}, {{ active }}, 0).to(tl.float32)
+            a_projection = tl.load({{ call.a_weight }} + {{ call.a_gate_offset }}, {{ active }}, 0).to(tl.float32)
+{% else %}
             beta_projection = _flagmega_dense_rows(
                 {{ call.projection_input }}, {{ call.b_weight }}, value_heads, {% if call.uniform_projection_rows | default(false) %}projection_active{% else %}recurrent_mask{% endif %},
-                {{ call.projection_dim }}, {{ call.projection_tile }},
+                {{ call.projection_dim }}, {{ projection_tile }},
                 False, "{{ call.b_weight_encoding | default('') }}",
                 {{ call.packed_projection_q8_1 | default(false) }},
             )
             a_projection = _flagmega_dense_rows(
                 {{ call.projection_input }}, {{ call.a_weight }}, value_heads, {% if call.uniform_projection_rows | default(false) %}projection_active{% else %}recurrent_mask{% endif %},
-                {{ call.projection_dim }}, {{ call.projection_tile }},
+                {{ call.projection_dim }}, {{ projection_tile }},
                 False, "{{ call.a_weight_encoding | default('') }}",
                 {{ call.packed_projection_q8_1 | default(false) }},
             )
+{% endif %}
             beta, decay = _flagmega_gdn_head_gates(
                 beta_projection, a_projection, value_heads, {% if call.uniform_projection_rows | default(false) %}projection_active{% else %}recurrent_mask{% endif %},
                 {{ call.a_log }}, {{ call.dt_bias }}, {{ call.round_beta }},
@@ -76,17 +91,20 @@ def {{ call.symbol }}({{ call.signature }}):
             {{ call.qk_norm_add }}, {{ call.qk_norm_epsilon }},
             {{ call.round_normalized_qk }}, {{ call.round_core }},
             TILED_VALUE_HEADS={{ call.tiled_value_heads | default(false) }},
+{% if uniform_qk %}
+            uniform_head=value_heads,
+{% endif %}
         )
-{% if whole_head %}
+{% if full_head or whole_head %}
     # Publish all of this CTA's core stores before any warp reads the head.
     tl.debug_barrier()
 {% else %}
 {{ entry.stage_barrier() }}
 {% endif %}
     for recurrent_norm_start in tl.range(
-        0, {{ capacity }}, {{ call.value_tile }}
+        0, {{ capacity }}, {{ norm_tile }}
     ):
-        local_values = {% if whole_head %}recurrent_head_start + {% endif %}recurrent_norm_start + tl.arange(0, {{ call.value_tile }})
+        local_values = {% if whole_head %}recurrent_head_start + {% endif %}recurrent_norm_start + tl.arange(0, {{ norm_tile }})
         recurrent_norm_mask = (
             (local_values < ({{ call.active_values }}))
             & ({{ call.writer_active }})
@@ -98,6 +116,9 @@ def {{ call.symbol }}({{ call.signature }}):
             recurrent_norm_mask, {{ call.value_dim }}, {{ call.epsilon }},
             ACCURATE_SILU={{ call.accurate_norm_silu | default(false) }},
             OUTPUT_GATE="{{ call.output_gate | default('silu') }}",
+{% if full_head %}
+            UNIFORM_HEAD=True,
+{% endif %}
         )
 {% if whole_head and call.local_m | default(1) != 1 %}
     if recurrent_token + 1 < {{ call.local_m }}:

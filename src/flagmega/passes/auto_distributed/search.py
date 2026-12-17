@@ -1303,6 +1303,10 @@ def _provider_candidates(
         if constrained and not matches_placement(return_type):
             continue
         for input_tuple in provider.try_get_input_type_tuples(context, return_type) or ():
+            # Explicit execution domains also constrain operands when the result
+            # is layout-free, for example an in-place cache update's reference.
+            if constrained and not all(map(matches_placement, input_tuple.input_types)):
+                continue
             if not provider.allows_partial_inputs and any(
                 _contains_partial(value) for value in input_tuple.input_types
             ):

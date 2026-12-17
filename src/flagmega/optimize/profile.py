@@ -1132,13 +1132,18 @@ class _ArtifactRunner:
     def reset(self) -> None:
         self._cursor = 0
         self._prepared = False
-        self.state = None
-        self.outputs = None
         if not self.stateful:
             return
-        self.state = self.runtime.create_state()
+        reset_state = getattr(self.runtime, "reset_state", None)
+        if self.state is not None and reset_state is not None:
+            reset_state(self.state)
+        else:
+            self.state = None
+            self.outputs = None
+            self.state = self.runtime.create_state()
         if self.result_kind in _LOGITS_TOKEN_STATE_KINDS:
-            self.outputs = self.runtime.create_outputs()
+            if self.outputs is None:
+                self.outputs = self.runtime.create_outputs()
             self.runtime.prepare(
                 self._input(),
                 self.state,

@@ -133,7 +133,8 @@ def write_artifact(
             "Executable artifacts with readonly-data buffers require a checkpoint to materialize rdata; "
             "pass --checkpoint when compiling or resuming edited Python IR.")
     if (emit_executable and checkpoint is None and
-            (module.metadata.get("host_staging_tables") is not None or module.metadata.get("ple_layer_ids"))):
+            (module.metadata.get("host_staging_tables") is not None or module.metadata.get("ple_layer_ids")
+             or module.metadata.get("host_token_embedding"))):
         raise ArtifactError("Executable artifacts with host staging require a checkpoint to snapshot lookup tables.")
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=expert_bank_pins is None)
@@ -142,11 +143,20 @@ def write_artifact(
     if bank is not None and emit_executable:
         if codegen_backend != "triton" or target != "nvidia-sm120":
             raise ArtifactError("Expert bank execution requires the SM120 Triton runtime.")
-        from flagmega.artifacts.source_layout import snapshot_expert_bank
+        if bank.nvfp4 is not None:
+            if checkpoint is None or any(value is not None for value in
+                                         (expert_bank_manifest, expert_bank_grid, expert_bank_pins)):
+                raise ArtifactError("ModelOpt expert bank requires its safetensors checkpoint.")
+            from flagmega.artifacts.source_layout import pack_modelopt_expert_bank
 
-        bank_descriptor, bank_sections = snapshot_expert_bank(
-            destination, bank, expert_bank_manifest, expert_bank_grid, require_reflink=require_reflink,
-            pins=expert_bank_pins)
+            bank_descriptor, bank_sections = pack_modelopt_expert_bank(
+                destination, bank, checkpoint, module.metadata["model_prefix"])
+        else:
+            from flagmega.artifacts.source_layout import snapshot_expert_bank
+
+            bank_descriptor, bank_sections = snapshot_expert_bank(
+                destination, bank, expert_bank_manifest, expert_bank_grid, require_reflink=require_reflink,
+                pins=expert_bank_pins)
     elif expert_bank_manifest is not None or expert_bank_grid is not None or expert_bank_pins is not None:
         raise ArtifactError("Expert bank assets require an executable with a typed expert bank plan.")
     host_staging, host_staging_sections = (
@@ -297,6 +307,8 @@ def _render_codegen_package(
 def refresh_artifact_codegen(
     path: str | Path, *, dumper: Dumper | None = None,
     kernel_rewrite: Callable[[IRModule], Sequence[KernelDefinition]] | None = None,
+    target: str | None = None,
+    input_ir: str | Path | None = None,
 ) -> Path:
     """Re-render kernels while retaining the artifact's closed readonly snapshot.
 
@@ -305,7 +317,8 @@ def refresh_artifact_codegen(
     metadata loads. An optional rewrite may change kernel dispatch attributes
     and schedules; graph, constants, buffer signatures, effects and workspaces
     stay fixed. Such an edit publishes a new verified IR checkpoint as well.
-    This entry point accepts no replacement checkpoint or readonly data.
+    A replacement bufferized IR can change transient allocations and launch
+    boundaries if it retains the verified readonly data contract.
     The caller owns publication to this directory; readers can keep using the
     old source while a new content-addressed source is staged and the manifest
     is replaced atomically.
@@ -318,11 +331,19 @@ def refresh_artifact_codegen(
             or manifest.get("codegen_backend", "triton") != "triton"
             or manifest.get("flagmega_artifact_version") != ARTIFACT_VERSION):
         raise ArtifactError("Codegen refresh requires a current executable Triton artifact.")
+    if target is not None and target != manifest["target"]:
+        raise ArtifactError(f"Codegen refresh target {target!r} differs from the artifact target.")
     if manifest.get("codegen", {}).get("triton_trace") is not None:
         raise ArtifactError("Diagnostic trace artifacts require fresh emission with an explicit trace configuration.")
     if manifest.get("codegen", {}).get("triton_readonly_layout") is not None:
         raise ArtifactError("Readonly device-layout artifacts require fresh emission with an explicit policy.")
     original_hash = module.semantic_hash
+    if input_ir is not None:
+        if kernel_rewrite is not None:
+            raise ArtifactError("Codegen refresh accepts either an IR checkpoint or a kernel rewrite.")
+        replacement = load_module(input_ir, expected_stage="bufferized_tir", expected_dialect="bufferized_tir")
+        _verify_refresh_readonly(artifact, manifest, module, replacement)
+        module = replacement
     if kernel_rewrite is not None:
         try:
             definitions = tuple(kernel_rewrite(module))
@@ -350,7 +371,9 @@ def refresh_artifact_codegen(
                 destination = resolve_artifact_path(artifact, f"ir/{file.name}")
                 os.replace(file, destination)
                 replacement_sections[name] = record_section(artifact, destination, name=name, kind=kind).to_data()
-            manifest = {**manifest, "semantic_hash": module.semantic_hash,
+            manifest = {**manifest, "semantic_hash": module.semantic_hash, "abi": module_abi(module),
+                        "metadata": _to_data(module.metadata),
+                        "selections": [record.to_data() for record in module.selections],
                         "final_ir": replacement_sections["ir.python"]["path"],
                         "final_text": replacement_sections["ir.text"]["path"]}
         codegen = render_triton_package(module, staging, dumper=dumper)
@@ -386,6 +409,23 @@ def refresh_artifact_codegen(
             raise ArtifactError("Artifact manifest changed during codegen refresh; refusing to overwrite it.")
         write_json_atomic(manifest_path, {**manifest, "codegen": codegen, "sections": sections})
     return artifact
+
+
+def _verify_refresh_readonly(artifact, manifest, original, replacement):
+    if (original.entry != replacement.entry
+            or original.metadata.get("target") != replacement.metadata.get("target")
+            or {output: recipe.fingerprint for recipe in original.constant_recipes for output in recipe.outputs}
+            != {output: recipe.fingerprint for recipe in replacement.constant_recipes for output in recipe.outputs}):
+        raise ArtifactError("Replacement IR differs in entry, target or readonly recipes.")
+    for key in ("expert_bank", "host_staging_tables", "host_token_embedding", "ple_layer_ids",
+                "checkpoint_path", "revision", "model_prefix"):
+        if original.metadata.get(key) != replacement.metadata.get(key):
+            raise ArtifactError(f"Replacement IR differs in readonly metadata {key!r}.")
+    if manifest.get("host_staging") is not None:
+        verify_host_staging_abi(replacement, manifest["host_staging"])
+    if manifest.get("rdata") is not None:
+        root = resolve_artifact_path(artifact, manifest["rdata"]["index"]).parent
+        verify_rdata(root, module=replacement, verify_image_bytes=False)
 
 
 def load_artifact(

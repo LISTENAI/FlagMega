@@ -22,6 +22,10 @@ _GGML_Q8_1_MODES = frozenset({"ggml_q8_1", "ggml_q8_1_fp32", "ggml_q8_1_ds4"})
 def normalize_block_scaled_precision(attrs, opname):
     """Normalize optional operand precision independently of packed storage."""
     quantization = attrs.get("activation_quantization", "dynamic_fp8")
+    if attrs.get("weight_encoding") == "NVFP4":
+        if quantization != "none" or attrs.get("weight_dequant_dtype") is not None:
+            raise IRSchemaError(f"{opname} NVFP4 requires unquantized activations.")
+        return {"activation_quantization": "none"}
     if quantization == Q8_1_RNE:
         encoding = attrs.get("weight_encoding")
         if quantization not in _NATIVE_ACTIVATION_QUANTIZATION.get(encoding, ()):
@@ -60,6 +64,10 @@ def normalize_block_scaled_precision(attrs, opname):
 
 def verify_block_scaled_precision_inputs(value, weight, scale, attrs, opname):
     quantization = attrs.get("activation_quantization", "dynamic_fp8")
+    if attrs.get("weight_encoding") == "NVFP4":
+        if value.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}:
+            raise IRSchemaError(f"{opname} NVFP4 requires floating-point activations.")
+        return
     if quantization == Q8_1_RNE:
         if value.dtype != DType.BFLOAT16:
             raise IRSchemaError(f"{opname} q8_1_rne activation quantization requires scalar BF16 activations.")
@@ -68,9 +76,15 @@ def verify_block_scaled_precision_inputs(value, weight, scale, attrs, opname):
         if value.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}:
             raise IRSchemaError(f"{opname} GGML Q8_1 requires a scalar floating-point activation.")
         return
+    scalar_weight = weight.dtype.elem_type if isinstance(weight.dtype, VectorType) else weight.dtype
+    if scalar_weight == DType.UINT8 and quantization == "none":
+        if (attrs.get("weight_dequant_dtype") is not None
+                or value.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}
+                or scale.dtype not in {DType.FLOAT16, DType.FLOAT32}):
+            raise IRSchemaError(f"{opname} INT8 weights require unquantized floating-point activations and FP16 or FP32 scales.")
+        return
     if quantization == "dynamic_fp8" and attrs.get("weight_dequant_dtype") is None:
         return
-    scalar_weight = weight.dtype.elem_type if isinstance(weight.dtype, VectorType) else weight.dtype
     if (value.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}
             or scalar_weight != DType.FLOAT8_E4M3FN or scale.dtype != DType.FLOAT32):
         raise IRSchemaError(f"{opname} precision overrides require scalar F16/BF16/F32 activations, "
@@ -90,6 +104,8 @@ def normalize_glu_activation_quantization(attrs, opname):
 
 
 def block_scaled_precision_supports_target(attrs, platform, architecture):
+    if attrs.get("weight_encoding") == "NVFP4":
+        return platform == "nvidia" and architecture == "sm120"
     if not compute_profile_supports_target(attrs, platform, architecture):
         return False
     if attrs.get("activation_quantization") == Q8_1_RNE:
@@ -174,6 +190,12 @@ def block_scaled_linear(value, weight, weight_scale_inv, *, block_n: int, block_
     torch = _torch()
     if value.ndim < 2 or weight.ndim != 2 or weight_scale_inv.ndim != 2:
         raise EvaluationError("Block-scaled linear requires value rank >=2 and rank-2 weight/scale.")
+    if weight_encoding == "NVFP4":
+        from flagmega.ir.ops.nn.quantized.nvfp4 import decode_operands
+        from flagmega.ir.ops.nn.quantized.pack_nvfp4_weight import NVFP4_GLOBAL_SCALE
+
+        decoded = decode_operands(weight, weight_scale_inv)
+        return ((value.float() @ decoded.T) * NVFP4_GLOBAL_SCALE).to(output_dtype or value.dtype)
     if weight_encoding is not None:
         from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements, decode_native_rows, native_linear
         if weight_encoding not in BLOCK_BYTES:
@@ -213,7 +235,8 @@ def block_scaled_linear(value, weight, weight_scale_inv, *, block_n: int, block_
                   dynamic_block_quant_dequant(value, block_k=block_k, mode=activation_quantization))
     expanded_scale = weight_scale_inv.to(dtype=torch.float32).repeat_interleave(block_n, dim=0).repeat_interleave(
         block_k, dim=1)[:n, :k]
-    dequantized_weight = weight.to(dtype=torch.float32) * expanded_scale
+    codes = weight.view(torch.int8) if weight.dtype == torch.uint8 and activation_quantization == "none" else weight
+    dequantized_weight = codes.to(dtype=torch.float32) * expanded_scale
     if weight_dequant_dtype is not None:
         dequantized_weight = dequantized_weight.to(getattr(torch, weight_dequant_dtype)).float()
     output = torch.matmul(activation, dequantized_weight.transpose(0, 1))

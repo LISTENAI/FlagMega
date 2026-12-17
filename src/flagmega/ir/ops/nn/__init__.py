@@ -57,6 +57,9 @@ from flagmega.ir.ops.nn.moe.partitioned_sparse_experts_down import PartitionedSp
 from flagmega.ir.ops.nn.matmul.qkv_parallel_linear import QKVParallelLinear
 from flagmega.ir.ops.nn.attention.qkv_rope_with_cache import QKVRoPEWithCache
 from flagmega.ir.ops.nn.attention.qwen3_paged_attention import Qwen3PagedAttention
+from flagmega.ir.ops.nn.quantized.pack_int8_weight import PackInt8Weight
+from flagmega.ir.ops.nn.quantized.pack_nvfp4_weight import PackNvfp4Weight
+from flagmega.ir.ops.nn.quantized.pack_q6_k_weight import PackQ6KWeight
 from flagmega.ir.ops.nn.quantized.requantize_block_scaled_fp8 import RequantizeBlockScaledFP8
 from flagmega.ir.ops.nn.norm.rms_norm import RMSNorm
 from flagmega.ir.ops.nn.attention.rms_norm_rope import RMSNormRoPE
@@ -146,6 +149,9 @@ from .quantized import (
     matmul_glu as matmul_glu,
     packed_matmul_glu as packed_matmul_glu,
     partitioned_block_scaled_linear as partitioned_block_scaled_linear,
+    pack_int8_weight as pack_int8_weight,
+    pack_nvfp4_weight as pack_nvfp4_weight,
+    pack_q6_k_weight as pack_q6_k_weight,
     requantize_block_scaled_fp8 as requantize_block_scaled_fp8,
     swiglu_block_scaled_matmul as swiglu_block_scaled_matmul,
 )
@@ -194,7 +200,7 @@ __all__ = [
     "Softmax", "KdaConvolution", "KdaRecurrentCore", "KdaGatedRecurrentCore", "KdaGatedStep", "StagedRouting",
     "MhcPre", "MhcPost", "GatedBlockScaledMatMul", "HyperInject", "GatedResidualInject", "SwigluBlockScaledMatMul",
     "MlaProjection", "KdaInputProjection", "PartitionedLinear", "PartitionedBlockScaledLinear",
-    "RequantizeBlockScaledFP8",
+    "PackInt8Weight", "RequantizeBlockScaledFP8",
     "Embedding", "InterleavedProjection",
     "DenseMatMulGlu",
     "DsaIndexer",

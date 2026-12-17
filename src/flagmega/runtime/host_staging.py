@@ -6,7 +6,10 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 import mmap
+from math import prod
+from operator import is_
 import os
 from typing import Any
 
@@ -25,6 +28,7 @@ from flagmega.ir.ops.nn.attention._paged_attention_state import (
     create_paged_attention_state,
     paged_attention_state_config_from_type,
 )
+from flagmega.runtime.host_fp8 import dequantize_q8_0_rows, dequantize_row
 from flagmega.runtime.lifecycle import RuntimeState
 from flagmega.runtime.module import (
     GeneratedTirCallGraphModule, GatedDeltaNetState, _allocate_tensor,
@@ -56,22 +60,29 @@ def ngram_rows(token, context, *, eos, multipliers, sizes, offsets, heads_per_ng
 class ArtifactHostLookupTable:
     """Gather packed rows into a reusable CPU tensor."""
 
+    _CACHE_ROWS = 65536
+
     def __init__(self, sources, descriptor, *, eos, heads_per_ngram):
         torch = _torch()
         self._descriptor = descriptor
         self._eos = eos
         self._heads_per_ngram = heads_per_ngram
-        shards = descriptor["shards"]
+        self._sources = sources
+        self._shards = shards = descriptor["shards"]
         self._shard_ends = tuple(shard["row_end"] for shard in shards)
         self._row_bytes = descriptor["row_bytes"]
-        self._shards = tuple(
-            (sources[shard["source"]], shard["offset"] - start * self._row_bytes)
-            for shard, start in zip(shards, (0, *self._shard_ends)[:-1], strict=True)
-        )
+        self._multipliers = tuple(descriptor["multipliers"])
+        self._sizes = tuple(descriptor["sizes"])
+        self._offsets = tuple(descriptor["offsets"])
         self._host = torch.empty(descriptor["host_shape"], dtype=getattr(torch, descriptor["host_dtype"]), device="cpu")
         self._host_bytes = memoryview(self._host.view(torch.uint8).numpy()).cast("B")
         self._files = {}
-        for path in dict.fromkeys(path for path, _ in self._shards):
+        self._q8_0 = descriptor.get("encoding") == "q8_0"
+        # The staging ABI can flatten all heads into a single activation row.
+        self._out_row_bytes = self._host_bytes.nbytes // len(self._sizes) if self._q8_0 else 0
+        self._cache = OrderedDict()
+        self._cached_row = lru_cache(maxsize=self._CACHE_ROWS)(self._read_row)
+        for path in dict.fromkeys(sources[shard["source"]] for shard in shards):
             try:
                 self._map_source(path)
             except (OSError, ValueError):
@@ -97,36 +108,125 @@ class ArtifactHostLookupTable:
 
     def gather_into(self, token, context, out_bytes):
         """Copy mapped rows into an existing writable byte buffer."""
-        table = self._descriptor
         rows = ngram_rows(
-            token, context, eos=self._eos, multipliers=table["multipliers"], sizes=table["sizes"],
-            offsets=table["offsets"], heads_per_ngram=self._heads_per_ngram,
+            token, context, eos=self._eos, multipliers=self._multipliers, sizes=self._sizes,
+            offsets=self._offsets, heads_per_ngram=self._heads_per_ngram,
         )
-        ends, shards, row_bytes = self._shard_ends, self._shards, self._row_bytes
-        files = self._files
+        if self._q8_0:
+            self._gather_q8_rows(rows, out_bytes)
+            return
         for head, row in enumerate(rows):
-            index = bisect_right(ends, row)
-            path, base = shards[index]
-            mapped = files.get(path)
+            payload = self._cached_row(row)
+            start = head * len(payload)
+            out_bytes[start:start + len(payload)] = payload
+
+    def _row_location(self, row):
+        index = bisect_right(self._shard_ends, row)
+        shard = self._shards[index]
+        local_row = row - (self._shard_ends[index - 1] if index else 0)
+        return shard, local_row
+
+    def _gather_q8_rows(self, rows, out_bytes):
+        cached = self._cache
+        payloads = [cached.get(row) for row in rows]
+        missing = dict.fromkeys(row for row, payload in zip(rows, payloads) if payload is None)
+        stride = self._out_row_bytes
+        if missing:
+            packed = bytearray(len(missing) * self._row_bytes)
+            for i, row in enumerate(missing):
+                shard, local = self._row_location(row)
+                start = i * self._row_bytes
+                with self._read(shard, local * self._row_bytes, self._row_bytes) as payload:
+                    packed[start:start + self._row_bytes] = payload
+            decoded = dequantize_q8_0_rows(packed, len(missing), self._descriptor["host_dtype"])
+            for i, row in enumerate(missing):
+                start = i * stride
+                missing[row] = decoded[start:start + stride]
+            cached.update(missing)
+            while len(cached) > self._CACHE_ROWS:
+                cached.popitem(last=False)
+        for head, (row, payload) in enumerate(zip(rows, payloads)):
+            start = head * stride
+            out_bytes[start:start + stride] = missing[row] if payload is None else payload
+
+    def _read_row(self, row):
+        shard, local_row = self._row_location(row)
+        with self._read(shard, local_row * self._row_bytes, self._row_bytes) as payload:
+            scale = shard.get("weight_scale")
+            if scale is None:
+                return bytes(payload)
+            with self._read(scale, local_row * 4 if scale["per_row"] else 0, 4) as weight_scale:
+                return dequantize_row(payload, weight_scale, self._descriptor["host_dtype"])
+
+    def _read(self, span, relative, nbytes):
+        path = self._sources[span["source"]]
+        try:
+            mapped = self._files.get(path)
             if mapped is None:
-                try:
-                    mapped = self._map_source(path)
-                except (OSError, ValueError) as error:
-                    raise RuntimeContractError(f"Cannot read host staging row from {path}: {error}.") from error
+                mapped = self._map_source(path)
             _, source = mapped
-            offset = base + row * row_bytes
-            end = offset + row_bytes
-            if end > len(source):
-                raise RuntimeContractError(f"Short host staging row read from {path}.")
-            start = head * row_bytes
-            out_bytes[start:start + row_bytes] = source[offset:end]
+        except (OSError, ValueError) as error:
+            raise RuntimeContractError(f"Cannot read host staging row from {path}: {error}.") from error
+        start = span["offset"] + relative
+        if start + nbytes > len(source):
+            raise RuntimeContractError(f"Short host staging row read from {path}.")
+        return source[start:start + nbytes]
 
     def close(self):
+        self._cache.clear()
+        self._cached_row.cache_clear()
         self._host_bytes.release()
         for mapping, view in self._files.values():
             view.release()
             mapping.close()
         self._files.clear()
+
+
+class ArtifactHostTokenEmbedding:
+    """Keep the vocabulary in host memory and stage one decoded row per step."""
+
+    def __init__(self, path, descriptor, vocab_size, *, pin_memory):
+        torch = _torch()
+        width = descriptor["host_shape"][1]
+        q8_0 = descriptor.get("encoding") == "q8_0"
+        host_dtype = descriptor.get("host_dtype", "bfloat16")
+        dtype = getattr(torch, host_dtype)
+        self._row_bytes = width * dtype.itemsize
+        self._weight = torch.empty((vocab_size, width), dtype=dtype, device="cpu",
+                                   pin_memory=pin_memory and not q8_0)
+        self._bytes = memoryview(self._weight.view(torch.uint8).numpy()).cast("B")
+        self._padding_idx = descriptor["padding_idx"]
+        self._zeros = bytes(width * dtype.itemsize)
+        try:
+            with open(path, "rb") as source:
+                source.seek(descriptor["offset"])
+                if q8_0:
+                    packed_stride = descriptor["row_bytes"]
+                    for row in range(0, vocab_size, 2048):
+                        count = min(2048, vocab_size - row)
+                        payload = source.read(count * packed_stride)
+                        if len(payload) != count * packed_stride:
+                            raise RuntimeContractError(f"Short host token embedding read from {path}.")
+                        start = row * self._row_bytes
+                        self._bytes[start:start + count * self._row_bytes] = dequantize_q8_0_rows(
+                            payload, count, host_dtype,
+                        )
+                elif source.readinto(self._bytes) != descriptor["nbytes"]:
+                    raise RuntimeContractError(f"Short host token embedding read from {path}.")
+        except BaseException:
+            self.close()
+            raise
+
+    def gather_into(self, token, context, out_bytes):
+        start = token * self._row_bytes
+        if token == self._padding_idx:
+            out_bytes[:] = self._zeros
+        else:
+            out_bytes[:] = self._bytes[start:start + self._row_bytes]
+
+    def close(self):
+        self._bytes.release()
+        self._weight = None
 
 
 @dataclass
@@ -144,6 +244,13 @@ class HostStagedDecodeState:
     graph_input_ids: object = None
     graph_next_token: object = None
     staging_complete: object = None
+    row_slab: object = None
+    pinned_row_slab: object = None
+    slab_rows: tuple = ()
+    slab_row_pointers: tuple = ()
+    pinned_next_token: object = None
+    staged_token: tuple | None = None
+    staged_token_value: int | None = None
     binding_template: dict = field(default_factory=dict, repr=False)
     reference_values: tuple = field(default=(), repr=False)
     alternate_staging: tuple | None = field(default=None, repr=False)
@@ -158,11 +265,13 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
             raise RuntimeContractError("Host-staged decode has an incompatible entry ABI.")
         super().__init__(artifact, manifest, ir_module, kernel)
         self._tables = ()
+        self._staged_rows = ()
         self._cuda_graphs = OrderedDict()
         self._seen_cuda_graph_keys = OrderedDict()
         self._graph_stream = None
         self._graph_compatible = False
         self._io_guard = None
+        self._host_step_graphs = OrderedDict()
         self._function = self.buffer_plan.function_map[ir_module.entry]
         self._parameter_types = tuple(ir_module.node_map[node].type for node, _ in self._function.parameters)
         self._output_types = tuple(ir_module.node_map[node].type for node, _ in self._function.outputs)
@@ -189,13 +298,20 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
             sources, table, eos=descriptor["eos_token_id"], heads_per_ngram=descriptor["heads_per_ngram"],
         ) for table in descriptor["tables"])
         self._tables = tuple(zip(tables, descriptor["tables"], strict=True))
+        self._staged_rows = self._tables
+        torch = _torch()
         try:
             super().load(device, shared_rdata=shared_rdata)
+            self._staging_cuda = torch.device(self._device).type == "cuda"
+            embedding = descriptor.get("token_embedding")
+            if embedding is not None:
+                table = ArtifactHostTokenEmbedding(sources[embedding["source"]], embedding, descriptor["vocab_size"],
+                                                   pin_memory=self._staging_cuda)
+                self._staged_rows += ((table, {"host_dtype": "bfloat16", **embedding}),)
         except BaseException:
             self._release_resources()
             raise
         self._config = descriptor
-        torch = _torch()
         self._staging_device = device_namespace(torch, self._device) is not None
         self._io_device = torch.device(self._device)
         self._io_contracts = tuple(
@@ -216,18 +332,37 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
             name: _allocate_tensor(torch, value, self._device, zero=True)
             for name, value in self._parameter_types[1].fields
         })
-        histories = tuple(logical_type(value) for value in self._parameter_types[5::2])
-        pinned_rows = tuple(torch.empty(
-            tuple(table["host_shape"]), dtype=getattr(torch, table["host_dtype"]),
-            device="cpu", pin_memory=self._staging_device,
-        ) for _, table in self._tables)
-        rows = tuple(torch.empty_like(row, device=self._device) for row in pinned_rows) if self._staging_device else pinned_rows
+        histories = tuple(logical_type(value) for value in self._parameter_types[5:4 + 2 * len(self._tables):2])
+        if self._staging_cuda:
+            row_specs = []
+            extent = 0
+            for _, table in self._staged_rows:
+                dtype, shape = getattr(torch, table["host_dtype"]), tuple(table["host_shape"])
+                extent = -(-extent // 256) * 256
+                end = extent + prod(shape) * dtype.itemsize
+                row_specs.append((extent, end, dtype, shape))
+                extent = end
+            pinned_slab = torch.empty(extent, dtype=torch.uint8, device="cpu", pin_memory=True)
+            device_slab = torch.empty_like(pinned_slab, device=self._device)
+            pinned_rows, rows = (
+                tuple(slab[start:end].view(dtype).view(shape) for start, end, dtype, shape in row_specs)
+                for slab in (pinned_slab, device_slab)
+            )
+        else:
+            pinned_slab = device_slab = None
+            pinned_rows = tuple(torch.empty(
+                tuple(table["host_shape"]), dtype=getattr(torch, table["host_dtype"]),
+                device="cpu", pin_memory=self._staging_device,
+            ) for _, table in self._staged_rows)
+            rows = (tuple(torch.empty_like(row, device=self._device) for row in pinned_rows)
+                    if self._staging_device else pinned_rows)
+        next_token_type = logical_type(self._output_types[1])
 
         def writable_bytes(cpu_rows):
             return tuple(memoryview(row.view(torch.uint8).numpy()).cast("B") for row in cpu_rows)
 
         alternate_staging = None
-        if self._staging_device:
+        if self._staging_device and not self._staging_cuda:
             alternate_rows = tuple(torch.empty_like(row, pin_memory=True) for row in pinned_rows)
             alternate_staging = alternate_rows, writable_bytes(alternate_rows), make_event(torch, self._device)
         state = HostStagedDecodeState(
@@ -241,9 +376,34 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
             graph_input_ids=_allocate_tensor(torch, logical_type(self._parameter_types[0]), self._device),
             graph_next_token=_allocate_tensor(torch, logical_type(self._output_types[1]), self._device),
             staging_complete=make_event(torch, self._device) if self._staging_device else None,
+            row_slab=device_slab, pinned_row_slab=pinned_slab, slab_rows=rows,
+            slab_row_pointers=tuple(row.data_ptr() for row in rows),
+            pinned_next_token=torch.empty(
+                _runtime_tensor_shape(next_token_type, "next_token"), device="cpu", pin_memory=True,
+                dtype=_torch_dtype(torch, next_token_type.dtype),
+            ) if self._staging_cuda and self._expert_bank is not None else None,
             alternate_staging=alternate_staging,
         )
         return state
+
+    def reset_state(self, state):
+        """Restore the initial decode state using the existing device buffers."""
+        self._require_loaded()
+        self._clear_cuda_graphs()
+        self._clear_step_graphs()
+        self._synchronize_device(_torch())
+        state.gdn.convolution.zero_()
+        state.gdn.recurrent.zero_()
+        for cache in (state.paged, state.index):
+            cache.kv_caches.zero_()
+            cache.seq_lens.zero_()
+            cache.slot_mapping.zero_()
+        for history in state.history:
+            history.zero_()
+        state.context[:] = [self._config["eos_token_id"]] * (self._config["ngram_size"] - 1)
+        state.length = 0
+        state.staged_token = None
+        state.staged_token_value = None
 
     def run_cli_steps(self, step_inputs: Sequence[Any]) -> dict[str, Any]:
         state = self.create_state()
@@ -279,24 +439,44 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
                     )
         if state.length >= self._capacity:
             raise RuntimeContractError("Host-staged decode exceeds artifact cache capacity.")
-        token = int(input_ids.item())
+        token = self.read_next_token(input_ids, state)
         if (len(state.context) != self._config["ngram_size"] - 1
                 or any(type(value) is not int or not 0 <= value < self._config["vocab_size"]
                        for value in (*state.context, token))):
             raise RuntimeContractError("Host-staged decode requires a valid token and complete n-gram context.")
         return token
 
+    @staticmethod
+    def _token_version(tensor):
+        if tensor.is_inference():
+            return None
+        return tensor._version
+
+    def read_next_token(self, token, state):
+        """Return the completed host-visible token from a decode step."""
+        staged = state.staged_token
+        if (staged is None or token is not staged[0]
+                or token.data_ptr() != staged[1] or self._token_version(token) != staged[2]):
+            return int(token.item())
+        if state.staged_token_value is None:
+            self._bank_stream.synchronize()
+            state.staged_token_value = int(state.pinned_next_token.item())
+        return state.staged_token_value
+
     def _prepare_io_guard(self, input_ids, logits, next_token):
+        self._io_guard = self._tensor_guard((input_ids, logits, next_token))
+
+    @staticmethod
+    def _tensor_guard(values):
         # The optional Torch guard checks all tensor metadata in one native call.
         # The Python ABI check remains authoritative for unsupported tensor kinds.
         try:
             guard = _torch()._C._dynamo.guards.TensorGuards(
-                input_ids, logits, next_token, dynamic_dims_sizes=None, dynamic_dims_strides=None,
+                *values, dynamic_dims_sizes=None, dynamic_dims_strides=None,
             )
         except (AttributeError, TypeError, RuntimeError, SystemError):
-            self._io_guard = None
-        else:
-            self._io_guard = guard.check
+            return None
+        return guard.check
 
     def _reference_tensors(self, state):
         paged, index = state.paged, state.index
@@ -310,8 +490,8 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
     def _binding_values(self, input_ids, state, logits, next_token):
         params, outputs = self._function.parameters, self._function.outputs
         reference_values = self._reference_tensors(state)
-        if len(reference_values) != len(state.reference_values) or any(
-                a is not b for a, b in zip(reference_values, state.reference_values)):
+        if len(reference_values) != len(state.reference_values) or not all(
+                map(is_, reference_values, state.reference_values)):
             references = (
                 {"convolution": state.gdn.convolution, "recurrent": state.gdn.recurrent},
                 _paged_state_values(state.paged), _paged_state_values(state.index),
@@ -320,7 +500,7 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
             for i, values in enumerate(references):
                 template.update(_bind_ref_buffers(self._parameter_types[i + 1], params[i + 1][1], values))
                 template.update(_bind_ref_buffers(self._output_types[i + 2], outputs[i + 2][1], values))
-            for row, (_, descriptor) in zip(state.rows, self._tables, strict=True):
+            for row, (_, descriptor) in zip(state.rows, self._staged_rows, strict=True):
                 template[params[descriptor["rows_parameter_index"]][1][0]] = row
             state.binding_template = template
             state.reference_values = reference_values
@@ -340,7 +520,7 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
         if complete is not None:
             # Wait for the DMA using this slot. The previous step has its own slot.
             complete.synchronize()
-        for i, (table, _) in enumerate(self._tables):
+        for i, (table, _) in enumerate(self._staged_rows):
             table.gather_into(token, state.context, pinned_bytes[i])
         if alternate is not None:
             state.use_alternate_staging = not state.use_alternate_staging
@@ -350,13 +530,20 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
         if self._staging_device:
             pinned_rows, complete = staging
             try:
-                for row, pinned in zip(state.rows, pinned_rows, strict=True):
-                    row.copy_(pinned, non_blocking=True)
+                if (self._staging_cuda and pinned_rows is state.pinned_rows and state.rows is state.slab_rows
+                        and all(row.data_ptr() == ptr
+                                for row, ptr in zip(state.rows, state.slab_row_pointers, strict=True))):
+                    state.row_slab.copy_(state.pinned_row_slab, non_blocking=True)
+                else:
+                    for row, pinned in zip(state.rows, pinned_rows, strict=True):
+                        row.copy_(pinned, non_blocking=True)
             finally:
                 complete.record()
 
     def prepare(self, input_ids, state, *, logits=None, next_token=None):
         self._clear_cuda_graphs()
+        if self._expert_bank is not None:
+            self._clear_step_graphs()
         self._graph_compatible = False
         if logits is None or next_token is None:
             allocated = self.create_outputs()
@@ -364,7 +551,11 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
                                   next_token if next_token is not None else allocated[1])
         token = self._validate_step(input_ids, state, logits, next_token)
         self._copy_rows(state, self._stage_rows(token, state))
-        self._prepare_bound(self._binding_values(input_ids, state, logits, next_token))
+        values = self._binding_values(input_ids, state, logits, next_token)
+        if self._expert_bank is None or self._prepared is None:
+            self._prepare_bound(values)
+        else:
+            self._validate_external_arguments(self._external_values(values))
         self._prepare_io_guard(input_ids, logits, next_token)
         self._graph_compatible = (
             self._staging_device
@@ -391,6 +582,54 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
             self._graph_stream.synchronize()
             self._cuda_graphs.clear()
         self._seen_cuda_graph_keys.clear()
+
+    def _clear_step_graphs(self):
+        super()._clear_step_graphs()
+        self._host_step_graphs.clear()
+
+    def _launch_host_bank_graph(self, input_ids, state, logits, next_token, staging, *, capture_graph):
+        if (capture_graph and self._step_graph_compatible and self._step_graph_enabled()
+                and type(self)._launch_external is GeneratedTirCallGraphModule._launch_external
+                and "_launch_external" not in vars(self)):
+            with self._bank_lock:
+                slot = (id(state), id(input_ids), id(logits), id(next_token), id(state.history), id(state.next_history))
+                cached = self._host_step_graphs.get(slot)
+                if cached is not None:
+                    key, args, guard, references, histories = cached
+                    entry = self._step_graphs.get(key)
+                    current = self._reference_tensors(state)
+                    if (entry is not None and state.history is histories[0] and state.next_history is histories[1]
+                            and len(current) == len(references) and all(map(is_, current, references))
+                            and guard(*args)
+                            and all(value.data_ptr() == binding[0]
+                                    for value, binding in zip(args, key[1], strict=True))):
+                        with self._bank_submission(None, skip_idle_wait=True):
+                            self._copy_rows(state, staging)
+                            self._replay_cached_bank_graph(key, entry.graph)
+                            version = self._token_version(next_token)
+                            if state.pinned_next_token is not None and version is not None:
+                                state.pinned_next_token.copy_(next_token, non_blocking=True)
+                                state.staged_token = (next_token, next_token.data_ptr(), version)
+                        self._host_step_graphs.move_to_end(slot)
+                        return
+                args = self._external_values(self._binding_values(input_ids, state, logits, next_token))
+                self._copy_rows(state, staging)
+                self._launch_external(args, capture_graph=True)
+                torch = _torch()
+                key = self._step_graph_key(torch, self._bank_stream, args)
+                if key in self._step_graphs and all(type(value) is torch.Tensor for value in args):
+                    guard = self._tensor_guard(args)
+                    if guard is not None:
+                        self._host_step_graphs[slot] = (
+                            key, args, guard, state.reference_values, (state.history, state.next_history),
+                        )
+                        self._host_step_graphs.move_to_end(slot)
+                        if len(self._host_step_graphs) > 8:
+                            self._host_step_graphs.popitem(last=False)
+                return
+        values = self._binding_values(input_ids, state, logits, next_token)
+        self._copy_rows(state, staging)
+        self._launch_external(self._external_values(values), capture_graph=capture_graph)
 
     def _replay_step(self, input_ids, state, logits, next_token, staging) -> bool:
         key = (logits.data_ptr(), tuple(history.data_ptr() for history in state.history))
@@ -466,9 +705,13 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
             raise RuntimeContractError("Host staging uses the current PyTorch device stream.")
         self._require_prepared()
         token = self._validate_step(input_ids, state, logits, next_token)
+        state.staged_token = None
+        state.staged_token_value = None
         staging = self._stage_rows(token, state)
-        if not (capture_graph and self._can_use_cuda_graph()
-                and self._replay_step(input_ids, state, logits, next_token, staging)):
+        if getattr(self, "_expert_bank", None) is not None:
+            self._launch_host_bank_graph(input_ids, state, logits, next_token, staging, capture_graph=capture_graph)
+        elif not (capture_graph and self._can_use_cuda_graph()
+                  and self._replay_step(input_ids, state, logits, next_token, staging)):
             self._copy_rows(state, staging)
             self._launch_bound_eager(self._binding_values(input_ids, state, logits, next_token))
         state.history, state.next_history = state.next_history, state.history
@@ -485,7 +728,8 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
         self._graph_stream = None
         self._graph_compatible = False
         self._io_guard = None
-        for table, _ in self._tables:
+        for table, _ in self._staged_rows:
             table.close()
+        self._staged_rows = ()
         self._tables = ()
         super()._release_resources()

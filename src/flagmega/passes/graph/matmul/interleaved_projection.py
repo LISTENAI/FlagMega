@@ -26,7 +26,7 @@ def form_interleaved_projection(module, *, allow_q8_fp32=False):
         q8 = (allow_q8_fp32 and projection.attrs.get("weight_encoding") == "IQ4_XS"
               and projection.attrs.get("activation_quantization") == "ggml_q8_1_fp32"
               and projection.attrs.get("output_data_type") in (None, "float32"))
-        if (projection.op != "math.block_scaled_matmul" or projection.attrs.get("weight_encoding") is None
+        if (projection.op != "math.block_scaled_matmul" or projection.attrs.get("weight_encoding") in (None, "NVFP4")
                 or (not q8 and (projection.attrs.get("output_data_type") not in (None, "bfloat16")
                 or not isinstance(projection.type, TensorType) or projection.type.dtype != DType.BFLOAT16))
                 or (q8 and projection.type.dtype != DType.FLOAT32)

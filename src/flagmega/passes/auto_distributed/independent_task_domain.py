@@ -19,12 +19,15 @@ from flagmega.ir.execution_mesh import (
 )
 from flagmega.ir.fusion_contracts import ELEMENTWISE_OP_NAMES
 from flagmega.ir.ops.nn.attention._paged_attention_state import paged_attention_state_config_from_type
+from flagmega.ir.ops.nn.moe.routed_experts import ROUTED_STAGES
 from flagmega.passes.functions.graph import function_nodes
 
 
 _STANDALONE_MESHES = {
     "nn.swiglu_block_scaled_matmul": ExecutionMesh.dynamic(),
     "nn.gated_residual_inject": ExecutionMesh.fixed((1,)),
+    # Routed kernels choose their own CTA grids and address one shared buffer per tensor.
+    **dict.fromkeys(ROUTED_STAGES, ExecutionMesh.dynamic()),
 }
 
 _ATTENTION_FAMILIES = {
@@ -588,6 +591,7 @@ def apply_independent_task_domains(module: IRModule, target) -> IRModule:
     catalog = catalog() if callable(catalog) else catalog
     row_impls = {op: catalog.find(family) for op, family in _ROW_TASK_FAMILIES.items()}
     task_gemv_impls = catalog.find("dense_matmul", input_kind="logical", supports_task_launch_recipe=True)
+    int8_projection = any(impl.parameters.get("int8_chunk_k") for impl in row_impls["math.block_scaled_matmul"])
     single_owner_argmax = any(impl.contract.get("single_owner") is True and _zero_barrier(impl)
                               for impl in catalog.find("greedy_sample", tie_break="lowest_index"))
     dense_decode = module.metadata.get("single_gpu_ordinary_decode") is True
@@ -696,6 +700,15 @@ def apply_independent_task_domains(module: IRModule, target) -> IRModule:
         elif any(impl.matches_whole_head_domain(node, module) for impl in attention_impls.get(node.op, ())):
             return _ordinary(node, axes=("b",))
         elif node.op in row_impls:
+            if (int8_projection and node.op == "math.block_scaled_matmul"
+                    and node.attrs.get("activation_quantization") == "none"
+                    and node.attrs["weight_block_k"] == 128 and node.id in exposed):
+                weight = logical_type(module.node_map[node.inputs[1]].type)
+                extent = _matrix_extents(weight)
+                if (weight.dtype == DType.UINT8 and extent is not None and extent[0] >= 32768
+                        and extent[0] % 8 == 0 and extent[1] % 512 == 0
+                        and (_matrix_extents(node.type) or (None,))[0] == 1):
+                    return _ordinary(node)
             connected = node.op == "math.block_scaled_matmul" and adjacent_ordinary(node)
             isolated = _is_isolated_between_non_persistent(node, fixed_non_persistent_ids, consumers, exposed)
             if _select_row_tasks(node, module, row_impls[node.op], topology, cost_model, sm_waves,

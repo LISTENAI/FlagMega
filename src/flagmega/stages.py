@@ -458,7 +458,7 @@ def _fuse_shared_expert_and_inject(module: IRModule, target: Target) -> IRModule
     from flagmega.passes.graph.residual.fuse_shared_expert_and_inject import fuse_shared_expert_and_inject
 
     if getattr(target, "codegen_backend", None) in (None, "triton"):
-        if target.codegen_architecture == "sm90":
+        if target.codegen_architecture in ("sm90", "sm120"):
             return fuse_shared_expert_and_inject(module)
         if target.codegen_architecture == "c220":
             return fuse_shared_expert_and_inject(
