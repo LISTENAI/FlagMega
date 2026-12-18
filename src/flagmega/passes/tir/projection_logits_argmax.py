@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from flagmega.ir import DType, IRModule, Node, TensorType, logical_type
+from flagmega.ir import DType, IRModule, Node, TensorType, VectorType, logical_type
 
 
 @dataclass(frozen=True)
@@ -15,85 +15,84 @@ class ProjectionLogitsArgmaxMatch:
     adapters: tuple[str, ...]
     logits: str
     sampler: str
+    cast: str | None = None
+    public_logits: str | None = None
 
 
-_TRANSPARENT_ADAPTERS = frozenset({
-    "distributed.boxing",
-    "distributed.sharded_view",
-})
+_PROJECTIONS = {"math.matmul", "math.packed_dense_matmul", "ftt.packed_matmul"}
+
+
+def scalar_row(value):
+    """Describe a scalar or trailing-vector tensor without changing element order."""
+    value = logical_type(value)
+    if not isinstance(value, TensorType) or not all(dim.is_fixed for dim in value.shape):
+        return None
+    shape = tuple(dim.fixed_value for dim in value.shape)
+    if isinstance(value.dtype, VectorType):
+        if not shape:
+            return None
+        return value.dtype.elem_type, (*shape[:-1], shape[-1] * value.dtype.lane_count)
+    return value.dtype, shape
+
+
+def is_projection_view(source: Node, view: Node) -> bool:
+    if view.inputs != (source.id,):
+        return False
+    if view.op in {"distributed.boxing", "distributed.sharded_view"}:
+        return logical_type(source.type) == logical_type(view.type)
+    if view.op == "tensors.bitcast":
+        row = scalar_row(source.type)
+        return row is not None and row == scalar_row(view.type)
+    return False
 
 
 def find_projection_logits_argmax_matches(
     module: IRModule,
 ) -> dict[str, ProjectionLogitsArgmaxMatch]:
-    """Find exact ``bf16 matmul -> f32 cast -> greedy_sample`` boundaries.
-
-    The FP32 cast must be a public function result and have exactly one graph
-    consumer, the sampler.  The projection itself must be used only by the
-    cast.  These conditions let codegen publish the same logits while folding
-    both the cast and local argmax into the projection owner's epilogue.
-    """
-
+    """Find closed paths from a projection to a public FP32 result and argmax."""
     users: dict[str, list[Node]] = {node.id: [] for node in module.nodes}
     for node in module.nodes:
         for input_id in node.inputs:
-            users.setdefault(input_id, []).append(node)
-    public_outputs = {
-        output_id
-        for function in module.functions
-        for output_id in function.outputs
-    }
-    matches: dict[str, ProjectionLogitsArgmaxMatch] = {}
+            users[input_id].append(node)
+    public_outputs = {value for function in module.functions for value in function.outputs}
+    matches = {}
     for producer in module.nodes:
-        producer_type = logical_type(producer.type)
-        if (
-            producer.op not in {"math.matmul", "math.packed_dense_matmul"}
-            or not isinstance(producer_type, TensorType)
-            or producer_type.dtype != DType.BFLOAT16
-        ):
+        if producer.op not in _PROJECTIONS:
+            continue
+        row = scalar_row(producer.type)
+        if row is None or row[0] not in {DType.BFLOAT16, DType.FLOAT32}:
             continue
         current = producer
-        adapters: list[str] = []
+        adapters = []
+        cast = None
         while True:
-            projection_users = users.get(current.id, ())
-            if len(projection_users) != 1:
+            consumers = users[current.id]
+            sampler = next((user for user in consumers if user.op == "nn.greedy_sample"), None)
+            if sampler is not None:
+                exposed = current
+                remaining = [user for user in consumers if user is not sampler]
+                while len(remaining) == 1 and is_projection_view(exposed, remaining[0]):
+                    exposed = remaining[0]
+                    remaining = users[exposed.id]
+                if (not remaining and exposed.id in public_outputs
+                        and sampler.inputs == (current.id,)
+                        and scalar_row(current.type) == (DType.FLOAT32, row[1])):
+                    matches[producer.id] = ProjectionLogitsArgmaxMatch(
+                        producer.id, tuple(adapters), current.id, sampler.id, cast, exposed.id,
+                    )
                 break
-            candidate = projection_users[0]
-            if candidate.op not in _TRANSPARENT_ADAPTERS:
+            if current.id in public_outputs or len(consumers) != 1:
                 break
-            if (
-                len(candidate.inputs) != 1
-                or logical_type(candidate.type) != logical_type(current.type)
-            ):
+            candidate = consumers[0]
+            if is_projection_view(current, candidate):
+                adapters.append(candidate.id)
+            elif (cast is None and row[0] == DType.BFLOAT16 and candidate.op == "tensors.cast"
+                    and candidate.inputs == (current.id,)
+                    and scalar_row(candidate.type) == (DType.FLOAT32, row[1])):
+                cast = candidate.id
+            else:
                 break
-            adapters.append(candidate.id)
             current = candidate
-        else:  # pragma: no cover - the loop always exits through a graph edge
-            projection_users = ()
-        if len(projection_users) != 1:
-            continue
-        cast = projection_users[0]
-        cast_type = logical_type(cast.type)
-        if (
-            cast.op != "tensors.cast"
-            or not isinstance(cast_type, TensorType)
-            or cast_type.dtype != DType.FLOAT32
-            or cast_type.shape != producer_type.shape
-            or cast.id not in public_outputs
-        ):
-            continue
-        cast_users = users.get(cast.id, ())
-        if len(cast_users) != 1:
-            continue
-        sampler = cast_users[0]
-        if sampler.op != "nn.greedy_sample" or sampler.inputs != (cast.id,):
-            continue
-        matches[producer.id] = ProjectionLogitsArgmaxMatch(
-            producer=producer.id,
-            adapters=tuple(adapters),
-            logits=cast.id,
-            sampler=sampler.id,
-        )
     return matches
 
 

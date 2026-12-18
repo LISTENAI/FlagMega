@@ -25,12 +25,7 @@ class PartialRmsPackedDenseMatmulGluCandidateProvider:
             return None
         k = raw_type.shape[1].fixed_value
         partial_type = inputs[5].type
-        if (k != 2048 or node.attrs['norm_tree_group_size'] != 16
-                or node.attrs['norm_partial_group_size'] != 32
-                or node.attrs['round_before_scale']
-                or partial_type.partial.axes != (0, 1)
-                or partial_type.placement.hierarchy != (8, 16)
-                or partial_type.placement.hierarchy_levels != 'bb'):
+        if not supports_rms_partial_placement(partial_type, node.type.placement):
             return None
         bias_value = _constant_splat_value(inputs[2], context.module)
         zero = bias_value == 0.0 and copysign(1.0, bias_value) == 1.0
@@ -57,6 +52,13 @@ class PartialRmsPackedDenseMatmulGluCandidateProvider:
             return None
         variants = tuple(variants)
         return TritonCandidateProposal(variants, context.choose_default('dense_matmul_glu', variants, node=node))
+
+
+def supports_rms_partial_placement(partial_type, consumer_placement):
+    placement = partial_type.placement
+    return set(placement.hierarchy_levels) == {'b'} and (
+        partial_type.partial.axes == tuple(range(placement.rank)) or placement == consumer_placement
+    )
 
 
 __all__ = ['PartialRmsPackedDenseMatmulGluCandidateProvider']

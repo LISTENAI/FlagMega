@@ -352,5 +352,12 @@ def {{ paged_attention_partial_symbol | default("_flagmega_paged_attention_parti
             acc_index = tle.gpu.set_layout(
                 acc_index, tle.gpu.SlicedEncoding(0, _flagmega_paged_attention_partial_reduction_layout)
             )
+{% elif paged_attention_partial_variant == "decode_t16" and target_architecture | default("") == "sm90" and num_warps | default(0) == 8 and use_tle | default(false) %}
+        if not online_bf16 and head_dim == 64 and token_tile == 16:
+            acc_index = tle.gpu.set_layout(
+                acc_index, tle.gpu.SlicedEncoding(
+                    0, tle.gpu.BlockEncoding([1, 4], [2, 16], [8, 1], [1, 0])
+                )
+            )
 {% endif %}
         tl.store(partial_accumulator + acc_index * accumulator_dim_stride, accumulator)

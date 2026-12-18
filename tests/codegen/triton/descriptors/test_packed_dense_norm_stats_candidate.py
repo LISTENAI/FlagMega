@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Candidate legality for packed projection/residual/RMS-statistics fusion."""
 
+from dataclasses import replace
+
 import pytest
 
 from flagmega import ir as fm
@@ -11,6 +13,7 @@ _IMPLEMENTATION = ("tir.dense_matmul."
                    "packed_tensor_descriptor_smem_pipeline_gemv_norm_stats")
 _TABLE_IMPLEMENTATION = ("tir.dense_matmul."
                          "packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats")
+_SHORT_IMPLEMENTATION = _TABLE_IMPLEMENTATION + "_bk512_lhs2048"
 _PORTABLE_IMPLEMENTATION = ("tir.dense_matmul.packed_k_major_gemv_norm_stats")
 _STAGED_IMPLEMENTATION = ("tir.dense_matmul."
                           "packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats_lhs8192")
@@ -126,12 +129,12 @@ def _candidate_ids(module: fm.IRModule) -> set[str]:
     return set() if point is None else {candidate.id for candidate in point.candidates}
 
 
-def test_packed_norm_stats_owner_table_is_the_reviewed_default_for_full_mesh_n_tiles():
+def test_packed_norm_stats_short_owner_table_is_the_default_for_full_mesh_n_tiles():
     proposed = NvidiaSm90Target().propose_tir(_module())
     point = next(value for value in proposed.selection_points if value.id == "tir.result")
 
-    assert point.default_candidate == _TABLE_IMPLEMENTATION
-    candidate = next(value for value in point.candidates if value.id == _TABLE_IMPLEMENTATION)
+    assert point.default_candidate == _SHORT_IMPLEMENTATION
+    candidate = next(value for value in point.candidates if value.id == _SHORT_IMPLEMENTATION)
     assert candidate.parameters["packed_layout"] == "k_major_n8_k16"
     assert candidate.parameters["epilogue"] == "residual_norm_stats"
     assert candidate.parameters["owner_count"] == 128
@@ -143,12 +146,39 @@ def test_packed_norm_stats_owner_table_is_the_reviewed_default_for_full_mesh_n_t
     assert candidate.facts["host_tensor_descriptor_table"] is True
 
 
+def test_long_reduction_prefers_three_slot_owner_descriptor_table():
+    proposed = NvidiaSm90Target().propose_tir(_module(reduction_extent=8192))
+    point = next(value for value in proposed.selection_points if value.id == "tir.result")
+
+    assert point.default_candidate == _TABLE_IMPLEMENTATION + "_three_stage"
+    selected = next(candidate for candidate in point.candidates if candidate.id == point.default_candidate)
+    assert selected.parameters["retain_activations"] is True
+    model = NvidiaSm90Target().triton_implementation_model
+    assert model.implementation(selected.id).transfer_pipeline.capacity == 3
+    assert model.implementation(_TABLE_IMPLEMENTATION).transfer_pipeline.capacity == 4
+
+
+def test_long_reduction_prefers_async_staging_for_an_internal_lhs():
+    module = _module(reduction_extent=8192)
+    lhs = replace(module.node_map["lhs"], op="builtin.weight",
+                  attrs={"name": "lhs", "source": "memory", "key": "lhs"})
+    module = replace(module, nodes=(lhs, *module.nodes[1:]))
+    proposed = NvidiaSm90Target().propose_tir(module)
+    point = next(value for value in proposed.selection_points if value.id == "tir.result")
+
+    assert point.default_candidate == _TABLE_IMPLEMENTATION + "_three_stage_async"
+    selected = next(candidate for candidate in point.candidates if candidate.id == point.default_candidate)
+    assert selected.parameters["lhs_copy_kind"] == "prefer_async"
+    assert selected.parameters["lhs_stage_extent"] == 8192
+    assert selected.parameters["lhs_copy_tile"] == selected.parameters["lhs_stage_extent"]
+
+
 def test_packed_norm_stats_owner_descriptor_table_is_a_typed_candidate():
     proposed = NvidiaSm90Target().propose_tir(_module())
     point = next(value for value in proposed.selection_points if value.id == "tir.result")
     candidate = next(value for value in point.candidates if value.id == _TABLE_IMPLEMENTATION)
 
-    assert point.default_candidate == _TABLE_IMPLEMENTATION
+    assert point.default_candidate == _SHORT_IMPLEMENTATION
     assert candidate.parameters["descriptor_kind"] == "table"
     assert candidate.facts["host_tensor_descriptor_table"] is True
     assert candidate.facts["owner_local_stats"] is True
@@ -199,10 +229,63 @@ def test_packed_norm_stats_lhs_staging_is_capacity_bounded_not_shape_specific(re
     assert candidate is not None
     assert candidate.parameters["lhs_stage_extent"] == 8192
     assert candidate.parameters["lhs_copy_tile"] == 1024
-    # The measured default is unchanged until an independent performance review.
-    assert point.default_candidate == _TABLE_IMPLEMENTATION
+    if reduction_extent <= 2048:
+        expected = _SHORT_IMPLEMENTATION
+    elif reduction_extent >= 8192:
+        expected = _TABLE_IMPLEMENTATION + "_three_stage"
+    else:
+        expected = _TABLE_IMPLEMENTATION
+    assert point.default_candidate == expected
 
 
 @pytest.mark.parametrize("reduction_extent", [1536, 9216, 16384])
 def test_packed_norm_stats_lhs_staging_rejects_unsupported_capacity_or_transfer_tile(reduction_extent):
     assert _STAGED_IMPLEMENTATION not in _candidate_ids(_module(reduction_extent=reduction_extent))
+
+
+@pytest.mark.parametrize("reduction_extent", [512, 2048, 8192])
+def test_sm90_prefers_bounded_short_reduction_pipeline(reduction_extent):
+    proposed = NvidiaSm90Target().propose_tir(_module(reduction_extent=reduction_extent))
+    point = next(value for value in proposed.selection_points if value.id == "tir.result")
+    if reduction_extent <= 2048:
+        assert point.default_candidate == _SHORT_IMPLEMENTATION
+        candidate = next(value for value in point.candidates if value.id == _SHORT_IMPLEMENTATION)
+        assert candidate.parameters["block_k"] == 512
+        assert candidate.parameters["lhs_stage_extent"] == 2048
+    else:
+        assert point.default_candidate == _TABLE_IMPLEMENTATION + "_three_stage"
+        assert _SHORT_IMPLEMENTATION not in {candidate.id for candidate in point.candidates}
+
+
+@pytest.mark.parametrize("extent", [2048, 8192])
+def test_internal_bf16_row_uses_one_vectorized_async_copy(extent):
+    from flagmega.codegen.triton import describe_tir_package, render_tir_package
+    from flagmega.compiler import Compiler
+
+    module = _module(reduction_extent=extent)
+    nodes = module.node_map
+    source = replace(nodes["lhs"], id="source", attrs={"name": "source"})
+    prepared = fm.get_definition("math.add").prepare((source, source), {})
+    lhs = fm.Node("lhs", "math.add", ("source", "source"),
+                  prepared.result_type, prepared.effect, prepared.attrs)
+    rhs = replace(nodes["rhs"], attrs={"name": "rhs"})
+    addend = replace(nodes["addend"], attrs={"name": "addend"})
+    prepared = fm.get_definition("ftt.matmul_norm_stats").prepare(
+        (lhs, rhs, addend), nodes["result"].attrs,
+    )
+    result = replace(nodes["result"], attrs=prepared.attrs, type=prepared.result_type, effect=prepared.effect)
+    module = fm.verify_module(replace(
+        module, stage="tuple_boxing_lowered", nodes=(source, lhs, rhs, addend, result),
+        functions=(fm.Function("main", ("source", "rhs", "addend"), ("result",)),),
+        metadata={"auto_distribution": {"placement": lhs.type.placement.to_data()}},
+    ))
+
+    package = describe_tir_package(Compiler().compile(module).module)
+    call = next(call for call in package["render_calls"] if call["semantic_op"] == "ftt.matmul_norm_stats")
+    assert call["lhs_copy_kind"] == "async"
+    assert call["input_copy_size_per_thread"] == 8
+    source = render_tir_package(package, "full-row-staging")
+    consumer = source.split(f'def {call["symbol"]}__consumer(', 1)[1].split("@triton.jit", 1)[0]
+    assert consumer.count("tle.gpu.copy(") == 1
+    assert "is_async=True" in consumer
+    assert ".subslice(" not in consumer

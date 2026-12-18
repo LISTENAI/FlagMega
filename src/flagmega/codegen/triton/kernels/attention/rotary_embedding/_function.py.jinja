@@ -4,7 +4,7 @@
 {% if platform | default("") == "nvidia" and call.bounded_accurate and not call.cache_table %}
 {% include "kernels/attention/rotary_embedding/platforms/nvidia/sm90/bounded_sincos.py.jinja" %}
 {% endif %}
-{{ entry.kernel_decorator(call) }}
+{{ entry.kernel_decorator(call, prefer_inline=(launch_pdl | default(false))) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     rotary_base_position = tl.load({{ call.sequence_lengths }}).to(tl.int64)
@@ -20,8 +20,8 @@ def {{ call.symbol }}({{ call.signature }}):
 {% if call.cache_table %}
         rotary_cosine = tl.load({{ call.cache_table }} + ({{ call.cache_offsets[0] }}), mask=rotary_mask, other=0.)
         rotary_sine = tl.load({{ call.cache_table }} + ({{ call.cache_offsets[1] }}), mask=rotary_mask, other=0.)
-        tl.store({{ call.cosine }} + ({{ call.cosine_offset }}), rotary_cosine, mask=rotary_mask & ({{ call.cosine_writer_active }}))
-        tl.store({{ call.sine }} + ({{ call.sine_offset }}), rotary_sine, mask=rotary_mask & ({{ call.sine_writer_active }}))
+        tl.store({{ call.cosine }} + ({{ call.cosine_offset }}), rotary_cosine, mask=rotary_mask & ({{ call.cosine_writer_active }}){% if launch_pdl | default(false) %}, eviction_policy="evict_last"{% endif %})
+        tl.store({{ call.sine }} + ({{ call.sine_offset }}), rotary_sine, mask=rotary_mask & ({{ call.sine_writer_active }}){% if launch_pdl | default(false) %}, eviction_policy="evict_last"{% endif %})
 {% else %}
         rotary_frequency_dimension = (
             rotary_dimension % ({{ call.head_dim }} // 2)
@@ -49,11 +49,17 @@ def {{ call.symbol }}({{ call.signature }}):
             {{ call.cosine }} + ({{ call.cosine_offset }}),
             {% if platform | default("") == "nvidia" and call.bounded_accurate %}rotary_cosine{% elif platform | default("") == "ascend" %}tl.cos(rotary_angle){% else %}{{ "libdevice.cos" if call.math_mode == "accurate" else "libdevice.fast_cosf" }}(rotary_angle){% endif %} * {{ call.attention_scaling }},
             mask=rotary_mask & ({{ call.cosine_writer_active }}),
+{% if launch_pdl | default(false) %}
+            eviction_policy="evict_last",
+{% endif %}
         )
         tl.store(
             {{ call.sine }} + ({{ call.sine_offset }}),
             {% if platform | default("") == "nvidia" and call.bounded_accurate %}rotary_sine{% elif platform | default("") == "ascend" %}tl.sin(rotary_angle){% else %}{{ "libdevice.sin" if call.math_mode == "accurate" else "libdevice.fast_sinf" }}(rotary_angle){% endif %} * {{ call.attention_scaling }},
             mask=rotary_mask & ({{ call.sine_writer_active }}),
+{% if launch_pdl | default(false) %}
+            eviction_policy="evict_last",
+{% endif %}
         )
 {% endif %}
 

@@ -11,7 +11,7 @@ from flagmega.runtime.prepared import ResourceContract
 
 def compilation_options(
     contract: ResourceContract, target: str = "nvidia-sm90", *, floating_point_contract: str | None = None,
-    num_stages: int | None = None,
+    num_stages: int | None = None, launch_pdl: bool | None = None,
 ) -> dict[str, object]:
     # NVIDIA uses ptxas occupancy bounds; COREX has no equivalent ptx option.
     # Both backends still enforce the post-compilation resource contract.
@@ -24,6 +24,12 @@ def compilation_options(
             # Declare dependencies here so a new runtime library cannot reuse
             # a specialization compiled against the previous installation.
             options["extern_libs"] = dict(sorted(libraries.items()))
+    if launch_pdl is not None:
+        if type(launch_pdl) is not bool or not target.startswith("nvidia-"):
+            raise ValueError("launch_pdl requires a strict bool and NVIDIA target.")
+        if launch_pdl and contract.requires_grid_wide_sync:
+            raise ValueError("PDL cannot be combined with grid-wide synchronization.")
+        options["launch_pdl"] = launch_pdl
     if floating_point_contract == "strict":
         options["enable_fp_fusion"] = False
     # Pipeline depth is an explicit, checked option. It must not change when

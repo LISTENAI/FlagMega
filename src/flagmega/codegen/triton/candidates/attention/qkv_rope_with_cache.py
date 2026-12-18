@@ -12,7 +12,8 @@ from flagmega.codegen.triton.candidates.core import TritonCandidateContext, Trit
 class QKVRoPEWithCacheSemanticTIRCandidateProvider:
     """Preserve the fused operator until target microkernel selection."""
 
-    op_names = frozenset({"nn.qkv_rope_with_cache", "ftt.gather_reduce_qkv_rope_with_cache"})
+    op_names = frozenset({"nn.qkv_rope_with_cache", "ftt.gather_reduce_qkv_rope_with_cache",
+                          "ftt.packed_qkv_cache_front"})
 
     def propose(
         self,

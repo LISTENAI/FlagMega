@@ -15,7 +15,8 @@ from flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext, TIR
 class QKVRoPEWithCacheMicroKernelProvider:
     """Map target-neutral fused semantics through an injected target catalog."""
 
-    op_names = frozenset({"nn.qkv_rope_with_cache", "ftt.gather_reduce_qkv_rope_with_cache"})
+    op_names = frozenset({"nn.qkv_rope_with_cache", "ftt.gather_reduce_qkv_rope_with_cache",
+                          "ftt.packed_qkv_cache_front"})
     family = "qkv_rope_with_cache"
 
     def propose(
@@ -24,6 +25,12 @@ class QKVRoPEWithCacheMicroKernelProvider:
         dispatch = context.dispatch
         if dispatch.semantic_op not in self.op_names:
             return None
+        if dispatch.semantic_op == "ftt.packed_qkv_cache_front":
+            implementations = context.implementations("packed_qkv_cache_front", mode="decode")
+            candidates = tuple(context.candidate(value) for value in implementations)
+            return TIRMicroKernelProposal(
+                candidates, context.choose_default("packed_qkv_cache_front", candidates, function=context.function),
+            )
         fused_stats = dispatch.semantic_op == 'ftt.gather_reduce_qkv_rope_with_cache'
         argument_count = 10 if fused_stats else 12
         if len(dispatch.arguments) != argument_count or len(dispatch.outputs) != 2:

@@ -1,0 +1,136 @@
+# flagmega-kernel: packed_qkv_cache_front/decode platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "packed_qkv_cache_front" and call.variant == "decode" %}
+{% macro reduce(partial, prefix, rotary) %}
+        {{ prefix }}_base = {{ partial.storage }} + ({{ partial.offset }})
+{% set values = [] %}
+{% for member in range(partial.member_count) %}
+        {{ prefix }}_{{ member }} = tl.load(
+            {{ prefix }}_base + ({{ partial.owner | replace(partial.member, member | string) }}) * {{ partial.owner_stride }},
+            mask=qkv_mask, other=0.0, eviction_policy="evict_last",
+        ).to(tl.float32)
+{% set _ = values.append(prefix ~ "_" ~ member) %}
+{% endfor %}
+        {{ prefix }} = {{ values | join(" + ") }}
+{% if rotary and partial.materialized_dtype != "tl.bfloat16" %}
+        {{ prefix }} = {{ prefix }}.to({{ partial.materialized_dtype }}).to(tl.float32)
+{% endif %}
+{% endmacro %}
+{% for projection in call.projections %}
+@triton.jit
+def {{ call.symbol }}__projection{{ loop.index0 }}({{ call.signature }}, qkv_page, qkv_block_offset):
+{{ entry.mesh_coordinates() }}
+    HEAD: tl.constexpr = {{ call.head_dim }}
+    HALF: tl.constexpr = HEAD // 2
+    if {{ projection.ordinal }} < {{ projection.slices }}:
+        qkv_lane = tl.arange(0, {{ projection.tile }})
+        qkv_pair = {{ projection.ordinal }} * {{ projection.tile_extent }} + qkv_lane
+        qkv_mask = (qkv_lane < {{ projection.tile_extent }}) & (qkv_pair < {{ projection.capacity }})
+{% for piece in projection.pieces %}
+        qkv_mask = qkv_mask & ({{ piece.active }})
+{% endfor %}
+{% if projection.rotary %}
+{% for piece in projection.pieces %}
+        qkv_cos{{ loop.index0 }} = tl.load(
+            {{ call.cosine }} + ({{ piece.table_offsets[0] }}), qkv_mask, 0.0, eviction_policy="evict_last",
+        ).to(tl.float32)
+        qkv_sin{{ loop.index0 }} = tl.load(
+            {{ call.sine }} + ({{ piece.table_offsets[1] }}), qkv_mask, 0.0, eviction_policy="evict_last",
+        ).to(tl.float32)
+{% endfor %}
+{% endif %}
+{% for piece in projection.pieces %}
+{{ reduce(piece.load, 'qkv_part' ~ loop.index0, projection.rotary) }}
+{% if piece.partner %}
+{{ reduce(piece.partner, 'qkv_partner', projection.rotary) }}
+{% endif %}
+{% endfor %}
+{% for piece in projection.pieces %}
+{% if projection.rotary %}
+{% set index = loop.index0 %}
+{% if projection.paired %}
+        qkv_other = {{ '-' if loop.first else '' }}qkv_part{{ 1 - index }}
+{% else %}
+        qkv_other = tl.where(({{ piece.dimension }}) < HALF, -qkv_partner, qkv_partner)
+{% endif %}
+        qkv_out = tl.fma(qkv_other, qkv_sin{{ index }}, qkv_part{{ index }} * qkv_cos{{ index }})
+{% else %}
+        qkv_out = qkv_part0
+{% endif %}
+        tl.store({{ piece.destination }} + ({{ piece.offset }}), qkv_out, mask=qkv_mask, eviction_policy="evict_last")
+{% endfor %}
+
+{% endfor %}
+@triton.jit(noinline=True)
+def {{ call.symbol }}__write({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% set reuse_mapping = call.reuse_slot_mapping | default(false) %}
+{% set published = call.reuse_published_metadata | default(false) %}
+{% if reuse_mapping and not published %}
+    qkv_fast_advance = ({{ call.advance_sequence }}) & (({{ call.layer_id }}) > 0)
+{% endif %}
+{% if call.ordinal_expr is defined %}
+    if ({{ call.ordinal_expr }} < {{ call.max_slices }}) | (shard_index == 0):
+{% else %}
+    if (shard_index == 0){% for projection in call.projections %} | ({{ projection.ordinal }} < {{ projection.slices }}){% endfor %}:
+{% endif %}
+{% if published %}
+        qkv_position = tl.load({{ call.slot_mapping }}, eviction_policy="evict_last").to(tl.int64)
+{% else %}
+{% if reuse_mapping %}
+        if qkv_fast_advance:
+            qkv_position = tl.load({{ call.slot_mapping }}, eviction_policy="evict_last").to(tl.int64)
+        else:
+{% endif %}
+{{ "    " if reuse_mapping else "" }}        qkv_position = tl.load({{ call.sequence_lengths }}, eviction_policy="evict_last").to(tl.int64)
+{% endif %}
+        qkv_page = tl.load(
+            {{ call.block_table }} + qkv_position // {{ call.block_size }}, eviction_policy="evict_last",
+        ).to(tl.int64)
+        qkv_block_offset = qkv_position % {{ call.block_size }}
+{% for projection in call.projections %}
+        {{ call.symbol }}__projection{{ loop.index0 }}({{ call.signature }}, qkv_page, qkv_block_offset)
+{% endfor %}
+{% if published %}
+        if (shard_index == 0) & ({{ call.advance_sequence }}):
+            tl.store({{ call.sequence_lengths }}, (qkv_position + 1).to(tl.int32))
+{% else %}
+        if shard_index == 0:
+{% if reuse_mapping %}
+            if qkv_fast_advance:
+                tl.store({{ call.sequence_lengths }}, (qkv_position + 1).to(tl.int32))
+            else:
+{% endif %}
+{{ "    " if reuse_mapping else "" }}            tl.store({{ call.slot_mapping }}, qkv_position, eviction_policy="evict_last")
+{{ "    " if reuse_mapping else "" }}            tl.store({{ call.query_start_loc }}, 0)
+{{ "    " if reuse_mapping else "" }}            tl.store({{ call.query_start_loc }} + 1, 1)
+{% endif %}
+{% if call.head_readiness is defined %}
+        # All participating owners release their K/V slice for the head group.
+        if {{ call.projections[1].ordinal }} < {{ call.projections[1].slices }}:
+            qkv_ready_start = ({{ call.projections[1].ordinal }}) * {{ call.head_readiness_tile_extent }}
+            qkv_ready_end = tl.minimum(qkv_ready_start + {{ call.head_readiness_tile_extent }}, {{ call.projections[2].capacity }})
+            tl.debug_barrier()
+            for qkv_ready_head in tl.range(qkv_ready_start // {{ call.head_dim }}, tl.cdiv(qkv_ready_end, {{ call.head_dim }})):
+                tl.atomic_add({{ call.head_readiness }} + ({{ call.head_readiness_group }}), 1, sem="release", scope="gpu")
+{% endif %}
+
+
+@triton.jit(noinline=True)
+def {{ call.symbol }}__advance({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    if shard_index == 0:
+        tl.store({{ call.sequence_lengths }}, tl.load({{ call.sequence_lengths }}) + 1)
+
+
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    {{ call.symbol }}__write({{ call.signature }})
+{% if not published %}
+    if {% if reuse_mapping %}({{ call.advance_sequence }}) & (({{ call.layer_id }}) == 0){% else %}{{ call.advance_sequence }}{% endif %}:
+{{ entry.stage_barrier() | indent(4, true) }}
+        {{ call.symbol }}__advance({{ call.signature }})
+{% endif %}
+{% endif %}
+{% endfor %}

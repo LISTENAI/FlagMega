@@ -63,15 +63,22 @@ def lower_transfer_pipeline_regions(module: IRModule) -> IRModule:
         verify_program_publication(module, host_functions)
     pipeline_functions = _pipeline_execution_functions(module)
     repeated = _repeated_execution_functions(module)
-    execution_functions = tuple(
-        _lower_execution_function(
-            function, module, pipeline_functions,
-            repeated=function.name in repeated,
-        )
-        if function.name in pipeline_functions and function.name not in host_functions
-        else function
-        for function in module.execution_functions
-    )
+    lowered = {}
+
+    def lower(function):
+        if function.name not in lowered:
+            if function.name in pipeline_functions:
+                for call in execution_calls_of(function):
+                    if call.callee in pipeline_functions:
+                        lower(module.execution_function_map[call.callee])
+                function = _lower_execution_function(
+                    function, module, pipeline_functions, repeated=function.name in repeated,
+                    lowered_callees=lowered,
+                )
+            lowered[function.name] = function
+        return lowered[function.name]
+
+    execution_functions = tuple(lower(function) for function in module.execution_functions)
     functions = tuple(_lower_function(function) for function in module.prim_functions)
     if (
         all(before is after for before, after in zip(module.prim_functions, functions))
@@ -83,11 +90,16 @@ def lower_transfer_pipeline_regions(module: IRModule) -> IRModule:
         )
     ):
         return module
-    return replace(
+    result = replace(
         module,
         prim_functions=functions,
         execution_functions=execution_functions,
     )
+    if "buffer_plan" in module.metadata and _staggered_shared(module):
+        from .route_pipeline_readiness import route_pipeline_arena_readiness
+
+        result = route_pipeline_arena_readiness(result, pipeline_functions, repeated=repeated)
+    return result
 
 
 def _pipeline_execution_functions(module: IRModule) -> frozenset[str]:
@@ -306,12 +318,28 @@ def _single_kernel_dispatch(function):
     return direct[0] if len(direct) == 1 else None
 
 
+def _staggered_shared(module):
+    pipelines = tuple(
+        (dispatch, pipeline)
+        for kernel in module.kernel_callable_map.values()
+        if (dispatch := _single_kernel_dispatch(kernel)) is not None
+        and (pipeline := _transfer_pipeline(dispatch)) is not None
+    )
+    return all(pipeline.auxiliary_consumer is None for _, pipeline in pipelines) and any(
+        dispatch.shared_workspace_buffers and min(
+            buffer.mem_span.absolute_start.fixed_value for buffer in dispatch.shared_workspace_buffers
+        ) > 0
+        for dispatch, _ in pipelines
+    )
+
+
 def _lower_execution_function(
     function: ExecutionFunction,
     module: IRModule,
     pipeline_functions: frozenset[str],
     *,
     repeated: bool = False,
+    lowered_callees=None,
 ) -> ExecutionFunction:
     from flagmega.passes.tir.bufferize.synchronization import transfer_source_dependencies
 
@@ -340,17 +368,24 @@ def _lower_execution_function(
     owners = _execution_shared_owners(
         execution_order, stages, module, pipeline_functions, function.name
     )
+    plan = verify_buffer_plan(module) if "buffer_plan" in module.metadata else None
+    staggered = plan is not None and _staggered_shared(module)
     drains, consumer_after, producer_before = _shared_synchronization(
         owners, function.name,
         # A repeated function's arena users wrap around: the next execution's
         # first producer refills bytes this one's last consumer still reads.
         repeated=repeated,
+        staggered=staggered,
     )
-    plan = verify_buffer_plan(module) if "buffer_plan" in module.metadata else None
     source_spans = (
         {} if plan is None
         else {value.id: value.physical_access_span for value in plan.buffers}
     )
+    readonly = frozenset()
+    if plan is not None and lowered_callees:
+        from .route_pipeline_readiness import _readonly_buffers
+
+        readonly = _readonly_buffers(module, plan)
     source_barrier_indices = _add_execution_source_handoffs(
         execution_order,
         stages,
@@ -359,6 +394,8 @@ def _lower_execution_function(
         function.name,
         source_spans,
         None if plan is None else transfer_source_dependencies(module, plan, function.name, calls),
+        lowered_callees=lowered_callees if not repeated else None,
+        readonly=readonly,
     )
     consumer = _rewrite_consumer(
         function.body, stages, drains, consumer_after
@@ -457,6 +494,9 @@ def _add_execution_source_handoffs(
     function_name,
     source_spans,
     source_requirements=None,
+    *,
+    lowered_callees=None,
+    readonly=frozenset(),
 ):
     publication_indices = set()
     handoff_index = sum(len(values) for values in consumer_after.values())
@@ -477,6 +517,10 @@ def _add_execution_source_handoffs(
         )
         release_index = None
         for predecessor_id, requirement in requirements:
+            if lowered_callees and _callee_publishes_sources(
+                lowered_callees.get(call.callee), call, sources - readonly, source_spans, requirement
+            ):
+                continue
             predecessor_index = call_indices[predecessor_id]
             predecessor = execution_order[predecessor_index]
             if id(predecessor) in stages and requirement[0] == "block":
@@ -501,6 +545,34 @@ def _add_execution_source_handoffs(
             _append_unique(consumer_after[id(execution_order[release_index])], handoff)
             _append_unique(producer_before[id(call)], handoff)
     return frozenset(publication_indices)
+
+
+def _callee_publishes_sources(callee, call, sources, spans, requirement):
+    """Check that the callee acquires the required scope before each mutable read."""
+    if callee is None or not sources or len(callee.body.fields) != 1:
+        return False
+    region = callee.body.fields[0]
+    if not isinstance(region, ProducerConsumerRegion):
+        return False
+    order = region.produce_body.fields
+    if any(not isinstance(item, (Barrier, PipelineStage, PipelineHandoff, PipelineDrain))
+           for item in order):
+        return False
+    covered = set()
+    for index, item in enumerate(order):
+        if not isinstance(item, PipelineStage):
+            continue
+        if not isinstance(item.operation, KernelInvoke):
+            return False
+        for edge in call.arguments:
+            if edge.actual not in sources or not _writes_transfer_source(
+                {edge.formal}, item.operation.transfer_sources, spans
+            ):
+                continue
+            if _publication_barrier_indices(order, 0, index, requirement) is None:
+                return False
+            covered.add(edge.actual)
+    return covered == sources
 
 
 def _first_publication(order, start, end, requirement):
@@ -679,7 +751,8 @@ def _fixed_shared_range(buffer, function_name: str) -> _ByteRange:
 
 
 def _shared_synchronization(
-    owners: tuple[_Owner, ...], function_name: str, *, repeated: bool = False
+    owners: tuple[_Owner, ...], function_name: str, *, repeated: bool = False,
+    staggered: bool = False,
 ):
     boundaries: dict[tuple[str, str | None], set[int]] = defaultdict(set)
     for owner in owners:
@@ -745,7 +818,13 @@ def _shared_synchronization(
                 # wrap-around pair additionally depends on the previous
                 # execution, so it is primed before the loop.
                 wrapped = repeated and predecessor_index >= owner_index
-                if predecessor.stage is not None and not repeated:
+                if predecessor.stage is not None and not repeated and (
+                    not staggered or owner.stage is None or (
+                        predecessor_index + 1 == owner_index
+                        and isinstance(predecessor.statement, KernelInvoke)
+                        and isinstance(owner.statement, KernelInvoke)
+                    )
+                ):
                     drains.add(predecessor.stage.stage_id)
                 elif owner.stage is not None:
                     pair = (predecessor_index, owner_index)

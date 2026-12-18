@@ -6,6 +6,7 @@ This pass changes only the location of one existing producer-side wait. It
 does not relax transfer-source declarations, publication barriers or drains.
 """
 
+from collections import Counter
 from dataclasses import replace
 
 from flagmega.errors import IRVerificationError
@@ -122,6 +123,84 @@ def _publication(module, plan, function, region, stage, handoff):
             raise IRVerificationError("Imported readiness lacks its required source publication barrier.")
 
 
+def _arena_tail(callee, call):
+    """Return the last consumer stage's physical ranges in the caller arena."""
+    region = _region(callee)
+    stages = [item for item in region.consume_body.fields if isinstance(item, PipelineStage)]
+    if not stages or any(not isinstance(item.operation, KernelInvoke) for item in stages):
+        return ()
+    formal = stages[-1].operation
+    tail_index = region.consume_body.fields.index(stages[-1])
+    if any(getattr(item, "shared_workspace_buffers", ()) or isinstance(item, (Sequential, PrimFunctionCall))
+           for item in region.consume_body.fields[tail_index + 1:]):
+        return ()
+    names = {f"{call.call_id}.{buffer.name}" for buffer in formal.shared_workspace_buffers}
+    buffers = tuple(buffer for buffer in call.shared_workspace_buffers if buffer.name in names)
+    return buffers if len(buffers) == len(names) else ()
+
+
+def _arena_predecessor(region, handoff):
+    order = region.consume_body.fields
+    commits = [i for i, item in enumerate(order)
+               if isinstance(item, PipelineHandoff) and item.handoff_id == handoff]
+    if len(commits) == 1 and commits[0] > 0 and not order[commits[0]].wrap_around:
+        predecessor = order[commits[0] - 1]
+        if isinstance(predecessor, PipelineStage):
+            return predecessor
+    return None
+
+
+def _arena_disjoint(module, previous, incoming, target):
+    callee = module.execution_function_map.get(previous.operation.callee)
+    next_callee = module.execution_function_map.get(incoming.operation.callee)
+    if callee is None or next_callee is None:
+        return False
+    tail = _arena_tail(callee, previous.operation)
+    prefix_names = set()
+    for item in _region(next_callee).produce_body.fields:
+        if isinstance(item, PipelineStage):
+            if item.operation.call_id == target:
+                break
+            prefix_names.update(f"{incoming.operation.call_id}.{buffer.name}"
+                                for buffer in item.operation.shared_workspace_buffers)
+    prefix = [buffer for buffer in incoming.operation.shared_workspace_buffers if buffer.name in prefix_names]
+    return bool(tail and prefix and len(prefix) == len(prefix_names)) and all(
+        a.mem_span.absolute_end.fixed_value <= b.mem_span.absolute_start.fixed_value
+        or b.mem_span.absolute_end.fixed_value <= a.mem_span.absolute_start.fixed_value
+        for a in tail for b in prefix
+    )
+
+
+def _arena_consumer_path(region, previous, incoming):
+    order = region.consume_body.fields
+    start, stop = order.index(previous), order.index(incoming)
+    return start < stop and all(
+        isinstance(item, (Barrier, PipelineHandoff)) for item in order[start + 1:stop]
+    )
+
+
+def _arena_fence(callee):
+    return PipelineHandoff(f"{callee.name}_shared_exit")
+
+
+def _verify_arena_readiness(module, region, stage, binding):
+    predecessor = _arena_predecessor(region, binding.handoff_id)
+    if (predecessor is None or not _arena_consumer_path(region, predecessor, stage)
+            or not _arena_disjoint(module, predecessor, stage, binding.before_call_id)):
+        raise IRVerificationError("Imported arena readiness overlaps a live predecessor workspace.")
+    callee = module.execution_function_map[predecessor.operation.callee]
+    exit_region = _region(callee)
+    fence = _arena_fence(callee)
+    consumer = exit_region.consume_body.fields
+    stages = [i for i, item in enumerate(consumer) if isinstance(item, PipelineStage)]
+    tail_index = stages[-1]
+    if tail_index == 0 or consumer[tail_index - 1] != fence or exit_region.produce_body.fields[-1] != fence:
+        raise IRVerificationError("Imported arena readiness lacks the predecessor's tail fence.")
+    parent_producer = region.produce_body.fields
+    if not any(left == predecessor and right == stage for left, right in zip(parent_producer, parent_producer[1:])):
+        raise IRVerificationError("Imported arena readiness requires adjacent caller producer stages.")
+
+
 def verify_pipeline_readiness(module):
     contracts = []
     for function in module.execution_functions:
@@ -153,7 +232,10 @@ def verify_pipeline_readiness(module):
             raise IRVerificationError("Both call roles must carry the same imported readiness contract.")
         key = (function.name, stage.stage_id)
         if key not in checked:
-            _publication(module, plan, function, region, stage, binding.handoff_id)
+            if binding.arena_reuse:
+                _verify_arena_readiness(module, region, stage, binding)
+            else:
+                _publication(module, plan, function, region, stage, binding.handoff_id)
             checked.add(key)
 
 
@@ -209,6 +291,78 @@ def route_pipeline_source_readiness(module, *, callees=()):
     if not count:
         verify_pipeline_readiness(module)
         return module
+    result = replace(module, execution_functions=tuple(functions))
+    verify_pipeline_readiness(result)
+    return result
+
+
+def route_pipeline_arena_readiness(module, function_names, *, repeated):
+    """Start a readonly producer prefix while a predecessor's disjoint tail retires."""
+    if module.entry not in function_names or repeated or module.entry not in module.execution_function_map:
+        return module
+    function = module.execution_function_map[module.entry]
+    try:
+        region = _region(function)
+    except IRVerificationError:
+        return module
+    plan = BufferPlan.from_data(module.metadata["buffer_plan"])
+    readonly = _readonly_buffers(module, plan)
+    producer = list(region.produce_body.fields)
+    candidates = []
+    for index in range(2, len(producer)):
+        previous, handoff, incoming = producer[index - 2:index + 1]
+        if not (isinstance(previous, PipelineStage) and isinstance(handoff, PipelineHandoff)
+                and isinstance(incoming, PipelineStage) and incoming.source_readiness is None
+                and _arena_predecessor(region, handoff.handoff_id) == previous
+                and _arena_consumer_path(region, previous, incoming)):
+            continue
+        try:
+            target, parameters = _target(module, incoming.operation, readonly)
+            if not parameters or not _arena_disjoint(module, previous, incoming, target):
+                continue
+        except IRVerificationError:
+            continue
+        candidates.append((index, previous, handoff, incoming, target, parameters))
+    available = Counter(call.callee for function in module.execution_functions for call in execution_calls_of(function))
+    selected = Counter(incoming.operation.callee for _, _, _, incoming, _, _ in candidates)
+    replacements = {}
+    removed = set()
+    fenced = set()
+    for index, previous, handoff, incoming, target, parameters in candidates:
+        if available[incoming.operation.callee] != selected[incoming.operation.callee]:
+            continue
+        replacements[incoming.stage_id] = replace(
+            incoming, source_readiness=PipelineReadiness(handoff.handoff_id, target, parameters, arena_reuse=True))
+        removed.add(index - 1)
+        fenced.add(previous.operation.callee)
+    if not replacements:
+        return module
+
+    def rewrite(items):
+        return Sequential(tuple(replacements.get(item.stage_id, item)
+                                if isinstance(item, PipelineStage) else item for item in items))
+
+    functions = []
+    for current in module.execution_functions:
+        if current.name == function.name:
+            new_region = ProducerConsumerRegion(
+                rewrite([item for index, item in enumerate(producer) if index not in removed]),
+                rewrite(region.consume_body.fields),
+            )
+        elif current.name in fenced:
+            existing = _region(current)
+            consumer = list(existing.consume_body.fields)
+            tail = max(index for index, item in enumerate(consumer) if isinstance(item, PipelineStage))
+            fence = _arena_fence(current)
+            consumer.insert(tail, fence)
+            new_region = ProducerConsumerRegion(
+                Sequential((*existing.produce_body.fields, fence)),
+                Sequential(tuple(consumer)),
+            )
+        else:
+            functions.append(current)
+            continue
+        functions.append(replace(current, body=Sequential((new_region,))))
     result = replace(module, execution_functions=tuple(functions))
     verify_pipeline_readiness(result)
     return result

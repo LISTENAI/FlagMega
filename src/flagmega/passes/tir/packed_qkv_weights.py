@@ -34,7 +34,7 @@ from flagmega.ir.tir import (
     PrimParameter,
     Sequential,
 )
-from flagmega.ir.ops.ftt.packed_qkv_parallel_linear import PackedQKVParallelLinear
+from flagmega.ir.ops.ftt.packed_qkv_parallel_linear import PackedQKVParallelLinear, RMSPackedQKVParallelLinear
 from flagmega.ir.types import VectorType
 from flagmega.passes.constants import (
     ConstantPhase,
@@ -45,8 +45,14 @@ from flagmega.passes.constants import (
 from flagmega.passes.functions import callee_first_functions, function_nodes
 
 
-_PACKED_QKV = frozenset({"ftt.packed_qkv_parallel_linear"})
-_PACKED_QKV_FUSED_RHS = {"ftt.packed_qkv_parallel_linear": "ftt.packed_qkv_parallel_linear_fused_rhs"}
+_PACKED_QKV_FUSED_RHS = {
+    "ftt.packed_qkv_parallel_linear": "ftt.packed_qkv_parallel_linear_fused_rhs",
+    "ftt.rms_packed_qkv_parallel_linear": "ftt.rms_packed_qkv_parallel_linear_fused_rhs",
+}
+_PACKED_QKV = {
+    "ftt.packed_qkv_parallel_linear": PackedQKVParallelLinear,
+    "ftt.rms_packed_qkv_parallel_linear": RMSPackedQKVParallelLinear,
+}
 
 
 def _input_index(parameter) -> int:
@@ -234,7 +240,7 @@ def _discover_kernel_plans(module: IRModule) -> dict[str, _KernelPlan]:
         dispatch = kernel_dispatch_of(function)
         if dispatch is None or dispatch.semantic_op not in _PACKED_QKV:
             continue
-        input_arity = len(PackedQKVParallelLinear.input_parameters)
+        input_arity = len(_PACKED_QKV[dispatch.semantic_op].input_parameters)
         if (
             len(function.runtime_parameters) != input_arity
             or len(dispatch.arguments) != input_arity

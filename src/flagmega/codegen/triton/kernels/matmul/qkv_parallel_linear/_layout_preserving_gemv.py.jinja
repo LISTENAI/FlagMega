@@ -1,0 +1,43 @@
+    k_groups = tle.gpu.set_layout(
+        tl.arange(0, {{ call.block_k // call.k_lane }}),
+        tle.gpu.SlicedEncoding(1, tle.gpu.SlicedEncoding(2, weight_layout)),
+    )[:, None, None]
+    n_rows = tle.gpu.set_layout(tl.arange(0, {{ qkv_tile_n }}), result_layout)
+    k_lanes = tle.gpu.set_layout(
+        tl.arange(0, {{ call.k_lane }}),
+        tle.gpu.SlicedEncoding(0, tle.gpu.SlicedEncoding(1, weight_layout)),
+    )[None, None, :]
+    for qkv_local_n_start in tl.range(0, {{ output.local_n_capacity }}, {{ qkv_tile_n }}):
+        qkv_local_n_offsets = qkv_local_n_start + n_rows
+        qkv_local_n = tle.gpu.set_layout(
+            qkv_local_n_offsets,
+            tle.gpu.SlicedEncoding(0, tle.gpu.SlicedEncoding(2, weight_layout)),
+        )[None, :, None]
+        qkv_accumulator = tle.gpu.set_layout(
+            tl.zeros(({{ call.block_k // call.k_lane }}, {{ qkv_tile_n }}, {{ call.k_lane }}), tl.float32),
+            weight_layout,
+        )
+        for k_start in tl.range(0, {{ call.local_k_capacity }}, {{ call.block_k }}):
+            qkv_local_k_offsets = k_start + k_groups * {{ call.k_lane }} + k_lanes
+            source = tl.load(
+                {{ call.source }} + ({{ call.source_offset }}),
+                mask=(qkv_local_k_offsets < {{ call.local_k_capacity }}) & ({{ call.source_active }}), other=0.0,
+            )
+            qkv_weight_offsets = (
+                shard_index * {{ call.weight_owner_stride }}
+                + (k_start // {{ call.k_lane }} + k_groups) * {{ call.weight_k_group_stride }}
+                + ({{ output.weight_group_start }} + qkv_local_n // {{ call.n_lane }}) * {{ call.weight_n_group_stride }}
+                + (qkv_local_n % {{ call.n_lane }}) * {{ call.k_lane }} + k_lanes
+            )
+            qkv_weight = tl.load(
+                tle.gpu.set_layout({{ call.weight }} + qkv_weight_offsets, weight_layout),
+                mask=(qkv_local_n < {{ output.local_n_capacity }})
+                & (qkv_local_k_offsets < {{ call.local_k_capacity }}) & ({{ call.source_active }}), other=0.0,
+            )
+            qkv_accumulator += qkv_weight.to(tl.float32) * source.to(tl.float32)
+        qkv_result = tl.sum(tl.sum(qkv_accumulator, axis=2), axis=0)
+        tl.store(
+            tle.gpu.set_layout({{ output.result }} + ({{ output.result_offset }}), result_layout),
+            qkv_result.to({{ call.output_type }}),
+            mask=(qkv_local_n_offsets < {{ output.local_n_capacity }}) & ({{ output.active }}),
+        )

@@ -14,15 +14,19 @@ from flagmega.rules.ftt.fuse_gather_reduce_qkv_rope_with_cache import (
 )
 
 
-def fuse_distributed_ops(module, *, fusion_rules=()):
+def fuse_distributed_ops(module, *, fusion_rules=(), fuse_qkv_cache_front=False):
     # Preserve the explicit BF16 boundary before generic fusion absorbs its
     # widening into an elementwise producer. A partial owner sum still needs
     # that boundary to prove that local fan-in is one before early rounding.
     module = fuse_materialized_reduction_rounding(module)
     module = promote_partial_matmul(module)
+    cache_front_rules = ()
+    if fuse_qkv_cache_front:
+        from flagmega.rules.ftt.fuse_packed_qkv_cache_front import fuse_packed_qkv_cache_front_rule
+        cache_front_rules = (fuse_packed_qkv_cache_front_rule(),)
     rewritten = DataflowPass(
         "FuseDistributedOps",
-        (fuse_gather_reduce_qkv_rope_with_cache_rule(),
+        (*cache_front_rules, fuse_gather_reduce_qkv_rope_with_cache_rule(),
          fuse_gather_reduce_add_norm_apply_rule(), fuse_gather_reduce_norm_apply_rule(),
          *fusion_rules),
         rewrite_constants=False,

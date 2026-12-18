@@ -12,7 +12,9 @@ from flagmega.ir.ops.ftt.gather_reduce_qkv_rope_with_cache import GatherReduceQK
 from flagmega.ir.ops.ftt.gather_reduce_add_norm_apply import (
     GatherReduceAddNormApply, )
 from flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
+from flagmega.ir.ops.ftt.packed_qkv_cache_front import PackedQKVCacheFront
 from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
+from flagmega.ir.ops.ftt.packed_projection_argmax import PackedProjectionArgmax
 from flagmega.ir.ops.ftt.packed_qkv_parallel_linear import PackedQKVParallelLinear
 from flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import (
     PackedQKVParallelLinearCombine,
@@ -43,6 +45,8 @@ __all__ = [
     "AddNormStats",
     "MatMulNormStats",
     "PackedMatMul",
+    "PackedQKVCacheFront",
+    "PackedProjectionArgmax",
     "PackedQKVParallelLinear",
     "PackedQKVParallelLinearCombine",
     "PagedAttentionCombine",

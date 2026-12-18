@@ -11,9 +11,12 @@ from math import prod
 from flagmega.errors import IRSchemaError
 from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.distributed_type import (
+    ReduceOp,
+    SBPBroadCast,
     SBP,
     SBPPartial,
     SBPSplit,
+    local_tensor_type,
     scale_split_units,
 )
 from flagmega.ir.model import (
@@ -37,6 +40,9 @@ from flagmega.ir.ops.core import (
 from flagmega.ir.ops.nn.matmul.qkv_parallel_linear import _check_heads, _project
 from flagmega.ir.type_pattern import has_rank, is_none, is_tensor
 from flagmega.ir.types import VectorType
+from flagmega.ir.memory_effect import MemoryEffect
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
+from flagmega.ir.ops.tensors.bitcast import Bitcast
 from flagmega.ir.ops.math.matmul import normalize_reduction_order, validate_reduction_order
 
 _OPTIONAL_TENSOR = is_tensor() | is_none()
@@ -292,4 +298,93 @@ def _unpack_k_major(value, value_type: TensorType):
                                                  k_groups.fixed_value * k_pack * k_vector).transpose(0, 1).contiguous())
 
 
-__all__ = ["PackedQKVParallelLinear"]
+@op_definition("ftt.rms_packed_qkv_parallel_linear", namespace="ftt",
+               functional_name="rms_packed_qkv_parallel_linear", display_name="FTT.RMSPackedQKVParallelLinear")
+class RMSPackedQKVParallelLinear(OpDefinition):
+    """Stage a BF16 RMS-normalized activation before a packed QKV projection."""
+
+    input = input_parameter(is_tensor() & has_rank(2))
+    q_weight = input_parameter(is_tensor() & has_rank(2))
+    k_weight = input_parameter(is_tensor() & has_rank(2))
+    v_weight = input_parameter(is_tensor() & has_rank(2))
+    q_bias = input_parameter(is_none())
+    k_bias = input_parameter(is_none())
+    v_bias = input_parameter(is_none())
+    q_input_scale = input_parameter(is_none())
+    k_input_scale = input_parameter(is_none())
+    v_input_scale = input_parameter(is_none())
+    q_weight_scale = input_parameter(is_none())
+    k_weight_scale = input_parameter(is_none())
+    v_weight_scale = input_parameter(is_none())
+    norm_scale = input_parameter(is_tensor() & has_rank(1))
+    norm_stats = input_parameter(is_tensor(), memory_effect=MemoryEffect.READ.across_partial_owners())
+    num_heads = attribute_parameter()
+    num_kv_heads = attribute_parameter()
+    output_data_type = attribute_parameter()
+    rhs_layout = attribute_parameter(default="k_major")
+    reduction_order = attribute_parameter(default="relaxed")
+    epsilon = attribute_parameter()
+    round_before_scale = attribute_parameter()
+
+    @classmethod
+    def normalize_attrs(cls, attributes):
+        attrs = super().normalize_attrs(attributes)
+        norm = NormApply.normalize_attrs({
+            "axis": -1, "epsilon": attrs.pop("epsilon"), "use_mean": False,
+            "round_before_scale": attrs.pop("round_before_scale"),
+        })
+        qkv = PackedQKVParallelLinear.normalize_attrs(attrs)
+        if qkv["reduction_order"] != "relaxed":
+            raise IRSchemaError("RMSPackedQKVParallelLinear requires a relaxed reduction order.")
+        return {**PackedQKVParallelLinear.ir_attrs(qkv),
+                "epsilon": norm["epsilon"], "round_before_scale": norm["round_before_scale"]}
+
+    @classmethod
+    def infer_type(cls, inputs, attrs):
+        raw, scale, stats = cls.input.read(inputs), cls.norm_scale.read(inputs), cls.norm_stats.read(inputs)
+        if not all(isinstance(node.type, DistributedType) for node in (raw, scale, stats)):
+            raise IRSchemaError("RMSPackedQKVParallelLinear requires distributed inputs.")
+        tensor = raw.type.tensor
+        dtype = tensor.dtype.elem_type if isinstance(tensor.dtype, VectorType) else tensor.dtype
+        split = raw.type.axis_policies[1]
+        local_k = local_tensor_type(raw.type).shape[-1].value
+        if (dtype != DType.BFLOAT16 or tensor.shape[0].value != 1
+                or raw.type.partial is not None or raw.type.exclusive is not None
+                or any(level != "b" for level in raw.type.placement.hierarchy_levels)
+                or not isinstance(split, SBPSplit) or not split.is_contiguous or local_k is None
+                or tensor.shape[-1].value != local_k * prod(raw.type.placement.hierarchy[axis]
+                                                            for axis in split.hierarchy_axes)
+                or scale.type.tensor.shape != tensor.shape[1:] or scale.type.tensor.dtype != tensor.dtype
+                or stats.type.exclusive is not None):
+            raise IRSchemaError("RMSPackedQKVParallelLinear requires uniformly owned BF16 decode tiles and matching scale.")
+        if stats.type.partial is not None and (
+            stats.type.partial.reduce_op is not ReduceOp.SUM
+            or any(not isinstance(policy, SBPBroadCast) for policy in stats.type.axis_policies)
+        ):
+            raise IRSchemaError("RMSPackedQKVParallelLinear requires additive statistics.")
+        complete = replace(stats, type=replace(stats.type, partial=None))
+        norm = NormApply.infer_type(
+            (raw, complete, scale, scale),
+            NormApply.normalize_attrs({"axis": -1, "epsilon": attrs["epsilon"], "use_mean": False,
+                                       "round_before_scale": attrs["round_before_scale"]}),
+        )
+        normalized = replace(raw, type=Bitcast.infer_type(
+            (replace(raw, type=norm),), {"dtype": DType.BFLOAT16},
+        ))
+        args = (normalized, *inputs[1:cls.norm_scale.input_index])
+        return PackedQKVParallelLinear.infer_type(args, attrs)
+
+    @classmethod
+    def evaluate(cls, node, arguments, context):
+        raw = cls.input.read(arguments)
+        scale = cls.norm_scale.read(arguments)
+        stats = cls.norm_stats.read(arguments)
+        variance = (stats.reshape(1, 1) / raw.numel()).clamp_min(0)
+        normalized = raw.reshape(1, -1).float() * context.torch.rsqrt(variance + node.attrs["epsilon"])
+        if node.attrs["round_before_scale"]:
+            normalized = normalized.to(raw.dtype).float()
+        normalized = (normalized * scale.reshape(1, -1).float()).to(raw.dtype)
+        return PackedQKVParallelLinear.evaluate(node, (normalized, *arguments[1:]), context)
+
+
+__all__ = ["PackedQKVParallelLinear", "RMSPackedQKVParallelLinear"]

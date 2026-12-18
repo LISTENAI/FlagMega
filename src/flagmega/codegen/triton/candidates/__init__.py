@@ -68,6 +68,8 @@ def default_triton_candidate_registry(
     norm_stats_provider: TritonCandidateProvider | None = None,
     norm_apply_provider: TritonCandidateProvider | None = None,
 ) -> TritonCandidateProviderRegistry:
+    from flagmega.targets.nvidia.ops.matmul.sm90_pdl_gemv import Sm90PdlGemvCandidateProvider
+
     registry = TritonCandidateProviderRegistry()
     for provider in (
             ElementwiseCandidateProvider(),
@@ -94,6 +96,7 @@ def default_triton_candidate_registry(
             InterleavedProjectionCandidateProvider(),
             MatmulGluCandidateProvider(),
             DenseMatmulGluCandidateProvider(),
+            Sm90PdlGemvCandidateProvider(),
             RmsPackedDenseMatmulGluCandidateProvider(),
             PartialRmsPackedDenseMatmulGluCandidateProvider(),
             SplitKDenseGluCandidateProvider(),

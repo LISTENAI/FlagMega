@@ -1171,10 +1171,15 @@ def _record_profile(state: dict[str, Any], event: Mapping[str, Any], now: str) -
         state.get("stage") == "PROFILE" or in_done,
         "profile results are recorded at the PROFILE stage (or in DONE for the final best artifact)",
     )
+    final_digest = None
     if in_done:
         receipt_loop: str | None = None
         best = (state.get("measurements") or {}).get("best")
         loop_id = str((best or {}).get("loop") or "final") if isinstance(best, Mapping) else "final"
+        if isinstance(best, Mapping) and gates.promotable(best):
+            digest = best.get("artifact_sha256")
+            if isinstance(digest, str) and _SHA256.fullmatch(digest):
+                final_digest = digest
     else:
         loop = _require_loop(state)
         loop_id = str(loop["id"])
@@ -1198,7 +1203,7 @@ def _record_profile(state: dict[str, Any], event: Mapping[str, Any], now: str) -
         f"{job_directory}, so the receipt proves it came from that job",
     )
 
-    expected = _best_known_artifact_digest(state)
+    expected = final_digest or _best_known_artifact_digest(state)
     _require(
         expected is not None,
         "no artifact is known yet: record the baseline with --artifact-sha256 "

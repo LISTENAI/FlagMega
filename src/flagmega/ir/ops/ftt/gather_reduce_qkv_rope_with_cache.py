@@ -11,7 +11,7 @@ from typing import Mapping, Sequence
 
 from flagmega.errors import EvaluationError, IRSchemaError
 from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import ReduceOp, SBPBroadCast, SBPPartial
+from flagmega.ir.distributed_type import ReduceOp, SBPBroadCast, SBPPartial, is_local_shard_subview
 from flagmega.ir.memory_effect import MemoryEffect
 from flagmega.ir.model import (
     DistributedType,
@@ -232,6 +232,8 @@ def _validate_partial_and_view_types(
     partial: TupleType,
     materialized: TupleType,
     logical: TupleType,
+    *,
+    allow_local_subview: bool = False,
 ) -> None:
     if not (len(partial.fields) == len(materialized.fields) == len(logical.fields) == 3):
         raise IRSchemaError("GatherReduceQKVRoPEWithCache requires exactly three Q/K/V fields.")
@@ -264,7 +266,7 @@ def _validate_partial_and_view_types(
             (Node("__combined", "builtin.var", (), combined), ),
             {"shape": tuple(d.fixed_value for d in view.tensor.shape)},
         )
-        if reshaped != view:
+        if reshaped != view and not (allow_local_subview and is_local_shard_subview(reshaped, view)):
             raise IRSchemaError("Fused QKV logical view must be the selected scalar-order-preserving reshape.")
         split_axes = {
             axis

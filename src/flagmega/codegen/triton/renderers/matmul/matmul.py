@@ -239,9 +239,10 @@ def _dense_matmul_call(raw) -> dict[str, object]:
         raise CodegenError(f"DenseMatMul variant {variant!r} has no BF16 projection widening epilogue.")
     if str(raw["variant"]) == "mma":
         return _dense_matmul_mma_call(raw)
+    greedy_epilogue = raw["parameters"].get("epilogue") == "cast_logits_argmax"
     source = _buffer(raw, "inputs", "lhs")
     weight = _buffer_from_formals(raw, "inputs", ("rhs", "weight"))
-    result = _buffer(raw, "outputs", "result")
+    result = _buffer(raw, "outputs", "result_0" if greedy_epilogue else "result")
     source_abi = source["abi"]
     weight_abi = weight["abi"]
     result_abi = result["abi"]
@@ -744,7 +745,70 @@ def _dense_matmul_call(raw) -> dict[str, object]:
                 "worker_width": worker_width,
             })
     _configure_dense_lhs_staging(raw, result)
+    if greedy_epilogue:
+        _configure_projection_argmax(raw, result, source_abi, result_abi)
     return result
+
+
+def _configure_projection_argmax(raw, call, source_abi, logits_abi):
+    if (raw["variant"] != "packed_tensor_descriptor_smem_pipeline_gemv"
+            or call.get("lhs_stage_extent") != call["local_k_capacity"]
+            or call["local_m_capacity"] != 1 or logits_abi["scalar_dtype"] != "float32"):
+        raise CodegenError("Packed projection argmax requires FP32 logits and one fully staged BF16 row.")
+    attrs = raw["semantic_attrs"]
+    token = _buffer(raw, "outputs", "result_1")
+    partial_max = _buffer(raw, "workspaces", "partial_max")
+    partial_index = _buffer(raw, "workspaces", "partial_index")
+    scratch_shape = _static_shape(partial_max["abi"], "logical_shape")
+    owners = scratch_shape[-1]
+    if (scratch_shape != (1, owners) or _static_shape(partial_index["abi"], "logical_shape") != scratch_shape
+            or owners != logits_abi["placement_owner_count"] or token["abi"]["scalar_dtype"] != "int32"
+            or _static_shape(token["abi"], "logical_shape") != (1,)):
+        raise CodegenError("Packed projection argmax requires one maximum and index per mesh owner.")
+    call["greedy_epilogue"] = {
+        "round_logits": attrs["round_logits"], "owners": owners,
+        "partial_max": _pointer(partial_max), "partial_index": _pointer(partial_index),
+        "token": _pointer(token), "token_offset": emit_local_scalar_offset(token["abi"], ("0",)),
+    }
+
+    norm = attrs["norm"]
+    if not norm:
+        return
+    extent = call["lhs_stage_extent"]
+    domain = _scalar_last_axis_domain(source_abi, "norm_k", owner="Packed projection RMS input")
+    stage = {**norm, "source_offset": domain["offset"], "extent": extent}
+    for role in ("scale", "bias") if norm.get("has_bias") else ("scale",):
+        binding = _buffer(raw, "inputs", role)
+        affine = _scalar_last_axis_domain(binding["abi"], "norm_k", owner=f"Packed projection RMS {role}")
+        if affine["capacity"] != extent:
+            raise CodegenError(f"Packed projection RMS {role} must cover the staged row.")
+        stage[role] = _pointer(binding)
+        stage[f"{role}_offset"] = affine["offset"]
+    if norm["kind"] == "partial":
+        partial = _buffer(raw, "inputs", "partial_stats")
+        abi = partial["abi"]
+        if (abi["scalar_dtype"] != "float32" or abi["storage_kind"] != "compact_per_owner"
+                or abi["placement_owner_count"] != owners
+                or _static_shape(abi, "local_capacity_shape") != (1, 1, 1)):
+            raise CodegenError("Packed projection RMS requires one compact FP32 statistic per mesh owner.")
+        axes = tuple(abi["distributed_type"]["partial"]["axes"])
+        stage.update(
+            partial_stats=emit_storage_pointer(abi, str(partial["runtime_argument"])),
+            partial_owner=_partial_group_owner_expression_for_axes(abi, axes, "norm_owner"),
+            partial_offset=emit_local_scalar_offset(abi, ("0", "0", "0")),
+            partial_stride=abi["component_stride_scalar_elements"],
+            owners=owners,
+        )
+    call["projection_norm_stage"] = stage
+
+
+
+def _bf16_row_vector_width(row_extent: int, threads: int) -> int:
+    """Choose a power-of-two contiguous width up to a 128-bit BF16 vector."""
+    if row_extent % threads:
+        return 1
+    elements = row_extent // threads
+    return min(8, elements & -elements)
 
 
 def _configure_dense_lhs_staging(raw, result) -> None:
@@ -752,9 +816,9 @@ def _configure_dense_lhs_staging(raw, result) -> None:
 
     lhs_stage_extent = raw["parameters"].get("lhs_stage_extent")
     lhs_copy_kind = raw["parameters"].get("lhs_copy_kind", "sync")
-    if lhs_copy_kind not in ("sync", "async"):
-        raise CodegenError("LHS copy kind must be explicitly 'sync' or 'async'.")
-    if lhs_copy_kind == "async" and lhs_stage_extent is None:
+    if lhs_copy_kind not in ("sync", "async", "prefer_async"):
+        raise CodegenError("LHS copy kind must be 'sync', 'async', or 'prefer_async'.")
+    if lhs_copy_kind != "sync" and lhs_stage_extent is None:
         raise CodegenError("LHS async copy requires a typed staging workspace.")
     if lhs_stage_extent is not None:
         copy_tile = raw["parameters"].get("lhs_copy_tile")
@@ -791,23 +855,33 @@ def _configure_dense_lhs_staging(raw, result) -> None:
                 "Packed DenseMatMul LHS staging requires one typed, "
                 "128-byte-aligned consumer workspace matching its capacity."
             )
-        copy_denominator = result["consumer_warps"] * result["worker_width"] * 2
+        copy_denominator = result["consumer_warps"] * result["worker_width"]
         if copy_tile % copy_denominator:
             raise CodegenError(
                 "Packed DenseMatMul LHS copy cannot partition its consumer warps."
             )
+        if lhs_copy_kind != "sync":
+            from flagmega.codegen.triton.layout.row_transfer import validate_async_row_copy
+
+            lhs = _buffer(raw, "inputs", "lhs")
+            try:
+                validate_async_row_copy(
+                    lhs["abi"], copy_tile,
+                    owned_pool_origin=raw.get("owned_pool_origins", {}).get(lhs.get("runtime_argument")),
+                )
+            except CodegenError:
+                if lhs_copy_kind == "async":
+                    raise
+                # Output aliases and call bindings can change physical ownership.
+                lhs_copy_kind = "sync"
+            else:
+                lhs_copy_kind = "async"
         result.update({
             "lhs_copy_kind": lhs_copy_kind,
             "lhs_stage_extent": lhs_stage_extent,
             "lhs_copy_tile": copy_tile,
-            "input_copy_size_per_thread": copy_tile // copy_denominator,
+            "input_copy_size_per_thread": _bf16_row_vector_width(copy_tile, copy_denominator),
         })
-        if lhs_copy_kind == "async":
-            from flagmega.codegen.triton.layout.row_transfer import validate_async_row_copy
-
-            lhs = _buffer(raw, "inputs", "lhs")
-            validate_async_row_copy(lhs["abi"], copy_tile,
-                owned_pool_origin=raw.get("owned_pool_origins", {}).get(lhs.get("runtime_argument")))
 
 
 def _dense_matmul_norm_stats_call(raw) -> dict[str, object]:
@@ -989,7 +1063,13 @@ def _dense_matmul_norm_stats_call(raw) -> dict[str, object]:
     result.update({
         "owner_count": owner_count,
         "tiles_per_owner": global_n // (owner_count * tile_n),
+        "retain_activations": raw["parameters"].get("retain_activations", False),
     })
+    local_k = result["local_k_capacity"]
+    if local_k % result["block_k"] == 0:
+        static_extent = str(local_k // result["source_lane_count"])
+        if result["source_active_extent"] == static_extent:
+            result["source_active"] = result["source_owner_active"]
     return result
 
 
@@ -1425,6 +1505,13 @@ def _dense_matmul_glu_call(raw) -> dict[str, object]:
             })
     if explicit_rms:
         result["norm_stage"] = _explicit_rms_glu_stage(raw, source, result)
+        # Keep the reshape-based reduction order of the direct RMS ABI.
+        result["norm_vector_width"] = (
+            _bf16_row_vector_width(result["norm_stage"]["extent"], consumer_warps * worker_width)
+            if result["norm_stage"]["schema"] == "flagmega.rms-glu-stage/v2"
+            and result["norm_stage"]["input_dtype"] == "bfloat16"
+            else 1
+        )
     return result
 
 
@@ -1437,38 +1524,46 @@ def _explicit_rms_glu_stage(raw, source, call):
     attrs, parameters = raw.get("semantic_attrs", {}), raw["parameters"]
     pipeline = raw.get("transfer_pipeline", {})
     channels = pipeline.get("channels", ())
+    extent = call.get("lhs_stage_extent")
+    tree_group = attrs.get("norm_tree_group_size")
+    partial_group = attrs.get("norm_partial_group_size")
+    round_before_scale = attrs.get("round_before_scale", False)
     if (str(raw["variant"]) != "packed_tensor_descriptor_smem_pipeline_gemv"
             or tuple(value["formal"] for value in raw["inputs"]) != formals
             or call.get("descriptor_kind") != "table" or not call.get("paired_weight_fields")
-            or call.get("lhs_stage_extent") != 2048 or call.get("local_m_capacity") != 1
+            or call.get("local_m_capacity") != 1
             or len(channels) != 1 or tuple(channels[0].get("source_argument_indices", ())) != (3, 4)
             or tuple(pipeline.get("consumer_shared_workspace_indices", ())) != (2,)
-            or attrs.get("norm_tree_group_size") != 16
-            or attrs.get("norm_partial_group_size") != 32
+            or any(type(group) is not int or group <= 0 or group & (group - 1)
+                   for group in (extent, tree_group, partial_group))
+            or extent % (tree_group * partial_group)
             or attrs.get("norm_math_mode", "fast") != "fast"
-            or attrs.get("round_before_scale", False)
+            or type(round_before_scale) is not bool
             or type(parameters.get("norm_bias_is_zero")) is not bool):
-        raise CodegenError("Explicit RMS GLU requires its reviewed explicit-input, full-row three-level staging contract.")
+        raise CodegenError("Explicit RMS GLU requires its explicit-input, full-row staging contract.")
     workspaces = raw.get("shared_workspaces", ())
     if (len(workspaces) != 3 or workspaces[2].get("dtype") != "bfloat16"
-            or tuple(workspaces[2].get("shape", ())) != (1, 2048)):
-        raise CodegenError("Explicit RMS GLU requires the real 4096-byte BF16 LHS workspace.")
+            or tuple(workspaces[2].get("shape", ())) != (1, extent)):
+        raise CodegenError("Explicit RMS GLU requires a complete BF16 LHS workspace.")
     bindings = {"raw": source, "scale": _buffer(raw, "inputs", "scale"),
                 "bias": _buffer(raw, "inputs", "bias")}
-    result = {"schema": "flagmega.rms-glu-stage/v1", "extent": 2048,
-              "tree_group_size": 16, "tree_groups": 128,
-              "partial_group_size": 32, "final_groups": 4,
+    input_dtype = source["abi"].get("scalar_dtype")
+    result = {"schema": "flagmega.rms-glu-stage/v1", "extent": extent,
+              "tree_group_size": tree_group, "tree_groups": extent // tree_group,
+              "partial_group_size": partial_group, "final_groups": extent // (tree_group * partial_group),
               "epsilon": float(attrs["epsilon"]), "math_mode": "fast",
-              "round_before_scale": False, "input_dtype": "float32",
+              "round_before_scale": round_before_scale, "input_dtype": input_dtype,
               "normalized_dtype": "bfloat16", "bias_is_zero": parameters["norm_bias_is_zero"]}
     for role, binding in bindings.items():
         abi = binding["abi"]
-        expected_shape = (1, 2048) if role == "raw" else (2048,)
-        if (abi.get("scalar_dtype") != ("float32" if role == "raw" else "bfloat16")
+        expected_shape = (1, extent) if role == "raw" else (extent,)
+        allowed_dtypes = {"float32": 4, "bfloat16": 2} if role == "raw" else {"bfloat16": 2}
+        dtype = abi.get("scalar_dtype")
+        if (dtype not in allowed_dtypes or abi.get("scalar_itemsize") != allowed_dtypes[dtype]
                 or abi.get("scalar_lane_count", 1) != 1
                 or _static_shape(abi, "logical_shape") != expected_shape
                 or _static_shape(abi, "local_capacity_shape") != expected_shape
-                or tuple(abi.get("scalar_storage_strides", ())) != ((2048, 1) if role == "raw" else (1,))
+                or tuple(abi.get("scalar_storage_strides", ())) != ((extent, 1) if role == "raw" else (1,))
                 or abi.get("coordinate_space") != "canonical_global"
                 or abi.get("storage_kind") != "canonical_global"
                 or abi.get("memory_sharing_scope") != "chip"
@@ -1485,6 +1580,9 @@ def _explicit_rms_glu_stage(raw, source, call):
         description = distributed.get("partial", {})
         axes = tuple(description.get("axes", ()))
         hierarchy = tuple(placement.get("hierarchy", ()))
+        owners = extent // tree_group
+        placement_owners = prod(hierarchy)
+        source_placement = source["abi"].get("distributed_type", {}).get("placement")
         if (abi.get("scalar_dtype") != "float32" or abi.get("scalar_itemsize") != 4
                 or abi.get("scalar_lane_count", 1) != 1
                 or _static_shape(abi, "logical_shape") != (1, 1, 1)
@@ -1492,20 +1590,23 @@ def _explicit_rms_glu_stage(raw, source, call):
                 or abi.get("coordinate_space") != "local"
                 or abi.get("storage_kind") != "compact_per_owner"
                 or abi.get("component_stride_scalar_elements") != 1
-                or abi.get("owner_count") != 128
-                or abi.get("placement_owner_count") != 128
+                or abi.get("owner_count") != placement_owners
+                or abi.get("placement_owner_count") != placement_owners
                 or abi.get("memory_sharing_scope") != "chip"
                 or abi.get("pool_scope_local", False)
                 or tuple(abi.get("scalar_storage_strides", ())) != (1, 1, 1)
                 or description.get("reduce_op") != "sum"
-                or axes != (0, 1) or hierarchy != (8, 16)
-                or placement.get("hierarchy_levels") != "bb"
+                or not axes or tuple(sorted(set(axes))) != axes
+                or any(axis < 0 or axis >= len(hierarchy) for axis in axes)
+                or prod(hierarchy[axis] for axis in axes) != owners
+                or (axes != tuple(range(len(hierarchy))) and placement != source_placement)
+                or placement.get("hierarchy_levels") != "b" * len(hierarchy)
                 or tuple(p.get("kind") for p in distributed.get("axis_policies", ())) != ("broadcast",) * 3):
-            raise CodegenError("Explicit RMS GLU partial statistics require 128 distinct FP32 Sum owners in 512-byte chip-visible compact storage.")
+            raise CodegenError("Explicit RMS GLU partial statistics require one compact FP32 Sum value per owner in chip-visible storage.")
         owner = _partial_group_owner_expression_for_axes(abi, axes, "dense_glu_norm_partial_lane")
         local = emit_local_scalar_offset(abi, ("0", "0", "0"))
         result.update(schema="flagmega.rms-glu-stage/v2", statistics_source="partial_owners",
-                      partial_owner_count=128, partial_scalar_dtype="float32",
+                      partial_owner_count=owners, partial_scalar_dtype="float32",
                       partial_stats=emit_storage_pointer(abi, str(partial["runtime_argument"])),
                       partial_stats_offset=f"({owner}) + ({local})")
     return result
@@ -1609,6 +1710,8 @@ def _qkv_parallel_linear_call(raw) -> dict[str, object]:
     }
     if variant in {"packed_fused_gemv", "packed_ordered_mma"}:
         result.update({
+            "preserve_packed_layout": bool(raw["parameters"].get("preserve_packed_layout")) and k_lane == 16,
+            "consumer_warps": raw["parameters"].get("compute_num_warps", 8),
             "block_k": _bounded_vector_tile(
                 raw["parameters"]["block_k"],
                 source_domain["capacity"],
@@ -1834,6 +1937,45 @@ def _qkv_parallel_linear_call(raw) -> dict[str, object]:
         "producer_warps": int(parameters["producer_warps"]),
         "producer_registers": int(parameters["producer_registers"]),
     })
+    if parameters.get("stage_rms"):
+        from flagmega.codegen.triton.renderers.distributed.boxing import _partial_group_owner_expression_for_axes
+
+        scale = _buffer(raw, "inputs", "norm_scale")
+        stats = _buffer(raw, "inputs", "norm_stats")
+        scale_domain = _scalar_last_axis_domain(scale["abi"], "qkv_local_k_offsets", owner="PackedQKV norm scale")
+        stats_abi = stats["abi"]
+        partial = stats_abi["distributed_type"].get("partial")
+        rms = {
+            "scale": _pointer(scale), "scale_offset": scale_domain["offset"],
+            "epsilon": float(raw["semantic_attrs"]["epsilon"]),
+            "round_before_scale": raw["semantic_attrs"]["round_before_scale"],
+            "hidden_size": _scalar_logical_axis_extent(source_abi, -1),
+            "stats": _pointer(stats),
+        }
+        if partial:
+            axes = tuple(partial["axes"])
+            hierarchy = stats_abi["distributed_type"]["placement"]["hierarchy"]
+            count = prod(hierarchy[axis] for axis in axes)
+            rms.update({
+                "stats": emit_storage_pointer(stats_abi, str(stats["runtime_argument"])),
+                "count": count, "width": _next_power_of_two(count),
+                "owner": _partial_group_owner_expression_for_axes(stats_abi, axes, "rms_member"),
+                "stride": int(stats_abi["component_stride_scalar_elements"]),
+            })
+        result["rms"] = rms
+        if variant == "packed_gemv_smem_pipeline" and not direct_lhs:
+            from flagmega.codegen.triton.layout.row_transfer import validate_async_row_copy
+
+            extent = source_domain["capacity"]
+            try:
+                validate_async_row_copy(
+                    source_abi, extent,
+                    owned_pool_origin=raw.get("owned_pool_origins", {}).get(source["runtime_argument"]),
+                )
+            except CodegenError:
+                pass
+            else:
+                result["rms_async_copy"] = True
     if variant == "packed_gemv_smem_pipeline":
         reduction_group = parameters.get("reduction_group")
         threads_n = block_n // consumer_warps

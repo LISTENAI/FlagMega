@@ -203,6 +203,17 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
             workspace("partial_ss", DType.FLOAT32, (heads, partials), 128)
             workspace("head_arrival_counter", DType.INT32, (heads,), 128, lifetime="persistent_zeroed")
 
+    if family == "dense_matmul" and candidate.parameters.get("epilogue") == "cast_logits_argmax":
+        workspace("partial_max", DType.FLOAT32, (1, mesh_size), 128)
+        workspace("partial_index", DType.INT32, (1, mesh_size), 128)
+
+    if family == "sm90_pdl_gemv":
+        from flagmega.targets.nvidia.ops.matmul.sm90_pdl_gemv import sm90_pdl_gemv_workspaces
+
+        result = node.type.fields[0] if isinstance(node.type, TupleType) else node.type
+        n = tensor_of(result).shape[-1].fixed_value
+        return sm90_pdl_gemv_workspaces(variant, n, candidate.parameters, topology)
+
     if family == "greedy_sample" and variant in ("distributed_argmax", "sm120_two_pass"):
         logits = module.node_map[GreedySample.logits.read(node.inputs)].type
         local = local_tensor_type(logits) if isinstance(logits, DistributedType) else logits

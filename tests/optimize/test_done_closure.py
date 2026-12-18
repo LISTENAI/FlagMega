@@ -175,6 +175,69 @@ def test_done_phase_accepts_final_best_profile_and_gates_closure(harness, capsys
     assert FAKE_DIGEST
 
 
+def test_done_phase_accepts_best_profile_when_top_is_within_noise_band(harness, capsys) -> None:
+    h = harness(
+        goal={"target": 100.0},
+        stop={"target_metric": 100.0},
+        budgets={"noise_pct": 2.0, "max_big_loops": 3},
+    )
+    art1, sha1 = h.work / "artifact", FAKE_DIGEST
+    art2, sha2 = _make_exec_artifact(h.work / ".local_builds" / "g002", tag="g002")
+    art3, sha3 = _make_exec_artifact(h.work / ".local_builds" / "g003", tag="g003")
+
+    h.baseline()
+    h.sota_e2e()
+    h.begin()
+    h.loop(value=38.0)
+    h.close("s1_pass")
+
+    def run_s2_loop(source, build, kernel, value, outcome):
+        profile_art, profile_sha = source
+        artifact, digest = build
+        h.start()
+        h.profile(hotspots=[kernel], artifact_path=str(profile_art), artifact_sha256=profile_sha)
+        h.advance("GRAPH_PLAN")
+        h.analysis(artifact_sha256=profile_sha)
+        h.plan([h.plan_kernel(kernel, no_sota=True)])
+        h.advance("KERNEL_LOOPS")
+        h.kernel_result(kernel, 0.5)
+        h.integrate()
+        h.apply({
+            "type": "record_artifact",
+            "path": str(artifact),
+            "artifact_sha256": digest,
+            "verify_exit_code": 0,
+            "verified": True,
+        })
+        h.analysis(artifact_sha256=digest)
+        h.advance("VERIFY_MEASURE")
+        h.candidate(value, artifact_sha256=digest)
+        h.advance("DECIDE")
+        h.close(outcome)
+
+    run_s2_loop((art1, sha1), (art2, sha2), "k_mlp", 45.0, "continue")
+    stale_profile = h.state["profile"]
+    run_s2_loop((art2, sha2), (art3, sha3), "k_proj", 45.4, "s2_budget")
+
+    assert h.state["phase"] == "DONE"
+    assert h.state["measurements"]["best"]["artifact_sha256"] == sha2
+    assert h.state["measurements"]["top"]["artifact_sha256"] == sha3
+
+    # Restore the earlier loop-start profile to simulate stale final evidence.
+    h.state["profile"] = stale_profile
+    state_mod._save_state(h.work, h.state)
+    done_gate = gates.evaluate(state_mod.load_state(h.work), "done")
+    final_profile = next(c for c in done_gate["checks"] if c["id"] == "final_profile")
+    assert final_profile["ok"] is False
+    assert f"final best artifact {sha2[:12]}" in final_profile["detail"]
+
+    best_job, best_prof = record_profile_job(h.work, artifact=art2, digest=sha2)
+    status = cli.main(["opt", "profile", "--work-dir", str(h.work), "--file", str(best_prof), "--job", best_job])
+    assert status == 0, capsys.readouterr().err
+    done_gate = gates.evaluate(state_mod.load_state(h.work), "done")
+    assert next(c for c in done_gate["checks"] if c["id"] == "final_profile")["ok"] is True
+
+
 def test_artifact_publish_supports_multi_entry_subdirs_and_refuses_clutter(tmp_path, capsys) -> None:
     """``flagmega opt artifact publish --subdir`` coexists cleanly with root entries and rejects .bin leaks."""
 

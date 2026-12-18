@@ -6,6 +6,14 @@
 {{ entry.kernel_decorator(call) }}  {#- prefer_inline=true re-tested in Trial 55; see dense_matmul/_function.py.jinja's matching note -- kept reverted, no net performance win under current conditions even though Trial 15's stability mystery is now explained (Trial 49). #}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if call.preserve_packed_layout | default(false) %}
+    # Keep the physical [K group, N, K lane] order in the accumulator and
+    # derive the output ownership by slicing out both reduction axes.
+    weight_layout: tl.constexpr = tle.gpu.BlockEncoding(
+        [1, 1, 2], [1, 4, 8], [2, {{ (num_warps | default(call.consumer_warps)) // 2 }}, 1], [2, 1, 0],
+    )
+    result_layout: tl.constexpr = tle.gpu.SlicedEncoding(0, tle.gpu.SlicedEncoding(2, weight_layout))
+{% endif %}
     for qkv_local_m in range({{ call.local_m }}):
 {% filter indent(4, true) %}
 {% for output in call.outputs %}
@@ -21,6 +29,9 @@ def {{ call.symbol }}({{ call.signature }}):
    Capacities are not always tile multiples, so the existing masks stay:
    this removes whole wasted tiles, not the tail predicate. #}
 {% set qkv_tile_n = [call.tile_n, output.local_n_capacity] | min %}
+{% if call.preserve_packed_layout | default(false) %}
+{% include "kernels/matmul/qkv_parallel_linear/_layout_preserving_gemv.py.jinja" %}
+{% else %}
 {% set qkv_preserve_reduction = corex_preserve_k_reduction | default(false) and call.block_k == 64 and call.k_lane == 16 and qkv_tile_n in [64, 128] %}
 {% set qkv_source_pointer = call.source ~ " + (" ~ call.source_offset ~ ")" %}
 {% set qkv_weight_pointer = call.weight ~ " + qkv_weight_offsets" %}
@@ -119,6 +130,7 @@ def {{ call.symbol }}({{ call.signature }}):
             mask=(qkv_local_n_offsets < {{ output.local_n_capacity }})
                 & ({{ output.active }}),
         )
+{% endif %}
 {% endfor %}
 {% endfilter %}
 

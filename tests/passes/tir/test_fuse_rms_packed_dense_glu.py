@@ -145,10 +145,10 @@ def test_encoder_rejects_invalid_explicit_rms_abi(compiled_fused, mutation):
     from flagmega.errors import CodegenError
     binding = describe_function_runtime_binding(compiled_fused)
     raw = deepcopy(next(c for c in binding['call_abi']['kernel_calls'] if c['family'] == 'dense_matmul_glu'))
-    if mutation == 'group': raw['semantic_attrs']['norm_tree_group_size'] = 8
-    elif mutation == 'partial_group': raw['semantic_attrs']['norm_partial_group_size'] = 128
+    if mutation == 'group': raw['semantic_attrs']['norm_tree_group_size'] = 3
+    elif mutation == 'partial_group': raw['semantic_attrs']['norm_partial_group_size'] = 256
     elif mutation == 'math': raw['semantic_attrs']['norm_math_mode'] = 'accurate'
-    elif mutation == 'round': raw['semantic_attrs']['round_before_scale'] = True
+    elif mutation == 'round': raw['semantic_attrs']['round_before_scale'] = 'true'
     elif mutation == 'input_dtype': raw['inputs'][0]['buffers'][0]['abi']['scalar_dtype'] = 'bfloat16'
     elif mutation == 'raw_scope': raw['inputs'][0]['buffers'][0]['abi']['pool_scope_local'] = True
     elif mutation == 'raw_chip_scope': raw['inputs'][0]['buffers'][0]['abi']['memory_sharing_scope'] = 'block'
@@ -163,6 +163,6 @@ def test_explicit_variant_is_never_offered_to_the_ordinary_three_input_glu():
     from flagmega.compiler import Compiler
     compiler = Compiler()
     compiler.target = explicit_target()
-    proposed = compiler.compile(graph(), stop_after='propose-tir').module
+    proposed = compiler.compile(graph(extra='norm'), stop_after='propose-tir').module
     point = next(p for p in proposed.selection_points if p.owner == 'glu')
     assert 'tir.dense_matmul_glu.test_explicit_rms' not in {c.id for c in point.candidates}

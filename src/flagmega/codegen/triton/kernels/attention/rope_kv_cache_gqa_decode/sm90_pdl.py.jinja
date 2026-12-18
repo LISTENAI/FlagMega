@@ -1,0 +1,992 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+{% import "entrypoints/_pdl.py.jinja" as pdl %}
+@triton.jit
+def _pdl_rotate(source, cos, sin, dim, width: tl.constexpr):
+    x = tl.load(source + dim, eviction_policy="evict_last").to(tl.float32)
+    partner_dim = tl.where(dim < width // 2, dim + width // 2, dim - width // 2)
+    partner = tl.load(source + partner_dim, dim < width, 0, eviction_policy="evict_last").to(tl.float32)
+    rotated = tl.where(dim < width // 2, -partner, partner)
+    return tl.where(dim < width, x * cos + rotated * sin, x).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _pdl_attention_init_1d(first_keys, first_values, query, key, value, prefix_valid, scale: tl.constexpr):
+    prefix_score = tl.sum(first_keys.to(tl.float32) * query[None, :], 1) * scale
+    prefix_score = tl.where(prefix_valid, prefix_score, -float("inf"))
+    self_score = tl.sum(query * key.to(tl.float32), 0) * scale
+    m_cur = tl.maximum(tl.max(prefix_score, 0), self_score)
+    p_prefix = tl.exp2((prefix_score - m_cur) * 1.4426950408889634)
+    p_self = tl.exp2((self_score - m_cur) * 1.4426950408889634)
+    l_cur = tl.sum(p_prefix, 0) + p_self
+    acc_1d = tl.sum(first_values.to(tl.float32) * p_prefix[:, None], 0) + value.to(tl.float32) * p_self
+    return m_cur, l_cur, acc_1d
+
+
+@triton.jit
+def _pdl_attention_update_1d(keys, values, query, valid, m_cur, l_cur, acc_1d, scale: tl.constexpr):
+    scores = tl.sum(keys.to(tl.float32) * query[None, :], 1) * scale
+    scores = tl.where(valid, scores, -float("inf"))
+    new_m = tl.maximum(m_cur, tl.max(scores, 0))
+    alpha = tl.exp2((m_cur - new_m) * 1.4426950408889634)
+    probs = tl.exp2((scores - new_m) * 1.4426950408889634)
+    l_cur = l_cur * alpha + tl.sum(probs, 0)
+    acc_1d = acc_1d * alpha + tl.sum(values.to(tl.float32) * probs[:, None], 0)
+    return new_m, l_cur, acc_1d
+
+
+@triton.jit
+def _pdl_attention_update(keys, values, query, valid, old_max, old_sum, old_acc, scale: tl.constexpr):
+    score = tl.sum(keys * query[None, :], 1) * scale
+    score = tl.where(valid, score, -float("inf"))
+    new_max = tl.maximum(old_max, score)
+    safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
+    alpha = tl.exp2((old_max - safe_max) * 1.4426950408889634)
+    prob = tl.exp2((score - safe_max) * 1.4426950408889634)
+    return new_max, old_sum * alpha + prob, old_acc * alpha[:, None] + values * prob[:, None]
+
+
+@triton.jit
+def _pdl_attention_finish(query, key, value, row_max, row_sum, row_acc, scale: tl.constexpr):
+    score = tl.sum(query * key, 0) * scale
+    max_score = tl.maximum(tl.max(row_max, 0), score)
+    probs = tl.exp2((row_max - max_score) * 1.4426950408889634)
+    self_prob = tl.exp2((score - max_score) * 1.4426950408889634)
+    return (tl.sum(row_acc * probs[:, None], 0) + value * self_prob) / (tl.sum(row_sum * probs, 0) + self_prob)
+
+
+{% macro history_pointer(call) %}
+        page = first
+        if start >= PAGE_SIZE:
+            page = tl.load({{ call.block_table }} + start // PAGE_SIZE, eviction_policy="evict_last")
+        offset = (page.to(tl.int64) * {{ call.num_layers }} + {{ call.layer_id }}) * (2 * VALUE_STRIDE)
+        ptr = {{ call.cache }} + offset + (start % PAGE_SIZE + rows[:, None]) * STRIDE + kv_dims[None, :]
+{% endmacro %}
+
+{% macro query_load(call, head) -%}
+{%- if call.pre_rotated | default(false) -%}
+tl.load({{ call.query }} + ({{ head }}) * HEAD_DIM + dim, eviction_policy="evict_last").to(tl.float32)
+{%- else -%}
+_pdl_rotate({{ call.query }} + ({{ head }}) * HEAD_DIM, cos, sin, dim, ROTARY_DIM)
+{%- endif -%}
+{% endmacro %}
+
+{% macro current_pointer(call) %}
+    page = first
+    if pos >= PAGE_SIZE:
+        page = tl.load({{ call.block_table }} + pos // PAGE_SIZE, eviction_policy="evict_last")
+    current_base = (page.to(tl.int64) * {{ call.num_layers }} + {{ call.layer_id }}) * (2 * VALUE_STRIDE)
+    current_ptr = {{ call.cache }} + current_base + pos % PAGE_SIZE * STRIDE + kv_dims
+{% endmacro %}
+
+{% macro chunk_query(call, keep_queries) -%}
+{%- if keep_queries -%}
+queries[group].to(tl.float32)
+{%- else -%}
+{{ query_load(call, "head + group") }}
+{%- endif -%}
+{% endmacro %}
+
+{% macro chunk_update(call, local, keep_queries, deferred_values) %}
+# Score all query heads while the expanded keys are live.
+next_maxima, next_sums, rescaled, probs = (), (), (), ()
+keys_f32 = keys_raw.to(tl.float32)
+for group in tl.static_range(HEADS_PER_CTA):
+    query = {{ chunk_query(call, keep_queries) }}
+    scores = tl.sum(keys_f32 * query[None, :], 1) * {{ call.scale }}
+    scores = tl.where(valid, scores, -float("inf"))
+{% if local %}
+    new_m = tl.maximum(maxima[group], scores)
+    safe_m = tl.where(new_m == -float("inf"), 0.0, new_m)
+    alpha = tl.exp2((maxima[group] - safe_m) * 1.4426950408889634)
+    prob = tl.exp2((scores - safe_m) * 1.4426950408889634)
+    next_sums += (sums[group] * alpha + prob,)
+    rescaled += (accumulators[group] * alpha[:, None],)
+{% else %}
+    new_m = tl.maximum(maxima[group], tl.max(scores, 0))
+    alpha = tl.exp2((maxima[group] - new_m) * 1.4426950408889634)
+    prob = tl.exp2((scores - new_m) * 1.4426950408889634)
+    next_sums += (sums[group] * alpha + tl.sum(prob, 0),)
+    rescaled += (accumulators[group] * alpha,)
+{% endif %}
+    next_maxima += (new_m,)
+    probs += (prob,)
+{% if deferred_values %}
+values_raw = tl.load(ptr + VALUE_STRIDE, valid[:, None], 0, eviction_policy="evict_last")
+{% endif %}
+# Expand values after the last use of the keys.
+values_f32 = values_raw.to(tl.float32)
+next_accumulators = ()
+for group in tl.static_range(HEADS_PER_CTA):
+{% if local %}
+    next_accumulators += (tl.fma(values_f32, probs[group][:, None], rescaled[group]),)
+{% else %}
+    next_accumulators += (rescaled[group] + tl.sum(values_f32 * probs[group][:, None], 0),)
+{% endif %}
+maxima, sums, accumulators = next_maxima, next_sums, next_accumulators
+{% endmacro %}
+
+{% macro update_slot(call, condition) %}
+if {{ call.advance }} and {{ condition }}:
+    tl.store({{ call.slot_mapping }}, pos.to(tl.int64))
+    tl.store({{ call.query_start_loc }}, 0)
+    tl.store({{ call.query_start_loc }} + 1, 1)
+{% endmacro %}
+
+{% macro advance_sequence(call, last) %}
+{% if call.advance == "True" %}
+{{ publish_sequence(call, last) }}
+{% elif call.advance != "False" %}
+if {{ call.advance }}:
+{{ publish_sequence(call, last) | trim | indent(4, true) }}
+{% endif %}
+{% endmacro %}
+
+{% macro publish_sequence(call, last) %}
+tl.debug_barrier()
+old = tl.atomic_add({{ call.gqa_arrival_counter }}, 1, sem="acq_rel", scope="gpu")
+if old == {{ last }}:
+    tl.store({{ call.gqa_arrival_counter }}, 0)
+    tl.store({{ call.slot_mapping }}, pos.to(tl.int64))
+    tl.store({{ call.query_start_loc }}, 0)
+    tl.store({{ call.query_start_loc }} + 1, 1)
+    tl.store({{ call.seq_lens }}, pos + 1)
+{% endmacro %}
+
+{% if render_calls | selectattr("fused_oproj", "defined") | selectattr("fused_oproj") | list %}
+@triton.jit
+def _pdl_oproj_weight(ptr, rows, cols, N: tl.constexpr, K: tl.constexpr,
+                       TN: tl.constexpr, BK: tl.constexpr, L: tl.constexpr, CACHE_MODE: tl.constexpr):
+    offsets = rows * K + cols
+    if N % TN == 0 and K % BK == 0:
+        ptrs = tle.gpu.set_layout(ptr + offsets, L)
+        if BK % 8 == 0 and CACHE_MODE != "evict_first":
+            if CACHE_MODE == "l2_256b":
+                load: tl.constexpr = "ld.global.L1::evict_first.L2::256B.v4.b32 {$0,$1,$2,$3}, [$4];"
+            elif CACHE_MODE == "no_alloc_256b":
+                load: tl.constexpr = "ld.global.L1::no_allocate.L2::256B.v4.b32 {$0,$1,$2,$3}, [$4];"
+            elif CACHE_MODE == "no_alloc_ef_256b":
+                load: tl.constexpr = (
+                    "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+                    "ld.global.L1::no_allocate.L2::256B.L2::cache_hint.v4.b32 {$0,$1,$2,$3}, [$4], pol; }"
+                )
+            else:
+                tl.static_assert(CACHE_MODE == "ef_hint_256b")
+                load: tl.constexpr = (
+                    "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+                    "ld.global.L1::evict_first.L2::256B.L2::cache_hint.v4.b32 {$0,$1,$2,$3}, [$4], pol; }"
+                )
+            return tl.inline_asm_elementwise(
+                load, constraints="=r,=r,=r,=r,l,l,l,l,l,l,l,l", args=[ptrs],
+                dtype=tl.bfloat16, is_pure=False, pack=8,
+            )
+        return tl.load(ptrs, eviction_policy="evict_first")
+    return tl.load(tle.gpu.set_layout(ptr + offsets, L), (rows < N) & (cols < K), 0,
+                   eviction_policy="evict_first")
+
+
+@triton.jit
+def _pdl_signal_ready_u64(ptr):
+    tl.inline_asm_elementwise(
+        "{ .reg .u32 t; .reg .pred p; .reg .u64 old; "
+        "fence.acq_rel.gpu; bar.sync 0; "
+        "mov.u32 t, %tid.x; setp.eq.u32 p, t, 0; "
+        "@p atom.global.gpu.acq_rel.add.u64 old, [$1], 1; mov.u32 $0, 0; }",
+        constraints="=r,l,~{memory}", args=[ptr], dtype=tl.int32, is_pure=False, pack=1,
+    )
+{% endif %}
+
+{% macro signal_ready(call) %}
+{% if call.oproj_handoff_chunks > 1 %}
+signal_slot = head // (NUM_Q_HEADS // HANDOFF_CHUNKS)
+{% else %}
+signal_slot: tl.constexpr = 0
+{% endif %}
+_pdl_signal_ready_u64({{ call.gqa_oproj_ready }} + signal_slot)
+{% endmacro %}
+
+{% macro wait_ready_u64(ptr, target, tag) %}
+tl.inline_asm_elementwise(
+    "{ .reg .u32 t; .reg .pred p, done; .reg .u64 v; "
+    "mov.u32 t, %tid.x; setp.eq.u32 p, t, 0; @!p bra L_WD_{{ tag }}; "
+    "L_WL_{{ tag }}: ld.global.acquire.gpu.u64 v, [$1]; "
+    "setp.ge.u64 done, v, $2; @done bra L_WD_{{ tag }}; "
+    "nanosleep.u32 32; bra L_WL_{{ tag }}; "
+    "L_WD_{{ tag }}: bar.sync 0; mov.u32 $0, 0; }",
+    constraints="=r,l,l,~{memory}", args=[{{ ptr }}, {{ target }}], dtype=tl.int32, is_pure=False, pack=1,
+)
+{% endmacro %}
+
+{% macro oproj_load_weights(call) %}
+oproj_weights = ()
+for step in tl.static_range(OPROJ_STEPS):
+    oproj_weights += (_pdl_oproj_weight({{ call.oproj_weight }}, oproj_rows[:, None], lane_k[None, :] + step * OPROJ_BK,
+                                 OPROJ_N, OPROJ_K, OPROJ_TN, OPROJ_BK, OPROJ_LAYOUT, OPROJ_CACHE),)
+{% endmacro %}
+
+{% macro oproj_accumulate(call, step) %}
+oproj_val = tl.load({{ call.oproj_x }} + lane_k + {{ step }} * OPROJ_BK, cache_modifier=".cg").to(tl.float32)
+oproj_acc = tl.fma(tle.gpu.set_layout(oproj_val[None, :], OPROJ_LAYOUT), oproj_weights[{{ step }}].to(tl.float32), oproj_acc)
+{% endmacro %}
+
+{% macro oproj_store(call) %}
+oproj_result = (tl.sum(oproj_acc, 1) + oproj_skip.to(tl.float32)).to(tl.bfloat16)
+tl.store({{ call.oproj_out }} + oproj_rows, oproj_result, oproj_rows < OPROJ_N, eviction_policy="evict_last")
+{% if call.oproj_sharded_sum_output %}
+rounded = oproj_result.to(tl.float32)
+sum_sq = tl.sum(tl.where(oproj_rows < OPROJ_N, rounded * rounded, 0.0), 0)
+{% endif %}
+{% endmacro %}
+
+{% macro output_projection(call) %}
+OPROJ_N: tl.constexpr = {{ call.oproj_n }}
+OPROJ_K: tl.constexpr = {{ call.oproj_k }}
+OPROJ_TN: tl.constexpr = {{ call.oproj_tile_n }}
+OPROJ_BK: tl.constexpr = {{ call.oproj_block_k }}
+OPROJ_STEPS: tl.constexpr = OPROJ_K // OPROJ_BK
+OPROJ_CACHE: tl.constexpr = "{{ call.oproj_cache_mode }}"
+OPROJ_LAYOUT: tl.constexpr = tle.gpu.BlockEncoding([1, 8], [1, 32], [{{ num_warps }}, 1], [1, 0])
+oproj_pid = pid - GQA_CTAS
+lane_n = tle.gpu.set_layout(tl.arange(0, OPROJ_TN), tle.gpu.SlicedEncoding(1, OPROJ_LAYOUT))
+lane_k = tle.gpu.set_layout(tl.arange(0, OPROJ_BK), tle.gpu.SlicedEncoding(0, OPROJ_LAYOUT))
+oproj_rows = oproj_pid * OPROJ_TN + lane_n
+{{ oproj_load_weights(call) | trim }}
+{% if call.oproj_prefetch_residual %}
+oproj_skip = tl.load({{ call.oproj_residual }} + oproj_rows, oproj_rows < OPROJ_N, 0, eviction_policy="evict_last")
+{% endif %}
+{{ pdl.wait() | trim }}
+{% if call.oproj_release_mode == "early" %}
+{{ pdl.launch_dependents() | trim }}
+{% endif %}
+step_epoch = tl.load({{ call.pdl_layer_epoch }}, cache_modifier=".cg").to(tl.uint64)
+target = step_epoch * SIGNALS_PER_SLOT
+{% if call.oproj_sharded_sum_input %}
+if oproj_pid == 0{% if call.oproj_clear_shards is not none %} and {{ call.oproj_clear_shards }}{% endif %}:
+    tl.store({{ call.oproj_sum_sq_input }} + tl.arange(0, 32), 0)
+{% endif %}
+{% if not call.oproj_prefetch_residual %}
+oproj_skip = tl.load({{ call.oproj_residual }} + oproj_rows, oproj_rows < OPROJ_N, 0, eviction_policy="evict_last")
+{% endif %}
+oproj_acc = tle.gpu.set_layout(tl.zeros((OPROJ_TN, OPROJ_BK), tl.float32), OPROJ_LAYOUT)
+{% if call.oproj_handoff_chunks == 1 %}
+{{ wait_ready_u64(call.gqa_oproj_ready, "target", "all") | trim }}
+    {% if call.oproj_release_mode != "early" %}
+{{ pdl.launch_dependents() | trim }}
+    {% endif %}
+for step in tl.static_range(OPROJ_STEPS):
+    {% if not call.oproj_persistent or call.q_heads_per_cta > 1 %}
+    if step > 0:
+        # Keep each activation load with its own K tile under the register cap.
+        tl.debug_barrier()
+    {% endif %}
+{{ oproj_accumulate(call, "step") | trim | indent(4, true) }}
+{% else %}
+    {% for step in range(call.oproj_handoff_chunks) %}
+{{ wait_ready_u64(call.gqa_oproj_ready ~ " + " ~ step, "target", "c" ~ step) | trim }}
+        {% if (call.oproj_release_mode == "mid_handoff" and step == call.oproj_handoff_chunks // 2 - 1)
+           or (call.oproj_release_mode == "after_gqa" and step == call.oproj_handoff_chunks - 1) %}
+{{ pdl.launch_dependents() | trim }}
+        {% endif %}
+{{ oproj_accumulate(call, step) | trim }}
+    {% endfor %}
+{% endif %}
+{{ oproj_store(call) | trim }}
+{% if call.oproj_persistent %}
+    {% if call.oproj_sharded_sum_output %}
+cta_sum_sq = sum_sq
+    {% endif %}
+for tile in range(oproj_pid + {{ call.oproj_ctas }}, {{ call.oproj_tiles }}, {{ call.oproj_ctas }}):
+    oproj_rows = tile * OPROJ_TN + lane_n
+{{ oproj_load_weights(call) | trim | indent(4, true) }}
+    oproj_skip = tl.load({{ call.oproj_residual }} + oproj_rows, oproj_rows < OPROJ_N, 0, eviction_policy="evict_last")
+    oproj_acc = tle.gpu.set_layout(tl.zeros((OPROJ_TN, OPROJ_BK), tl.float32), OPROJ_LAYOUT)
+    for step in tl.static_range(OPROJ_STEPS):
+{{ oproj_accumulate(call, "step") | trim | indent(8, true) }}
+{{ oproj_store(call) | trim | indent(4, true) }}
+    {% if call.oproj_sharded_sum_output %}
+    cta_sum_sq += sum_sq
+    {% endif %}
+{% endif %}
+{% if call.oproj_sharded_sum_output %}
+tl.atomic_add({{ call.oproj_sum_sq_output }} + (oproj_pid & 31),
+              {{ "cta_sum_sq" if call.oproj_persistent else "sum_sq" }}, sem="relaxed")
+{% endif %}
+{% endmacro %}
+
+{% macro sliced_queries(call) %}
+queries = ()
+for group in tl.static_range(HEADS_PER_CTA):
+    queries += ({{ query_load(call, "head + group") }},)
+{% endmacro %}
+
+{% macro sliced_softmax(call, self_token, tail_start, tail_step) %}
+{% if not call.pre_rotated %}
+cos = tl.load({{ call.cosine }} + dim, dim < ROTARY_DIM, 0, eviction_policy="evict_last")
+sin = tl.load({{ call.sine }} + dim, dim < ROTARY_DIM, 0, eviction_policy="evict_last")
+{% endif %}
+{% if not call.fused_oproj | default(false) %}
+{{ sliced_queries(call) | trim }}
+{% endif %}
+{% if self_token and not call.pre_rotated %}
+key = _pdl_rotate({{ call.key }} + kv_head * HEAD_DIM, cos, sin, dim, ROTARY_DIM)
+value = tl.load({{ call.value }} + kv_dims, eviction_policy="evict_last")
+if head % HEAD_GROUP == 0:
+    tl.store(current_ptr, key.to(tl.bfloat16), eviction_policy="evict_last")
+    tl.store(current_ptr + VALUE_STRIDE, value, eviction_policy="evict_last")
+{% endif %}
+
+# Fold maxima by register row before reducing across the CTA.
+scores = ()
+for s in tl.static_range(NUM_SLICES):
+    tokens = split_base + s * SLICE_N + slice_rows
+    k_f32 = prefetched_k[s].to(tl.float32)
+    slice_scores, next_maxima = (), ()
+    for group in tl.static_range(HEADS_PER_CTA):
+        score = tl.sum(k_f32 * queries[group][None, :], 1) * {{ call.scale }}
+        score = tl.where(tokens < pos, score, -float("inf"))
+        slice_scores += (score,)
+        if s == 0:
+            next_maxima += (score,)
+        else:
+            next_maxima += (tl.maximum(row_maxima[group], score),)
+    scores += (slice_scores,)
+    row_maxima = next_maxima
+
+{% if self_token and call.pre_rotated and not call.fused_oproj | default(false) %}
+key = tl.load(current_ptr, eviction_policy="evict_last")
+{% endif %}
+maxima, self_probs = (), ()
+for group in tl.static_range(HEADS_PER_CTA):
+    maximum = tl.max(row_maxima[group], 0)
+    {% if self_token %}
+    self_score = tl.sum(queries[group] * key.to(tl.float32), 0) * {{ call.scale }}
+    maximum = tl.maximum(maximum, self_score)
+    self_probs += (tl.exp2((self_score - maximum) * LOG2E),)
+    {% endif %}
+    maxima += (maximum,)
+
+v_f32 = prefetched_v[0].to(tl.float32)
+row_sums, row_accs = (), ()
+for group in tl.static_range(HEADS_PER_CTA):
+    prob = tl.exp2((scores[0][group] - maxima[group]) * LOG2E)
+    row_sums += (prob,)
+    row_accs += (v_f32 * prob[:, None],)
+for s in tl.static_range(1, NUM_SLICES):
+    if split_base + s * SLICE_N < pos:
+        v_f32 = prefetched_v[s].to(tl.float32)
+        next_sums, next_accs = (), ()
+        for group in tl.static_range(HEADS_PER_CTA):
+            prob = tl.exp2((scores[s][group] - maxima[group]) * LOG2E)
+            next_sums += (row_sums[group] + prob,)
+            next_accs += (tl.fma(v_f32, prob[:, None], row_accs[group]),)
+        row_sums, row_accs = next_sums, next_accs
+
+{% for g in range(call.q_heads_per_cta) %}
+m_{{ g }} = maxima[{{ g }}]
+l_{{ g }} = tl.sum(row_sums[{{ g }}], 0)
+acc_{{ g }} = tl.sum(row_accs[{{ g }}], 0)
+{% endfor %}
+{% if self_token %}
+    {% if call.pre_rotated and not call.fused_oproj | default(false) %}
+value = tl.load(current_ptr + VALUE_STRIDE, eviction_policy="evict_last")
+    {% endif %}
+    {% for g in range(call.q_heads_per_cta) %}
+l_{{ g }} += self_probs[{{ g }}]
+acc_{{ g }} = tl.fma(value.to(tl.float32), self_probs[{{ g }}], acc_{{ g }})
+    {% endfor %}
+{% endif %}
+
+if pos > PREFETCH_N:
+    for start in tl.range({{ tail_start }}, pos, {{ tail_step }}, num_stages=1):
+        valid = start + rows < pos
+{{ history_pointer(call) }}
+        keys = tl.load(ptr, valid[:, None], 0, eviction_policy="evict_last")
+        values = tl.load(ptr + VALUE_STRIDE, valid[:, None], 0, eviction_policy="evict_last")
+        {% for g in range(call.q_heads_per_cta) %}
+        m_{{ g }}, l_{{ g }}, acc_{{ g }} = _pdl_attention_update_1d(
+            keys, values, queries[{{ g }}], valid, m_{{ g }}, l_{{ g }}, acc_{{ g }}, {{ call.scale }})
+        {% endfor %}
+{% endmacro %}
+
+{% macro store_split(call) %}
+{% for g in range(call.q_heads_per_cta) %}
+part = my_part + {{ g }} * SPLIT_KV * SPLIT_STRIDE
+tl.store(part + dim, acc_{{ g }})
+tl.store(part + HEAD_DIM, m_{{ g }})
+tl.store(part + HEAD_DIM + 1, l_{{ g }})
+{% endfor %}
+{% endmacro %}
+
+{% macro combine_splits(call) %}
+# Publish every lane's partials before signaling arrival. The last CTA
+# acquires all previous releases through the counter's RMW sequence.
+tl.debug_barrier()
+tl.inline_asm_elementwise("fence.acq_rel.gpu; mov.u32 $0, 0;", constraints="=r,~{memory}",
+                          args=[], dtype=tl.int32, is_pure=False, pack=1)
+done = tl.atomic_add({{ call.gqa_split_arrival }} + head, 1, sem="acq_rel", scope="gpu")
+if done == SPLIT_KV - 1:
+    tl.store({{ call.gqa_split_arrival }} + head, 0)
+    for group in tl.static_range(HEADS_PER_CTA):
+        m_vals, l_vals = (), ()
+        for s in tl.static_range(SPLIT_KV):
+            part = {{ call.gqa_split_partials }} + ((head + group) * SPLIT_KV + s) * SPLIT_STRIDE
+            m_vals += (tl.load(part + HEAD_DIM, cache_modifier=".cg"),)
+            l_vals += (tl.load(part + HEAD_DIM + 1, cache_modifier=".cg"),)
+        m_global = m_vals[0]
+        for s in tl.static_range(1, SPLIT_KV):
+            m_global = tl.maximum(m_global, m_vals[s])
+        l_global = tl.full((), 0.0, tl.float32)
+        acc_global = tle.gpu.set_layout(tl.full((HEAD_DIM,), 0.0, tl.float32), tle.gpu.SlicedEncoding(0, layout))
+        for s in tl.static_range(SPLIT_KV):
+            if l_vals[s] > 0.0:
+                w_s = tl.exp2((m_vals[s] - m_global) * LOG2E)
+                part = {{ call.gqa_split_partials }} + ((head + group) * SPLIT_KV + s) * SPLIT_STRIDE
+                acc_s = tl.load(part + dim, cache_modifier=".cg")
+                l_global = tl.fma(l_vals[s], w_s, l_global)
+                acc_global = tl.fma(acc_s, w_s, acc_global)
+        tl.store({{ call.result }} + (head + group) * HEAD_DIM + dim, (acc_global / l_global).to(tl.bfloat16),
+                 eviction_policy="evict_last")
+    {% if call.fused_oproj | default(false) %}
+{{ signal_ready(call) | trim | indent(4, true) }}
+    {% endif %}
+    {% if call.inline_advance_seq | default(false) %}
+{{ advance_sequence(call, "NUM_Q_HEADS // HEADS_PER_CTA - 1") | trim | indent(4, true) }}
+    {% endif %}
+{% endmacro %}
+
+{% macro gqa_body(call, num_warps, adaptive=false) %}
+    {% set grouped = call.q_heads_per_cta | default(1) > 1 %}
+    {% set mode = call.softmax_mode | default("2d" if call.use_2d_softmax | default(false) else "1d") %}
+    {% set sliced = mode in ("quad_2d_1d_tail", "tri_2d_1d_tail") %}
+    {% set split_kv = call.split_kv | default(1) %}
+    {% set local = mode == "local_chunked" %}
+    {% set prefix_2d = mode == "2d_1d_tail" %}
+    {% set shared_prefix = prefix_2d and (grouped or call.parameters.sequential_prefix | default(false)) %}
+    {% set late_prefix_values = shared_prefix and call.parameters.defer_prefix_values | default(false) %}
+    {% set chunked = local or mode == "1d_chunked" %}
+    {% set keep_queries = not call.pre_rotated | default(false) or call.parameters.keep_queries | default(not grouped) %}
+    {% set defer_current = local and call.pre_rotated | default(false) %}
+    {% set fused = call.fused_oproj | default(false) %}
+    {% set release_before_wait = not fused and call.prefetch_history | default(true)
+        and call.parameters.release_before_wait | default(false) %}
+    HEAD_DIM: tl.constexpr = {{ call.head_dim }}
+    ROTARY_DIM: tl.constexpr = {{ call.rotary_dim }}
+    HEAD_GROUP: tl.constexpr = {{ call.num_q_heads }} // {{ call.num_kv_heads }}
+    BLOCK_N: tl.constexpr = {{ call.block_n | default(call.parameters.block_n) }}
+    {% if not fused %}
+    HEADS_PER_CTA: tl.constexpr = {{ call.q_heads_per_cta | default(1) }}
+    {% endif %}
+    {% if not adaptive %}
+    PREFETCH_N: tl.constexpr = {{ call.prefetch_n | default(call.block_n) }}
+    {% endif %}
+
+    PAGE_SIZE: tl.constexpr = {{ call.block_size }}
+    STRIDE: tl.constexpr = {{ call.num_kv_heads }} * HEAD_DIM
+    VALUE_STRIDE: tl.constexpr = PAGE_SIZE * STRIDE
+    THREADS_D: tl.constexpr = min(32, HEAD_DIM // 8)
+    THREADS_N: tl.constexpr = 32 // THREADS_D
+    layout: tl.constexpr = tle.gpu.BlockEncoding([1, 8], [THREADS_N, THREADS_D], [{{ num_warps }}, 1], [1, 0])
+    dim = tle.gpu.set_layout(tl.arange(0, HEAD_DIM), tle.gpu.SlicedEncoding(0, layout))
+    {% if not chunked %}
+    rows = tle.gpu.set_layout(tl.arange(0, BLOCK_N), tle.gpu.SlicedEncoding(1, layout))
+    {% endif %}
+    {% if split_kv > 1 %}
+    SPLIT_KV: tl.constexpr = {{ split_kv }}
+        {% if not fused %}
+    NUM_Q_HEADS: tl.constexpr = {{ call.num_q_heads }}
+        {% endif %}
+    SPLIT_PREFETCH_N: tl.constexpr = PREFETCH_N // SPLIT_KV
+    SPLIT_STRIDE: tl.constexpr = HEAD_DIM + 4
+        {% if not fused %}
+    pid = tl.program_id(0)
+        {% endif %}
+    head = (pid // SPLIT_KV) * HEADS_PER_CTA
+    split = pid % SPLIT_KV
+    split_base = split * SPLIT_PREFETCH_N
+    {% else %}
+    head = {{ "pid" if fused else "tl.program_id(0)" }} * HEADS_PER_CTA
+        {% if sliced %}
+    split_base: tl.constexpr = 0
+        {% endif %}
+    {% endif %}
+    kv_head = head // HEAD_GROUP
+    kv_dims = kv_head * HEAD_DIM + dim
+    {% if launch_pdl | default(false) and not call.prefetch_history | default(true) %}
+{{ pdl.wait() }}
+    {% endif %}
+    {% if not adaptive %}
+    pos = tl.load({{ call.seq_lens }})
+    {% endif %}
+    first = tl.load({{ call.block_table }}, eviction_policy="evict_last")
+    first_base = (first.to(tl.int64) * {{ call.num_layers }} + {{ call.layer_id }}) * (2 * VALUE_STRIDE)
+    {% if not defer_current %}
+{{ current_pointer(call) }}
+    {% endif %}
+    {% if sliced %}
+    SLICE_N: tl.constexpr = {{ call.slice_n }}
+    NUM_SLICES: tl.constexpr = {{ "SPLIT_PREFETCH_N" if split_kv > 1 else "PREFETCH_N" }} // SLICE_N
+    LOG2E: tl.constexpr = 1.4426950408889634
+    slice_rows = tle.gpu.set_layout(tl.arange(0, SLICE_N), tle.gpu.SlicedEncoding(1, layout))
+    {% if split_kv > 1 %}
+    if split == 0 or split_base < pos:
+    {% endif %}
+    {% filter indent(8 if split_kv > 1 else 4, true) %}
+prefetched_k, prefetched_v = (), ()
+for s in tl.static_range(NUM_SLICES):
+    tokens = split_base + s * SLICE_N + slice_rows
+    slice_ptr = {{ call.cache }} + first_base + tokens[:, None] * STRIDE + kv_dims[None, :]
+    mask = tokens[:, None] < pos
+    prefetched_k += (tl.load(slice_ptr, mask, 0, eviction_policy="evict_last"),)
+    prefetched_v += (tl.load(slice_ptr + VALUE_STRIDE, mask, 0, eviction_policy="evict_last"),)
+    {% endfilter %}
+    {% if split_kv > 1 %}
+    else:
+        empty = tle.gpu.set_layout(tl.full((SLICE_N, HEAD_DIM), 0, tl.bfloat16), layout)
+        prefetched_k, prefetched_v = (), ()
+        for s in tl.static_range(NUM_SLICES):
+            prefetched_k += (empty,)
+            prefetched_v += (empty,)
+    {% endif %}
+    {% elif chunked %}
+    CHUNK_N: tl.constexpr = {{ call.chunk_n }}
+    NUM_CHUNKS: tl.constexpr = PREFETCH_N // CHUNK_N
+    SUB_CHUNKS: tl.constexpr = BLOCK_N // CHUNK_N
+    chunk_rows = tle.gpu.set_layout(tl.arange(0, CHUNK_N), tle.gpu.SlicedEncoding(1, layout))
+    prefetched_k, prefetched_v = (), ()
+    for chunk in tl.static_range(NUM_CHUNKS):
+        tokens = chunk * CHUNK_N + chunk_rows
+        ptr = {{ call.cache }} + first_base + tokens[:, None] * STRIDE + kv_dims[None, :]
+        mask = tokens[:, None] < pos
+        prefetched_k += (tl.load(ptr, mask, 0, eviction_policy="evict_last"),)
+        prefetched_v += (tl.load(ptr + VALUE_STRIDE, mask, 0, eviction_policy="evict_last"),)
+    {% else %}
+    {% if adaptive %}
+    FIRST_N: tl.constexpr = 128 if PREFETCH_N == 192 else PREFETCH_N
+    {% endif %}
+    prefix_rows = tle.gpu.set_layout(tl.arange(0, {{ "FIRST_N" if adaptive else "PREFETCH_N" }}), tle.gpu.SlicedEncoding(1, layout))
+    first_ptr = {{ call.cache }} + first_base + prefix_rows[:, None] * STRIDE + kv_dims[None, :]
+    first_keys = tl.load(first_ptr, prefix_rows[:, None] < pos, 0, eviction_policy="evict_last")
+    {% if not late_prefix_values %}
+    first_values = tl.load(first_ptr + VALUE_STRIDE, prefix_rows[:, None] < pos, 0,
+                           eviction_policy="evict_last")
+    {% endif %}
+    {% if adaptive %}
+    if PREFETCH_N == 192:
+        prefix_rows_1 = 128 + tle.gpu.set_layout(tl.arange(0, 64), tle.gpu.SlicedEncoding(1, layout))
+        first_ptr_1 = {{ call.cache }} + first_base + prefix_rows_1[:, None] * STRIDE + kv_dims[None, :]
+        first_keys_1 = tl.load(first_ptr_1, prefix_rows_1[:, None] < pos, 0, eviction_policy="evict_last")
+        first_values_1 = tl.load(first_ptr_1 + VALUE_STRIDE, prefix_rows_1[:, None] < pos, 0,
+                                 eviction_policy="evict_last")
+    {% endif %}
+    {% endif %}
+
+    {% if launch_pdl | default(false) and release_before_wait %}
+{{ pdl.launch_dependents() }}
+    {% endif %}
+    {% if launch_pdl | default(false) and call.prefetch_history | default(true) %}
+{{ pdl.wait() }}
+    {% endif %}
+    {% if fused %}
+{{ sliced_queries(call) | trim | indent(4, true) }}
+        {% set mask = ", split == 0, 0" if split_kv > 1 else "" %}
+    key = tl.load(current_ptr{{ mask }}, eviction_policy="evict_last")
+    value = tl.load(current_ptr + VALUE_STRIDE{{ mask }}, eviction_policy="evict_last")
+    {% endif %}
+    {% if launch_pdl | default(false) and not release_before_wait %}
+{{ pdl.launch_dependents() }}
+    {% endif %}
+    {% if sliced %}
+        {% if split_kv > 1 %}
+    my_part = {{ call.gqa_split_partials }} + (head * SPLIT_KV + split) * SPLIT_STRIDE
+    if split == 0:
+            {% if not call.inline_advance_seq | default(false) %}
+{{ update_slot(call, "head == 0") | trim | indent(8, true) }}
+            {% endif %}
+{{ sliced_softmax(call, true, "PREFETCH_N + (SPLIT_KV - 1) * BLOCK_N", "SPLIT_KV * BLOCK_N") | trim | indent(8, true) }}
+{{ store_split(call) | trim | indent(8, true) }}
+    elif split_base < pos:
+{{ sliced_softmax(call, false, "PREFETCH_N + (SPLIT_KV - 1 - split) * BLOCK_N", "SPLIT_KV * BLOCK_N") | trim | indent(8, true) }}
+{{ store_split(call) | trim | indent(8, true) }}
+    else:
+        for group in tl.static_range(HEADS_PER_CTA):
+            part = my_part + group * SPLIT_KV * SPLIT_STRIDE
+            tl.store(part + HEAD_DIM, -float("inf"))
+            tl.store(part + HEAD_DIM + 1, 0.0)
+{{ combine_splits(call) | trim | indent(4, true) }}
+        {% else %}
+            {% if not call.inline_advance_seq | default(false) %}
+{{ update_slot(call, "head == 0") | trim | indent(4, true) }}
+            {% endif %}
+{{ sliced_softmax(call, true, "PREFETCH_N", "BLOCK_N") | trim | indent(4, true) }}
+            {% for g in range(call.q_heads_per_cta) %}
+    tl.store({{ call.result }} + (head + {{ g }}) * HEAD_DIM + dim,
+             (acc_{{ g }} / l_{{ g }}).to(tl.bfloat16), eviction_policy="evict_last")
+            {% endfor %}
+        {% endif %}
+    {% else %}
+    {% if not call.pre_rotated | default(false) %}
+    cos = tl.load({{ call.cosine }} + dim, dim < ROTARY_DIM, 0, eviction_policy="evict_last")
+    sin = tl.load({{ call.sine }} + dim, dim < ROTARY_DIM, 0, eviction_policy="evict_last")
+    {% endif %}
+    {% if prefix_2d and not shared_prefix %}
+    query = {{ query_load(call, "head") }}
+    prefix_score = tl.sum(first_keys.to(tl.float32) * query[None, :], 1) * {{ call.scale }}
+    prefix_max = tl.where(prefix_rows < pos, prefix_score, -float("inf"))
+    {% if adaptive %}
+    if PREFETCH_N == 192:
+        score_1 = tl.sum(first_keys_1.to(tl.float32) * query[None, :], 1) * {{ call.scale }}
+        masked_score_1 = tl.where(prefix_rows_1 < pos, score_1, -float("inf"))
+    {% endif %}
+    {% endif %}
+    {% if call.pre_rotated | default(false) %}
+    {% if not defer_current %}
+    key = tl.load(current_ptr, eviction_policy="evict_last")
+    value = tl.load(current_ptr + VALUE_STRIDE, eviction_policy="evict_last")
+    {% endif %}
+    {% else %}
+    key = _pdl_rotate({{ call.key }} + kv_head * HEAD_DIM, cos, sin, dim, ROTARY_DIM)
+    value = tl.load({{ call.value }} + kv_dims, eviction_policy="evict_last").to(tl.float32)
+    if head % HEAD_GROUP == 0:
+        tl.store(current_ptr, key.to(tl.bfloat16), eviction_policy="evict_last")
+        tl.store(current_ptr + VALUE_STRIDE, value.to(tl.bfloat16), eviction_policy="evict_last")
+    {% endif %}
+    {% if not call.inline_advance_seq | default(false) %}
+    if {{ call.advance }} and head == 0:
+        tl.store({{ call.slot_mapping }}, pos.to(tl.int64))
+        tl.store({{ call.query_start_loc }}, 0)
+        tl.store({{ call.query_start_loc }} + 1, 1)
+    {% endif %}
+
+    {% if chunked %}
+    {% if keep_queries %}
+    queries = ()
+    for group in tl.static_range(HEADS_PER_CTA):
+        query = {{ query_load(call, "head + group") }}
+        queries += (query.to(tl.bfloat16),)
+    {% endif %}
+    maxima, sums, accumulators = (), (), ()
+    {% if local %}
+    # Each row starts with one history token or an empty softmax state.
+    valid = chunk_rows < pos
+    first_keys_f32 = prefetched_k[0].to(tl.float32)
+    for group in tl.static_range(HEADS_PER_CTA):
+        query = {{ chunk_query(call, keep_queries) }}
+        score = tl.sum(first_keys_f32 * query[None, :], 1) * {{ call.scale }}
+        maxima += (tl.where(valid, score, -float("inf")),)
+        sums += (valid.to(tl.float32),)
+    first_values_f32 = prefetched_v[0].to(tl.float32)
+    for group in tl.static_range(HEADS_PER_CTA):
+        accumulators += (first_values_f32,)
+    {% else %}
+    for group in tl.static_range(HEADS_PER_CTA):
+        query = {{ chunk_query(call, keep_queries) }}
+        maxima += (tl.sum(query * key.to(tl.float32), 0) * {{ call.scale }},)
+        sums += (tl.full((), 1.0, tl.float32),)
+        accumulators += (value.to(tl.float32),)
+    {% endif %}
+    for chunk in tl.static_range({{ 1 if local else 0 }}, NUM_CHUNKS):
+    {% if call.parameters.guard_chunks | default(true) %}
+        if chunk * CHUNK_N < pos:
+        {% set chunk_indent = 12 %}
+    {% else %}
+        {% set chunk_indent = 8 %}
+    {% endif %}
+{% filter indent(chunk_indent, true) %}
+valid = chunk * CHUNK_N + chunk_rows < pos
+keys_raw, values_raw = prefetched_k[chunk], prefetched_v[chunk]
+{{ chunk_update(call, local, keep_queries, false) }}
+{% endfilter %}
+    # Start at a tile boundary and mask any already consumed prefix.
+    if pos > PREFETCH_N:
+        for start in tl.range(PREFETCH_N // BLOCK_N * BLOCK_N, pos, BLOCK_N,
+                              num_stages={{ call.parameters.num_stages }}):
+            page = first
+            if start >= PAGE_SIZE:
+                page = tl.load({{ call.block_table }} + start // PAGE_SIZE, eviction_policy="evict_last")
+            offset = (page.to(tl.int64) * {{ call.num_layers }} + {{ call.layer_id }}) * (2 * VALUE_STRIDE)
+            for sub in tl.static_range(SUB_CHUNKS):
+                tokens = start + sub * CHUNK_N + chunk_rows
+                valid = (tokens >= PREFETCH_N) & (tokens < pos)
+                ptr = {{ call.cache }} + offset + (start % PAGE_SIZE + sub * CHUNK_N + chunk_rows[:, None]) * STRIDE + kv_dims[None, :]
+                keys_raw = tl.load(ptr, valid[:, None], 0, eviction_policy="evict_last")
+                {% if call.parameters.issue_v_with_k %}
+                values_raw = tl.load(ptr + VALUE_STRIDE, valid[:, None], 0, eviction_policy="evict_last")
+                {% endif %}
+{{ chunk_update(call, local, keep_queries, not call.parameters.issue_v_with_k) | trim | indent(16, true) }}
+    {% if defer_current %}
+{{ current_pointer(call) }}
+    key = tl.load(current_ptr, eviction_policy="evict_last")
+    value = tl.load(current_ptr + VALUE_STRIDE, eviction_policy="evict_last")
+    {% endif %}
+    for group in tl.static_range(HEADS_PER_CTA):
+        {% if local %}
+        query = {{ chunk_query(call, keep_queries) }}
+        result = _pdl_attention_finish(query, key.to(tl.float32), value.to(tl.float32),
+                                       maxima[group], sums[group], accumulators[group], {{ call.scale }})
+        {% else %}
+        result = accumulators[group] / sums[group]
+        {% endif %}
+        tl.store({{ call.result }} + (head + group) * HEAD_DIM + dim, result.to(tl.bfloat16), eviction_policy="evict_last")
+    {% elif shared_prefix %}
+    {% if keep_queries %}
+    queries = ()
+    for group in tl.static_range(HEADS_PER_CTA):
+        queries += ({{ query_load(call, "head + group") }}.to(tl.bfloat16),)
+    {% endif %}
+    prefix_valid = prefix_rows < pos
+    prefix_keys = first_keys.to(tl.float32)
+    maxima, sums, prefix_probs, self_probs = (), (), (), ()
+    {% if adaptive %}
+    prefix_probs_1 = ()
+    {% endif %}
+    for group in tl.static_range(HEADS_PER_CTA):
+        query = {{ chunk_query(call, keep_queries) }}
+        prefix_score = tl.sum(prefix_keys * query[None, :], 1) * {{ call.scale }}
+        prefix_score = tl.where(prefix_valid, prefix_score, -float("inf"))
+        self_score = tl.sum(query * key.to(tl.float32), 0) * {{ call.scale }}
+        maximum = tl.maximum(tl.max(prefix_score, 0), self_score)
+        {% if adaptive %}
+        if PREFETCH_N == 192:
+            score_1 = tl.sum(first_keys_1.to(tl.float32) * query[None, :], 1) * {{ call.scale }}
+            score_1 = tl.where(prefix_rows_1 < pos, score_1, -float("inf"))
+            maximum = tl.maximum(maximum, tl.max(score_1, 0))
+        {% endif %}
+        prefix_prob = tl.exp2((prefix_score - maximum) * 1.4426950408889634)
+        self_prob = tl.exp2((self_score - maximum) * 1.4426950408889634)
+        maxima += (maximum,)
+        denom = tl.sum(prefix_prob, 0) + self_prob
+        {% if adaptive %}
+        if PREFETCH_N == 192:
+            prob_1 = tl.exp2((score_1 - maximum) * 1.4426950408889634)
+            denom += tl.sum(prob_1, 0)
+            prefix_probs_1 += (prob_1,)
+        {% endif %}
+        sums += (denom,)
+        prefix_probs += (prefix_prob,)
+        self_probs += (self_prob,)
+    {% if late_prefix_values %}
+    first_values = tl.load(first_ptr + VALUE_STRIDE, prefix_valid[:, None], 0,
+                           eviction_policy="evict_last")
+    {% endif %}
+    # Keep the keys out of the value reduction's live range.
+    prefix_values = first_values.to(tl.float32)
+    accumulators = ()
+    for group in tl.static_range(HEADS_PER_CTA):
+        acc = tl.sum(prefix_values * prefix_probs[group][:, None], 0)
+        {% if adaptive %}
+        if PREFETCH_N == 192:
+            acc += tl.sum(first_values_1.to(tl.float32) * prefix_probs_1[group][:, None], 0)
+        {% endif %}
+        accumulators += (tl.fma(value.to(tl.float32), self_probs[group], acc),)
+    for start in tl.range(PREFETCH_N, pos, BLOCK_N, num_stages=1):
+        valid = start + rows < pos
+{{ history_pointer(call) }}
+        keys_raw = tl.load(ptr, valid[:, None], 0, eviction_policy="evict_last")
+    {% if call.parameters.issue_v_with_k %}
+        values_raw = tl.load(ptr + VALUE_STRIDE, valid[:, None], 0, eviction_policy="evict_last")
+    {% endif %}
+{{ chunk_update(call, false, keep_queries, not call.parameters.issue_v_with_k) | trim | indent(8, true) }}
+    for group in tl.static_range(HEADS_PER_CTA):
+        result = accumulators[group] / sums[group]
+        tl.store({{ call.result }} + (head + group) * HEAD_DIM + dim, result.to(tl.bfloat16),
+                 eviction_policy="evict_last")
+    {% elif prefix_2d %}
+    # Reduce the prefetched block and the current token before entering the tail.
+    self_score = tl.sum(query * key.to(tl.float32), 0) * {{ call.scale }}
+    m_1d = tl.maximum(tl.max(prefix_max, 0), self_score)
+    {% if adaptive %}
+    if PREFETCH_N == 192:
+        m_1d = tl.maximum(m_1d, tl.max(masked_score_1, 0))
+    {% endif %}
+    probs = tl.exp2((prefix_max - m_1d) * 1.4426950408889634)
+    self_prob = tl.exp2((self_score - m_1d) * 1.4426950408889634)
+    l_1d = tl.sum(probs, 0) + self_prob
+    acc_1d = tl.sum(first_values.to(tl.float32) * probs[:, None], 0) + value.to(tl.float32) * self_prob
+    {% if adaptive %}
+    if PREFETCH_N == 192:
+        probs_1 = tl.exp2((masked_score_1 - m_1d) * 1.4426950408889634)
+        l_1d += tl.sum(probs_1, 0)
+        acc_1d += tl.sum(first_values_1.to(tl.float32) * probs_1[:, None], 0)
+    {% endif %}
+    if pos > PREFETCH_N:
+        for start in tl.range(PREFETCH_N, pos, BLOCK_N, num_stages=1):
+            valid = start + rows < pos
+{{ history_pointer(call) | indent(4, true) }}
+            keys = tl.load(ptr, valid[:, None], 0, eviction_policy="evict_last")
+            values = tl.load(ptr + VALUE_STRIDE, valid[:, None], 0, eviction_policy="evict_last")
+            m_1d, l_1d, acc_1d = _pdl_attention_update_1d(
+                keys, values, query, valid, m_1d, l_1d, acc_1d, {{ call.scale }})
+    tl.store({{ call.result }} + head * HEAD_DIM + dim, (acc_1d / l_1d).to(tl.bfloat16), eviction_policy="evict_last")
+    {% elif not grouped and mode == "2d" %}
+    query = {{ query_load(call, "head") }}
+    prefix_valid = prefix_rows < pos
+    prefix_score = tl.sum(first_keys.to(tl.float32) * query[None, :], 1) * {{ call.scale }}
+    prefix_max = tl.where(prefix_valid, prefix_score, -float("inf"))
+    prefix_sum = prefix_valid.to(tl.float32)
+    prefix_acc = first_values.to(tl.float32)
+    row_max, row_sum, row_acc = prefix_max, prefix_sum, prefix_acc
+    for start in tl.range(BLOCK_N, pos, BLOCK_N,
+                          num_stages={{ call.parameters.num_stages }}):
+        valid = start + rows < pos
+{{ history_pointer(call) }}
+        keys = tl.load(ptr, valid[:, None], 0, eviction_policy="evict_last").to(tl.float32)
+        {% if call.parameters.issue_v_with_k %}
+        values = tl.load(ptr + VALUE_STRIDE, valid[:, None], 0, eviction_policy="evict_last").to(tl.float32)
+        row_max, row_sum, row_acc = _pdl_attention_update(
+            keys, values, query, valid, row_max, row_sum, row_acc, {{ call.scale }})
+        {% else %}
+        scores = tl.sum(keys * query[None, :], 1) * {{ call.scale }}
+        scores = tl.where(valid, scores, -float("inf"))
+        new_max = tl.maximum(row_max, scores)
+        safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
+        alpha = tl.exp2((row_max - safe_max) * 1.4426950408889634)
+        prob = tl.exp2((scores - safe_max) * 1.4426950408889634)
+        values = tl.load(ptr + VALUE_STRIDE, valid[:, None], 0, eviction_policy="evict_last").to(tl.float32)
+        row_acc = row_acc * alpha[:, None] + values * prob[:, None]
+        row_sum = row_sum * alpha + prob
+        row_max = new_max
+        {% endif %}
+    result = _pdl_attention_finish(query, key.to(tl.float32), value.to(tl.float32), row_max, row_sum, row_acc, {{ call.scale }})
+    tl.store({{ call.result }} + head * HEAD_DIM + dim, result.to(tl.bfloat16), eviction_policy="evict_last")
+    {% else %}
+    prefix_valid = prefix_rows < pos
+    {% if grouped %}
+    {% if not call.pre_rotated | default(false) %}
+    queries = ()
+    {% endif %}
+    maxima, sums, accumulators = (), (), ()
+    for group in tl.static_range(HEADS_PER_CTA):
+        query = {{ query_load(call, "head + group") }}
+        {% if not call.pre_rotated | default(false) %}
+        queries += (query,)
+        {% endif %}
+        m_g, l_g, acc_g = _pdl_attention_init_1d(
+            first_keys, first_values, query, key, value, prefix_valid, {{ call.scale }})
+        maxima += (m_g,)
+        sums += (l_g,)
+        accumulators += (acc_g,)
+    {% else %}
+    query = {{ query_load(call, "head") }}
+    m_cur, l_cur, acc_1d = _pdl_attention_init_1d(
+        first_keys, first_values, query, key, value, prefix_valid, {{ call.scale }})
+    {% endif %}
+
+    if pos > PREFETCH_N // BLOCK_N * BLOCK_N:
+        for start in tl.range(PREFETCH_N // BLOCK_N * BLOCK_N, pos, BLOCK_N,
+                              num_stages={{ call.parameters.num_stages }}):
+            tokens = start + rows
+            valid = tokens < pos
+            if PREFETCH_N < BLOCK_N:
+                valid = valid & (tokens >= PREFETCH_N)
+{{ history_pointer(call) | indent(4, true) }}
+            keys = tl.load(ptr, valid[:, None], 0, eviction_policy="evict_last")
+        {% if grouped or call.parameters.issue_v_with_k %}
+            values = tl.load(ptr + VALUE_STRIDE, valid[:, None], 0, eviction_policy="evict_last")
+        {% endif %}
+        {% if grouped %}
+            next_maxima, next_sums, next_accumulators = (), (), ()
+            for group in tl.static_range(HEADS_PER_CTA):
+            {% if call.pre_rotated | default(false) %}
+                query = {{ query_load(call, "head + group") }}
+            {% else %}
+                query = queries[group]
+            {% endif %}
+                m_g, l_g, acc_g = _pdl_attention_update_1d(
+                    keys, values, query, valid, maxima[group], sums[group], accumulators[group], {{ call.scale }})
+                next_maxima += (m_g,)
+                next_sums += (l_g,)
+                next_accumulators += (acc_g,)
+            maxima, sums, accumulators = next_maxima, next_sums, next_accumulators
+        {% elif call.parameters.issue_v_with_k %}
+            m_cur, l_cur, acc_1d = _pdl_attention_update_1d(
+                keys, values, query, valid, m_cur, l_cur, acc_1d, {{ call.scale }})
+        {% else %}
+            scores = tl.sum(keys.to(tl.float32) * query[None, :], 1) * {{ call.scale }}
+            scores = tl.where(valid, scores, -float("inf"))
+            new_m = tl.maximum(m_cur, tl.max(scores, 0))
+            alpha = tl.exp2((m_cur - new_m) * 1.4426950408889634)
+            probs = tl.exp2((scores - new_m) * 1.4426950408889634)
+            l_cur = l_cur * alpha + tl.sum(probs, 0)
+            values = tl.load(ptr + VALUE_STRIDE, valid[:, None], 0, eviction_policy="evict_last")
+            acc_1d = acc_1d * alpha + tl.sum(values.to(tl.float32) * probs[:, None], 0)
+            m_cur = new_m
+        {% endif %}
+    {% if grouped %}
+    for group in tl.static_range(HEADS_PER_CTA):
+        result = (accumulators[group] / sums[group]).to(tl.bfloat16)
+        tl.store({{ call.result }} + (head + group) * HEAD_DIM + dim, result, eviction_policy="evict_last")
+    {% else %}
+    tl.store({{ call.result }} + head * HEAD_DIM + dim, (acc_1d / l_cur).to(tl.bfloat16), eviction_policy="evict_last")
+    {% endif %}
+    {% endif %}
+    {% endif %}
+    {% if split_kv == 1 %}
+        {% if fused %}
+{{ signal_ready(call) | trim | indent(4, true) }}
+        {% endif %}
+        {% if call.inline_advance_seq | default(false) %}
+{{ advance_sequence(call, "GQA_CTAS - 1" if fused else "tl.num_programs(0) - 1") | trim | indent(4, true) }}
+        {% endif %}
+    {% endif %}
+{% endmacro %}
+
+{% for call in render_calls if call.family == "rope_kv_cache_gqa_decode" %}
+{% set adaptive = call.parameters.adaptive_prefix | default(false)
+    and call.softmax_mode | default("") == "2d_1d_tail"
+    and call.prefetch_n | default(0) == 256
+    and call.prefetch_history | default(true)
+    and call.pre_rotated | default(false)
+    and not call.fused_oproj | default(false) %}
+{% if adaptive %}
+@triton.jit{{ "(noinline=True)" if call.parameters.adaptive_prefix_noinline | default(false) else "" }}
+def {{ call.symbol }}_prefix({{ call.signature }}, pos, PREFETCH_N: tl.constexpr):
+{{ gqa_body(call, num_warps, true) }}
+{% endif %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.native_phase | default("") == "gqa_advance_seq" %}
+    {% if launch_pdl | default(false) %}
+{{ pdl.wait() }}
+    {% endif %}
+    pos = tl.load({{ call.seq_lens }})
+    {% if launch_pdl | default(false) %}
+{{ pdl.launch_dependents() }}
+    {% endif %}
+    if {{ call.advance }}:
+        tl.store({{ call.seq_lens }}, pos + 1)
+{% elif adaptive %}
+    pos = tl.load({{ call.seq_lens }})
+    {% if call.parameters.adaptive_prefix in ("three_tiles", "four_tiles") %}
+    if pos <= 64:
+        {{ call.symbol }}_prefix({{ call.signature }}, pos, 64)
+    elif pos <= 128:
+    {% else %}
+    if pos <= 128:
+    {% endif %}
+        {{ call.symbol }}_prefix({{ call.signature }}, pos, 128)
+    {% if call.parameters.adaptive_prefix == "four_tiles" %}
+    elif pos <= 192:
+        {{ call.symbol }}_prefix({{ call.signature }}, pos, 192)
+    {% endif %}
+    else:
+        {{ call.symbol }}_prefix({{ call.signature }}, pos, 256)
+{% else %}
+    {% set fused = call.fused_oproj | default(false) %}
+    {% if fused %}
+    GQA_CTAS: tl.constexpr = {{ call.gqa_ctas }}
+    NUM_Q_HEADS: tl.constexpr = {{ call.num_q_heads }}
+    HEADS_PER_CTA: tl.constexpr = {{ call.q_heads_per_cta }}
+    HANDOFF_CHUNKS: tl.constexpr = {{ call.oproj_handoff_chunks }}
+    SIGNALS_PER_SLOT: tl.constexpr = (NUM_Q_HEADS // HEADS_PER_CTA) // HANDOFF_CHUNKS
+    pid = tl.program_id(0)
+    if pid < GQA_CTAS:
+    {% endif %}
+    {% if fused %}
+{{ gqa_body(call, num_warps) | indent(4, true) }}
+    else:
+{{ output_projection(call) | trim | indent(8, true) }}
+    {% else %}
+{{ gqa_body(call, num_warps) }}
+    {% endif %}
+{% endif %}
+{% endfor %}

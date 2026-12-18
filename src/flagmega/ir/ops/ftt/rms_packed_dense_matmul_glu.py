@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Complete-row FP32 RMS, a BF16 materialization, and packed dense GLU."""
+"""Complete-row RMS, a BF16 materialization, and packed dense GLU."""
 from math import isfinite, prod
 
 from flagmega.errors import IRSchemaError
@@ -26,7 +26,7 @@ from flagmega.ir.types import DType
 @op_definition('ftt.rms_packed_dense_matmul_glu', namespace='ftt', functional_name='rms_packed_dense_matmul_glu',
                display_name='FTT.RmsPackedDenseMatMulGlu')
 class RmsPackedDenseMatMulGlu(OpDefinition):
-    """The raw operand is never the BF16 input of the inner GLU.
+    """The raw operand is normalized before the inner GLU.
 
     ``norm_tree_group_size`` and ``norm_partial_group_size`` describe two
     contiguous butterflies; a third reduces their remaining partials.
@@ -74,9 +74,9 @@ class RmsPackedDenseMatMulGlu(OpDefinition):
     @classmethod
     def infer_type(cls, inputs, attrs):
         raw = tensor_of(cls.raw.type_of(inputs))
-        if raw.dtype is not DType.FLOAT32 or raw.rank != 2:
+        if raw.dtype not in {DType.FLOAT32, DType.BFLOAT16} or raw.rank != 2:
             raise IRSchemaError(
-                'RmsPackedDenseMatMulGlu raw must be scalar FP32 [M,K]; use a proven byte-preserving view for vectors.')
+                'RmsPackedDenseMatMulGlu raw must be scalar FP32 or BF16 [M,K]; use a proven byte-preserving view for vectors.')
         k = raw.shape[1].fixed_value
         group = attrs['norm_tree_group_size'] * attrs['norm_partial_group_size']
         if k is None or k <= 0 or k & (k - 1) or k % group:
@@ -100,7 +100,7 @@ class RmsPackedDenseMatMulGlu(OpDefinition):
         values = tuple(arguments)
         with context.type_scope((*inputs, stats, normalized, glu)):
             square_sum = hierarchical_square_sum(values[0], node.attrs, context.torch)
-            norm_value = NormApply.evaluate(normalized, (values[0], square_sum, values[1], values[2]), context)
+            norm_value = evaluate_rms(values[0], square_sum, values[1], values[2], node.attrs, context.torch)
             return PackedDenseMatMulGlu.evaluate(glu, (norm_value, values[3], values[4]), context)
 
     @classmethod
@@ -150,10 +150,18 @@ def hierarchical_square_sum(raw, attrs, torch):
     return (square + 0.0).reshape(1, *outer, 1)
 
 
+def evaluate_rms(raw, square_sum, scale, bias, attrs, torch):
+    variance = (square_sum[0].float() / raw.shape[-1]).clamp_min(0.0)
+    normalized = raw.float() * (variance + attrs['epsilon']).rsqrt()
+    if attrs['round_before_scale']:
+        normalized = normalized.to(torch.bfloat16).float()
+    return (normalized * scale.float() + bias.float()).to(torch.bfloat16)
+
+
 def norm_apply_attrs(attrs):
     return {
         'axis': -1, 'epsilon': attrs['epsilon'], 'use_mean': False, 'round_before_scale':
-        attrs.get('round_before_scale', False), 'input_dtype': 'float32', 'output_dtype': 'bfloat16', 'math_mode':
+        attrs.get('round_before_scale', False), 'output_dtype': 'bfloat16', 'math_mode':
         attrs.get('norm_math_mode', 'fast')
     }
 

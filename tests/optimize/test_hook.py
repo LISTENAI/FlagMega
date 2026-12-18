@@ -759,11 +759,14 @@ def test_the_settings_commands_fail_open_outside_a_checkout(tmp_path, event) -> 
     assert completed.returncode == 0, completed.stderr
 
 
-def test_the_settings_commands_block_through_the_real_script(harness) -> None:
+def test_the_settings_commands_block_through_the_real_script(harness, tmp_path) -> None:
     h = harness()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "src").symlink_to(REPO / "src", target_is_directory=True)
     [entry] = _hook_commands("PreToolUse")
     environment = {key: value for key, value in os.environ.items() if key != hook.WORK_ENV}
-    environment["CLAUDE_PROJECT_DIR"] = str(REPO)
+    environment["CLAUDE_PROJECT_DIR"] = str(project)
     completed = subprocess.run(
         ["sh", "-c", entry["command"]], input=json.dumps(_bash("codex exec hi", cwd=h.work)),
         capture_output=True, text=True, cwd=h.work, env=environment, timeout=60, check=False,

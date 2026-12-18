@@ -89,3 +89,49 @@ def ordered_mma_glu_implementations():
         {"input_kind": kind, "fusion": "none", **({"packed_layout": "k_major_n8_k16"} if kind == "packed" else {})},
         requires=("mma_v3",), facts={"ordered_mma_accumulation": True},
     ) for kind in ("logical", "packed"))
+
+
+def packed_projection_argmax_implementations():
+    """SM90 descriptor pipelines with a full staged activation row."""
+    from flagmega.ir import (
+        TIRSharedWorkspaceDescriptor, TIRTransferPipelineChannel, TIRTransferPipelineContract, tensor_type,
+    )
+
+    from flagmega.targets.nvidia.shared_layout import NVMMA_SHARED_ALIGNMENT_BYTES
+
+    return tuple(
+        TritonImplementation(
+            f"tir.dense_matmul.packed_projection_argmax_tn{tile_n}_bk{block_k}_c{capacity}",
+            "dense_matmul", "packed_tensor_descriptor_smem_pipeline_gemv",
+            {
+                "block_k": block_k, "tile_n": tile_n, "num_stages": capacity,
+                "reduction_group": 128, "consumer_warps": 8, "worker_width": 32,
+                "producer_warps": 1, "producer_registers": 24, "descriptor_kind": "table",
+                "lhs_stage_extent": 2048, "lhs_copy_tile": 2048,
+            },
+            {
+                "input_kind": "packed", "epilogue": "cast_logits_argmax", "vectorization_kind": "output_axis",
+                "distribution_kind": "canonical", "packed_layout": "k_major_n8_k16",
+                "requires_full_reduction_tiles": True, "requires_affine_local_tiles": True,
+                "requires_unpartitioned_reduction": True, "supports_masked_output_tiles": True,
+                "required_input_dtype": "bfloat16", "required_weight_dtype": "bfloat16",
+            },
+            requires=("tma", "warp_specialize", "cooperative_grid", "grid_sync"),
+            facts={"host_tensor_descriptor": True, "host_tensor_descriptor_table": True,
+                   "transfer_pipeline": True, "internal_grid_barriers": 1, "required_codegen_backend": "triton"},
+            shared_workspaces=(
+                TIRSharedWorkspaceDescriptor(
+                    "weight_stage", tensor_type("bfloat16", (capacity, block_k // 16, tile_n // 8, 2, 64)),
+                    NVMMA_SHARED_ALIGNMENT_BYTES, matrix_compatible=True,
+                ),
+                TIRSharedWorkspaceDescriptor("lhs_stage", tensor_type("bfloat16", (1, 2048)),
+                                             NVMMA_SHARED_ALIGNMENT_BYTES, matrix_compatible=True),
+            ),
+            transfer_pipeline=TIRTransferPipelineContract(
+                (TIRTransferPipelineChannel("weight", source_argument_indices=(1,), shared_workspace_indices=(0,),
+                                            source_alignment_bytes=16),),
+                capacity=capacity, consumer_shared_workspace_indices=(1,),
+            ),
+        )
+        for tile_n, block_k, capacity in ((16, 1024, 4), (64, 512, 3), (32, 512, 4))
+    )

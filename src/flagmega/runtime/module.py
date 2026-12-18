@@ -859,10 +859,12 @@ class GeneratedTirCallGraphModule(RuntimeModule):
             from flagmega.codegen.triton.programs.structured_programs import KERNEL_PROGRAM_STRUCTURED_SCHEMA
 
             kernels = self.codegen.get("kernels", ())
+            non_structured = self.codegen["kernel_program_schema"] != KERNEL_PROGRAM_STRUCTURED_SCHEMA
             ascend_options = (self.manifest.get("target", "").startswith("ascend-")
-                              and self.codegen["kernel_program_schema"] != KERNEL_PROGRAM_STRUCTURED_SCHEMA
+                              and non_structured
                               and any(any(key in spec for key in ASCEND_PROGRAM_OPTIONS) for spec in kernels))
-            if ascend_options or any("enable_static_shared" in spec for spec in kernels):
+            pdl_options = non_structured and any("launch_pdl" in spec for spec in kernels)
+            if ascend_options or pdl_options or any("enable_static_shared" in spec for spec in kernels):
                 return verified_option_programs(self.codegen, self.kernels, self.ir_module)
             return verified_kernel_programs(self.codegen, self.kernels, self.ir_module)
         raw_kernels = self.codegen.get("kernels")
@@ -880,7 +882,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     "grid": tuple(int(value) for value in self.codegen["grid"]),
                 },
             )
-        if any("enable_static_shared" in spec or "maxnreg" in spec for spec in raw_kernels):
+        if any(set(spec) & {"enable_static_shared", "maxnreg", "launch_pdl"} for spec in raw_kernels):
             raise ArtifactError("Per-entry compile options require a verified kernel program schema.")
         if len(raw_kernels) != len(self.kernels):
             raise ArtifactError(
@@ -1114,6 +1116,14 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     stages = partition.get("ascend_num_stages")
                     if stages is None and isinstance(declared_occupancy, Mapping):
                         stages = declared_occupancy.get("num_stages")
+                if 'launch_pdl' in spec:
+                    from triton.backends.nvidia.compiler import CUDAOptions
+                    pdl = spec['launch_pdl']
+                    if (type(pdl) is not bool or not str(target).startswith('nvidia-')
+                            or 'launch_pdl' not in CUDAOptions.__dataclass_fields__
+                            or (pdl and (contract.requires_grid_wide_sync
+                                         or _torch().cuda.get_device_capability(self._device)[0] < 9))):
+                        raise ArtifactError('launch_pdl requires a strict bool and a compatible NVIDIA backend/device.')
                 calls = spec.get("calls", ())
                 dispatch = None
                 if len(calls) == 1 and target.startswith("nvidia-") and not contract.requires_grid_wide_sync:
@@ -1125,6 +1135,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     contract, target,
                     floating_point_contract=self.ir_module.metadata.get("floating_point_contract"),
                     num_stages=dispatch.resolved_parameters.get("num_stages") if default_occupancy else stages,
+                    launch_pdl=spec.get("launch_pdl"),
                 )
                 if default_occupancy:
                     options.pop("ptx_options", None)

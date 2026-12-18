@@ -147,6 +147,7 @@ class PreparedKernel:
         shared = dynamic_shared + static_shared
         return {
             "name": str(compiled.name),
+            "launch_pdl": bool(getattr(compiled.metadata, "launch_pdl", False)),
             "num_warps": int(compiled.metadata.num_warps),
             "registers_per_thread": registers,
             "shared_memory_bytes": shared,

@@ -43,9 +43,12 @@ from flagmega.codegen.triton.renderers.norm.vectorized_add_norm_stats_renderer i
 from flagmega.codegen.triton.renderers.attention.attention import (
     _cache_update_call, _dsa_indexer_call, _dsa_paged_attention_call, _encode_qkv_rope_with_cache,
     _gather_reduce_qkv_statistics_call, _gqa_decode_attn_call, _ordinary_paged_attention_call,
-    _paged_attention_combine_call, _paged_attention_gated_combine_call,
+    packed_qkv_cache_front_call, _paged_attention_combine_call, _paged_attention_gated_combine_call,
     _paged_attention_partial_call, _qkv_rope_with_cache_call, _qsa_indexer_call,
     _rms_norm_rope_call, _rope_call, _rotary_embedding_call,
+)
+from flagmega.codegen.triton.renderers.attention.sm90_pdl_frontend import (
+    rms_qkv_proj_call, rope_kv_cache_gqa_decode_call,
 )
 from flagmega.codegen.triton.renderers.attention.mla_renderer import mla_projection_call
 from flagmega.codegen.triton.renderers.quantized.partitioned_block_scaled_linear_renderer import (
@@ -86,6 +89,7 @@ from flagmega.codegen.triton.renderers.moe import (
     routed_bank_down_call, routed_bank_gate_up_call, routing_call, sparse_experts_down_call,
     sparse_experts_gate_up_call, sparse_experts_routes_call,
 )
+from flagmega.codegen.triton.renderers.matmul.sm90_pdl_gemv import sm90_pdl_gemv_call
 from flagmega.errors import CodegenError
 
 
@@ -94,6 +98,7 @@ _FAMILY_ENCODERS.update(dict.fromkeys(NVFP4_FAMILIES, sm120_projection_call))
 
 _FAMILY_ENCODERS.update({
     "dense_projection": dense_projection_call,
+    "sm90_pdl_gemv": sm90_pdl_gemv_call,
     "split_k_dense_glu": split_k_dense_glu_call,
     "delta_rule_coefficients": delta_rule_coefficients_call,
     "delta_rule_log_prefix": delta_rule_log_prefix_call,
@@ -159,6 +164,7 @@ _FAMILY_ENCODERS.update({
     "dense_matmul_glu": _dense_matmul_glu_call,
     "qkv_parallel_linear": _qkv_parallel_linear_call,
     "qkv_rope_with_cache": _qkv_rope_with_cache_call,
+    "packed_qkv_cache_front": packed_qkv_cache_front_call,
     "gather_reduce_qkv_rope_with_cache": _gather_reduce_qkv_statistics_call,
     "rotary_embedding": _rotary_embedding_call,
     "rope": _rope_call,
@@ -166,6 +172,8 @@ _FAMILY_ENCODERS.update({
     "update_paged_attention_kv_cache_pair": _cache_update_call,
     "gdn_fused_q8": _gdn_fused_q8_call,
     "gqa_decode_attn": _gqa_decode_attn_call,
+    "rms_qkv_proj": rms_qkv_proj_call,
+    "rope_kv_cache_gqa_decode": rope_kv_cache_gqa_decode_call,
     "paged_attention_split": _ordinary_paged_attention_call,
     "paged_attention_partial": _paged_attention_partial_call,
     "paged_attention_combine": _paged_attention_combine_call,

@@ -2080,6 +2080,9 @@ from flagmega.ir.ops.ftt.gather_reduce_norm_apply import GatherReduceNormApply a
 from flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats as _FTTMatMulNormStats
 from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul as _FTTPackedMatMul
 from flagmega.ir.ops.ftt.packed_qkv_parallel_linear import PackedQKVParallelLinear as _FTTPackedQKVParallelLinear
+from flagmega.ir.ops.ftt.packed_qkv_parallel_linear import RMSPackedQKVParallelLinear as _FTTRMSPackedQKVParallelLinear
+from flagmega.ir.ops.ftt.packed_qkv_cache_front import PackedQKVCacheFront as _FTTPackedQKVCacheFront
+from flagmega.ir.ops.ftt.packed_projection_argmax import PackedProjectionArgmax as _FTTPackedProjectionArgmax
 from flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import PackedQKVParallelLinearCombine as _FTTPackedQKVParallelLinearCombine
 from flagmega.ir.ops.ftt.paged_attention_combine import PagedAttentionCombine as _FTTPagedAttentionCombine
 from flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine as _FTTPagedAttentionGatedCombine
@@ -2356,6 +2359,60 @@ class _ftt:
                 "layout": layout, "hidden_size": hidden_size, "output_data_type": output_data_type, "output_type":
                 output_type, "split_hierarchy_axis": split_hierarchy_axis, "split_count": split_count
             }, target_name=target_name, call_name=call_name, condition=condition)
+
+    @staticmethod
+    @_op_pattern_function(_FTTPackedProjectionArgmax)
+    def is_packed_projection_argmax(
+        lhs: PatternInput = None, rhs: PatternInput = None, scale: PatternInput = None,
+        bias: PatternInput = None, partial_stats: PatternInput = None, *,
+        result_type: IRType | None = None, norm: Mapping[str, object] | None = None,
+        round_logits: bool | None = None, target_name: str | None = None,
+        call_name: str | None = None, condition: Condition = None,
+    ) -> CallPattern:
+        return _call_pattern(
+            _FTTPackedProjectionArgmax, (lhs, rhs, scale, bias, partial_stats),
+            attributes={"result_type": result_type, "norm": norm, "round_logits": round_logits},
+            target_name=target_name, call_name=call_name, condition=condition,
+        )
+
+    @staticmethod
+    @_op_pattern_function(_FTTPackedQKVCacheFront)
+    def is_packed_qkv_cache_front(
+        qkv: PatternInput = None, cos: PatternInput = None, sin: PatternInput = None,
+        state: PatternInput = None, layer_id: PatternInput = None, advance_sequence: PatternInput = None, *,
+        materialized_qkv_type: IRType | None = None, logical_qkv_type: IRType | None = None,
+        rotary_dim: int | None = None, target_name: str | None = None,
+        call_name: str | None = None, condition: Condition = None,
+    ) -> CallPattern:
+        return _call_pattern(
+            _FTTPackedQKVCacheFront, (qkv, cos, sin, state, layer_id, advance_sequence),
+            attributes={"materialized_qkv_type": materialized_qkv_type,
+                        "logical_qkv_type": logical_qkv_type, "rotary_dim": rotary_dim},
+            target_name=target_name, call_name=call_name, condition=condition,
+        )
+
+    @staticmethod
+    @_op_pattern_function(_FTTRMSPackedQKVParallelLinear)
+    def is_rms_packed_qkv_parallel_linear(
+        input: PatternInput = None, q_weight: PatternInput = None, k_weight: PatternInput = None,
+        v_weight: PatternInput = None, q_bias: PatternInput = None, k_bias: PatternInput = None,
+        v_bias: PatternInput = None, q_input_scale: PatternInput = None, k_input_scale: PatternInput = None,
+        v_input_scale: PatternInput = None, q_weight_scale: PatternInput = None, k_weight_scale: PatternInput = None,
+        v_weight_scale: PatternInput = None, norm_scale: PatternInput = None, norm_stats: PatternInput = None, *,
+        num_heads: int | None = None, num_kv_heads: int | None = None, output_data_type: str | None = None,
+        rhs_layout: str | None = None, reduction_order: str | None = None, epsilon: float | None = None,
+        round_before_scale: bool | None = None, target_name: str | None = None,
+        call_name: str | None = None, condition: Condition = None,
+    ) -> CallPattern:
+        return _call_pattern(
+            _FTTRMSPackedQKVParallelLinear,
+            (input, q_weight, k_weight, v_weight, q_bias, k_bias, v_bias, q_input_scale, k_input_scale,
+             v_input_scale, q_weight_scale, k_weight_scale, v_weight_scale, norm_scale, norm_stats),
+            attributes={"num_heads": num_heads, "num_kv_heads": num_kv_heads, "output_data_type": output_data_type,
+                        "rhs_layout": rhs_layout, "reduction_order": reduction_order, "epsilon": epsilon,
+                        "round_before_scale": round_before_scale},
+            target_name=target_name, call_name=call_name, condition=condition,
+        )
 
     @staticmethod
     @_op_pattern_function(_FTTPackedQKVParallelLinearCombine)

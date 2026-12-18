@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import replace
 
 from flagmega.targets.pyftt import PyFttTarget
 from flagmega.targets.ftt_options import FttTargetOptions
-from flagmega.ir import Placement
+from flagmega.ir import DType, Placement, tensor_type
 from flagmega.targets.nvidia import Sm90Capability
 from flagmega.targets.nvidia.machine import NvidiaSm90Machine
 from flagmega.targets.topology import (
@@ -64,6 +65,82 @@ class NvidiaSm90Target(PyFttTarget):
             microkernel_selection_policy=microkernel_selection_policy,
             triton_implementation_model=triton_implementation_model,
         )
+
+    sm90_pdl_ordinary_decode = False
+
+    def for_module(self, module):
+        from flagmega.codegen.triton.candidates import default_triton_candidate_registry
+        from flagmega.codegen.triton.renderers.attention.sm90_pdl_frontend import (
+            RmsQkvProjCandidateProvider, RopeKvCacheGqaDecodeCandidateProvider,
+        )
+        from flagmega.codegen.triton.selection import TritonTirSelectionPolicy
+        from flagmega.ir.decode_contract import supports_sm90_pdl_ordinary_decode
+
+        if not supports_sm90_pdl_ordinary_decode(module, self):
+            return self
+        target = copy(self)
+        target.sm90_pdl_ordinary_decode = True
+        registry = default_triton_candidate_registry()
+        registry.add(RmsQkvProjCandidateProvider())
+        registry.add(RopeKvCacheGqaDecodeCandidateProvider())
+        target.tir_selection_policy = TritonTirSelectionPolicy(target._annotate_pdl_workspaces, registry)
+        return target
+
+    def _annotate_pdl_workspaces(self, node, candidates, module, *, mesh_hierarchy):
+        candidates = self.machine.annotate_workspaces(node, candidates, module, mesh_hierarchy=mesh_hierarchy)
+        kinds = {node.op for node in module.nodes}
+        if {"nn.rms_qkv_proj", "nn.matmul_residual", "nn.rms_dense_matmul_glu"} <= kinds:
+            scratch = {"name": "norm_sum_sq_shards", "type": tensor_type(DType.FLOAT32, (64,)),
+                       "memory_space": "workspace", "alignment": 128, "lifetime": "persistent_zeroed"}
+            candidates = tuple(
+                replace(candidate, parameters={**candidate.parameters, "workspaces": (
+                    *candidate.parameters.get("workspaces", ()), scratch)})
+                if (candidate.parameters.get("family"), candidate.parameters.get("variant")) ==
+                ("sm90_pdl_gemv", "rms_lm_head_argmax") else candidate
+                for candidate in candidates
+            )
+        counter = {"name": "gqa_arrival_counter", "type": tensor_type(DType.INT32, (1,)),
+                   "memory_space": "workspace", "alignment": 128, "lifetime": "persistent_zeroed"}
+
+        def annotate_gqa(candidate):
+            parameters = candidate.parameters
+            if (parameters.get("family"), parameters.get("variant")) != ("rope_kv_cache_gqa_decode", "sm90_pdl"):
+                return candidate
+            workspaces = (*parameters.get("workspaces", ()), counter)
+            split_kv = parameters.get("split_kv", 1)
+            if split_kv > 1:
+                from flagmega.ir import logical_type
+
+                _, heads, width = logical_type(module.node_map[node.inputs[0]].type).shape
+                workspaces += (
+                    {"name": "gqa_split_partials", "type": tensor_type(DType.FLOAT32, (heads, split_kv, width + 4)),
+                     "memory_space": "workspace", "alignment": 128, "lifetime": "invocation"},
+                    {"name": "gqa_split_arrival", "type": tensor_type(DType.INT32, (heads,)),
+                     "memory_space": "workspace", "alignment": 128, "lifetime": "persistent_zeroed"},
+                )
+            if (parameters.get("fuse_output_projection", False) and not parameters.get("small_cache_fallback")
+                    and "nn.matmul_residual" in kinds):
+                workspaces += tuple(
+                    {"name": name, "type": tensor_type(DType.INT64, (size,)),
+                     "memory_space": "workspace", "alignment": 128, "lifetime": "persistent_zeroed"}
+                    for name, size in (("pdl_layer_epoch", 1), ("gqa_oproj_ready", 4))
+                )
+            return replace(candidate, parameters={**parameters, "workspaces": workspaces})
+
+        return tuple(annotate_gqa(candidate) for candidate in candidates)
+
+    def register_auto_distributed_candidate_providers(self, registry):
+        from flagmega.codegen.triton.renderers.attention.sm90_pdl_frontend import (
+            RmsQkvProjDistribution, RopeKvCacheGqaDecodeDistribution,
+        )
+        from flagmega.passes.auto_distributed.providers import BroadcastCandidateProvider
+
+        super().register_auto_distributed_candidate_providers(registry)
+        registry.add(BroadcastCandidateProvider(frozenset({
+            "nn.matmul_residual", "nn.rms_dense_matmul_glu", "nn.rms_lm_head_argmax",
+        })))
+        registry.add(RmsQkvProjDistribution(frozenset({"nn.rms_qkv_proj"})))
+        registry.add(RopeKvCacheGqaDecodeDistribution(frozenset({"nn.rope_kv_cache_gqa_decode"})))
 
     def form_dsa_attention(self, module):
         from flagmega.passes.graph.attention.form_dsa_attention import form_dsa_attention_blocks

@@ -253,6 +253,14 @@ class TritonImplementation:
         kind, cap = "gemv", self.facts.get("default_maxnreg")
         if self.facts.get("internal_grid_barriers") or "grid_sync" in self.requires:
             return None
+        if self.family == "sm90_pdl_gemv":
+            from flagmega.targets.nvidia.ops.matmul.sm90_pdl_gemv import plan_sm90_pdl_gemv_task_launch
+
+            return plan_sm90_pdl_gemv_task_launch(
+                self, semantic_attrs=semantic_attrs, resolved_parameters=resolved_parameters,
+                result_type=result_type, input_types=input_types, capability=capability, topology=topology,
+                requested_warps=requested_warps, workspaces=workspaces,
+            )
         if self.facts.get("sm120_projection") is True:
             from flagmega.codegen.triton.families.sm120_projection import task_geometry
 

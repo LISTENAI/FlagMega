@@ -250,6 +250,7 @@ def describe_tir_package(
     root_storage = {
         str(name): (str(name), 0) for name in root_signature
     }
+    platform, architecture = module_template_target(module)
     source_schedule = build_pipeline_source_schedule(
         module,
         bindings,
@@ -266,6 +267,9 @@ def describe_tir_package(
         ),
         _instantiate_descriptor_requests,
         pool_function_arguments=pool_function_arguments,
+        reuse_cta_pipes=(cooperative and pool_function_arguments and triton_trace is None
+                         and platform == "nvidia" and architecture == "sm90"
+                         and not mesh.get("mesh_requires_device_dptr")),
     )
     pipeline_schedule = source_schedule if source_schedule and source_schedule["stages"] else None
     if source_schedule is not None:

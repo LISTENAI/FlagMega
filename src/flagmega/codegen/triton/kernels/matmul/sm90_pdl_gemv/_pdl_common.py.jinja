@@ -1,0 +1,237 @@
+{% macro helpers(prefix, single_round_norm=false) %}
+@triton.jit
+def {{ prefix }}_gdc_wait():
+    tl.inline_asm_elementwise("griddepcontrol.wait; // $0", "=r,~{memory}", [],
+                              dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def {{ prefix }}_gdc_launch_dependents():
+    tl.inline_asm_elementwise("griddepcontrol.launch_dependents; // $0", "=r,~{memory}", [],
+                              dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def {{ prefix }}_fence_acq_rel_gpu():
+    tl.inline_asm_elementwise("fence.acq_rel.gpu; // $0", "=r,~{memory}", [],
+                              dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def {{ prefix }}_weight(ptr, rows, cols, N: tl.constexpr, K: tl.constexpr,
+                       TN: tl.constexpr, BK: tl.constexpr, L: tl.constexpr, CACHE_MODE: tl.constexpr):
+    offsets = rows * K + cols
+    if N % TN == 0 and K % BK == 0:
+        ptrs = tle.gpu.set_layout(ptr + offsets, L)
+        if BK % 8 == 0 and CACHE_MODE != "evict_first":
+            if CACHE_MODE == "l2_256b":
+                load: tl.constexpr = "ld.global.L1::evict_first.L2::256B.v4.b32 {$0,$1,$2,$3}, [$4];"
+            elif CACHE_MODE == "no_alloc_256b":
+                load: tl.constexpr = "ld.global.L1::no_allocate.L2::256B.v4.b32 {$0,$1,$2,$3}, [$4];"
+            elif CACHE_MODE == "no_alloc_128b":
+                load: tl.constexpr = "ld.global.L1::no_allocate.L2::128B.v4.b32 {$0,$1,$2,$3}, [$4];"
+            elif CACHE_MODE == "no_alloc_ef_128b":
+                load: tl.constexpr = (
+                    "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+                    "ld.global.L1::no_allocate.L2::128B.L2::cache_hint.v4.b32 {$0,$1,$2,$3}, [$4], pol; }"
+                )
+            elif CACHE_MODE == "no_alloc_ef_256b":
+                load: tl.constexpr = (
+                    "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+                    "ld.global.L1::no_allocate.L2::256B.L2::cache_hint.v4.b32 {$0,$1,$2,$3}, [$4], pol; }"
+                )
+            else:
+                tl.static_assert(CACHE_MODE == "ef_hint_256b")
+                load: tl.constexpr = (
+                    "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+                    "ld.global.L1::evict_first.L2::256B.L2::cache_hint.v4.b32 {$0,$1,$2,$3}, [$4], pol; }"
+                )
+            return tl.inline_asm_elementwise(
+                load, constraints="=r,=r,=r,=r,l,l,l,l,l,l,l,l", args=[ptrs],
+                dtype=tl.bfloat16, is_pure=False, pack=8,
+            )
+        return tl.load(ptrs, eviction_policy="evict_first")
+    return tl.load(tle.gpu.set_layout(ptr + offsets, L), (rows < N) & (cols < K), 0,
+                   eviction_policy="evict_first")
+
+
+@triton.jit
+def {{ prefix }}_activation(x, cols, K: tl.constexpr, BK: tl.constexpr):
+    if K % BK == 0:
+        return tl.load(x + cols, eviction_policy="evict_last").to(tl.float32)
+    return tl.load(x + cols, cols < K, 0, eviction_policy="evict_last").to(tl.float32)
+
+
+@triton.jit
+def {{ prefix }}_shared(shared, cols, K: tl.constexpr, BK: tl.constexpr):
+    if K % BK == 0:
+        return tl.load(shared + cols)
+    return tl.load(shared + cols, cols < K, 0)
+
+
+@triton.jit
+def {{ prefix }}_norm(x, scale, cols, K: tl.constexpr, EPS: tl.constexpr, BIAS: tl.constexpr):
+    values = {{ prefix }}_activation(x, cols, K, triton.next_power_of_2(K))
+    inverse = tl.rsqrt(tl.sum(values * values, 0) * (1.0 / K) + EPS)
+{% if single_round_norm %}
+    return ((values * inverse) * (scale.to(tl.float32) + BIAS)).to(tl.bfloat16)
+{% else %}
+    rounded = (values * inverse).to(tl.bfloat16).to(tl.float32)
+    biased_scale = (scale.to(tl.float32) + BIAS).to(tl.bfloat16)
+    return (rounded * biased_scale.to(tl.float32)).to(tl.bfloat16)
+{% endif %}
+
+
+@triton.jit
+def {{ prefix }}_norm_tile(x, scale, cols, inverse, K: tl.constexpr, BK: tl.constexpr, BIAS: tl.constexpr):
+    values = {{ prefix }}_activation(x, cols, K, BK)
+    weights = {{ prefix }}_activation(scale, cols, K, BK)
+{% if single_round_norm %}
+    return ((values * inverse) * (weights + BIAS)).to(tl.bfloat16)
+{% else %}
+    rounded = (values * inverse).to(tl.bfloat16).to(tl.float32)
+    biased_scale = (weights + BIAS).to(tl.bfloat16)
+    return (rounded * biased_scale.to(tl.float32)).to(tl.bfloat16)
+{% endif %}
+
+
+@triton.jit
+def {{ prefix }}_argmax(left_value, left_index, right_value, right_index):
+    right = (right_value > left_value) | ((right_value == left_value) & (right_index < left_index))
+    return tl.where(right, right_value, left_value), tl.where(right, right_index, left_index)
+{% endmacro %}
+
+{% macro tile(row_tile="TN") %}
+    tl.static_assert(TN >= W and TN % W == 0)
+    layout: tl.constexpr = tle.gpu.BlockEncoding([1, 8], [1, 32], [W, 1], [1, 0])
+    x_layout: tl.constexpr = tle.gpu.SlicedEncoding(0, layout)
+    n_layout: tl.constexpr = tle.gpu.SlicedEncoding(1, layout)
+    lane_n = tle.gpu.set_layout(tl.arange(0, {{ row_tile }}), n_layout)
+    lane_k = tle.gpu.set_layout(tl.arange(0, BK), x_layout)
+    cols = tle.gpu.set_layout(lane_k[None, :], layout)
+    rows = tl.program_id(0) * TN + lane_n
+    rows_2d = tle.gpu.set_layout(rows[:, None], layout)
+{% endmacro %}
+
+{% macro norm_prefetch(prefix, per_warp=false) %}
+    norm_layout: tl.constexpr = tle.gpu.BlockEncoding([8], [32], [{% if per_warp %}1{% else %}W{% endif %}], [0])
+    norm_cols = tle.gpu.set_layout(tl.arange(0, triton.next_power_of_2(K)), norm_layout)
+    scale = tl.load(norm_weight + norm_cols, norm_cols < K, 0, eviction_policy="evict_last")
+{% endmacro %}
+
+{% macro norm_inverse(call) %}
+{% if call.sharded_sum_input | default(false) %}
+    sum_layout: tl.constexpr = tle.gpu.BlockEncoding([1], [32], [W], [0])
+    shards = tle.gpu.set_layout(tl.arange(0, 32), sum_layout)
+    sum_sq = tl.load({{ call.sum_sq_input }} + shards, eviction_policy="evict_last")
+    inverse = tl.rsqrt(tl.sum(sum_sq, 0) * (1.0 / K) + EPS)
+{% else %}
+    warp_norm_layout: tl.constexpr = tle.gpu.BlockEncoding([8], [32], [W], [0])
+    warp_cols = tle.gpu.set_layout(tl.arange(0, 256), warp_norm_layout)
+    squares = tle.gpu.set_layout(tl.zeros((256,), tl.float32), warp_norm_layout)
+    for norm_step in tl.static_range(triton.cdiv(K, 256)):
+        values = {{ call.symbol }}_activation(x, warp_cols + norm_step * 256, K, 256)
+        squares = tl.fma(values, values, squares)
+    inverse = tl.rsqrt(tl.sum(squares, 0) * (1.0 / K) + EPS)
+{% endif %}
+{% endmacro %}
+
+{% macro norm_shared(call) %}
+{% if call.norm_mode == "smem_1bar" %}
+{% if call.sharded_sum_input | default(false) %}
+    values = {{ call.symbol }}_activation(x, norm_cols, K, triton.next_power_of_2(K))
+{% endif %}
+{{ norm_inverse(call) }}
+{% if not (call.sharded_sum_input | default(false)) %}
+    values = {{ call.symbol }}_activation(x, norm_cols, K, triton.next_power_of_2(K))
+{% endif %}
+{% if call.single_round_norm | default(false) %}
+    scale_f32 = scale.to(tl.float32)
+    if BIAS != 0.0:
+        scale_f32 = scale_f32 + BIAS
+    normalized = ((values * inverse) * scale_f32).to(tl.bfloat16)
+{% else %}
+    rounded = (values * inverse).to(tl.bfloat16).to(tl.float32)
+    if BIAS == 0.0:
+        scale_f32 = scale.to(tl.float32)
+    else:
+        scale_f32 = (scale.to(tl.float32) + BIAS).to(tl.bfloat16).to(tl.float32)
+    normalized = (rounded * scale_f32).to(tl.bfloat16)
+{% endif %}
+{% else %}
+    normalized = {{ call.symbol }}_norm(x, scale, norm_cols, K, EPS, BIAS)
+{% endif %}
+    scratch = tle.gpu.alloc((triton.next_power_of_2(K),), tl.bfloat16, nv_mma_shared_layout=False)
+    shared = tle.gpu.local_ptr(scratch, (0,))
+    tl.store(shared + norm_cols, normalized)
+    tl.debug_barrier()
+{% endmacro %}
+
+{% macro release(call, at, condition="") %}
+{% if call.release_mode == at %}
+    if PDL{% if condition %} and {{ condition }}{% endif %}:
+        {{ call.symbol }}_gdc_launch_dependents()
+{% endif %}
+{% endmacro %}
+
+{# The caller emits post_fma after the final FMA, leaving the streaming loop unsplit. #}
+{% macro stream(call, body, final_tile="") %}
+{% set final_tile = "next_tile >= tiles" if call.persistent else final_tile %}
+{% set release_steps = {"mid_k": ("mid_step", "steps // 2"),
+                         "k5": ("k5_step", "steps - 3"),
+                         "k6": ("k6_step", "steps - 2"),
+                         "penultimate_k": ("penult_step", "steps - 1")} %}
+{% if call.release_mode in release_steps %}
+{% set release_step, release_at = release_steps[call.release_mode] %}
+    {{ release_step }}: tl.constexpr = max(start, {{ release_at }})
+{% if call.split_mid_k | default(true) %}
+    for step in tl.range(start, {{ release_step }}, loop_unroll_factor=UNROLL):
+{{ body | indent(8, true) }}
+{{ release(call, call.release_mode, final_tile) }}
+{% if call.release_mode == "penultimate_k" %}
+    for step in tl.static_range({{ release_step }}, steps):
+{% else %}
+    for step in tl.range({{ release_step }}, steps, loop_unroll_factor=UNROLL):
+{% endif %}
+{{ body | indent(8, true) }}
+{% else %}
+    for step in tl.range(start, max(start + 1, steps), loop_unroll_factor=1):
+{{ release(call, call.release_mode, "step == " ~ release_step ~ (" and " ~ final_tile if final_tile else "")) | indent(4, true) }}
+        if steps > start:
+{{ body | indent(12, true) }}
+{% endif %}
+{% else %}
+    for step in tl.range(start, steps, loop_unroll_factor=UNROLL):
+{{ body | indent(8, true) }}
+{% endif %}
+{% endmacro %}
+
+
+{% macro persistent_grid(call) %}
+    tiles: tl.constexpr = triton.cdiv(N, TN)
+    P: tl.constexpr = {{ call.partials }}
+{% if call.work_queue %}
+    # Reserve the initial round for the prefetched CTA tiles.
+    static_tiles: tl.constexpr = min(tiles, max(1, tiles // P - {{ call.work_queue_reserve | default(1) }}) * P)
+{% endif %}
+{% endmacro %}
+
+{% macro next_tile(call) %}
+    next_tile = tile + P
+{% if call.work_queue %}
+    if static_tiles < tiles and next_tile >= static_tiles:
+        next_tile = static_tiles + tl.atomic_add({{ call.tile_counter }}, 1, sem="relaxed", scope="gpu")
+{% endif %}
+{% endmacro %}
+
+{% macro reset_queue(call) %}
+{% if call.work_queue %}
+    if static_tiles < tiles:
+        # Every lane finishes the tile before its CTA contributes to completion.
+        tl.debug_barrier()
+        done = tl.atomic_add({{ call.tile_counter }} + 1, 1, sem="acq_rel", scope="gpu")
+        if done == P - 1:
+            tl.store({{ call.tile_counter }}, 0)
+            tl.store({{ call.tile_counter }} + 1, 0)
+{% endif %}
+{% endmacro %}

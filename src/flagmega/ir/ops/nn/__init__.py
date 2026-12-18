@@ -52,6 +52,8 @@ from flagmega.ir.ops.nn.matmul.packed_dense_matmul_glu import PackedDenseMatMulG
 from flagmega.ir.ops.nn.quantized.packed_matmul_glu import PackedMatMulGlu
 from flagmega.ir.ops.nn.attention.packed_qwen3_paged_attention import PackedQwen3PagedAttention
 from flagmega.ir.ops.nn.attention.gqa_decode_attn import GqaDecodeAttention
+from flagmega.ir.ops.nn.attention.sm90_pdl_frontend import RmsQkvProj, RopeKvCacheGqaDecode
+from flagmega.ir.ops.nn.matmul.sm90_pdl_backend import MatMulResidual, RmsDenseMatMulGlu, RmsLmHeadArgmax
 from flagmega.ir.ops.nn.attention.paged_attention import PagedAttention
 from flagmega.ir.ops.nn.moe.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
 from flagmega.ir.ops.nn.matmul.qkv_parallel_linear import QKVParallelLinear
@@ -203,6 +205,9 @@ __all__ = [
     "PackInt8Weight", "RequantizeBlockScaledFP8",
     "Embedding", "InterleavedProjection",
     "DenseMatMulGlu",
+    "MatMulResidual",
+    "RmsDenseMatMulGlu",
+    "RmsLmHeadArgmax",
     "DsaIndexer",
     "DsaIndexerState",
     "DsaIndexerStateConfig",

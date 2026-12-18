@@ -162,3 +162,80 @@ def test_mesh_interleaved_projection_fails_instead_of_selecting_a_fake_kernel():
             match="No reviewed Triton TIR candidate.*math.packed_dense_matmul",
     ):
         target.lower_to_tir(proposed)
+
+
+def test_cast_folded_projection_matches_public_bitcast_logits():
+    class Graph(fm.Module):
+        def forward(self):
+            lhs = self.input("lhs", fm.tensor_type("bfloat16", (1, 512)))
+            weight = self.input("weight", fm.tensor_type(fm.VectorType(fm.DType.BFLOAT16, (8, 2, 8)), (32, 8)))
+            absent = fm.F.builtin.none()
+            projection = fm.F.ftt.packed_matmul(lhs, weight, absent, absent, name="projection")
+            logits = fm.F.tensors.bitcast(projection, dtype="float32", name="logits")
+            token = fm.F.nn.greedy_sample(logits, name="token")
+            self.function("main", (lhs, weight), (logits, token))
+
+    match = find_projection_logits_argmax_matches(Graph(dialect="high_level", stage="distributed", entry="main").build())["projection"]
+    assert (match.logits, match.sampler, match.adapters) == ("logits", "token", ("logits",))
+
+
+@pytest.mark.parametrize(("partial", "explicit_cast"), ((False, False), (True, False), (False, True)))
+def test_packed_projection_candidate_stages_normalization_and_publishes_both_results(partial, explicit_cast):
+    from flagmega.ir import kernel_dispatch_of
+
+    placement = fm.Placement((8, 16), "yx", "bb")
+    b = fm.SBP.broadcast()
+    n = fm.SBP.split_block_cyclic((0, 1), 1)
+
+    def distributed(dtype, shape, policies, **kwargs):
+        return fm.DistributedType(fm.tensor_type(dtype, shape), policies, placement, **kwargs)
+
+    class Graph(fm.Module):
+        def forward(self):
+            lhs = self.input("lhs", distributed("bfloat16", (1, 2048), (b, b)), id="lhs")
+            scale = self.input("scale", distributed("bfloat16", (2048,), (b,)), id="scale")
+            rhs = self.input("rhs", distributed(fm.vector_type("bfloat16", (8, 2, 8)), (128, 16032), (b, n)), id="rhs")
+            absent = fm.F.builtin.none()
+            if partial:
+                materialized = distributed("float32", (1, 1, 1), (b, b, b))
+                stats = self.input("stats", replace(materialized, partial=fm.SBP.partial((0, 1))), id="stats")
+                norm = fm.F.ftt.gather_reduce_norm_apply(
+                    stats, lhs, scale, scale, materialized_stats_type=materialized,
+                    axis=-1, epsilon=1e-5, use_mean=False, has_bias=False, name="norm",
+                )
+            else:
+                norm = fm.F.nn.rms_norm(lhs, scale, epsilon=1e-5, weight_bias=0, name="norm")
+            dtype = "bfloat16" if explicit_cast else "float32"
+            projection = fm.F.ftt.packed_matmul(
+                norm, rhs, absent, absent, output_data_type=dtype, name="projection",
+            )
+            view = fm.F.tensors.bitcast(projection, dtype=dtype, name="projection_view")
+            logits = fm.F.tensors.cast(view, "float32", name="logits") if explicit_cast else view
+            token = fm.F.nn.greedy_sample(logits, name="token")
+            public_logits = fm.F.distributed.sharded_view(
+                logits, replace(logits.type, axis_policies=(b, b)), name="public_logits",
+            )
+            self.function("main", (lhs, scale, rhs, *((stats,) if partial else ())), (public_logits, token))
+
+    module = _selected_output_vectorization(Graph(
+        dialect="high_level", stage="distributed", entry="main",
+        metadata={"auto_distribution": {"placement": placement.to_data()}},
+    ).build())
+    match = find_projection_logits_argmax_matches(module)["projection"]
+    assert match.public_logits == "public_logits"
+    target = NvidiaSm90Target()
+    proposed = target.propose_tir(module)
+    point = next(point for point in proposed.selection_points if point.id == "tir.projection")
+    fused = [candidate for candidate in point.candidates if candidate.parameters.get("epilogue") == "cast_logits_argmax"]
+    assert len(fused) == 3
+    assert all(candidate.parameters["lhs_norm"] == "norm" for candidate in fused)
+    lowered = target.lower_to_tir(proposed)
+    call = lowered.node_map["projection" if explicit_cast else "projection.argmax"]
+    dispatch = kernel_dispatch_of(lowered.kernel_callable_map[call.attrs["callee"]])
+    assert dispatch.semantic_attrs["norm"]["kind"] == ("partial" if partial else "direct")
+    assert dispatch.semantic_attrs["round_logits"] is explicit_cast
+    assert dispatch.microkernel.shared_workspaces[1].type.shape == fm.tensor_type("bfloat16", (1, 2048)).shape
+    assert [workspace.name for workspace in dispatch.workspaces] == ["partial_max", "partial_index"]
+    assert lowered.function_map["main"].outputs == ("public_logits", "token")
+    assert lowered.node_map["token"].op == "builtin.get_item"
+    assert "norm" not in lowered.node_map

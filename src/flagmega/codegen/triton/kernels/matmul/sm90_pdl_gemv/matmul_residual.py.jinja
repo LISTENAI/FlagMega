@@ -1,0 +1,266 @@
+{% import "kernels/matmul/sm90_pdl_gemv/_pdl_common.py.jinja" as common %}
+{% macro clear_shards(call) %}
+{% if call.sharded_sum_input | default(false) %}
+        if tl.program_id(0) == 0{% if call.clear_shards is defined %} and {{ call.clear_shards }}{% endif %}:
+            tl.store({{ call.sum_sq_input }} + tl.arange(0, 32), 0)
+{% endif %}
+{% endmacro %}
+{% macro collaborative_prefetch(call) %}
+        first = ()
+        second = ()
+        skips = ()
+        for row in tl.static_range(TN):
+            first += ({{ call.symbol }}_weight(weight, first_row + row, cols, N, K, TN, BK, layout_1d, CACHE_MODE),)
+            if depth >= 2:
+                second += ({{ call.symbol }}_weight(weight, first_row + row, cols + BK, N, K, TN, BK, layout_1d, CACHE_MODE),)
+            if {{ call.prefetch_residual }}:
+                skips += (tl.load(residual + first_row + row, first_row + row < N, 0, eviction_policy="evict_last"),)
+        prefetched = (first,)
+        if depth >= 2:
+            prefetched += (second,)
+        for p in tl.static_range(2, depth):
+            next_rows = ()
+            for row in tl.static_range(TN):
+                next_rows += ({{ call.symbol }}_weight(weight, first_row + row, cols + p * BK, N, K, TN, BK, layout_1d, CACHE_MODE),)
+            prefetched += (next_rows,)
+{% endmacro %}
+{% macro collaborative_step(call) -%}
+value = {{ call.symbol }}_activation(x, cols + (step - 1) * BK, K, BK)
+following = ()
+updated = ()
+for row in tl.static_range(TN):
+    following += ({{ call.symbol }}_weight(weight, first_row + row, cols + step * BK, N, K, TN, BK, layout_1d, CACHE_MODE),)
+    updated += (tl.fma(value, current[row].to(tl.float32), accumulators[row]),)
+accumulators = updated
+current = following
+{%- endmacro %}
+{% macro collaborative_projection(call) %}
+{{ common.release(call, "final_tile", "next_tile >= tiles" if call.persistent else "") | indent(4, true) }}
+        accumulators = ()
+        for row in tl.static_range(TN):
+            accumulators += (tle.gpu.set_layout(tl.zeros((BK,), tl.float32), layout_1d),)
+        for p in tl.static_range(depth - 1):
+            value = {{ call.symbol }}_activation(x, cols + p * BK, K, BK)
+            updated = ()
+            for row in tl.static_range(TN):
+                updated += (tl.fma(value, prefetched[p][row].to(tl.float32), accumulators[row]),)
+            accumulators = updated
+        current = prefetched[depth - 1]
+        start: tl.constexpr = depth
+{{ common.stream(call, collaborative_step(call)) | indent(4, true) }}
+{{ common.release(call, "late", "next_tile >= tiles" if call.persistent else "") | indent(4, true) }}
+        value = {{ call.symbol }}_activation(x, cols + (steps - 1) * BK, K, BK)
+        updated = ()
+        for row in tl.static_range(TN):
+            updated += (tl.fma(value, current[row].to(tl.float32), accumulators[row]),)
+{{ common.release(call, "post_fma", "next_tile >= tiles" if call.persistent else "") | indent(4, true) }}
+{% if call.persistent %}
+        next_first_row = next_tile * TN
+        previous_skips = skips
+        if next_tile < tiles:
+            first = ()
+            skips = ()
+            for row in tl.static_range(TN):
+                first += ({{ call.symbol }}_weight(weight, next_first_row + row, cols, N, K, TN, BK, layout_1d, CACHE_MODE),)
+                if {{ call.prefetch_residual }}:
+                    skips += (tl.load(residual + next_first_row + row, next_first_row + row < N, 0, eviction_policy="evict_last"),)
+{% else %}
+        previous_skips = skips
+{% endif %}
+        projections = ()
+        for row in tl.static_range(TN):
+            projections += (tl.sum(updated[row], 0),)
+{% if call.persistent %}
+        if next_tile < tiles:
+            next_prefetched = (first,)
+            for p in tl.static_range(1, depth):
+                next_rows = ()
+                for row in tl.static_range(TN):
+                    next_rows += ({{ call.symbol }}_weight(weight, next_first_row + row, cols + p * BK, N, K, TN, BK, layout_1d, CACHE_MODE),)
+                next_prefetched += (next_rows,)
+            prefetched = next_prefetched
+{% endif %}
+{% if call.sharded_sum_output | default(false) %}
+        sum_sq = tl.full((), 0, tl.float32)
+{% endif %}
+        for row in tl.static_range(TN):
+            index = first_row + row
+            if {{ call.prefetch_residual }}:
+                skip = previous_skips[row]
+            else:
+                skip = tl.load(residual + index, index < N, 0, eviction_policy="evict_last")
+            result = (projections[row] + skip.to(tl.float32)).to(tl.bfloat16)
+            tl.store(out + index, result, index < N, eviction_policy="evict_last")
+{% if call.sharded_sum_output | default(false) %}
+            rounded = result.to(tl.float32)
+            sum_sq += tl.where(index < N, rounded * rounded, 0.0)
+{% endif %}
+{{ accumulate_shards(call) }}
+{% endmacro %}
+{% macro row_prefetch(call) %}
+        if PREFETCH == 4 and steps <= PREFETCH:
+            weights = ()
+            for step in tl.static_range(steps):
+                weights += ({{ call.symbol }}_weight(weight, rows_2d, cols + step * BK, N, K, TN, BK, layout, CACHE_MODE),)
+        else:
+            prefetched = ()
+            for p in tl.static_range(depth):
+                prefetched += ({{ call.symbol }}_weight(weight, rows_2d, cols + p * BK, N, K, TN, BK, layout, CACHE_MODE),)
+        if {{ call.prefetch_residual }}:
+            skip = tl.load(residual + rows, rows < N, 0, eviction_policy="evict_last")
+{% endmacro %}
+{% macro row_step(call) -%}
+value = {{ call.symbol }}_activation(x, lane_k + (step - 1) * BK, K, BK)
+following = {{ call.symbol }}_weight(weight, rows_2d, cols + step * BK, N, K, TN, BK, layout, CACHE_MODE)
+acc = tl.fma(tle.gpu.set_layout(value[None, :], layout), current.to(tl.float32), acc)
+current = following
+{%- endmacro %}
+{% macro row_stream(call) %}
+        for p in tl.static_range(depth - 1):
+            value = {{ call.symbol }}_activation(x, lane_k + p * BK, K, BK)
+            acc = tl.fma(tle.gpu.set_layout(value[None, :], layout), prefetched[p].to(tl.float32), acc)
+        current = prefetched[depth - 1]
+        start: tl.constexpr = depth
+{{ common.stream(call, row_step(call)) | indent(4, true) }}
+{{ common.release(call, "late", "next_tile >= tiles" if call.persistent else "") | indent(4, true) }}
+        value = {{ call.symbol }}_activation(x, lane_k + (steps - 1) * BK, K, BK)
+        acc = tl.fma(tle.gpu.set_layout(value[None, :], layout), current.to(tl.float32), acc)
+{% endmacro %}
+{% macro row_projection(call) %}
+{{ common.release(call, "final_tile", "next_tile >= tiles" if call.persistent else "") | indent(4, true) }}
+        acc = tle.gpu.set_layout(tl.zeros((TN, BK), tl.float32), layout)
+        if PREFETCH == 4 and steps <= PREFETCH:
+            for step in tl.static_range(steps):
+{% set release_steps = {"mid_k": "steps // 2", "k5": "max(0, steps - 3)", "k6": "max(0, steps - 2)", "penultimate_k": "max(0, steps - 2)", "late": "steps - 1"} %}
+{% if call.release_mode in release_steps %}
+                if PDL and step == {{ release_steps[call.release_mode] }}{% if call.persistent %} and next_tile >= tiles{% endif %}:
+                    {{ call.symbol }}_gdc_launch_dependents()
+{% endif %}
+                value = {{ call.symbol }}_activation(x, lane_k + step * BK, K, BK)
+                acc = tl.fma(tle.gpu.set_layout(value[None, :], layout), weights[step].to(tl.float32), acc)
+        else:
+{{ row_stream(call) | indent(4, true) }}
+{{ common.release(call, "post_fma", "next_tile >= tiles" if call.persistent else "") | indent(4, true) }}
+{% if call.persistent %}
+        next_rows = next_tile * TN + lane_n
+        next_rows_2d = tle.gpu.set_layout(next_rows[:, None], layout)
+        if {{ call.prefetch_residual }}:
+            previous_skip = skip
+        if PREFETCH == 4 and steps <= PREFETCH:
+            first = weights[0]
+        else:
+            first = prefetched[0]
+        if next_tile < tiles:
+            first = {{ call.symbol }}_weight(weight, next_rows_2d, cols, N, K, TN, BK, layout, CACHE_MODE)
+            if {{ call.prefetch_residual }}:
+                skip = tl.load(residual + next_rows, next_rows < N, 0, eviction_policy="evict_last")
+{% else %}
+        if {{ call.prefetch_residual }}:
+            previous_skip = skip
+{% endif %}
+        projection = tl.sum(acc, 1)
+{% if call.persistent %}
+        if next_tile < tiles:
+            if PREFETCH == 4 and steps <= PREFETCH:
+                next_weights = (first,)
+                for step in tl.static_range(1, steps):
+                    next_weights += ({{ call.symbol }}_weight(weight, next_rows_2d, cols + step * BK, N, K, TN, BK, layout, CACHE_MODE),)
+                weights = next_weights
+            else:
+                next_prefetched = (first,)
+                for p in tl.static_range(1, depth):
+                    next_prefetched += ({{ call.symbol }}_weight(weight, next_rows_2d, cols + p * BK, N, K, TN, BK, layout, CACHE_MODE),)
+                prefetched = next_prefetched
+{% endif %}
+        if not {{ call.prefetch_residual }}:
+            previous_skip = tl.load(residual + rows, rows < N, 0, eviction_policy="evict_last")
+        result = (projection + previous_skip.to(tl.float32)).to(tl.bfloat16)
+        tl.store(out + rows, result, rows < N, eviction_policy="evict_last")
+{% if call.sharded_sum_output | default(false) %}
+        rounded = result.to(tl.float32)
+        sum_sq = tl.sum(tl.where(rows < N, rounded * rounded, 0.0), 0)
+{% endif %}
+{{ accumulate_shards(call) }}
+{% endmacro %}
+{% macro accumulate_shards(call) %}
+{% if call.sharded_sum_output | default(false) %}
+{% if call.persistent %}
+        cta_sum_sq += sum_sq
+{% else %}
+        tl.atomic_add({{ call.sum_sq_output }} + (tl.program_id(0) & 31), sum_sq, sem="relaxed")
+{% endif %}
+{% endif %}
+{% endmacro %}
+{% macro persistent_begin(call) %}
+{% if call.sharded_sum_output | default(false) %}
+        cta_sum_sq = tl.full((), 0, tl.float32)
+{% endif %}
+        tile = tl.program_id(0)
+        while tile < tiles:
+{{ common.next_tile(call) | indent(8, true) }}
+{% endmacro %}
+{% macro persistent_end(call) %}
+            tile = next_tile
+{% if call.sharded_sum_output | default(false) %}
+        tl.atomic_add({{ call.sum_sq_output }} + (tl.program_id(0) & 31), cta_sum_sq, sem="relaxed")
+{% endif %}
+{{ common.reset_queue(call) | indent(4, true) }}
+{% endmacro %}
+{% for call in render_calls if call.family == "sm90_pdl_gemv" and call.variant == "matmul_residual" %}
+{{ common.helpers(call.symbol) }}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    N: tl.constexpr = {{ call.n }}
+    K: tl.constexpr = {{ call.k }}
+    TN: tl.constexpr = {{ call.tile_n }}
+    BK: tl.constexpr = {{ call.block_k }}
+    W: tl.constexpr = {{ call.num_warps }}
+    PDL: tl.constexpr = {{ call.use_pdl }}
+    PREFETCH: tl.constexpr = {{ call.prefetch_k }}
+    UNROLL: tl.constexpr = {{ call.unroll }}
+    CACHE_MODE: tl.constexpr = {{ call.cache_mode | tojson }}
+    steps: tl.constexpr = triton.cdiv(K, BK)
+    depth: tl.constexpr = min(PREFETCH, steps)
+    x, weight, residual, out = {{ call.x }}, {{ call.weight }}, {{ call.residual }}, {{ call.out }}
+{% if call.persistent %}
+{{ common.persistent_grid(call) }}
+{% endif %}
+    if {{ call.collaborative }}:
+        tl.static_assert(TN == 1 or TN == 2)
+        layout_1d: tl.constexpr = tle.gpu.BlockEncoding([8], [32], [W], [0])
+        cols = tle.gpu.set_layout(tl.arange(0, BK), layout_1d)
+        first_row = tl.program_id(0) * TN
+{{ collaborative_prefetch(call) }}
+        if PDL:
+            {{ call.symbol }}_gdc_wait()
+{% if call.release_mode == "early" %}
+            {{ call.symbol }}_gdc_launch_dependents()
+{% endif %}
+{{ clear_shards(call) }}
+{% if call.persistent %}
+{{ persistent_begin(call) }}
+            first_row = tile * TN
+{{ collaborative_projection(call) | indent(4, true) }}
+{{ persistent_end(call) }}
+{% else %}
+{{ collaborative_projection(call) }}
+{% endif %}
+    else:
+{{ common.tile() | indent(4, true) }}
+{{ row_prefetch(call) }}
+        if PDL:
+            {{ call.symbol }}_gdc_wait()
+{% if call.release_mode == "early" %}
+            {{ call.symbol }}_gdc_launch_dependents()
+{% endif %}
+{{ clear_shards(call) }}
+{% if call.persistent %}
+{{ persistent_begin(call) }}
+            rows = tile * TN + lane_n
+            rows_2d = tle.gpu.set_layout(rows[:, None], layout)
+{{ row_projection(call) | indent(4, true) }}
+{{ persistent_end(call) }}
+{% else %}
+{{ row_projection(call) }}
+{% endif %}
+{% endfor %}

@@ -45,6 +45,7 @@ def test_capability_schema_round_trips_and_derives_features():
         "mma_v3",
         "wmma",
         "ptx",
+        "pdl",
     })
     assert loaded.missing(("tma", "fp8_mma")) == ("fp8_mma", "tma")
 

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from math import prod
 
 from flagmega.errors import CodegenError
-from flagmega.ir import DistributedType, TupleType, VectorType, local_shard_descriptor, type_from_data
+from flagmega.ir import DistributedType, VectorType, local_shard_descriptor
 from flagmega.codegen.triton.layout.dimension_expression import emit_dimension
 from flagmega.codegen.triton.layout.physical_access import emit_local_scalar_offset, emit_storage_pointer
 
@@ -82,7 +82,7 @@ def partial_qkv_access(source, domain, layout, member, *, materialized_dtype):
         "storage": emit_storage_pointer(abi, str(source["runtime_argument"])),
         "owner": owner, "owner_stride": stride,
         "offset": emit_local_scalar_offset(abi, local, lane_coordinate=f"(({linear}) % {lanes})"),
-        "member": member, "member_count": count, "member_width": 1 << (count - 1).bit_length(),
+        "member": member, "member_count": count, "tree_depth": (count - 1).bit_length(), "member_width": 1 << (count - 1).bit_length(),
         "scalar_dtype": _triton_dtype(str(abi["scalar_dtype"])),
         "materialized_dtype": materialized_dtype,
     }

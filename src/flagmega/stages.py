@@ -26,6 +26,7 @@ from flagmega.ir.execution_mesh import (
 )
 from flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
 from flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+from flagmega.passes.tir.fuse_rms_packed_qkv import fuse_rms_packed_qkv
 from flagmega.passes.tir.fuse_sm120_norm_q8 import fuse_sm120_norm_q8
 from flagmega.passes.g3_adapter_inventory import check_g3_adapters
 from flagmega.passes.graph.norm.norm_stats import (
@@ -746,7 +747,37 @@ register_stage(
     Stage("freeze-constants", "constant_parameters_lifted", "frozen_constants", _freeze_constants,
           compatible_input_stages=frozenset({"canonical_constants"})))
 def _fuse_distributed_ops(module, target):
-    module = fuse_distributed_ops(module, fusion_rules=target.pre_post_ops_rules())
+    hopper_triton = (target.codegen_architecture == "sm90"
+                     and getattr(target, "codegen_backend", None) in (None, "triton"))
+    if hopper_triton:
+        from flagmega.codegen.triton.candidates.matmul.dense_matmul_glu import dense_glu_implementation_applicable
+        from flagmega.codegen.triton.candidates.matmul.partial_rms_packed_dense_matmul_glu import (
+            supports_rms_partial_placement,
+        )
+        from flagmega.passes.tir.partial_rms_packed_dense_matmul_glu import fuse_partial_rms_packed_dense_matmul_glu
+
+        model = target.triton_implementation_model
+
+        def admit(glu, norm, partial):
+            if partial is not None and not supports_rms_partial_placement(partial.type, glu.type.placement):
+                return False
+            fusion = "explicit_rms" if partial is None else "explicit_partial_rms"
+            return any(
+                norm.attrs.get("math_mode", "fast") in impl.contract.get("norm_math_modes", ())
+                and dense_glu_implementation_applicable(glu, module, impl)
+                for impl in model.find("dense_matmul_glu", fusion=fusion, packed_layout=glu.attrs["packed_layout"])
+            )
+
+        module = fuse_partial_rms_packed_dense_matmul_glu(module, admit=admit)
+    module = fuse_distributed_ops(module, fusion_rules=target.pre_post_ops_rules(), fuse_qkv_cache_front=hopper_triton)
+    if hopper_triton:
+        rms_tiles = {
+            impl.contract["required_local_reduction_extent"]
+            for impl in target.triton_implementation_model.find("qkv_parallel_linear")
+            if impl.parameters.get("stage_rms")
+        }
+        if rms_tiles:
+            module = fuse_rms_packed_qkv(module, local_k_tiles=rms_tiles)
     if getattr(target, "ordinary_decode", False):
         module = fuse_sm120_norm_q8(module)
     return module

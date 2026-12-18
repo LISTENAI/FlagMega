@@ -24,9 +24,26 @@ from flagmega.codegen.triton.abi.runtime_binding import (
 from flagmega.errors import CodegenError
 from flagmega.ir import For, synchronization_scope_name
 from flagmega.ir.program_execution import CallInvocation, LoopInvocation, ProgramInvocation, verify_program_execution
+from flagmega.ir.tir import KernelInvoke, PrimFunctionCall
 from flagmega.ir.tir.visitor import iter_tir_children
 
 KERNEL_PROGRAM_STRUCTURED_SCHEMA = 'flagmega.kernel-programs/v6-structured'
+
+
+def _split_call_args(text: str) -> list[str]:
+    arguments = []
+    depth = start = 0
+    for index, character in enumerate(text):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+        elif character == "," and depth == 0:
+            arguments.append(text[start:index].strip())
+            start = index + 1
+    if text[start:].strip():
+        arguments.append(text[start:].strip())
+    return arguments
 
 
 def _walk(statement):
@@ -73,6 +90,7 @@ class _StructuredPrograms:
         self.templates, self.variants, self.utilities = {}, {}, {}
         self.norm_entries = {}
         self.native_entries = {}
+        self.pdl_projection_entries = set()
         self.symbols = {p['symbol'] for p in module.metadata['kernel_program_partition']}
         self.controls, self.program_controls, self.trailing_controls = {}, {}, {}
         self.loops = {name: {v.call_id: v for v in _walk(module.execution_function_map[name].body)
@@ -116,8 +134,9 @@ class _StructuredPrograms:
             from flagmega.codegen.triton.candidates.recurrent.gdn_sm120 import VARIANTS
             split_calls = {call["call"] for call in descriptor["render_calls"]
                            if call["variant"] in (*VARIANTS, "sm120_two_pass")
-                           or call["family"] in {"gqa_decode_attn", "gdn_fused_q8"}
-                           or "routed_grid" in call
+                            or call["family"] in {"gqa_decode_attn", "gdn_fused_q8", "rms_qkv_proj",
+                                                  "rope_kv_cache_gqa_decode"}
+                            or "routed_grid" in call
                            or native_norm_entry(call)}
             independent_entries = {
                 p['calls'][0]: p['symbol'] for p in local
@@ -245,12 +264,24 @@ class _StructuredPrograms:
         return actuals
 
     def invoke(self, name, program, launch, environment, *, kind='program', transfer=None, path=()):
+        if self.module.metadata.get("sm90_pdl_ordinary_decode"):
+            if launch["requires_grid_wide_sync"]:
+                raise CodegenError("PDL programs cannot require grid-wide synchronization.")
+            launch = {**launch, "launch_pdl": launch.get("launch_pdl", True), "program_kind": "ordinary"}
+            program = {**program, "launch_pdl": launch["launch_pdl"], "program_kind": "ordinary"}
+            if {call["family"] for call in program["render_calls"]} == {"embedding", "rotary_embedding"}:
+                # The next projection can prefetch its immutable weights while the prologue runs.
+                program["pdl_release_before_events"] = True
+            if not program["symbol"].startswith(f"flagmega_{self.module.entry}_"):
+                program["symbol"] = program["symbol"].replace(
+                    "flagmega_", f"flagmega_{self.module.entry}_", 1)
         bindings = [dict(environment[value]) for value in program['signature_arguments']]
         scoped = tuple((value, b['scope_stride_bytes'], b['dtype'])
                        for value, b in zip(program['signature_arguments'], bindings, strict=True)
                        if program.get('tasks_per_owner', 1) == 1 and name != self.module.entry
                        and b['kind'] == 'pointer' and b['scope_stride_bytes'])
-        key = (program['symbol'], scoped)
+        prefetch = tuple(c.get("prefetch_history") for c in program["render_calls"])
+        key = (program['symbol'], scoped, prefetch)
         symbol = self.variants.get(key)
         if symbol is None:
             index = sum(k[0] == program['symbol'] for k in self.variants)
@@ -260,7 +291,8 @@ class _StructuredPrograms:
                 'scoped_entry_arguments': [dict(name=v, stride=s, dtype=emit_triton_scalar_type(d), scalar_dtype=d) for v, s, d in scoped]})
         dynamic = [i for i, binding in enumerate(bindings)
                    if binding['kind'] != 'immediate' and binding['source'] in self.dynamic]
-        prefix = (f"flagmega_{self.module.entry}_invocation_" if self.module.metadata.get("sm120_ordinary_decode")
+        prefix = (f"flagmega_{self.module.entry}_invocation_" if (self.module.metadata.get("sm120_ordinary_decode")
+                      or self.module.metadata.get("sm90_pdl_ordinary_decode"))
                   else "flagmega_invocation_")
         self.launches.append({**launch, 'symbol': self.fresh_symbol(prefix),
             'entry_symbol': symbol, 'argument_bindings': bindings, 'dynamic_argument_indices': dynamic,
@@ -354,7 +386,7 @@ class _StructuredPrograms:
         from flagmega.codegen.triton.candidates.recurrent.gdn_sm120 import CONVOLUTION, RECURRENT, VARIANTS
         launch = {**launch, **ascend_program_options(self.descriptor.get("platform"), program["render_calls"])}
         calls = [call for call in program["render_calls"] if call["variant"] in (*VARIANTS, "sm120_two_pass")
-                 or call["family"] in {"gqa_decode_attn", "gdn_fused_q8"}
+                 or call["family"] in {"gqa_decode_attn", "gdn_fused_q8", "rms_qkv_proj", "rope_kv_cache_gqa_decode"}
                  or native_norm_entry(call)]
         if not calls:
             self.invoke(name, program, launch, environment, path=path)
@@ -363,11 +395,12 @@ class _StructuredPrograms:
         # The coarse call retains its physical buffers and invocation lifetime.
         # Its phase entries run serially on the same stream.
         from flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+        architecture = self.descriptor["target_architecture"]
         if (len(calls) != 1 or len(program["render_calls"]) != 1 or program["pipeline_schedule"] is not None
                 or len(program["entry_events"]) != 1 or program["device_functions"]
                 or launch["requires_grid_wide_sync"] or launch["grid"] != [1, 1, 1]
-                or self.descriptor["target_architecture"] != "sm120"):
-            raise CodegenError("SM120 native phases require one isolated, complete data owner.")
+                or architecture not in {"sm90", "sm120"}):
+            raise CodegenError("Native phases require one isolated, complete data owner.")
         call, = calls
         norm_entry = native_norm_entry(call)
         if norm_entry:
@@ -408,7 +441,26 @@ class _StructuredPrograms:
             else call["parameters"]["maxnreg"]
         )
         maxnreg = launch.get("maxnreg", default_cap)
-        if call["family"] == "gqa_decode_attn":
+        if architecture == "sm90":
+            if call["family"] == "rms_qkv_proj":
+                parameters = call["parameters"]
+                tiles = call["n_total"] // parameters["tile_n"]
+                ctas_per_sm = parameters.get("ctas_per_sm")
+                if ctas_per_sm is not None:
+                    tiles = min(tiles, parameters["sm_count"] * ctas_per_sm)
+                phases = [("rms_qkv_proj", (tiles, 1, 1), warps, maxnreg)]
+            elif call["family"] == "rope_kv_cache_gqa_decode":
+                heads_per_cta = call.get("q_heads_per_cta", call["num_q_heads"] // call["num_kv_heads"]
+                                         if call.get("group_gqa") else 1)
+                grid_x = (call["num_q_heads"] // heads_per_cta) * call.get("split_kv", 1)
+                phases = [("rope_kv_cache_gqa_decode", (grid_x, 1, 1), warps, maxnreg)]
+                advance = environment.get(call["advance"])
+                if not call.get("inline_advance_seq") and call["advance"] != "False" and not (
+                        advance and advance["kind"] == "immediate" and advance["value"] is False):
+                    phases.append(("gqa_advance_seq", (1, 1, 1), 1, None))
+            else:
+                raise CodegenError("Unsupported native SM90 phase family.")
+        elif call["family"] == "gqa_decode_attn":
             rows = call.get("rows", 1)
             if rows == 1:
                 phases = [("gqa_decode_attn_fused", (call["num_q_heads"], 1, 1), warps, None)]
@@ -438,12 +490,23 @@ class _StructuredPrograms:
                       ("core", (48, 128 // tile, 1), warps, maxnreg),
                       ("rms", (48, 1, 1), 1, 64))
         template = TritonTemplateRegistry().resolve(
-            KernelTemplateSpec(call["family"], call["variant"], "nvidia", "sm120"))
+            KernelTemplateSpec(call["family"], call["variant"], "nvidia", architecture))
         for phase, grid, num_warps, cap in phases:
-            if call["family"] in {"gdn_fused_q8", "gqa_decode_attn"}:
-                key = (program["symbol"], phase)
+            phase_call = {**call, "native_phase": phase}
+            entry_phase = phase
+            specialize = None
+            if architecture == "sm90" and phase == "rope_kv_cache_gqa_decode":
+                advance = environment.get(call["advance"])
+                if (call["parameters"].get("specialize_advance", False) and advance
+                        and advance["kind"] == "immediate" and type(advance["value"]) is bool):
+                    specialize = advance["value"]
+                    phase_call["advance"] = str(specialize)
+                    if specialize:
+                        entry_phase += "_advance"
+            if architecture == "sm90" or call["family"] in {"gdn_fused_q8", "gqa_decode_attn"}:
+                key = (program["symbol"], entry_phase, specialize)
                 if key not in self.native_entries:
-                    canonical = f"flagmega_{self.module.entry}_{phase}"
+                    canonical = f"flagmega_{self.module.entry}_{entry_phase}"
                     if canonical in self.symbols:
                         canonical = self.fresh_symbol(canonical + "_")
                     else:
@@ -452,14 +515,415 @@ class _StructuredPrograms:
                 symbol = self.native_entries[key]
             else:
                 symbol = f"{program['symbol']}_{phase}"
+            if architecture == "sm90" and phase == "rope_kv_cache_gqa_decode":
+                # The projection leaves the table and historical cache slots
+                # untouched, so the attention CTA can prefetch history.
+                phase_call["prefetch_history"] = bool(
+                    self.launches and self.launches[-1]["entry_symbol"] in self.pdl_projection_entries
+                )
+            if architecture == "sm90" and phase == "rms_qkv_proj":
+                phase_call["persistent"] = grid[0] < call["n_total"] // call["parameters"]["tile_n"]
+                self.pdl_projection_entries.add(symbol)
             phase_program = {**program, "symbol": symbol, "num_warps": num_warps,
-                             "render_calls": [{**call, "native_phase": phase}],
+                             "render_calls": [phase_call],
                              "kernel_templates": (template,)}
             phase_launch = {**launch, "grid": list(grid), "num_warps": num_warps,
                             **({"maxnreg": cap} if cap is not None else {}), "program_kind": "ordinary"}
-            if call["family"] == "gdn_fused_q8" and cap is None:
+            if (architecture == "sm90" or call["family"] == "gdn_fused_q8") and cap is None:
                 phase_launch.pop("maxnreg", None)
             self.invoke(name, phase_program, phase_launch, environment, path=path)
+
+    def route_norm_sum_sq(self):
+        """Reuse two shard slots only for a complete, ordered residual/norm chain."""
+        programs = {p["symbol"]: p for p in self.programs}
+        entries = [programs[launch["entry_symbol"]] for launch in self.launches]
+        plan_calls = {
+            name: {stmt.call_id: stmt for stmt in _walk(function.body)
+                   if isinstance(stmt, (KernelInvoke, PrimFunctionCall))}
+            for name, function in self.module.execution_function_map.items()
+        }
+        root = self.module.entry
+
+        def actual(launch, formal, result=False):
+            name = root
+            frames = []
+            for part in launch["call_path"]:
+                frame = plan_calls[name].get(part)
+                if not isinstance(frame, PrimFunctionCall):
+                    return None
+                frames.append((name, frame))
+                name = frame.callee
+            statement = plan_calls[name].get(launch["calls"][0])
+            if not isinstance(statement, KernelInvoke):
+                return None
+            bindings = statement.results if result else statement.arguments
+            value = next((b.actual for b in bindings if b.formal == formal), None)
+            if value is None:
+                return None
+            while frames:
+                parent, frame = frames[-1]
+                outer = next((b.actual for b in (*frame.arguments, *frame.results) if b.formal == value), None)
+                if outer is None:
+                    break
+                frames.pop()
+                name, value = parent, outer
+            return name, tuple(launch["call_path"][:len(frames)]), value
+
+        def feeds(producer, consumer, formal):
+            value = actual(self.launches[producer], "result", result=True)
+            return value is not None and value == actual(self.launches[consumer], formal)
+
+        layer_roles = ("rms_qkv_proj", "rope_kv_cache_gqa_decode", "matmul_residual",
+                       "rms_dense_matmul_glu", "matmul_residual")
+        if (len(entries) >= 4 and (len(entries) - 1) % 3 == 0
+                and all(len(entry["render_calls"]) == 1 for entry in entries[1:])):
+            roles = tuple(call["variant"] if call["family"] == "sm90_pdl_gemv" else call["family"]
+                          for (call,) in (entry["render_calls"] for entry in entries[1:]))
+            if roles == layer_roles[:3] * ((len(entries) - 1) // 3):
+                self.fuse_sm90_pdl_start(entries, feeds)
+                return
+
+        calls = [p["render_calls"][0] for p in entries[1:] if len(p["render_calls"]) == 1]
+        head_launches = 1 if calls and calls[-1].get("inline_merge", False) else 2
+        head_index = len(entries) - head_launches
+        if (len(calls) != len(entries) - 1 or len(calls) < 5 + head_launches
+                or (len(calls) - head_launches) % 5
+                or not all(launch["launch_pdl"] for launch in self.launches)
+                or {c["family"] for c in entries[0]["render_calls"]} != {"embedding", "rotary_embedding"}):
+            return
+        head = calls[head_index - 1]
+        scratch = head.get("norm_shards_workspace")
+        if (not scratch or head["phase"] != "body"
+                or (head_launches == 2 and calls[-1].get("phase") != "merge")):
+            return
+        specs = {}
+        for first in range(1, head_index, 5):
+            qkv, attn, output, glu, down = range(first, first + 5)
+            roles = tuple(c["variant"] if c["family"] == "sm90_pdl_gemv" else c["family"]
+                          for c in calls[qkv - 1:down])
+            if (roles != layer_roles or not calls[attn - 1].get("pre_rotated")
+                    or calls[glu - 1]["norm_mode"] != "smem_1bar"
+                    or not feeds(output, glu, "value") or not feeds(glu, down, "value")
+                    or not feeds(output, down, "residual")
+                    or (qkv > 1 and not feeds(qkv - 1, qkv, "hidden"))):
+                return
+            specs.update({qkv: ("qkv", qkv > 1), output: ("output", qkv > 1),
+                          glu: ("glu", None), down: ("down", None)})
+        if (head["norm_mode"] != "smem_1bar"
+                or not feeds(head_index - 1, head_index, "value")):
+            return
+        specs.update((index, ("head", None)) for index in range(head_index, len(entries)))
+        if any((not entries[i]["entry_events"] or len(entries[i]["entry_events"]) != 1)
+               for i in specs):
+            return
+
+        # The head owns the entry-frame allocation for the entire invocation.
+        # Each residual clears the slot last read by the opposite norm, and
+        # the head merge clears the final slot after consuming its partials.
+        workspace = _pointer(self.root_environment[scratch[0]], "float32", scratch[1])
+        bound_roles = {}
+        for index, (role, active) in specs.items():
+            launch, program = self.launches[index], entries[index]
+            symbol = program["symbol"]
+            previous_role = bound_roles.setdefault(symbol, role)
+            if previous_role != role:
+                return
+        for index, (role, active) in specs.items():
+            launch, program = self.launches[index], entries[index]
+            call, = program["render_calls"]
+            sharded_tasks = call.get("sharded_tasks")
+            if sharded_tasks is not None and call.get("phase") != "merge":
+                launch["grid"] = [sharded_tasks, *launch["grid"][1:]]
+                if "task_owner_partition" in launch:
+                    launch["task_owner_partition"] = {**launch["task_owner_partition"], "tasks_per_owner": sharded_tasks}
+            sharded_maxnreg = call.get("sharded_maxnreg")
+            if sharded_maxnreg is not None and call.get("phase") != "merge":
+                launch["maxnreg"] = sharded_maxnreg
+            argument = "_flagmega_norm_sum_sq"
+            bound = ["_flagmega_norm_shards_active"] if active is not None else []
+            launch["argument_bindings"].append(dict(workspace))
+            if bound:
+                launch["argument_bindings"].append(dict(kind="immediate", dtype="bool", value=active))
+            if argument in program["signature_arguments"]:
+                continue
+            names = [argument, *bound]
+            formals = [argument, *(f"{name}: tl.int1" for name in bound)]
+            program["signature_arguments"] = [*program["signature_arguments"], *names]
+            program["typed_signature_arguments"] = [*program["typed_signature_arguments"], *formals]
+            program["scalar_arguments"] = [*program["scalar_arguments"], *bound]
+            program["signature"] = ",\n    ".join(program["typed_signature_arguments"])
+            call, = program["render_calls"]
+            call = {**call, "arguments": [*call["arguments"], *names],
+                    "signature": ", ".join([*call["arguments"], *names])}
+            program["render_calls"] = [call]
+            event, = program["entry_events"]
+            program["entry_events"] = [{**event, "arguments": ", ".join([event["arguments"], *names])}]
+            if role == "qkv":
+                call.update(sum_sq_input=f"({argument} + 32)", norm_shards_active=bound[0])
+            elif role == "output":
+                call.update(sharded_sum_output=True, sum_sq_output=argument,
+                            sharded_sum_input=True, sum_sq_input=f"({argument} + 32)", clear_shards=bound[0])
+            elif role == "down":
+                call.update(sharded_sum_output=True, sum_sq_output=f"({argument} + 32)",
+                            sharded_sum_input=True, sum_sq_input=argument)
+            else:
+                call.update(sharded_sum_input=True, sum_sq_input=f"({argument} + 32)" if role == "head" else argument)
+            if sharded_tasks is not None:
+                call["partials"] = sharded_tasks
+
+        self.fuse_sm90_pdl_start(entries, feeds)
+
+    def fuse_sm90_pdl_start(self, entries, feeds):
+        """Publish the initial hidden row and RoPE table from the first projection."""
+        from copy import deepcopy
+
+        if len(entries) < 4 or not all(launch["launch_pdl"] for launch in self.launches[:4]):
+            return
+        prologue, projection, attention, output = entries[:4]
+        prelude = {call["family"]: call for call in prologue["render_calls"]}
+        if (len(prologue["render_calls"]) != 2 or prelude.keys() != {"embedding", "rotary_embedding"}
+                or any(len(program["render_calls"]) != 1 or len(program["entry_events"]) != 1
+                       for program in (projection, attention, output))):
+            return
+        embedding, rotary = prelude["embedding"], prelude["rotary_embedding"]
+        qkv, = projection["render_calls"]
+        gqa, = attention["render_calls"]
+        o_proj, = output["render_calls"]
+        initial, first_qkv, _, first_output = self.launches[:4]
+        parameters = qkv["parameters"]
+        # Older artifacts reconstruct their original invocation trace from TIR.
+        # Newly selected QKV implementations carry the explicit startup setting.
+        if (qkv["family"] != "rms_qkv_proj" or gqa["family"] != "rope_kv_cache_gqa_decode"
+                or not gqa.get("pre_rotated") or gqa.get("fuse_output_projection")
+                or o_proj["family"] != "sm90_pdl_gemv" or o_proj["variant"] != "matmul_residual"
+                or len(prologue["entry_events"]) != 2 or prologue["device_functions"]
+                or not {"input_ids", "rdata"} <= set(prologue["signature_arguments"])
+                or initial["grid"] != [1, 1, 1]
+                or not parameters.get("fuse_startup", False) or not qkv.get("fused_rope_kv")
+                or not parameters.get("norm_in_registers") or parameters.get("ctas_per_sm") is not None
+                or qkv["head_dim"] != qkv["rotary_dim"]
+                or qkv["width"] != embedding["local_capacity"] or qkv["width"] != embedding["weight_hidden"]
+                or qkv["n_q"] < qkv["head_dim"]
+                or embedding["rows"] != 1 or embedding["weight_encoding"] is not None
+                or embedding["weight_scalar_dtype"] != "tl.bfloat16" or embedding["indices"] != "input_ids"
+                or embedding.get("fusion_post_lines") or embedding["padding_idx"] >= 0
+                or embedding["weight"] != "rdata.to(tl.pointer_type(tl.bfloat16))"
+                or rotary["cache_table"] or len(rotary["inverse_frequencies"]) != qkv["rotary_dim"] // 2
+                or first_qkv["calls"] != [qkv["call"]] or not feeds(0, 1, "hidden")
+                or not feeds(0, 3, "residual")):
+            return
+        if any(launch["entry_symbol"] == prologue["symbol"] for launch in self.launches[1:]):
+            return
+
+        def specialize(program, launch):
+            variant = deepcopy(program)
+            symbol = f"{program['symbol']}_startup"
+            if symbol in self.symbols:
+                symbol = self.fresh_symbol(symbol + "_")
+            else:
+                self.symbols.add(symbol)
+            variant["symbol"] = symbol
+            self.programs.append(variant)
+            launch["entry_symbol"] = symbol
+            return variant
+
+        startup = specialize(projection, first_qkv)
+        startup_qkv, = startup["render_calls"]
+        startup_qkv.pop("sum_sq_input", None)
+        startup_qkv.update(startup_embedding=embedding, startup_rotary=rotary)
+        if (startup_block_k := parameters.get("startup_block_k")) is not None:
+            startup_qkv["parameters"]["block_k"] = startup_block_k
+        if parameters.get("startup_maxnreg") is not None:
+            first_qkv["maxnreg"] = parameters["startup_maxnreg"]
+        arguments = ["_startup_ids", "_startup_rdata"]
+        for source in ("input_ids", "rdata"):
+            index = prologue["signature_arguments"].index(source)
+            if index in initial["dynamic_argument_indices"]:
+                first_qkv["dynamic_argument_indices"].append(len(first_qkv["argument_bindings"]))
+            first_qkv["argument_bindings"].append(initial["argument_bindings"][index])
+        for field in ("signature_arguments", "typed_signature_arguments"):
+            startup[field] = [*startup[field], *arguments]
+        startup["signature"] = ",\n    ".join(startup["typed_signature_arguments"])
+        startup_qkv["arguments"] = [*startup_qkv["arguments"], *arguments]
+        startup_qkv["signature"] += ", " + ", ".join(arguments)
+        startup["entry_events"][0]["arguments"] += ", " + ", ".join(arguments)
+        first_qkv["calls"] = [*initial["calls"], *first_qkv["calls"]]
+        specialize(output, first_output)["render_calls"][0]["prefetch_residual"] = False
+
+        remaining = [launch for launch in self.launches[2:] if launch["entry_symbol"] == projection["symbol"]]
+        if parameters.get("fold_norm_shards", False) and remaining and qkv.get("sum_sq_input"):
+            index = projection["signature_arguments"].index(qkv["norm_shards_active"])
+            if all(launch["argument_bindings"][index] == dict(kind="immediate", dtype="bool", value=True)
+                   for launch in remaining):
+                qkv["norm_shards_active"] = True
+
+        self.launches.pop(0)
+        used = {launch["entry_symbol"] for launch in self.launches}
+        self.programs = [program for program in self.programs if program["symbol"] in used]
+
+    def specialize_sm90_pdl_final_residual(self):
+        """Specialize residual launches that immediately precede a PDL vocabulary head."""
+        from copy import deepcopy
+
+        programs = {program["symbol"]: program for program in self.programs}
+        specialized = {}
+        for previous, following in zip(self.launches, self.launches[1:]):
+            if not (previous["launch_pdl"] and following["launch_pdl"]):
+                continue
+            program = programs[previous["entry_symbol"]]
+            residual = program["render_calls"]
+            head = programs[following["entry_symbol"]]["render_calls"]
+            if len(residual) != 1 or len(head) != 1:
+                continue
+            residual, head = residual[0], head[0]
+            if (residual["family"] != "sm90_pdl_gemv" or residual["variant"] != "matmul_residual"
+                    or head["family"] != "sm90_pdl_gemv" or head["variant"] != "rms_lm_head_argmax"):
+                continue
+            mode = residual.get("final_release_mode")
+            if mode is None or mode == residual.get("release_mode"):
+                continue
+            original = program["symbol"]
+            if original not in specialized:
+                clone = deepcopy(program)
+                symbol = f"{original}_final"
+                if symbol in self.symbols:
+                    symbol = self.fresh_symbol(symbol + "_")
+                else:
+                    self.symbols.add(symbol)
+                clone["symbol"] = symbol
+                clone["render_calls"][0]["release_mode"] = mode
+                self.programs.append(clone)
+                specialized[original] = symbol
+            previous["entry_symbol"] = specialized[original]
+
+        if specialized:
+            used = {launch["entry_symbol"] for launch in self.launches}
+            self.programs = [program for program in self.programs if program["symbol"] in used]
+
+    def fuse_sm90_pdl_attn_output(self):
+        """Coalesce a PDL QKV, attention and residual projection chain."""
+        if not all(launch["launch_pdl"] for launch in self.launches):
+            return
+        programs = {p["symbol"]: p for p in self.programs}
+        entries = [programs[launch["entry_symbol"]] for launch in self.launches]
+        kernel_abis = {
+            (name, call["call"]): call
+            for name, binding in self.bindings.items()
+            for call in binding["call_abi"]["kernel_calls"]
+        }
+
+        def buffer(program, call, group, formal):
+            abi = kernel_abis[program["owning_function"], call["call"]]
+            binding, = next(parameter["buffers"] for parameter in abi[group] if parameter["formal"] == formal)
+            return binding["abi"]["physical_buffer"]
+
+        def arguments(program, call):
+            return dict(zip(call["arguments"], _split_call_args(program["entry_events"][0]["arguments"]),
+                            strict=True))
+
+        matches = {}
+        roles = {}
+        for index in range(1, len(entries) - 1):
+            qkv, attn, output = entries[index - 1:index + 2]
+            if any(len(p["render_calls"]) != 1 or len(p["entry_events"]) != 1 for p in (qkv, attn, output)):
+                continue
+            q, a, o = (p["render_calls"][0] for p in (qkv, attn, output))
+            if (a["family"] != "rope_kv_cache_gqa_decode"
+                    or a.get("native_phase") != "rope_kv_cache_gqa_decode"
+                    or not a.get("fuse_output_projection") or not a.get("pre_rotated")
+                    or not {"pdl_layer_epoch", "gqa_oproj_ready"} <= a.keys()
+                    or attn["num_warps"] not in (4, 8) or not a.get("prefetch_history", True)
+                    or a["softmax_mode"] not in ("quad_2d_1d_tail", "tri_2d_1d_tail", "2d_1d_tail")
+                    or q["family"] != "rms_qkv_proj" or not q.get("fused_rope_kv")
+                    or o["family"] != "sm90_pdl_gemv" or o["variant"] != "matmul_residual"
+                    or o["collaborative"] or o["persistent"] or o["work_queue"]
+                    or o["tile_n"] < 4 or o["tile_n"] % 4 or o["k"] % o["block_k"]
+                    or o["k"] != a["num_q_heads"] * a["head_dim"]
+                    or a["result"] != o["x"]):
+                continue
+            q_launch, a_launch, o_launch = self.launches[index - 1:index + 2]
+            names = attn["signature_arguments"]
+            bindings = a_launch["argument_bindings"]
+            if (q_launch["call_path"] != a_launch["call_path"] or a_launch["call_path"] != o_launch["call_path"]
+                    or names != output["signature_arguments"][:len(names)]
+                    or bindings != o_launch["argument_bindings"][:len(bindings)]
+                    or qkv["owning_function"] != attn["owning_function"]
+                    or attn["owning_function"] != output["owning_function"]
+                    or buffer(attn, a, "outputs", "result_0") != buffer(output, o, "inputs", "value")):
+                continue
+            q_args, a_args, o_args = (arguments(p, c) for p, c in ((qkv, q), (attn, a), (output, o)))
+            workspace = a_args.get("workspace")
+            if (workspace is None or workspace != q_args.get("workspace") or workspace != o_args.get("workspace")
+                    or any(a_args[name] != o_args[name] for name in a_args.keys() & o_args.keys())):
+                continue
+            chunks = a["oproj_handoff_chunks"]
+            if chunks > 1 and (o["k"] // o["block_k"] != chunks
+                               or (a["num_q_heads"] // a["q_heads_per_cta"]) % chunks):
+                continue
+            sm_count = a.get("sm_count") or q["parameters"]["sm_count"]
+            gqa_ctas = a_launch["grid"][0]
+            warps = attn["num_warps"]
+            ctas_per_sm = 65536 // (warps * 32 * 128)
+            wave_slots = ctas_per_sm * sm_count
+            tile_scale = warps // 4
+            if wave_slots < gqa_ctas + 64 // tile_scale:
+                return
+            tile_n = o["tile_n"] * tile_scale
+            tiles = (o["n"] + tile_n - 1) // tile_n
+            ctas = min(tiles, wave_slots - gqa_ctas)
+            matches[index] = (a_args, o_args, gqa_ctas, tile_n, tiles, ctas)
+            for offset, program in enumerate((qkv, attn, output), index - 1):
+                roles.setdefault(program["symbol"], set()).add(offset)
+
+        # A shared program can only change if every invocation follows the same chain.
+        for index, program in enumerate(entries):
+            if program["symbol"] in roles and index not in roles[program["symbol"]]:
+                return
+        chains = {}
+        epochs = {}
+        for index in matches:
+            qkv, attn, output = entries[index - 1:index + 2]
+            chain = (output["symbol"], *matches[index][2:])
+            epoch = attn["render_calls"][0]["pdl_layer_epoch"]
+            if (chains.setdefault(attn["symbol"], chain) != chain
+                    or epochs.setdefault(qkv["symbol"], epoch) != epoch):
+                return
+
+        removed = set()
+        fused = set()
+        for index, (a_args, o_args, gqa_ctas, tile_n, tiles, ctas) in matches.items():
+            qkv, attn, output = entries[index - 1:index + 2]
+            q, a, o = (p["render_calls"][0] for p in (qkv, attn, output))
+            q["pdl_layer_epoch"] = a["pdl_layer_epoch"]
+            if attn["symbol"] not in fused:
+                extra_names = output["signature_arguments"][len(attn["signature_arguments"]):]
+                attn["signature_arguments"] = [*attn["signature_arguments"], *extra_names]
+                attn["typed_signature_arguments"] = list(output["typed_signature_arguments"])
+                attn["scalar_arguments"] = list(dict.fromkeys([*attn["scalar_arguments"], *output["scalar_arguments"]]))
+                attn["signature"] = ",\n    ".join(attn["typed_signature_arguments"])
+                actuals = {**a_args, **o_args}
+                a.update(arguments=list(actuals), signature=", ".join(actuals), fused_oproj=True,
+                         gqa_ctas=gqa_ctas, oproj_tile_n=tile_n, oproj_tiles=tiles,
+                         oproj_ctas=ctas, oproj_persistent=ctas < tiles)
+                for name in ("n", "k", "block_k", "prefetch_k", "unroll", "prefetch_residual",
+                             "x", "weight", "residual", "out", "sharded_sum_output", "sum_sq_output",
+                             "sharded_sum_input", "sum_sq_input", "clear_shards"):
+                    a[f"oproj_{name}"] = o.get(name)
+                a["oproj_cache_mode"] = a["oproj_cache_mode"] or o["cache_mode"]
+                event, = attn["entry_events"]
+                attn["entry_events"] = [{**event, "arguments": ", ".join(actuals.values())}]
+                attn["maxnreg"] = 128
+                fused.add(attn["symbol"])
+            a_launch, o_launch = self.launches[index:index + 2]
+            a_launch.update(grid=[gqa_ctas + ctas, 1, 1], num_warps=attn["num_warps"], maxnreg=128,
+                            calls=[*a_launch["calls"], *o_launch["calls"]],
+                            argument_bindings=list(o_launch["argument_bindings"]),
+                            dynamic_argument_indices=sorted(set(a_launch["dynamic_argument_indices"])
+                                                            | set(o_launch["dynamic_argument_indices"])))
+            removed.add(index + 1)
+        self.launches = [launch for i, launch in enumerate(self.launches) if i not in removed]
+        referenced = {launch["entry_symbol"] for launch in self.launches}
+        self.programs = [program for program in self.programs if program["symbol"] in referenced]
 
     def execute(self, name, environment, path=()):
         for step in self.functions[name].steps:
@@ -504,6 +968,10 @@ def describe_structured_programs(module, plan, descriptor):
     builder = _StructuredPrograms(module, descriptor)
     builder.prepare_definitions(requests)
     builder.execute(module.entry, builder.root_environment)
+    if module.metadata.get("sm90_pdl_ordinary_decode"):
+        builder.route_norm_sum_sq()
+        builder.specialize_sm90_pdl_final_residual()
+        builder.fuse_sm90_pdl_attn_output()
     return {'kernel_program_schema': KERNEL_PROGRAM_STRUCTURED_SCHEMA,
             'program_execution': plain_package_value(module.metadata['kernel_program_execution']),
             'kernels': builder.launches, 'programs': builder.programs}

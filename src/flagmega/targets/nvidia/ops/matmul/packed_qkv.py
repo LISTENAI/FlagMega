@@ -46,6 +46,36 @@ def packed_qkv_n_tiled_implementations(partial_mma):
     return tuple(result)
 
 
+def packed_qkv_hopper_tma_implementations(base):
+    """Use a four-slot ring of 16 KiB weight tiles."""
+    stages, block_n, block_k = 4, 64, 128
+    weight_stage = T.shared_workspace_descriptor(
+        "rhs_stage", tensor_type("bfloat16", (stages, block_n // 8, block_k // 16, 2, 64)),
+        128, matrix_compatible=True,
+    )
+    direct = replace(
+        base, id="tir.qkv_parallel_linear.packed_partial_gemv_tma_bk128_c4",
+        parameters={**base.parameters, "block_n": block_n, "block_k": block_k, "num_stages": stages},
+        shared_workspaces=align_shared_workspaces((weight_stage,)),
+        transfer_pipeline=replace(base.transfer_pipeline, capacity=stages),
+    )
+
+    # The consumer loads one complete local activation tile before entering
+    # the N loop. The workspace and candidate's K contract share this extent.
+    local_k = 2 * block_k
+    activation_stage = T.shared_workspace_descriptor(
+        "lhs_stage", tensor_type("bfloat16", (1, local_k)), 128, matrix_compatible=True,
+    )
+    rms = replace(
+        direct, id="tir.qkv_parallel_linear.rms_packed_gemv_tma_bk128_c4",
+        parameters={**direct.parameters, "direct_lhs": False, "stage_rms": True},
+        contract={**direct.contract, "required_input_lanes": None, "required_local_reduction_extent": local_k},
+        shared_workspaces=align_shared_workspaces((weight_stage, activation_stage)),
+        transfer_pipeline=replace(direct.transfer_pipeline, consumer_shared_workspace_indices=(1,)),
+    )
+    return direct, rms
+
+
 def packed_qkv_ordered_implementations(partial_mma):
     """Keep the fused transfer pipeline and one accumulator across all K."""
     variants = packed_qkv_n_tiled_implementations(partial_mma)

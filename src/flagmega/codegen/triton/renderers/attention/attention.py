@@ -13,6 +13,7 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_logical_coordinate,
     emit_storage_pointer,
 )
+from flagmega.codegen.triton.renderers.attention.qkv_statistics_renderer import _logical_view_abi, partial_qkv_access
 from flagmega.codegen.triton.renderers.common import (
     _access_in_result_domain,
     _bounded_vector_tile,
@@ -49,7 +50,7 @@ from flagmega.errors import (
     CodegenError,
     IRSchemaError,
 )
-from flagmega.ir import DistributedType
+from flagmega.ir import DistributedType, TupleType, type_from_data
 from math import (
     isfinite,
     log2,
@@ -58,8 +59,6 @@ from math import (
 
 
 def _gather_reduce_qkv_statistics_call(raw):
-    from flagmega.codegen.triton.renderers.attention.qkv_statistics_renderer import _logical_view_abi
-    from flagmega.ir import TupleType, type_from_data
 
     partials = tuple(_buffer(raw, "inputs", "qkv", index) for index in range(3))
     logical = raw["semantic_attrs"]["logical_qkv_type"]
@@ -160,7 +159,6 @@ def _encode_qkv_rope_with_cache(
                                      else "tl.float32")
 
     if partial_sources is not None:
-        from flagmega.codegen.triton.renderers.attention.qkv_statistics_renderer import partial_qkv_access
         for source, head, prefix in zip(partial_sources, (q_context, k_context), ("qkv_q", "qkv_k")):
             for name, domain in (("partial_reduce", "reduce_domain"), ("partial_input", "apply_domain"),
                                  ("partial_partner", "partner_domain")):
@@ -640,6 +638,124 @@ def _paged_cache_scalar_offset(
     )
 
 
+def _owner_slices(abi, capacity, requested):
+    """Use replica CTAs for disjoint slices of a shared destination."""
+    distributed = abi["distributed_type"]
+    hierarchy = distributed["placement"]["hierarchy"]
+    split = {
+        axis
+        for policy in distributed["axis_policies"]
+        if policy["kind"] == "split"
+        for stage in policy["stages"]
+        for axis in stage["hierarchy_axes"]
+    }
+    ordinal, replicas = "0", 1
+    for axis, extent in enumerate(hierarchy):
+        if axis not in split:
+            ordinal = f"({ordinal} * {extent} + shard_coord{axis})"
+            replicas *= extent
+    slices = min(replicas, requested, capacity)
+    return (capacity + slices - 1) // slices, ordinal, slices
+
+
+def packed_qkv_cache_front_call(raw):
+    layout = ("seq", "head", "dim")
+    partials = tuple(_buffer(raw, "inputs", "qkv", index) for index in range(3))
+    attrs = raw["semantic_attrs"]
+    logical = attrs["logical_qkv_type"]
+    if isinstance(logical, Mapping):
+        logical = type_from_data(logical)
+    if not isinstance(logical, TupleType):
+        raise CodegenError("Packed QKV cache front requires typed logical views.")
+    state = tuple(_buffer(raw, "inputs", "state", index) for index in range(5))
+    output = _buffer(raw, "outputs", "result_0")
+    tables = tuple(_buffer(raw, "inputs", name) for name in ("cos", "sin"))
+    layer = _scalar_expression(_buffer(raw, "inputs", "layer_id"))
+    cache_shape = _static_shape(state[0]["abi"], "logical_shape")
+    head_dim = cache_shape[-1] * int(state[0]["abi"]["scalar_lane_count"])
+    requested = raw["parameters"]["owner_slices"]
+    projections = []
+    for index, (source, field) in enumerate(zip(partials, logical.fields, strict=True)):
+        abi = _logical_view_abi(source["abi"], field)
+        rotary = index < 2
+        paired = rotary and _static_shape(abi, "local_capacity_shape")[-1] == head_dim // field.tensor.dtype.lanes[0]
+        coordinates = ("(qkv_pair // HALF * HEAD + qkv_pair % HALF)",
+                       "(qkv_pair // HALF * HEAD + qkv_pair % HALF + HALF)") if paired else ("qkv_pair",)
+        domains = tuple(_attention_scalar_domain(abi, layout, coord) for coord in coordinates)
+        capacity = domains[0]["capacity"] // len(domains)
+        tile_extent, ordinal, slices = _owner_slices(abi, capacity, requested)
+        if index == 0 and (output["abi"].get("memory_sharing_scope") == "block"
+                           or output["abi"].get("storage_kind") == "compact_per_owner"):
+            tile_extent, ordinal, slices = capacity, "0", 1
+        pieces = []
+        for domain in domains:
+            partial = partial_qkv_access(
+                source, domain, layout, "qkv_member", materialized_dtype=_triton_dtype(abi["scalar_dtype"]),
+            )
+            if index == 0:
+                destination = _pointer(output)
+                offset, active = _attention_result_access(output["abi"], layout, domain)
+            else:
+                destination = _pointer(state[0])
+                offset = _paged_cache_scalar_offset(
+                    state[0]["abi"], domain, cache_index=index - 1, layer=layer,
+                    physical_block="qkv_page", block_offset="qkv_block_offset",
+                )
+                active = "True"
+            if rotary and not paired:
+                dim = domain["global_by_kind"]["dim"]
+                partner = {**domain, "global_by_kind": {
+                    **domain["global_by_kind"], "dim": f"tl.where(({dim}) < HALF, ({dim}) + HALF, ({dim}) - HALF)",
+                }}
+                partner_access = partial_qkv_access(
+                    source, partner, layout, "qkv_member", materialized_dtype=partial["materialized_dtype"],
+                )
+            else:
+                partner_access = None
+            pieces.append({
+                "load": partial, "partner": partner_access,
+                "dimension": domain["global_by_kind"]["dim"],
+                "destination": destination, "offset": offset,
+                "active": f"({domain['active']}) & ({active})",
+                "table_offsets": tuple(
+                    _aligned_parameter_offset(table["abi"], domain, layout, start_axis=0, owner="QKV rotary table")
+                    for table in tables
+                ) if rotary else (),
+            })
+        projections.append({
+            "pieces": pieces, "tile_extent": tile_extent, "tile": _next_power_of_two(tile_extent),
+            "ordinal": ordinal, "slices": slices, "capacity": capacity, "rotary": rotary, "paired": paired,
+        })
+    result = {
+        "head_dim": head_dim, "projections": projections, "block_size": cache_shape[3],
+        "kv_cache": _pointer(state[0]),
+        "cosine": _pointer(tables[0]), "sine": _pointer(tables[1]),
+        "sequence_lengths": _pointer(state[2]), "block_table": _pointer(state[4]),
+        "query_start_loc": _pointer(state[1]), "slot_mapping": _pointer(state[3]),
+        "advance_sequence": _scalar_expression(_buffer(raw, "inputs", "advance_sequence")),
+        "layer_id": layer,
+        "reuse_slot_mapping": attrs.get("reuse_slot_mapping", False),
+        "max_slices": max(projection["slices"] for projection in projections),
+    }
+    ordinals = {projection["ordinal"] for projection in projections}
+    if len(ordinals) == 1:
+        result["ordinal_expr"] = projections[0]["ordinal"]
+    if any(binding["formal"] == "head_readiness" for binding in raw.get("workspaces", ())):
+        key, value = projections[1:]
+        key_abi = _logical_view_abi(partials[1]["abi"], logical.fields[1])
+        value_abi = _logical_view_abi(partials[2]["abi"], logical.fields[2])
+        key_head = _attention_scalar_domain(key_abi, layout, "qkv_ready_head * HEAD")["global_by_kind"]["head"]
+        value_head = _attention_scalar_domain(value_abi, layout, "qkv_ready_head * HEAD")["global_by_kind"]["head"]
+        key_extent = key["tile_extent"] * (2 if key["paired"] else 1)
+        if (key_head != value_head or key["ordinal"] != value["ordinal"] or key["slices"] != value["slices"]
+                or key_extent != value["tile_extent"] or _attention_scalar_shape(key_abi, layout)[-1] != head_dim):
+            raise CodegenError("Head readiness requires matching whole-head K/V owner geometry.")
+        result["head_readiness"] = _pointer(_buffer(raw, "workspaces", "head_readiness"))
+        result["head_readiness_group"] = key_head
+        result["head_readiness_tile_extent"] = key_extent
+    return result
+
+
 def _rotary_embedding_call(raw) -> dict[str, object]:
     state = tuple(
         _buffer(raw, "inputs", "state", index) for index in range(5)
@@ -999,6 +1115,15 @@ def _ordinary_paged_attention_call(raw) -> dict[str, object]:
     }
 
 
+_COMPACT_CONTEXT_SHARD_LIMIT = 8
+
+
+def _compact_context_shards(split_count: int) -> int:
+    if _COMPACT_CONTEXT_SHARD_LIMIT is None:
+        return split_count
+    return min(split_count, _COMPACT_CONTEXT_SHARD_LIMIT)
+
+
 def _paged_attention_partial_call(raw) -> dict[str, object]:
     query = _buffer(raw, "inputs", "q")
     state = tuple(
@@ -1177,6 +1302,11 @@ def _paged_attention_partial_call(raw) -> dict[str, object]:
     )
     descriptor_source = str(state[0]["runtime_argument"])
     result.update({
+        # A decode combine can probe one row only when the mode is uniform
+        # across the complete query. Multi-token chunks use the standard ABI.
+        "compact_context_shards": _compact_context_shards(int(attrs["split_count"])) if query_shape[layout.index("seq")] == 1
+                                  else int(attrs["split_count"]),
+        "single_pass_max_tokens": block_n if query_shape[layout.index("seq")] == 1 else 0,
         "host_tensor_descriptor_requests": (
             {
                 "parameter": "key_descriptor",
@@ -1328,18 +1458,18 @@ def _paged_attention_combine_call(raw) -> dict[str, object]:
         raise CodegenError(
             "Paged-attention combine ABI disagrees with its split axis."
         )
-    def state_access(abi, statistics):
+    def state_access(abi, statistics, output_domain=domain, part="attention_part"):
         # The state may shard heads differently from the result, so derive its
         # owner and local index from the element's logical coordinates.
         hierarchy = tuple(int(v) for v in abi["distributed_type"]["placement"]["hierarchy"])
         owners = list(_mesh_coordinates(len(hierarchy)))
-        owners[partial_axis] = "attention_part"
+        owners[partial_axis] = part
         local = []
         for kind, extent, policy in zip(
             layout, _static_shape(abi, "logical_shape"),
             abi["distributed_type"]["axis_policies"], strict=True,
         ):
-            coordinate = "0" if statistics and kind == "dim" else str(domain["global_by_kind"][kind])
+            coordinate = "0" if statistics and kind == "dim" else str(output_domain["global_by_kind"][kind])
             coordinate, axis_owners = _invert_split_axis(coordinate, str(extent), policy, hierarchy)
             local.append(coordinate)
             for axis, value in axis_owners:
@@ -1352,7 +1482,12 @@ def _paged_attention_combine_call(raw) -> dict[str, object]:
     max_coordinates, owner = state_access(max_abi, True)
     sum_coordinates, sum_owner = state_access(partial_sum["abi"], True)
     accumulator_coordinates, accumulator_owner = state_access(partial_accumulator["abi"], False)
-    return {
+    writer_active = _canonical_writer_active(result_abi)
+    portable_tile = int(raw["parameters"]["elements_per_program"])
+    tile = portable_tile
+    if domain["capacity"] >= 128:
+        tile = max(tile, min(256, _next_power_of_two(domain["capacity"])))
+    call = {
         "partial_max": emit_storage_pointer(
             max_abi, str(partial_max["runtime_argument"])
         ),
@@ -1391,12 +1526,23 @@ def _paged_attention_combine_call(raw) -> dict[str, object]:
         "context_shards": int(attrs["split_count"]),
         "local_capacity": domain["capacity"],
         "active": domain["active"],
-        "writer_active": _canonical_writer_active(result_abi),
+        "writer_active": writer_active,
         "head": domain["global_by_kind"]["head"],
         "dimension": domain["global_by_kind"]["dim"],
         "result_offset": domain["offset"],
-        "tile": int(raw["parameters"]["elements_per_program"]),
+        "tile": tile,
+        "portable_tile": portable_tile,
     }
+    if shape[layout.index("seq")] == 1 and "attention_output_offsets" not in writer_active:
+        mode_domain = _attention_scalar_domain(result_abi, layout, "0")
+        mode_coordinates, mode_owner = state_access(partial_sum["abi"], True, mode_domain, "0")
+        call.update({
+            "partial_sum_mode_owner": mode_owner,
+            "partial_sum_mode_offset": emit_local_scalar_offset(partial_sum["abi"], mode_coordinates),
+            "partial_sum_mode_active": mode_domain["active"],
+            "compact_context_shards": _compact_context_shards(int(attrs["split_count"])),
+        })
+    return call
 
 
 def _paged_attention_gated_combine_call(raw) -> dict[str, object]:

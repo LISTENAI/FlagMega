@@ -104,9 +104,74 @@ def _implementation(
     )
 
 
+def _rms_glu_pipeline(fusion, block_k, capacity):
+    tile_n = 16
+    lhs_extent = 2048
+    weight_shape = (capacity, block_k // 16, tile_n // 8, 2, 64)
+    return _implementation(
+        f"tir.dense_matmul_glu.{fusion}_tma_bk{block_k}_c{capacity}",
+        "dense_matmul_glu",
+        "packed_tensor_descriptor_smem_pipeline_gemv",
+        {
+            "block_k": block_k,
+            "tile_n": tile_n,
+            "num_stages": capacity + 1,
+            "reduction_group": 128,
+            "consumer_warps": 8,
+            "worker_width": 32,
+            "producer_warps": 1,
+            "producer_registers": 24,
+            "paired_weight_fields": True,
+            "descriptor_kind": "table",
+            "lhs_stage_extent": lhs_extent,
+        },
+        contract={
+            "input_kind": "packed",
+            "fusion": fusion,
+            "packed_layout": "k_major_n8_k16",
+            "requires_full_reduction_tiles": True,
+            "requires_contiguous_local_tiles": True,
+            "supports_masked_output_tiles": True,
+            "required_local_reduction_extent": lhs_extent,
+            "norm_math_modes": ("fast",),
+        },
+        requires=("tma", "warp_specialize"),
+        facts={
+            "host_tensor_descriptor": True,
+            "host_tensor_descriptor_table": True,
+            "transfer_pipeline": True,
+            "complete_consumer_lhs_stage": True,
+            "paired_weight_transfer": True,
+        },
+        shared_workspaces=(
+            TIRSharedWorkspaceDescriptor("gate_stage", tensor_type("bfloat16", weight_shape), 128,
+                                         matrix_compatible=True),
+            TIRSharedWorkspaceDescriptor("up_stage", tensor_type("bfloat16", weight_shape), 128,
+                                         matrix_compatible=True),
+            TIRSharedWorkspaceDescriptor("lhs_stage", tensor_type("bfloat16", (1, lhs_extent)), 128,
+                                         matrix_compatible=True),
+        ),
+        transfer_pipeline=TIRTransferPipelineContract(
+            (TIRTransferPipelineChannel(
+                "weight",
+                source_argument_indices=(3, 4),
+                shared_workspace_indices=(0, 1),
+                source_alignment_bytes=16,
+            ),),
+            consumer_shared_workspace_indices=(2,),
+            capacity=capacity,
+        ),
+    )
+
+
 def portable_triton_implementation_model() -> TritonImplementationModel:
     """Describe implemented SM90 variants without putting machine knobs in rules."""
 
+    rms_glu = tuple(
+        _rms_glu_pipeline(fusion, block_k, capacity)
+        for fusion in ("explicit_rms", "explicit_partial_rms")
+        for block_k, capacity in ((512, 3), (512, 4), (1024, 2), (1024, 3))
+    )
     cooperative = ("cooperative_grid",)
     implementations = (
         *gdn_state_pipeline_implementations(),
@@ -1524,6 +1589,7 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
                 capacity=2,
             ),
         ),
+        *rms_glu,
         _implementation(
             "tir.dense_matmul_glu."
             "packed_tensor_descriptor_table_paired_smem_pipeline_inline_gemv",
@@ -1982,14 +2048,14 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
                 capacity=2,
             ),
         ),
-        _implementation(
-            "tir.paged_attention_partial.mma_tma_smem_pipeline",
+        *(_implementation(
+            f"tir.paged_attention_partial.mma_tma_smem_pipeline{suffix}",
             "paged_attention_partial",
             "mma_tma_smem_pipeline",
             {
                 "block_m": 1,
-                "block_n": 64,
-                "block_k": 128,
+                "block_n": block_n,
+                "block_k": head_dim,
                 "num_stages": 2,
                 "consumer_warps": 8,
                 "worker_width": 32,
@@ -2007,7 +2073,7 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
                 # owner-local head count that is a whole sub-block of one KV
                 # group is served by this implementation's single KV stream.
                 "requires_local_query_heads_within_one_kv_group": True,
-                "required_scalar_head_dim": 128,
+                "required_scalar_head_dim": head_dim,
             },
             requires=("tma", "warp_specialize", "mma_v3"),
             facts={
@@ -2018,13 +2084,13 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
             shared_workspaces=(
                 TIRSharedWorkspaceDescriptor(
                     "key_stage",
-                    tensor_type("bfloat16", (2, 1, 1, 64, 1, 128)),
+                    tensor_type("bfloat16", (2, 1, 1, block_n, 1, head_dim)),
                     128,
                     matrix_compatible=True,
                 ),
                 TIRSharedWorkspaceDescriptor(
                     "value_stage",
-                    tensor_type("bfloat16", (2, 1, 1, 64, 1, 128)),
+                    tensor_type("bfloat16", (2, 1, 1, block_n, 1, head_dim)),
                     128,
                     matrix_compatible=True,
                 ),
@@ -2048,7 +2114,7 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
                 ),
                 capacity=2,
             ),
-        ),
+        ) for suffix, head_dim, block_n in (("", 128, 64), ("_d64", 64, 32))),
         _implementation(
             "tir.qkv_parallel_linear.packed_fused_gemv",
             "qkv_parallel_linear",
@@ -2118,6 +2184,25 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
     staged = next(value for value in implementations if value.id == (
         "tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats_lhs8192"
     ))
+    # Short reductions can reuse a compact resident LHS and a smaller weight ring.
+    short_staged = replace(
+        staged,
+        id=("tir.dense_matmul."
+            "packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats_bk512_lhs2048"),
+        parameters={
+            **staged.parameters,
+            "block_k": 512,
+            "reduction_group": 128,
+            "lhs_stage_extent": 2048,
+            "lhs_copy_kind": "sync",
+        },
+        shared_workspaces=(
+            replace(staged.shared_workspaces[0], type=tensor_type("bfloat16", (3, 32, 2, 2, 64))),
+            replace(staged.shared_workspaces[1], type=tensor_type("bfloat16", (1, 2048))),
+        ),
+        transfer_pipeline=replace(staged.transfer_pipeline, capacity=3),
+    )
+    implementations += (short_staged,)
     from .nvidia.ops.matmul.dense_lhs_staging import dense_lhs_staging_implementations
     implementations += dense_lhs_staging_implementations(next(
         value for value in implementations if value.id == (
@@ -2236,6 +2321,7 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
             "tir.dense_matmul.mma_scalar",
         ),
         "dense_matmul_glu": (
+            *(implementation.id for implementation in rms_glu),
             "tir.dense_matmul_glu."
             "packed_tensor_descriptor_table_paired_smem_pipeline_inline_gemv",
             "tir.dense_matmul_glu."
@@ -2276,6 +2362,7 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
         ),
         "paged_attention_partial": (
             "tir.paged_attention_partial.mma_tma_smem_pipeline",
+            "tir.paged_attention_partial.mma_tma_smem_pipeline_d64",
             *attention_preferences["paged_attention_partial"],
         ),
     }
@@ -2288,7 +2375,7 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
             "packed_k_major_gemv", "packed_tensor_descriptor_smem_pipeline_gemv"}
         else implementation for implementation in implementations
     )
-    return TritonImplementationModel(implementations, preferences, "nvidia-sm90/v45")
+    return TritonImplementationModel(implementations, preferences, "nvidia-sm90/v46")
 
 
 # Block-scaled FP8 MMA variants that have kernel templates only on some

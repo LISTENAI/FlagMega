@@ -1,0 +1,140 @@
+{% import "kernels/matmul/sm90_pdl_gemv/_pdl_common.py.jinja" as common %}
+{% macro stream_step(call) -%}
+{% if call.warp_norm %}
+norm_tile = {{ call.symbol }}_norm_tile(x, norm_weight, lane_k + (step - 1) * BK, inverse, K, BK, BIAS)
+{% else %}
+norm_tile = {{ call.symbol }}_shared(shared, lane_k + (step - 1) * BK, K, BK)
+{% endif %}
+following = {{ call.symbol }}_weight(weight, rows_2d, cols + step * BK, N, K, TN, BK, layout, CACHE_MODE)
+value = tle.gpu.set_layout(norm_tile[None, :], layout).to(tl.float32)
+acc = tl.fma(value, current.to(tl.float32), acc)
+current = following
+{%- endmacro %}
+{% for call in render_calls if call.family == "sm90_pdl_gemv" and call.variant == "rms_lm_head_argmax" %}
+{{ common.helpers(call.symbol, call.single_round_norm | default(false)) }}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    N: tl.constexpr = {{ call.n }}
+    PDL: tl.constexpr = {{ call.use_pdl }}
+    partial_max, partial_index = {{ call.partial_max }}, {{ call.partial_index }}
+{% if call.phase == "merge" %}
+    P: tl.constexpr = {{ call.partials }}
+    packed: tl.constexpr = triton.next_power_of_2(P)
+    layout: tl.constexpr = tle.gpu.BlockEncoding([1], [32], [4], [0])
+    offsets = tle.gpu.set_layout(tl.arange(0, packed), layout)
+    if PDL:
+        {{ call.symbol }}_gdc_wait()
+{% if call.work_queue %}
+    tl.store({{ call.tile_counter }}, 0)
+{% endif %}
+{% if (call.sharded_sum_input | default(false)) and (call.clear_merge_shards | default(true)) %}
+    tl.store({{ call.sum_sq_input }} + tl.arange(0, 32), 0)
+{% endif %}
+    values = tl.load(partial_max + offsets, offsets < P, -float("inf"))
+    indices = tl.load(partial_index + offsets, offsets < P, N)
+    _, index = tl.reduce((values, indices), 0, {{ call.symbol }}_argmax)
+    if PDL:
+        {{ call.symbol }}_gdc_launch_dependents()
+    tl.store({{ call.token }}, index.to(tl.int32))
+{% else %}
+    K: tl.constexpr = {{ call.k }}
+    TN: tl.constexpr = {{ call.tile_n }}
+    BK: tl.constexpr = {{ call.block_k }}
+    W: tl.constexpr = {{ call.num_warps }}
+    EPS: tl.constexpr = {{ call.epsilon }}
+    BIAS: tl.constexpr = {{ call.weight_bias }}
+    UNROLL: tl.constexpr = {{ call.unroll }}
+    CACHE_MODE: tl.constexpr = {{ call.cache_mode | tojson }}
+    PREFETCH: tl.constexpr = min(4, max(1, {{ call.prefetch_k }}))
+    steps: tl.constexpr = triton.cdiv(K, BK)
+    x, norm_weight, weight, out = {{ call.x }}, {{ call.norm_weight }}, {{ call.weight }}, {{ call.out }}
+{{ common.tile() }}
+{% if not call.warp_norm %}
+{{ common.norm_prefetch(call.symbol) }}
+{% endif %}
+    current = {{ call.symbol }}_weight(weight, rows_2d, cols, N, K, TN, BK, layout, CACHE_MODE)
+{% for name in ("second", "third", "fourth") %}
+    if PREFETCH >= {{ loop.index + 1 }} and steps > {{ loop.index }}:
+        {{ name }} = {{ call.symbol }}_weight(weight, rows_2d, cols + {{ "" if loop.first else loop.index ~ " * " }}BK, N, K, TN, BK, layout, CACHE_MODE)
+{% endfor %}
+    if PDL:
+        {{ call.symbol }}_gdc_wait()
+{% if call.release_mode == "early" %}
+        {{ call.symbol }}_gdc_launch_dependents()
+{% endif %}
+{% if call.warp_norm %}
+{{ common.norm_inverse(call) }}
+{% else %}
+{{ common.norm_shared(call) }}
+{% endif %}
+    best = tle.gpu.set_layout(tl.full((TN,), -float("inf"), tl.float32), n_layout)
+    indices = tle.gpu.set_layout(tl.full((TN,), N, tl.int32), n_layout)
+{{ common.persistent_grid(call) }}
+    tile = tl.program_id(0)
+    while tile < tiles:
+        rows = tile * TN + lane_n
+        rows_2d = tle.gpu.set_layout(rows[:, None], layout)
+{{ common.next_tile(call) | indent(4, true) }}
+{{ common.release(call, "final_tile", "next_tile >= tiles") | indent(4, true) }}
+        acc = tle.gpu.set_layout(tl.zeros((TN, BK), tl.float32), layout)
+        first_step: tl.constexpr = min(PREFETCH, steps)
+{% for name in ("second", "third", "fourth") %}
+        if first_step >= {{ loop.index + 1 }}:
+{% set norm_cols = "lane_k" if loop.first else "lane_k + " ~ ("" if loop.index0 == 1 else loop.index0 ~ " * ") ~ "BK" %}
+{% if call.warp_norm %}
+            norm_tile = {{ call.symbol }}_norm_tile(x, norm_weight, {{ norm_cols }}, inverse, K, BK, BIAS)
+{% else %}
+            norm_tile = {{ call.symbol }}_shared(shared, {{ norm_cols }}, K, BK)
+{% endif %}
+            value = tle.gpu.set_layout(norm_tile[None, :], layout).to(tl.float32)
+            acc = tl.fma(value, current.to(tl.float32), acc)
+            current = {{ name }}
+{% endfor %}
+        start: tl.constexpr = first_step
+{{ common.stream(call, stream_step(call), "next_tile >= tiles") | indent(4, true) }}
+{{ common.release(call, "late", "next_tile >= tiles") | indent(4, true) }}
+{% if call.warp_norm %}
+        norm_tile = {{ call.symbol }}_norm_tile(x, norm_weight, lane_k + (steps - 1) * BK, inverse, K, BK, BIAS)
+{% else %}
+        norm_tile = {{ call.symbol }}_shared(shared, lane_k + (steps - 1) * BK, K, BK)
+{% endif %}
+        value = tle.gpu.set_layout(norm_tile[None, :], layout).to(tl.float32)
+        acc = tl.fma(value, current.to(tl.float32), acc)
+{{ common.release(call, "post_fma", "next_tile >= tiles") | indent(4, true) }}
+        next_rows = tle.gpu.set_layout((next_tile * TN + lane_n)[:, None], layout)
+        if next_tile < tiles:
+            current = {{ call.symbol }}_weight(weight, next_rows, cols, N, K, TN, BK, layout, CACHE_MODE)
+        logits = tl.sum(acc, 1)
+{% for name in ("second", "third", "fourth") %}
+        if next_tile < tiles and PREFETCH >= {{ loop.index + 1 }} and steps > {{ loop.index }}:
+            {{ name }} = {{ call.symbol }}_weight(weight, next_rows, cols + {{ "" if loop.first else loop.index ~ " * " }}BK, N, K, TN, BK, layout, CACHE_MODE)
+{% endfor %}
+        tl.store(out + rows, logits, rows < N, eviction_policy="evict_first")
+        best, indices = {{ call.symbol }}_argmax(best, indices, tl.where(rows < N, logits, -float("inf")),
+                                                tl.where(rows < N, rows, N))
+        tile = next_tile
+    maximum, index = tl.reduce((best, indices), 0, {{ call.symbol }}_argmax)
+    tl.store(partial_max + tl.program_id(0), maximum, eviction_policy="evict_last")
+    tl.store(partial_index + tl.program_id(0), index, eviction_policy="evict_last")
+{% if call.inline_merge | default(false) %}
+    # The scalar atomic contributes one arrival per CTA. The last CTA acquires
+    # all previous publications through the counter's read-modify-write sequence.
+    tl.debug_barrier()
+    {{ call.symbol }}_fence_acq_rel_gpu()
+    arrived = tl.atomic_add({{ call.head_arrival }}, 1, sem="acq_rel", scope="gpu")
+    if arrived == P - 1:
+        tl.debug_barrier()
+        merge_layout: tl.constexpr = tle.gpu.BlockEncoding([1], [32], [W], [0])
+        offsets = tle.gpu.set_layout(tl.arange(0, triton.next_power_of_2(P)), merge_layout)
+        row_values = tl.load(partial_max + offsets, offsets < P, -float("inf"), cache_modifier=".cg")
+        row_indices = tl.load(partial_index + offsets, offsets < P, N, cache_modifier=".cg")
+        _, winner = tl.reduce((row_values, row_indices), 0, {{ call.symbol }}_argmax)
+        tl.store({{ call.token }}, winner.to(tl.int32))
+        tl.store({{ call.tile_counter }}, 0)
+{% if (call.sharded_sum_input | default(false)) and (call.clear_merge_shards | default(true)) %}
+        tl.store({{ call.sum_sq_input }} + tl.arange(0, 32), 0)
+{% endif %}
+        tl.store({{ call.head_arrival }}, 0)
+{% endif %}
+{% endif %}
+{% endfor %}

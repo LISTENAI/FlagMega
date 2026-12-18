@@ -91,13 +91,14 @@ def test_published_kv_data_fence_dominates_both_tma_issuers(options):
     fences = data_proxy_fences(producer)
     assert len(fences) == 1, "Generic KV publication has no async-global data proxy bridge"
     fence, = fences
-    # An unconditional role-level operation covers each lane that might be
-    # elected separately to issue K or V. It is not inside a tile/phase branch.
-    assert any(isinstance(stmt, ast.Expr) and stmt.value is fence for stmt in producer.body)
+    # The active-context branch must fence before either elected TMA issuer.
+    active = next(stmt for stmt in producer.body
+                  if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "token_begin < token_end")
+    assert any(isinstance(stmt, ast.Expr) and stmt.value is fence for stmt in active.body)
     assert "~{memory}" in ast.literal_eval(fence.args[1])
     assert ast.literal_eval(next(k.value for k in fence.keywords if k.arg == "is_pure")) is False
-    descriptors = calls(producer, "tle.gpu.tensor_map_fenceproxy_acquire")
-    copies = calls(producer, "tle.gpu.copy")
+    descriptors = calls(active, "tle.gpu.tensor_map_fenceproxy_acquire")
+    copies = calls(active, "tle.gpu.copy")
     assert len(descriptors) == 2 and len(copies) == 2
     assert all(fence.lineno < node.lineno for node in (*descriptors, *copies))
     assert {ast.unparse(node.args[0]) for node in descriptors} == {"key_descriptor", "value_descriptor"}

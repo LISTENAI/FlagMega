@@ -1,0 +1,485 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+{% import "entrypoints/_pdl.py.jinja" as pdl %}
+
+{% macro tile_pointers(call, tile, indent) %}
+{{ indent }}row = {{ tile }} * TILE_N
+{{ indent }}matrix = tl.where(row < N_Q, {{ call.q_weight }},
+{{ indent }}                  tl.where(row < N_Q + N_K, {{ call.k_weight }}, {{ call.v_weight }}))
+{{ indent }}output = tl.where(row < N_Q, {{ call.q }}, tl.where(row < N_Q + N_K, {{ call.k }}, {{ call.v }}))
+{{ indent }}row = tl.where(row < N_Q, row, tl.where(row < N_Q + N_K, row - N_Q, row - N_Q - N_K))
+{{ indent }}weight_ptr = matrix + (row + local_row[:, None]) * WIDTH
+{% endmacro %}
+
+{% macro weight(name, step, indent) %}
+{{ indent }}cols = k + {{ step }} * BLOCK_K
+{{ indent }}if WIDTH % BLOCK_K == 0:
+{{ indent }}    {{ name }} = tl.load(weight_ptr + cols[None, :], eviction_policy="evict_first")
+{{ indent }}else:
+{{ indent }}    {{ name }} = tl.load(weight_ptr + cols[None, :], cols[None, :] < WIDTH, 0,
+{{ indent }}                       eviction_policy="evict_first")
+{% endmacro %}
+
+{% macro release_mid_k(final, release_mode, step, indent) %}
+{% if final and launch_pdl | default(false) and release_mode == "mid_k" %}
+{# Release after two 512-element chunks, even when the dot uses smaller subtiles. #}
+{{ indent }}if {{ step }} == min(max(1, 1024 // BLOCK_K) - 1, K_STEPS - 1):
+{{ pdl.launch_dependents() | trim | indent(indent | length + 4, true) }}
+{% endif %}
+{% endmacro %}
+
+{% macro dot(call, final, indent, release_mode) %}
+{{ indent }}acc = tle.gpu.set_layout(tl.full((TILE_N, BLOCK_K), 0, tl.float32), layout)
+{% if call.parameters.prefetch_k | default(1) > 2 %}
+{{ indent }}for step in tl.static_range(PREFETCH_K):
+{{ indent }}    norm_tile = tl.load(shared + k + step * BLOCK_K).to(tl.float32)
+{{ indent }}    acc = tl.fma(norm_tile[None, :], prefetched[step].to(tl.float32), acc)
+{{ release_mid_k(final, release_mode, "step", indent ~ "    ") }}
+{% if final and launch_pdl | default(false) and release_mode == "late" %}
+{{ pdl.launch_dependents() }}
+{% endif %}
+{{ indent }}for step in tl.range(PREFETCH_K, K_STEPS, loop_unroll_factor={{ call.parameters.unroll | default(1) }}):
+{{ weight("following", "step", indent ~ "    ") }}
+{{ indent }}    norm_tile = tl.load(shared + k + step * BLOCK_K).to(tl.float32)
+{{ indent }}    acc = tl.fma(norm_tile[None, :], following.to(tl.float32), acc)
+{{ release_mid_k(final, release_mode, "step", indent ~ "    ") }}
+{% else %}
+{% if call.parameters.prefetch_k | default(1) == 2 %}
+{{ indent }}if K_STEPS > 1:
+{{ indent }}    norm_tile = tl.load(shared + k).to(tl.float32)
+{{ indent }}    acc = tl.fma(norm_tile[None, :], current.to(tl.float32), acc)
+{{ release_mid_k(final, release_mode, "0", indent ~ "    ") }}
+{{ indent }}    current = second
+{% endif %}
+{{ indent }}for step in tl.range(FIRST_STEP, K_STEPS - 2, loop_unroll_factor={{ call.parameters.unroll | default(1) }}):
+{{ weight("following", "(step + 1)", indent ~ "    ") }}
+{{ indent }}    norm_tile = tl.load(shared + k + step * BLOCK_K).to(tl.float32)
+{{ indent }}    acc = tl.fma(norm_tile[None, :], current.to(tl.float32), acc)
+{{ release_mid_k(final, release_mode, "step", indent ~ "    ") }}
+{{ indent }}    current = following
+{{ indent }}if K_STEPS - FIRST_STEP >= 2:
+{{ weight("following", "(K_STEPS - 1)", indent ~ "    ") }}
+{% if final and launch_pdl | default(false) and release_mode == "late" %}
+{{ pdl.launch_dependents() }}
+{% endif %}
+{{ indent }}if K_STEPS - FIRST_STEP >= 2:
+{{ indent }}    norm_tile = tl.load(shared + k + (K_STEPS - 2) * BLOCK_K).to(tl.float32)
+{{ indent }}    acc = tl.fma(norm_tile[None, :], current.to(tl.float32), acc)
+{{ release_mid_k(final, release_mode, "K_STEPS - 2", indent ~ "    ") }}
+{{ indent }}    current = following
+{{ indent }}norm_tile = tl.load(shared + k + (K_STEPS - 1) * BLOCK_K).to(tl.float32)
+{{ indent }}acc = tl.fma(norm_tile[None, :], current.to(tl.float32), acc)
+{{ release_mid_k(final, release_mode, "K_STEPS - 1", indent) }}
+{% endif %}
+{{ indent }}tl.store(output + row + local_row, tl.sum(acc, 1).to(tl.bfloat16), eviction_policy="evict_last")
+{% endmacro %}
+
+{% macro prefetch(call, indent) %}
+{% if call.parameters.prefetch_k | default(1) > 2 %}
+{{ indent }}prefetched = ()
+{{ indent }}for step in tl.static_range(PREFETCH_K):
+{{ weight("tile_weight", "step", indent ~ "    ") }}
+{{ indent }}    prefetched += (tile_weight,)
+{% else %}
+{{ weight("current", "0", indent) }}
+{% if call.parameters.prefetch_k | default(1) == 2 %}
+{{ indent }}if K_STEPS > 1:
+{{ weight("second", "1", indent ~ "    ") }}
+{% endif %}
+{% endif %}
+{% endmacro %}
+
+{% macro paired_pointers(call, tile, indent) %}
+{{ indent }}row = {{ tile }} * TILE_N
+{{ indent }}section = tl.where(row < N_Q, 0, tl.where(row < N_Q + N_K, 1, 2))
+{{ indent }}matrix = tl.where(section == 0, {{ call.q_weight }},
+{{ indent }}                  tl.where(section == 1, {{ call.k_weight }}, {{ call.v_weight }}))
+{{ indent }}pair = tl.where(section == 0, row, tl.where(section == 1, row - N_Q, row - N_Q - N_K)) // 2
+{{ indent }}pair = pair + local_row
+{{ indent }}head_base = pair // PAIRS_PER_HEAD * HEAD_DIM
+{{ indent }}p = pair % PAIRS_PER_HEAD
+{{ indent }}if ROTARY_DIM == HEAD_DIM:
+{{ indent }}    d0 = p
+{{ indent }}    d1 = p + HALF
+{{ indent }}else:
+{{ indent }}    d0 = tl.where(p < HALF, p, ROTARY_DIM + 2 * (p - HALF))
+{{ indent }}    d1 = tl.where(p < HALF, p + HALF, d0 + 1)
+{{ indent }}row0, row1 = head_base + d0, head_base + d1
+{{ indent }}weight_ptr0 = matrix + (row0[:, None] * WIDTH + k[None, :])
+{{ indent }}weight_ptr1 = matrix + (row1[:, None] * WIDTH + k[None, :])
+{% endmacro %}
+
+{% macro paired_weights(name, step, indent) %}
+{{ indent }}ptr0 = weight_ptr0 + {{ step }} * BLOCK_K
+{{ indent }}ptr1 = weight_ptr1 + {{ step }} * BLOCK_K
+{{ indent }}if STREAM:
+{{ indent }}    {{ name }} = (_pdl_qkv_weight(ptr0, LOAD_POLICY), _pdl_qkv_weight(ptr1, LOAD_POLICY))
+{{ indent }}elif WIDTH % BLOCK_K == 0:
+{{ indent }}    {{ name }} = (tl.load(ptr0, eviction_policy="evict_first"),
+{{ indent }}                  tl.load(ptr1, eviction_policy="evict_first"))
+{{ indent }}else:
+{{ indent }}    cols = k + {{ step }} * BLOCK_K
+{{ indent }}    {{ name }} = (tl.load(ptr0, cols[None, :] < WIDTH, 0, eviction_policy="evict_first"),
+{{ indent }}                  tl.load(ptr1, cols[None, :] < WIDTH, 0, eviction_policy="evict_first"))
+{% endmacro %}
+
+{% macro paired_prefetch(call, indent) %}
+{% if call.parameters.prefetch_k | default(1) > 2 %}
+{{ indent }}prefetched = ()
+{{ indent }}for step in tl.static_range(PREFETCH_K):
+{{ paired_weights("weights", "step", indent ~ "    ") }}
+{{ indent }}    prefetched += (weights,)
+{% else %}
+{{ paired_weights("current", "0", indent) }}
+{% if call.parameters.prefetch_k | default(1) == 2 %}
+{{ indent }}if K_STEPS > 1:
+{{ paired_weights("second", "1", indent ~ "    ") }}
+{% endif %}
+{% endif %}
+{% endmacro %}
+
+{% macro paired_fma(call, weights, step, indent, register_norm) %}
+{% if register_norm %}
+{{ indent }}nc = k + {{ step }} * BLOCK_K
+{{ indent }}xv = tl.load({{ "embedding_row" if call.startup_embedding is defined else call.hidden }} + nc, nc < WIDTH, 0, eviction_policy="evict_last").to(tl.float32)
+{{ indent }}nw = tl.load({{ call.norm_weight }} + nc, nc < WIDTH, 0, eviction_policy="evict_last").to(tl.float32)
+{{ indent }}norm = xv * inv_rms
+{% if call.single_round_qkv | default(false) %}
+{{ indent }}x = norm * nw
+{% else %}
+{% if call.round_before_scale %}
+{{ indent }}norm = norm.to(tl.bfloat16).to(tl.float32)
+    {% endif %}
+{{ indent }}x = (norm * nw).to(tl.bfloat16).to(tl.float32)
+{% endif %}
+{% else %}
+{{ indent }}x = tl.load(shared + k + {{ step }} * BLOCK_K).to(tl.float32)
+{% endif %}
+{{ indent }}acc0 = tl.fma(x[None, :], {{ weights }}[0].to(tl.float32), acc0)
+{{ indent }}acc1 = tl.fma(x[None, :], {{ weights }}[1].to(tl.float32), acc1)
+{% endmacro %}
+
+{% macro paired_dot(call, final, indent, release_mode, tile_expr, register_norm) %}
+{{ indent }}acc0 = tle.gpu.set_layout(tl.full((PAIRS_PER_TILE, BLOCK_K), 0, tl.float32), layout)
+{{ indent }}acc1 = tle.gpu.set_layout(tl.full((PAIRS_PER_TILE, BLOCK_K), 0, tl.float32), layout)
+{% if call.parameters.prefetch_k | default(1) > 2 %}
+{{ indent }}for step in tl.static_range(FIRST_STEP):
+{{ paired_fma(call, "prefetched[step]", "step", indent ~ "    ", register_norm) }}
+{{ release_mid_k(final, release_mode, "step", indent ~ "    ") }}
+{{ indent }}current = prefetched[FIRST_STEP]
+{{ indent }}if PREFETCH_K < K_STEPS:
+{{ indent }}    for step in tl.range(FIRST_STEP, K_STEPS - 1, loop_unroll_factor={{ call.parameters.unroll | default(1) }}):
+{{ paired_weights("following", "(step + 1)", indent ~ "        ") }}
+{{ paired_fma(call, "current", "step", indent ~ "        ", register_norm) }}
+{{ release_mid_k(final, release_mode, "step", indent ~ "        ") }}
+{{ indent }}        current = following
+{% if final and launch_pdl | default(false) and release_mode == "late" %}
+{{ pdl.launch_dependents() }}
+{% endif %}
+{{ paired_fma(call, "current", "(K_STEPS - 1)", indent, register_norm) }}
+{{ release_mid_k(final, release_mode, "K_STEPS - 1", indent) }}
+{% else %}
+{% if call.parameters.prefetch_k | default(1) == 2 %}
+{{ indent }}if K_STEPS > 1:
+{{ paired_fma(call, "current", "0", indent ~ "    ", register_norm) }}
+{{ release_mid_k(final, release_mode, "0", indent ~ "    ") }}
+{{ indent }}    current = second
+{% endif %}
+{{ indent }}for step in tl.range(FIRST_STEP, K_STEPS - 2, loop_unroll_factor={{ call.parameters.unroll | default(1) }}):
+{{ paired_weights("following", "(step + 1)", indent ~ "    ") }}
+{{ paired_fma(call, "current", "step", indent ~ "    ", register_norm) }}
+{{ release_mid_k(final, release_mode, "step", indent ~ "    ") }}
+{{ indent }}    current = following
+{{ indent }}if K_STEPS - FIRST_STEP >= 2:
+{{ paired_weights("following", "(K_STEPS - 1)", indent ~ "    ") }}
+{% if final and launch_pdl | default(false) and release_mode == "late" %}
+{{ pdl.launch_dependents() }}
+{% endif %}
+{{ indent }}if K_STEPS - FIRST_STEP >= 2:
+{{ paired_fma(call, "current", "(K_STEPS - 2)", indent ~ "    ", register_norm) }}
+{{ release_mid_k(final, release_mode, "K_STEPS - 2", indent ~ "    ") }}
+{{ indent }}    current = following
+{{ paired_fma(call, "current", "(K_STEPS - 1)", indent, register_norm) }}
+{{ release_mid_k(final, release_mode, "K_STEPS - 1", indent) }}
+{% endif %}
+{% if call.single_round_qkv | default(false) %}
+{{ indent }}y0 = tl.sum(acc0, 1)
+{{ indent }}y1 = tl.sum(acc1, 1)
+{% else %}
+{{ indent }}y0 = tl.sum(acc0, 1).to(tl.bfloat16).to(tl.float32)
+{{ indent }}y1 = tl.sum(acc1, 1).to(tl.bfloat16).to(tl.float32)
+{% endif %}
+{% if tile_expr == "tl.program_id(0)" %}
+{# Reload the CTA index after the reduction so LLVM cannot reuse the weight indices. #}
+{{ indent }}out_tile = tl.inline_asm_elementwise("mov.u32 $0, %ctaid.x;", constraints="=r", args=[],
+{{ indent }}                                     dtype=tl.int32, is_pure=False, pack=1)
+{{ indent }}out_row = out_tile * TILE_N
+{% else %}
+{{ indent }}out_row = {{ tile_expr }} * TILE_N
+{% endif %}
+{{ indent }}out_section = tl.where(out_row < N_Q, 0, tl.where(out_row < N_Q + N_K, 1, 2))
+{{ indent }}out_pair = tl.where(out_section == 0, out_row, tl.where(out_section == 1, out_row - N_Q, out_row - N_Q - N_K)) // 2
+{{ indent }}out_pair = out_pair + local_row
+{{ indent }}out_head_base = out_pair // PAIRS_PER_HEAD * HEAD_DIM
+{{ indent }}out_p = out_pair % PAIRS_PER_HEAD
+{{ indent }}if ROTARY_DIM == HEAD_DIM:
+{{ indent }}    out_d0 = out_p
+{{ indent }}    out_d1 = out_p + HALF
+{{ indent }}else:
+{{ indent }}    out_d0 = tl.where(out_p < HALF, out_p, ROTARY_DIM + 2 * (out_p - HALF))
+{{ indent }}    out_d1 = tl.where(out_p < HALF, out_p + HALF, out_d0 + 1)
+{{ indent }}out_row0, out_row1 = out_head_base + out_d0, out_head_base + out_d1
+{{ indent }}pos = tl.load({{ call.seq_lens }}, eviction_policy="evict_last")
+{{ indent }}is_rotary = (out_section < 2) & (out_p < HALF)
+{% if call.startup_embedding is defined %}
+{{ indent }}position = pos.to(tl.float32)
+{{ indent }}frequency = tl.full((PAIRS_PER_TILE,), {{ call.startup_rotary.inverse_frequencies[0] }}, tl.float32)
+{% for frequency in call.startup_rotary.inverse_frequencies[1:] %}
+{{ indent }}frequency = tl.where(out_p == {{ loop.index }}, {{ frequency }}, frequency)
+{% endfor %}
+{% if call.startup_rotary.bounded_accurate %}
+{{ indent }}cos0, sin0 = {{ call.symbol }}__bounded_sincos(tl.where(is_rotary, position * frequency, 0.0))
+{% elif call.startup_rotary.math_mode == "accurate" %}
+{{ indent }}cos0, sin0 = libdevice.cos(position * frequency), libdevice.sin(position * frequency)
+{% else %}
+{{ indent }}cos0, sin0 = libdevice.fast_cosf(position * frequency), libdevice.fast_sinf(position * frequency)
+{% endif %}
+{{ indent }}cos0 *= {{ call.startup_rotary.attention_scaling }}
+{{ indent }}sin0 *= {{ call.startup_rotary.attention_scaling }}
+{{ indent }}cos1, sin1 = cos0, sin0
+{{ indent }}publish = (out_section == 0) & (out_row0 < HEAD_DIM)
+{{ indent }}tl.store({{ call.cosine }} + out_d0, cos0, publish, eviction_policy="evict_last")
+{{ indent }}tl.store({{ call.sine }} + out_d0, sin0, publish, eviction_policy="evict_last")
+{{ indent }}tl.store({{ call.cosine }} + out_d1, cos1, publish, eviction_policy="evict_last")
+{{ indent }}tl.store({{ call.sine }} + out_d1, sin1, publish, eviction_policy="evict_last")
+{% else %}
+{{ indent }}cos0 = tl.load({{ call.cosine }} + out_d0, is_rotary, 1.0, eviction_policy="evict_last")
+{{ indent }}sin0 = tl.load({{ call.sine }} + out_d0, is_rotary, 0.0, eviction_policy="evict_last")
+{{ indent }}cos1 = tl.load({{ call.cosine }} + out_d1, is_rotary, 1.0, eviction_policy="evict_last")
+{{ indent }}sin1 = tl.load({{ call.sine }} + out_d1, is_rotary, 0.0, eviction_policy="evict_last")
+{% endif %}
+{{ indent }}page = tl.load({{ call.block_table }} + pos // PAGE_SIZE, eviction_policy="evict_last")
+{{ indent }}cache_slot = {{ call.cache }} + (page.to(tl.int64) * {{ call.num_layers }} + {{ call.layer_id }}) * (2 * VALUE_STRIDE)
+{{ indent }}cache_slot += pos % PAGE_SIZE * N_K
+{{ indent }}dst = tl.where(out_section == 0, {{ call.q }}, tl.where(out_section == 1, cache_slot, cache_slot + VALUE_STRIDE))
+{{ indent }}out0 = tl.where(is_rotary, y0 * cos0 - y1 * sin0, y0)
+{{ indent }}out1 = tl.where(is_rotary, y1 * cos1 + y0 * sin1, y1)
+{{ indent }}tl.store(dst + out_row0, out0.to(tl.bfloat16), eviction_policy="evict_last")
+{{ indent }}tl.store(dst + out_row1, out1.to(tl.bfloat16), eviction_policy="evict_last")
+{% endmacro %}
+
+{% if render_calls | selectattr("fused_rope_kv", "defined") | selectattr("fused_rope_kv") | list %}
+@triton.jit
+def _pdl_qkv_weight(ptr, policy: tl.constexpr):
+    if policy == "evict_first_l2_256b":
+        asm: tl.constexpr = "ld.global.L1::evict_first.L2::256B.v4.b32 {$0, $1, $2, $3}, [$4];"
+    elif policy == "no_alloc_l2_128b":
+        asm: tl.constexpr = "ld.global.L1::no_allocate.L2::128B.v4.b32 {$0, $1, $2, $3}, [$4];"
+    elif policy == "no_alloc_ef_128b":
+        asm: tl.constexpr = (
+            "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+            "ld.global.L1::no_allocate.L2::128B.L2::cache_hint.v4.b32 {$0, $1, $2, $3}, [$4], pol; }"
+        )
+    elif policy == "no_alloc_l2_256b":
+        asm: tl.constexpr = "ld.global.L1::no_allocate.L2::256B.v4.b32 {$0, $1, $2, $3}, [$4];"
+    elif policy == "no_alloc_ef_256b":
+        asm: tl.constexpr = (
+            "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+            "ld.global.L1::no_allocate.L2::256B.L2::cache_hint.v4.b32 {$0, $1, $2, $3}, [$4], pol; }"
+        )
+    else:
+        tl.static_assert(False, "Unsupported streaming weight load policy")
+    return tl.inline_asm_elementwise(
+        asm, constraints="=r,=r,=r,=r,l,l,l,l,l,l,l,l", args=[ptr],
+        dtype=tl.bfloat16, is_pure=False, pack=8,
+    )
+
+{% endif %}
+
+{% if render_calls | selectattr("pdl_layer_epoch", "defined") | list %}
+@triton.jit
+def _pdl_increment_epoch_u64(ptr):
+    tl.inline_asm_elementwise(
+        "{ .reg .u32 t; .reg .pred p; .reg .u64 old; "
+        "mov.u32 t, %tid.x; setp.eq.u32 p, t, 0; "
+        "@p atom.global.gpu.release.add.u64 old, [$1], 1; mov.u32 $0, 0; }",
+        constraints="=r,l,~{memory}", args=[ptr], dtype=tl.int32, is_pure=False, pack=1,
+    )
+{% endif %}
+
+{% for call in render_calls if call.family == "rms_qkv_proj" %}
+{% set startup = call.startup_embedding is defined %}
+{% set persistent = call.persistent | default(call.parameters.ctas_per_sm | default(None) is not none) %}
+{% set register_norm = call.fused_rope_kv | default(false) and call.parameters.norm_in_registers | default(false)
+    and not (startup and call.parameters.startup_shared_norm | default(false)) %}
+{% set chunk_norm = startup or register_norm or call.parameters.chunk_norm | default(call.parameters.tile_n >= 8) %}
+{% set release_mode = call.parameters.qkv_release_mode | default("early" if call.parameters.release_early | default(true) else "late") %}
+{% set rows_per_tile = (call.parameters.tile_n // 2) if call.fused_rope_kv | default(false) else call.parameters.tile_n %}
+{% set warps_n = [num_warps, rows_per_tile] | min %}
+{% set warps_k = num_warps // warps_n %}
+{% set eff_block_k = [call.width, call.parameters.block_k | default(512)] | min %}
+{% set k_per_lane = eff_block_k // (32 * warps_k) %}
+{% set spt_k = 8 if k_per_lane >= 8 else 4 if k_per_lane >= 4 else 2 if k_per_lane >= 2 else 1 %}
+{% if startup and call.startup_rotary.bounded_accurate %}
+{% include "kernels/attention/rotary_embedding/platforms/nvidia/sm90/bounded_sincos.py.jinja" %}
+{% endif %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    WIDTH: tl.constexpr = {{ call.width }}
+    PADDED_WIDTH: tl.constexpr = triton.next_power_of_2(WIDTH)
+    TILE_N: tl.constexpr = {{ call.parameters.tile_n }}
+    BLOCK_K: tl.constexpr = min(PADDED_WIDTH, {{ call.parameters.block_k | default(512) }})
+    K_STEPS: tl.constexpr = triton.cdiv(WIDTH, BLOCK_K)
+    NORM_BLOCK_K: tl.constexpr = min(PADDED_WIDTH, 512)
+    NORM_STEPS: tl.constexpr = triton.cdiv(WIDTH, NORM_BLOCK_K)
+    PREFETCH_K: tl.constexpr = min({{ call.parameters.prefetch_k | default(1) }}, K_STEPS)
+    FIRST_STEP: tl.constexpr = PREFETCH_K - 1
+    N_Q: tl.constexpr = {{ call.n_q }}
+    N_K: tl.constexpr = {{ call.n_k }}
+    {% if call.fused_rope_kv | default(false) %}
+    HEAD_DIM: tl.constexpr = {{ call.head_dim }}
+    ROTARY_DIM: tl.constexpr = {{ call.rotary_dim }}
+    HALF: tl.constexpr = ROTARY_DIM // 2
+    PAIRS_PER_HEAD: tl.constexpr = HEAD_DIM // 2
+    PAIRS_PER_TILE: tl.constexpr = TILE_N // 2
+    PAGE_SIZE: tl.constexpr = {{ call.block_size }}
+    VALUE_STRIDE: tl.constexpr = PAGE_SIZE * N_K
+    LOAD_POLICY: tl.constexpr = {{ call.parameters.load_policy | default("tl") | tojson }}
+    STREAM: tl.constexpr = {% if call.stream_weights | default(true) %}{{ spt_k }} == 8 and LOAD_POLICY != "tl" and BLOCK_K % 8 == 0 and WIDTH % BLOCK_K == 0{% else %}False{% endif +%}
+    {% endif %}
+    layout: tl.constexpr = tle.gpu.BlockEncoding([1, {{ spt_k }}], [1, 32], [{{ warps_n }}, {{ warps_k }}], [1, 0])
+    norm_layout: tl.constexpr = tle.gpu.BlockEncoding([8], [32], [{{ num_warps }}], [0])
+    tile = tl.program_id(0)
+    local_row = tle.gpu.set_layout(tl.arange(0, {{ "PAIRS_PER_TILE" if call.fused_rope_kv | default(false) else "TILE_N" }}),
+                                   tle.gpu.SlicedEncoding(1, layout))
+    k = tle.gpu.set_layout(tl.arange(0, BLOCK_K),
+                           tle.gpu.SlicedEncoding(0, layout))
+    {% if not chunk_norm %}
+    norm_cols = tle.gpu.set_layout(tl.arange(0, PADDED_WIDTH), norm_layout)
+    {% endif %}
+    {% if launch_pdl | default(false) and not call.pdl_prefetch_weights | default(true) %}
+{{ pdl.wait() }}
+    {% endif %}
+    {% if call.fused_rope_kv | default(false) %}
+{{ paired_pointers(call, "tile", "    ") }}
+{{ paired_prefetch(call, "    ") }}
+    {% else %}
+{{ tile_pointers(call, "tile", "    ") }}
+{{ prefetch(call, "    ") }}
+    {% endif %}
+    {% if not chunk_norm %}
+    norm_weight = tl.load({{ call.norm_weight }} + norm_cols, norm_cols < WIDTH, 0, eviction_policy="evict_last")
+    {% endif %}
+    {% if launch_pdl | default(false) and call.pdl_prefetch_weights | default(true) %}
+{{ pdl.wait() }}
+    {% endif %}
+    {% if call.pdl_layer_epoch is defined %}
+    if tl.program_id(0) == 0:
+        _pdl_increment_epoch_u64({{ call.pdl_layer_epoch }})
+    {% endif %}
+    {% if launch_pdl | default(false) and release_mode == "early" %}
+{{ pdl.launch_dependents() }}
+    {% endif %}
+    {% if startup %}
+    token_id = tl.load(_startup_ids).to(tl.int32)
+    tl.device_assert((token_id >= 0) & (token_id < {{ call.startup_embedding.vocab_size }}),
+                     "input id outside vocabulary")
+    embedding_row = _startup_rdata.to(tl.pointer_type(tl.bfloat16)) + token_id.to(tl.int64) * WIDTH
+    {% endif %}
+    {% if chunk_norm %}
+    {% set sharded = call.sum_sq_input is defined %}
+    {% set always_sharded = sharded and call.norm_shards_active is sameas true %}
+    {% if sharded %}
+        {% if not always_sharded %}
+    if {{ call.norm_shards_active }}:
+        {% endif %}
+        {% filter indent(4 if always_sharded else 8, true) %}
+shard_layout: tl.constexpr = tle.gpu.BlockEncoding([1], [32], [{{ num_warps }}], [0])
+shard = tle.gpu.set_layout(tl.arange(0, 32), shard_layout)
+sum_sq = tl.sum(tl.load({{ call.sum_sq_input }} + shard, eviction_policy="evict_last"), 0)
+        {% endfilter %}
+        {% if not always_sharded %}
+    else:
+        {% endif %}
+    {% endif %}
+    {% if not always_sharded %}
+    {% filter indent(8 if sharded else 4, true) %}
+norm_tile_cols = tle.gpu.set_layout(tl.arange(0, NORM_BLOCK_K), norm_layout)
+row_sq = tle.gpu.set_layout(tl.full((NORM_BLOCK_K,), 0.0, tl.float32), norm_layout)
+for ns in tl.static_range(NORM_STEPS):
+    nc = ns * NORM_BLOCK_K + norm_tile_cols
+    {% if startup %}
+    xv_bf16 = tl.load(embedding_row + nc, nc < WIDTH, 0, eviction_policy="evict_last")
+    if tl.program_id(0) == 0:
+        tl.store({{ call.hidden }} + nc, xv_bf16, nc < WIDTH, eviction_policy="evict_last")
+    xv = xv_bf16.to(tl.float32)
+    {% else %}
+    xv = tl.load({{ call.hidden }} + nc, nc < WIDTH, 0, eviction_policy="evict_last").to(tl.float32)
+    {% endif %}
+    row_sq = tl.fma(xv, xv, row_sq)
+sum_sq = tl.sum(row_sq, 0)
+    {% endfilter %}
+    {% endif %}
+    inv_rms = tl.rsqrt(sum_sq / WIDTH + {{ call.epsilon }})
+    {% if not register_norm %}
+    scratch = tle.gpu.alloc((PADDED_WIDTH,), tl.bfloat16, nv_mma_shared_layout=False)
+    shared = tle.gpu.local_ptr(scratch, (0,))
+    norm_tile_cols = tle.gpu.set_layout(tl.arange(0, NORM_BLOCK_K), norm_layout)
+    for ns in tl.static_range(NORM_STEPS):
+        nc = ns * NORM_BLOCK_K + norm_tile_cols
+        xv = tl.load({{ "embedding_row" if startup else call.hidden }} + nc, nc < WIDTH, 0, eviction_policy="evict_last").to(tl.float32)
+        nw = tl.load({{ call.norm_weight }} + nc, nc < WIDTH, 0, eviction_policy="evict_last").to(tl.float32)
+        norm = xv * inv_rms
+        {% if call.round_before_scale and not (call.single_round_qkv | default(false)) %}
+        norm = norm.to(tl.bfloat16).to(tl.float32)
+        {% endif %}
+        tl.store(shared + nc, (norm * nw).to(tl.bfloat16))
+    {% endif %}
+    {% else %}
+    x = tl.load({{ call.hidden }} + norm_cols, norm_cols < WIDTH, 0, eviction_policy="evict_last").to(tl.float32)
+    {% if call.sum_sq_input is defined %}
+    if {{ call.norm_shards_active }}:
+        shard_layout: tl.constexpr = tle.gpu.BlockEncoding([1], [32], [{{ num_warps }}], [0])
+        shard = tle.gpu.set_layout(tl.arange(0, 32), shard_layout)
+        sum_sq = tl.sum(tl.load({{ call.sum_sq_input }} + shard, eviction_policy="evict_last"), 0)
+    else:
+        sum_sq = tl.sum(x * x, 0)
+    {% else %}
+    sum_sq = tl.sum(x * x, 0)
+    {% endif %}
+    norm = x * tl.rsqrt(sum_sq / WIDTH + {{ call.epsilon }})
+    {% if call.round_before_scale and not (call.single_round_qkv | default(false)) %}
+    norm = norm.to(tl.bfloat16).to(tl.float32)
+    {% endif %}
+    scratch = tle.gpu.alloc((PADDED_WIDTH,), tl.bfloat16, nv_mma_shared_layout=False)
+    shared = tle.gpu.local_ptr(scratch, (0,))
+    tl.store(shared + norm_cols, (norm * norm_weight.to(tl.float32)).to(tl.bfloat16))
+    {% endif %}
+    {% if not register_norm %}
+    tl.debug_barrier()
+    {% endif %}
+
+    {% if persistent %}
+    stride = tl.num_programs(0)
+    tiles: tl.constexpr = {{ call.n_total }} // TILE_N
+    {% if call.fused_rope_kv | default(false) %}
+    cur_tile = tile
+    {% endif %}
+    for next_tile in range(tile + stride, tiles, stride):
+    {% if call.fused_rope_kv | default(false) %}
+{{ paired_dot(call, false, "        ", release_mode, "cur_tile", register_norm) }}
+{{ paired_pointers(call, "next_tile", "        ") }}
+{{ paired_prefetch(call, "        ") }}
+        cur_tile = next_tile
+    {% else %}
+{{ dot(call, false, "        ", release_mode) }}
+{{ tile_pointers(call, "next_tile", "        ") }}
+{{ prefetch(call, "        ") }}
+    {% endif %}
+    {% endif %}
+    {% if call.fused_rope_kv | default(false) %}
+{{ paired_dot(call, true, "    ", release_mode, "cur_tile" if persistent else "tl.program_id(0)", register_norm) }}
+    {% else %}
+{{ dot(call, true, "    ", release_mode) }}
+    {% endif %}
+{% endfor %}

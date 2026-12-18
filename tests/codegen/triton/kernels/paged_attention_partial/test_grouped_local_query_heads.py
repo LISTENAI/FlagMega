@@ -57,17 +57,18 @@ class _PackedDecodeAttention(fm.Module):
     profile and is served by another implementation.
     """
 
-    def __init__(self, *, query_heads: int, kv_heads: int):
+    def __init__(self, *, query_heads: int, kv_heads: int, head_dim: int):
         super().__init__(dialect="high_level", stage="stats_threaded", entry="main")
         self.query_heads = query_heads
-        self.cache = PagedAttentionStateConfig(28, kv_heads, HEAD_DIM, block_size=256, num_blocks=32)
+        self.head_dim = head_dim
+        self.cache = PagedAttentionStateConfig(28, kv_heads, head_dim, block_size=256, num_blocks=32)
 
     def forward(self):
         query = self.input(
             "query",
             fm.tensor_type(
                 fm.vector_type("bfloat16", (LANES, )),
-                (1, self.query_heads, HEAD_DIM // LANES),
+                (1, self.query_heads, self.head_dim // LANES),
             ),
         )
         state = self.input("state", self.cache.ref_type)
@@ -76,17 +77,17 @@ class _PackedDecodeAttention(fm.Module):
             query,
             state,
             layer,
-            scale=HEAD_DIM**-0.5,
+            scale=self.head_dim**-0.5,
             layout=("seq", "head", "dim"),
-            hidden_size=self.query_heads * HEAD_DIM,
+            hidden_size=self.query_heads * self.head_dim,
             name="attention",
             metadata={"source": "unit"},
         )
         self.function("main", (query, state, layer), (attention, ))
 
 
-def _selected_partial(tmp_path, *, query_heads, kv_heads, hierarchy):
-    module = _PackedDecodeAttention(query_heads=query_heads, kv_heads=kv_heads).build()
+def _selected_partial(tmp_path, *, query_heads, kv_heads, hierarchy, head_dim=HEAD_DIM):
+    module = _PackedDecodeAttention(query_heads=query_heads, kv_heads=kv_heads, head_dim=head_dim).build()
     compiler = Compiler(CompileOptions(
         target="nvidia-sm90",
         placement=fm.Placement(hierarchy, "yx", "bb"),
@@ -109,6 +110,12 @@ def test_mma_is_selected_when_one_owner_holds_a_whole_gqa_group(tmp_path):
     # whole group of 2 query heads of one KV head.
     assert _selected_partial(tmp_path, query_heads=16, kv_heads=8,
                              hierarchy=(8, 16)) == "tir.paged_attention_partial.mma_tma_smem_pipeline"
+
+
+def test_mma_is_selected_for_head_dim_64_and_four_owned_heads(tmp_path):
+    assert _selected_partial(
+        tmp_path, query_heads=32, kv_heads=8, hierarchy=(8, 16), head_dim=64,
+    ) == "tir.paged_attention_partial.mma_tma_smem_pipeline_d64"
 
 
 def test_mma_is_not_selected_when_owned_heads_cross_two_kv_groups(tmp_path):
@@ -197,23 +204,23 @@ def _parameter(formal, *bindings):
     return {"formal": formal, "buffers": bindings}
 
 
-def _stage_shape(num_stages, block_n):
-    return (num_stages, 1, 1, block_n, 1, HEAD_DIM)
+def _stage_shape(num_stages, block_n, head_dim):
+    return (num_stages, 1, 1, block_n, 1, head_dim)
 
 
-def _mma_raw(*, local_query_heads=2, query_heads=16, kv_heads=8, block_n=64):
+def _mma_raw(*, local_query_heads=2, query_heads=16, kv_heads=8, block_n=64, head_dim=HEAD_DIM):
     """The MMA call record for one owner holding ``local_query_heads`` heads."""
 
     num_stages = 2
     query = _abi(
-        (1, local_query_heads, HEAD_DIM // LANES),
-        logical_shape=(1, query_heads, HEAD_DIM // LANES),
+        (1, local_query_heads, head_dim // LANES),
+        logical_shape=(1, query_heads, head_dim // LANES),
         lanes=LANES,
         dtype="bfloat16",
         itemsize=2,
     )
     cache = _abi(
-        (32, 28, 2, 256, kv_heads, HEAD_DIM // LANES),
+        (32, 28, 2, 256, kv_heads, head_dim // LANES),
         lanes=LANES,
         dtype="bfloat16",
         itemsize=2,
@@ -238,10 +245,10 @@ def _mma_raw(*, local_query_heads=2, query_heads=16, kv_heads=8, block_n=64):
         partial_axes=(1, ),
     )
     accumulator = _abi(
-        (1, local_query_heads, HEAD_DIM),
+        (1, local_query_heads, head_dim),
         storage_kind="compact_per_owner",
         coordinate_space="local",
-        owner_stride=local_query_heads * HEAD_DIM,
+        owner_stride=local_query_heads * head_dim,
         partial_axes=(1, ),
     )
     return {
@@ -251,12 +258,12 @@ def _mma_raw(*, local_query_heads=2, query_heads=16, kv_heads=8, block_n=64):
             "layout": ("seq", "head", "dim"),
             "split_hierarchy_axis": 1,
             "split_count": 16,
-            "scale": HEAD_DIM**-0.5,
+            "scale": head_dim**-0.5,
         },
         "parameters": {
             "block_m": 1,
             "block_n": block_n,
-            "block_k": HEAD_DIM,
+            "block_k": head_dim,
             "num_stages": num_stages,
             "consumer_warps": 8,
             "worker_width": 32,
@@ -265,8 +272,8 @@ def _mma_raw(*, local_query_heads=2, query_heads=16, kv_heads=8, block_n=64):
         },
         "transfer_pipeline": {"capacity": num_stages},
         "shared_workspaces": (
-            {"shape": _stage_shape(num_stages, block_n)},
-            {"shape": _stage_shape(num_stages, block_n)},
+            {"shape": _stage_shape(num_stages, block_n, head_dim)},
+            {"shape": _stage_shape(num_stages, block_n, head_dim)},
         ),
         "inputs": (
             _parameter("q", _binding("q", query)),
@@ -297,6 +304,16 @@ def test_mma_renderer_passes_the_owned_row_count_and_head_stride(local_query_hea
     # The query head stride is read from the owner-local ABI, not assumed to
     # be head_dim: a packed BF16x8 query stores head_dim scalars per head.
     assert call["query_head_stride"] == HEAD_DIM
+
+
+@pytest.mark.parametrize("block_n", [32, 64])
+def test_mma_renderer_uses_d64_descriptor_for_four_owned_heads(block_n):
+    call = _paged_attention_partial_call(_mma_raw(
+        local_query_heads=4, query_heads=32, kv_heads=8, block_n=block_n, head_dim=64,
+    ))
+    assert call["head_dim"] == call["query_head_stride"] == 64
+    assert call["q_head_group_size"] == call["local_query_heads"] == 4
+    assert call["descriptor_block_shape"] == (1, 1, block_n, 1, 64)
 
 
 def test_mma_renderer_rejects_owned_heads_crossing_a_kv_group():

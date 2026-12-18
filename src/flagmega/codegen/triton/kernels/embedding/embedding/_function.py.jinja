@@ -6,7 +6,7 @@ from flagmega.codegen.triton.renderers.quantized.ggml_quantization import decode
 {% endif %}
 {% for call in render_calls %}
 {% if call.family == "embedding" and call.variant == "decode" %}
-{{ entry.kernel_decorator(call) }}
+{{ entry.kernel_decorator(call, prefer_inline=(launch_pdl | default(false) and call.weight_encoding is none and call.weight_scalar_dtype == "tl.bfloat16")) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% set row_tasks = ascend and tasks_per_owner | default(1) > 1 %}
@@ -109,6 +109,9 @@ def {{ call.symbol }}({{ call.signature }}):
         {{ call.result }} + ({{ call.result_offset }}),
         {{ call.fusion_post_value if call.fusion_post_lines else "value" }},
         mask=local_mask & ({{ call.writer_active }}),
+{% if launch_pdl | default(false) and call.weight_encoding is none and call.weight_scalar_dtype == "tl.bfloat16" %}
+        eviction_policy="evict_last",
+{% endif %}
     )
 {% endfilter %}
 {% endfilter %}

@@ -64,6 +64,8 @@ from flagmega.ir.ops.nn.embedding.token_embedding import Embedding
 from flagmega.ir.ops.nn.matmul.interleaved_projection import InterleavedProjection
 from flagmega.ir.ops.nn.recurrent.gated_delta_net import GatedDeltaNet
 from flagmega.ir.ops.nn.attention.gqa_decode_attn import GqaDecodeAttention
+from flagmega.ir.ops.nn.attention.sm90_pdl_frontend import RmsQkvProj, RopeKvCacheGqaDecode
+from flagmega.ir.ops.nn.matmul.sm90_pdl_backend import MatMulResidual, RmsDenseMatMulGlu, RmsLmHeadArgmax
 from flagmega.ir.ops.nn.recurrent.gdn_convolution import GatedDeltaNetConvolution
 from flagmega.ir.ops.nn.recurrent.gdn_fused_q8 import GdnFusedQ8
 from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import GatedDeltaNetRecurrentCore
@@ -522,6 +524,30 @@ class _nn:
         return GdnFusedQ8.construct(state, qkv, conv_weight, z, projection_input, b_weight,
                                     a_weight, a_log, dt_bias, norm_weight,
                                     *((state_out,) if state_out is not None else ()), **kwargs)
+
+    @staticmethod
+    @_op_function(MatMulResidual)
+    def matmul_residual(value, weight, residual, **kwargs):
+        return MatMulResidual.construct(value, weight, residual, **kwargs)
+
+    @_op_function(RmsDenseMatMulGlu)
+    def rms_dense_matmul_glu(value, norm_weight, gate_weight, up_weight, **kwargs):
+        return RmsDenseMatMulGlu.construct(value, norm_weight, gate_weight, up_weight, **kwargs)
+
+    @_op_function(RmsLmHeadArgmax)
+    def rms_lm_head_argmax(value, norm_weight, weight, **kwargs):
+        return RmsLmHeadArgmax.construct(value, norm_weight, weight, **kwargs)
+
+    @_op_function(RmsQkvProj)
+    def rms_qkv_proj(hidden, norm_weight, q_weight, k_weight, v_weight, **kwargs):
+        return RmsQkvProj.construct(hidden, norm_weight, q_weight, k_weight, v_weight, **kwargs)
+
+    @staticmethod
+    @_op_function(RopeKvCacheGqaDecode)
+    def rope_kv_cache_gqa_decode(query, key, value, cosine, sine, state, layer_id, advance_sequence, **kwargs):
+        return RopeKvCacheGqaDecode.construct(
+            query, key, value, cosine, sine, state, layer_id, advance_sequence, **kwargs,
+        )
 
     @staticmethod
     @_op_function(GqaDecodeAttention)
@@ -2686,9 +2712,12 @@ from flagmega.ir.ops.ftt.gather_reduce_add_norm_apply import GatherReduceAddNorm
 from flagmega.ir.ops.ftt.gather_reduce_norm_apply import GatherReduceNormApply as _FTTGatherReduceNormApply
 from flagmega.ir.ops.ftt.vectorized_cast import VectorizedCast as _FTTVectorizedCast
 from flagmega.ir.ops.ftt.vectorized_rope import VectorizedRoPE as _FTTVectorizedRoPE
+from flagmega.ir.ops.ftt.packed_qkv_cache_front import PackedQKVCacheFront as _FTTPackedQKVCacheFront
 from flagmega.ir.ops.ftt.gather_reduce_qkv_rope_with_cache import GatherReduceQKVRoPEWithCache as _FTTGatherReduceQKVRoPEWithCache
 from flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats as _FTTMatMulNormStats
 from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul as _FTTPackedMatMul
+from flagmega.ir.ops.ftt.packed_projection_argmax import PackedProjectionArgmax as _FTTPackedProjectionArgmax
+from flagmega.ir.ops.ftt.packed_qkv_parallel_linear import RMSPackedQKVParallelLinear as _FTTRMSPackedQKVParallelLinear
 from flagmega.ir.ops.ftt.packed_qkv_parallel_linear import PackedQKVParallelLinear as _FTTPackedQKVParallelLinear
 from flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import PackedQKVParallelLinearCombine as _FTTPackedQKVParallelLinearCombine
 from flagmega.ir.ops.ftt.paged_attention_combine import PagedAttentionCombine as _FTTPagedAttentionCombine
@@ -2773,6 +2802,46 @@ class _ftt:
             input_dtype=input_dtype,
             name=name,
             metadata=metadata,
+        )
+
+    @staticmethod
+    @_op_function(_FTTPackedProjectionArgmax)
+    def packed_projection_argmax(
+        lhs: Node, rhs: Node, scale: Node, bias: Node, partial_stats: Node, *,
+        result_type: IRType, norm: Mapping[str, object] | None = None, round_logits: bool = False,
+        name: str | None = None, metadata: Metadata = None,
+    ) -> Node:
+        return _FTTPackedProjectionArgmax.construct(
+            lhs, rhs, scale, bias, partial_stats, result_type=result_type,
+            norm={} if norm is None else norm, round_logits=round_logits, name=name, metadata=metadata,
+        )
+
+    @staticmethod
+    @_op_function(_FTTRMSPackedQKVParallelLinear)
+    def rms_packed_qkv_parallel_linear(
+        input, q_weight, k_weight, v_weight, q_bias, k_bias, v_bias,
+        q_input_scale, k_input_scale, v_input_scale, q_weight_scale, k_weight_scale, v_weight_scale,
+        norm_scale, norm_stats, *, num_heads, num_kv_heads, output_data_type, epsilon, round_before_scale,
+        rhs_layout="k_major", reduction_order="relaxed", name=None, metadata=None,
+    ):
+        return _FTTRMSPackedQKVParallelLinear.construct(
+            input, q_weight, k_weight, v_weight, q_bias, k_bias, v_bias,
+            q_input_scale, k_input_scale, v_input_scale, q_weight_scale, k_weight_scale, v_weight_scale,
+            norm_scale, norm_stats, num_heads=num_heads, num_kv_heads=num_kv_heads, output_data_type=output_data_type,
+            epsilon=epsilon, round_before_scale=round_before_scale, rhs_layout=rhs_layout,
+            reduction_order=reduction_order, name=name, metadata=metadata,
+        )
+
+    @staticmethod
+    @_op_function(_FTTPackedQKVCacheFront)
+    def packed_qkv_cache_front(
+        qkv, cos, sin, state, layer_id, advance_sequence, *,
+        materialized_qkv_type, logical_qkv_type, rotary_dim=None, name=None, metadata=None,
+    ):
+        return _FTTPackedQKVCacheFront.construct(
+            qkv, cos, sin, state, layer_id, advance_sequence,
+            materialized_qkv_type=materialized_qkv_type, logical_qkv_type=logical_qkv_type,
+            rotary_dim=rotary_dim, name=name, metadata=metadata,
         )
 
     @staticmethod

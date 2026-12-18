@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import gcd, isfinite, prod
@@ -61,7 +62,7 @@ from flagmega.passes.tir.bufferize.alignment import (
     effective_alignment,
     transfer_source_alignment_requirements,
 )
-from flagmega.passes.tir.bufferize.allocation import BufferLifetime
+from flagmega.passes.tir.bufferize.allocation import BufferLifetime, usable_capacity
 from flagmega.passes.tir.bufferize.allocation_session import AllocationSession
 from flagmega.passes.tir.bufferize.call_input_ownership import non_consumable_parameters
 from flagmega.passes.tir.bufferize.call_storage import canonical_call_storage_values
@@ -292,15 +293,15 @@ class BufferPlanner:
         )
 
     def _plan_prim_function_shared_workspaces(self) -> None:
-        """Allocate selected-kernel shared buffers per PrimFunction."""
+        """Lay out each kernel's workspaces, then separate neighboring stages."""
 
         from flagmega.ir.tir import kernel_dispatch_of
 
-        functions = []
+        functions = {}
         for function in self.module.kernel_callable_map.values():
             dispatch = kernel_dispatch_of(function)
             if dispatch is not None and dispatch.shared_workspace_buffers:
-                functions.append((function, dispatch.shared_workspace_buffers))
+                functions[function.name] = dispatch
         if not functions:
             return
         if self.shared_space is None:
@@ -310,13 +311,15 @@ class BufferPlanner:
         if not self.shared_space.supports_lifetime_reuse:
             raise IRVerificationError("Shared memory must support lifetime allocation.")
 
-        for function, buffers in functions:
+        allocations = {}
+        for name, dispatch in functions.items():
+            buffers = dispatch.shared_workspace_buffers
             lifetimes = tuple(
                 BufferLifetime(
                     value.mem_span.buffer.id,
                     _finite_dimension(
                         value.mem_span.size,
-                        f"@{function.name} shared workspace {value.name!r} size",
+                        f"@{name} shared workspace {value.name!r} size",
                     ),
                     value.mem_span.buffer.alignment,
                     0,
@@ -326,16 +329,21 @@ class BufferPlanner:
                 for value in buffers
             )
             allocated = self.allocator.allocate(lifetimes, self.shared_space)
-            self._record_allocation(function.name, self.shared_space.name, allocated)
+            self._record_allocation(name, self.shared_space.name, allocated)
+            allocations[name] = (lifetimes, allocated)
+
+        bases = self._shared_pipeline_bases(functions, allocations)
+        for name, dispatch in functions.items():
+            lifetimes, allocated = allocations[name]
             offsets = allocated.offset_map
-            for value, lifetime in zip(buffers, lifetimes):
+            for value, lifetime in zip(dispatch.shared_workspace_buffers, lifetimes):
                 physical = PhysicalBuffer(
                     lifetime.id,
                     self.shared_space.name,
                     lifetime.nbytes,
                     max(self.shared_space.granularity, lifetime.alignment),
-                    offsets[lifetime.id],
-                    function.name,
+                    bases.get(name, 0) + offsets[lifetime.id],
+                    name,
                     lifetime.live_start,
                     lifetime.live_end,
                     lifetime.role,
@@ -348,13 +356,11 @@ class BufferPlanner:
                 shape = tuple(
                     _finite_dimension(
                         dimension,
-                        f"@{function.name} shared workspace {value.name!r} dimension",
+                        f"@{name} shared workspace {value.name!r} dimension",
                     )
                     for dimension in value.dimensions
                 )
-                descriptor_id = shared_workspace_buffer_id(
-                    function.name, value.name
-                )
+                descriptor_id = shared_workspace_buffer_id(name, value.name)
                 descriptor = BufferDescriptor(
                     id=descriptor_id,
                     dtype=value.elem_type,
@@ -363,14 +369,50 @@ class BufferPlanner:
                     storage="shared",
                     alignment=physical.alignment,
                     mem_span=MemSpan(physical, 0, lifetime.nbytes),
-                    source_node=function.name,
-                    function=function.name,
+                    source_node=name,
+                    function=name,
                     live_start=0,
                     live_end=0,
                     role="microkernel_shared_workspace",
                 )
                 self.descriptors[descriptor_id] = descriptor
                 self.alias_analysis.define_span(descriptor_id, descriptor.mem_span)
+
+    def _shared_pipeline_bases(self, dispatches, allocations):
+        if self.concurrent_programs or self.module.entry not in self.module.function_map:
+            return {}
+        # Keep one aligned layout per callable. Inline the call order for
+        # adjacency only, so a reusable function keeps the same device ABI.
+        orders = {}
+        for function in callee_first_functions(self.module):
+            order = []
+            for node in function_nodes(self.module, function):
+                if node.op == "control.for":
+                    return {}
+                if node.op not in {"tir.call", "builtin.call"}:
+                    continue
+                callee = str(node.attrs.get("callee", ""))
+                if callee in dispatches:
+                    order.append(callee)
+                else:
+                    order.extend(orders.get(callee, ()))
+            orders[function.name] = order
+        sequence = orders[self.module.entry]
+        sizes = {}
+        for name in dict.fromkeys(sequence):
+            dispatch = dispatches[name]
+            pipeline = None if dispatch.microkernel is None else dispatch.microkernel.transfer_pipeline
+            if pipeline is None or pipeline.auxiliary_consumer is not None:
+                return {}
+            lifetimes, allocation = allocations[name]
+            alignment = max(self.shared_space.granularity, *(value.alignment for value in lifetimes))
+            sizes[name] = (allocation.pool_bytes, alignment)
+        # Reserve space for the target's pipe state and CTA handoffs.
+        reserve = 8192 + 96 * len(sequence)
+        return _place_shared_pipeline_workspaces(
+            sizes, zip(sequence, sequence[1:]), usable_capacity(self.shared_space) - reserve,
+            uses=Counter(sequence),
+        )
 
     def _plan_rdata(self) -> None:
         nodes = tuple(
@@ -2716,6 +2758,30 @@ class BufferPlanner:
         return node.id if node.op == "builtin.const_asset" else str(
             node.attrs.get("key", node.attrs.get("weight_key", node.id))
         )
+
+
+def _place_shared_pipeline_workspaces(sizes, transitions, capacity, *, uses=None):
+    """Place neighboring stages in disjoint aligned byte intervals when they fit."""
+    neighbors = defaultdict(set)
+    for left, right in transitions:
+        if left != right:
+            neighbors[left].add(right)
+            neighbors[right].add(left)
+    offsets = {}
+    uses = uses or {}
+    for name in sorted(sizes, key=lambda value: (-uses.get(value, 1), -sizes[value][0])):
+        size, alignment = sizes[name]
+        occupied = sorted(
+            (offsets[other], offsets[other] + sizes[other][0])
+            for other in neighbors[name] if other in offsets
+        )
+        offset = 0
+        for start, end in occupied:
+            if offset + size <= start:
+                break
+            offset = _align_up(max(offset, end), alignment)
+        offsets[name] = offset if offset + size <= capacity else 0
+    return offsets
 
 
 def plan_buffers(

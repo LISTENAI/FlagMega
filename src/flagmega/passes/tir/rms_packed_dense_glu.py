@@ -11,6 +11,7 @@ from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.distributed_type import ReduceOp, SBPSplit, local_tensor_type
 from flagmega.ir.op_fusion import has_ops
 from flagmega.ir.ops.core import get_definition
+from flagmega.ir.ops.ftt.partial_rms_packed_dense_matmul_glu import PartialRmsPackedDenseMatMulGlu
 from flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import RmsPackedDenseMatMulGlu
 from flagmega.ir.ops.tensors.bitcast import Bitcast
 
@@ -23,6 +24,7 @@ class CompleteRmsGluMatch:
     bias: str
     norm: str
     stats: str
+    partial: bool
     tree_group_size: int
     removed: tuple[str, ...]
 
@@ -38,7 +40,8 @@ def _scalar_geometry(value_type):
 
 
 def _view(node, nodes):
-    if len(node.inputs) != 1 or has_ops(node.attrs) or not node.effect.is_pure:
+    if (node.op not in {'distributed.sharded_view', 'distributed.boxing', 'tensors.bitcast'}
+            or len(node.inputs) != 1 or has_ops(node.attrs) or not node.effect.is_pure):
         return False
     source = nodes[node.inputs[0]]
     if _scalar_geometry(node.type) != _scalar_geometry(source.type):
@@ -51,7 +54,7 @@ def _view(node, nodes):
     return False
 
 
-def find_complete_rms_glu_matches(module):
+def find_complete_rms_glu_matches(module, *, retain_partial=False):
     nodes = module.node_map
     uses = Counter(key for node in module.nodes for key in node.inputs)
     # Returns/parameter escapes are uses too, including reusable callees.
@@ -65,67 +68,112 @@ def find_complete_rms_glu_matches(module):
             removed.append(value.id)
             value = nodes[value.inputs[0]]
         norm = value
-        if (norm.op != 'nn.norm_apply' or len(norm.inputs) != 4 or uses[norm.id] != 1
-                or has_ops(norm.attrs) or norm.attrs['use_mean']):
+        if (norm.op not in {'nn.norm_apply', 'ftt.gather_reduce_norm_apply'}
+                or len(norm.inputs) != 4 or uses[norm.id] != 1 or has_ops(norm.attrs)
+                or norm.attrs['use_mean'] or norm.attrs.get('compute_profile', 'default') != 'default'
+                or int(norm.attrs['axis']) not in (-1, 1)):
             continue
-        raw, materialized, scale, bias = (nodes[key] for key in norm.inputs)
-        raw_type = raw.type
+        dependencies = list(removed)
+        dependencies.append(norm.id)
+        if norm.op == 'nn.norm_apply':
+            raw, stats, scale, bias = (nodes[key] for key in norm.inputs)
+            materialized_type = stats.type
+            if stats.op == 'distributed.boxing':
+                if len(stats.inputs) != 1 or uses[stats.id] != 1 or has_ops(stats.attrs):
+                    continue
+                dependencies.append(stats.id)
+                stats = nodes[stats.inputs[0]]
+        else:
+            stats, raw, scale, bias = (nodes[key] for key in norm.inputs)
+            materialized_type = norm.attrs['materialized_stats_type']
+
+        raw_geometry = _scalar_geometry(raw.type)
+        if raw_geometry is None:
+            continue
+        dtype, shape = raw_geometry
+        if (len(shape) != 2 or not all(dim.is_fixed for dim in shape)
+                or dtype.value not in {'float32', 'bfloat16'}
+                or norm.attrs.get('input_dtype', dtype.value) != dtype.value
+                or norm.attrs.get('output_dtype', dtype.value) != 'bfloat16'):
+            continue
+        raw_base = raw
+        while _view(raw_base, nodes):
+            raw_base = nodes[raw_base.inputs[0]]
+        raw_type = raw_base.type
         if (not isinstance(raw_type, DistributedType) or raw_type.partial is not None
-                or raw_type.exclusive is not None or len(raw_type.axis_policies) != 2
-                or not isinstance(raw_type.axis_policies[1], SBPSplit)
-                or not raw_type.axis_policies[1].is_contiguous):
+                or raw_type.exclusive is not None):
             continue
-        raw_geometry = _scalar_geometry(raw_type)
-        if raw_geometry is None or raw_geometry[0].value != 'float32':
-            continue
-        if (int(norm.attrs['axis']) % 2 != 1
-                or norm.attrs.get('input_dtype', 'float32') != 'float32'
-                or norm.attrs.get('output_dtype') != 'bfloat16'):
-            continue
-        if (materialized.op != 'distributed.boxing' or uses[materialized.id] != 1
-                or len(materialized.inputs) != 1 or has_ops(materialized.attrs)):
-            continue
-        stats = nodes[materialized.inputs[0]]
-        if (stats.op != 'nn.norm_stats' or stats.inputs != (raw.id,) or uses[stats.id] != 1
-                or has_ops(stats.attrs) or stats.attrs['use_mean']
-                or int(stats.attrs['axis']) % 2 != 1
-                or any(stats.attrs.get(name, default) != default for name, default in (
-                    ('reduction_order', 'unspecified'), ('reduction_group_size', 1),
-                    ('reduction_block_size', None), ('reduction_tree_group_size', None),
-                    ('reduction_group_seed_index', 0)))):
-            continue
+
         partial = getattr(stats.type, 'partial', None)
-        if (partial is None or partial.reduce_op is not ReduceOp.SUM
-                or set(partial.axes) != set(raw_type.axis_policies[1].hierarchy_axes)
-                or materialized.type != replace(stats.type, partial=None)):
+        if not _is_rms_statistic(stats, raw_base, nodes, retain_partial):
             continue
+        if uses[stats.id] != 1:
+            continue
+        global_k = shape[-1].fixed_value
         local = local_tensor_type(raw_type)
-        if any(not d.is_fixed for d in local.shape):
+        if not all(dim.is_fixed for dim in local.shape):
             continue
-        group = local.shape[-1].fixed_value * (local.dtype.lane_count if isinstance(local.dtype, VectorType) else 1)
-        owners = prod(raw_type.placement.hierarchy[axis] for axis in partial.axes)
-        global_k = raw_geometry[1][-1].fixed_value
+        group = local.shape[-1].fixed_value
+        if isinstance(local.dtype, VectorType):
+            group *= local.dtype.lane_count
+        owners = 1
+        if partial is not None:
+            policy = raw_type.axis_policies[-1]
+            if (partial.reduce_op is not ReduceOp.SUM or not isinstance(policy, SBPSplit)
+                    or not policy.is_contiguous or set(partial.axes) != set(policy.hierarchy_axes)
+                    or materialized_type != replace(stats.type, partial=None)):
+                continue
+            owners = prod(stats.type.placement.hierarchy[axis] for axis in partial.axes)
         if (group <= 0 or group & (group - 1) or owners & (owners - 1)
                 or global_k != group * owners):
             continue
-        # Two actual local trees, not an arbitrary reduction hidden by boxing.
-        matches.append(CompleteRmsGluMatch(glu.id, raw.id, scale.id, bias.id, norm.id,
-                                         stats.id, group, (*removed, norm.id, materialized.id, stats.id)))
+        if not (retain_partial and partial is not None):
+            dependencies.append(stats.id)
+        matches.append(CompleteRmsGluMatch(
+            glu.id, raw.id, scale.id, bias.id, norm.id, stats.id, partial is not None, group,
+            tuple(dependencies),
+        ))
     return tuple(matches)
 
 
-def fuse_rms_packed_dense_glu(module, *, partial_group_size):
+def _is_rms_statistic(stats, raw, nodes, retain_partial):
+    if has_ops(stats.attrs):
+        return False
+    if stats.op == 'nn.norm_stats':
+        source = nodes[stats.inputs[0]]
+        while _view(source, nodes):
+            source = nodes[source.inputs[0]]
+        return (source.id == raw.id and not stats.attrs['use_mean']
+                and stats.attrs['axis'] in (-1, 1)
+                and stats.attrs.get('compute_profile', 'default') == 'default'
+                and all(stats.attrs.get(name, default) == default for name, default in (
+                    ('reduction_order', 'unspecified'), ('reduction_group_size', 1),
+                    ('reduction_block_size', None), ('reduction_tree_group_size', None),
+                    ('reduction_group_seed_index', 0))))
+    if (retain_partial and stats.op == 'builtin.get_item' and stats.attrs['index'] == 1
+            and raw.op == 'builtin.get_item' and raw.attrs['index'] == 0
+            and stats.inputs == raw.inputs):
+        producer = nodes[stats.inputs[0]]
+        return (producer.op == 'ftt.matmul_norm_stats' and not has_ops(producer.attrs)
+                and not producer.attrs['use_mean'] and producer.attrs['axis'] in (-1, 1))
+    return False
+
+
+def fuse_rms_packed_dense_glu(module, *, partial_group_size=None, retain_partial=False, admit=None):
     """Run after vector-contract lowering, before TIR/physical planning."""
-    if type(partial_group_size) is not int or partial_group_size <= 0 or partial_group_size & (partial_group_size - 1):
-        raise IRSchemaError('RMS/GLU fusion requires an explicit positive power-of-two partial group contract.')
+    if partial_group_size is not None and (
+        type(partial_group_size) is not int or partial_group_size <= 0
+        or partial_group_size & (partial_group_size - 1)
+    ):
+        raise IRSchemaError('RMS/GLU fusion requires a positive power-of-two partial group contract.')
     verify_module(module)
     if module.dialect == 'semantic_tir' or any(key in module.metadata for key in ('buffer_plan', 'function_memory_placement')):
         raise IRVerificationError('RMS/GLU fusion must resume before TIR and PlanFunctionMemory.', stage=module.stage)
-    if any('bufferization.memory_space' in node.metadata for node in module.nodes):
-        raise IRVerificationError('RMS/GLU fusion cannot retain late memory placement metadata.', stage=module.stage)
-    matches = find_complete_rms_glu_matches(module)
+    matches = find_complete_rms_glu_matches(module, retain_partial=retain_partial)
     if not matches:
         return module
+    if any('bufferization.memory_space' in node.metadata for node in module.nodes):
+        raise IRVerificationError('RMS/GLU fusion cannot retain late memory placement metadata.', stage=module.stage)
     nodes = module.node_map
     replacements, insertions, removed = {}, {}, set()
     occupied = set(nodes)
@@ -144,6 +192,9 @@ def fuse_rms_packed_dense_glu(module, *, partial_group_size):
 
     for match in matches:
         glu, norm = nodes[match.glu], nodes[match.norm]
+        partial = nodes[match.stats] if retain_partial and match.partial else None
+        if admit is not None and not admit(glu, norm, partial):
+            continue
         added, operands = [], []
         for role, key in (('raw', match.raw), ('scale', match.scale), ('bias', match.bias)):
             value = nodes[key]
@@ -161,20 +212,27 @@ def fuse_rms_packed_dense_glu(module, *, partial_group_size):
         if len(operands) != 3:
             continue
         operands.extend(nodes[key] for key in glu.inputs[1:])
+        definition = RmsPackedDenseMatMulGlu
+        if partial is not None:
+            definition = PartialRmsPackedDenseMatMulGlu
+            operands.append(partial)
+        k = tensor_of(operands[0].type).shape[-1].fixed_value
         attrs = {**glu.attrs, 'epsilon': norm.attrs['epsilon'],
                  'norm_tree_group_size': match.tree_group_size,
-                 'norm_partial_group_size': partial_group_size,
+                 'norm_partial_group_size': partial_group_size or min(32, k // match.tree_group_size),
                  'norm_math_mode': norm.attrs.get('math_mode', 'fast'),
-                 'round_before_scale': norm.attrs.get('round_before_scale', False)}
+                 'round_before_scale': (norm.attrs.get('round_before_scale', False)
+                                        and tensor_of(operands[0].type).dtype.value == 'bfloat16')}
         try:
-            prepared = RmsPackedDenseMatMulGlu.prepare(operands, attrs)
+            prepared = definition.prepare(operands, attrs)
         except IRSchemaError:
             continue
         if prepared.result_type != glu.type:
             continue
-        replacements[glu.id] = replace(glu, op=RmsPackedDenseMatMulGlu.op_name,
+        replacements[glu.id] = replace(glu, op=definition.op_name,
             inputs=tuple(v.id for v in operands), attrs=prepared.attrs, effect=prepared.effect,
-            metadata={**glu.metadata, 'introduced_by': 'FuseRmsPackedDenseGlu'})
+            metadata={**glu.metadata, 'introduced_by':
+                      'FuseRmsPackedDenseGlu' if partial is None else 'FusePartialRmsPackedDenseMatMulGlu'})
         insertions[glu.id] = added
         removed.update(match.removed)
     if not replacements:

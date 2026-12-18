@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""An imported, one-shot source-publication reader for a pipeline call."""
+"""An imported, one-shot readiness reader for a pipeline call."""
 
 from dataclasses import dataclass
 
@@ -14,13 +14,15 @@ class PipelineReadiness(TIRNode):
     """Route an existing caller handoff to a callee's first mutable transfer.
 
     This is a control binding, not storage or a replacement for tensor effects.
-    The module verifier proves the readonly prefix and the caller publication.
+    The module verifier proves the readonly prefix and its source publication
+    or Shared arena lifetime.
     Only straight-line, one-shot invocations are supported by this contract.
     """
 
     handoff_id: str
     before_call_id: str
     readonly_parameters: tuple[str, ...]
+    arena_reuse: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "readonly_parameters", tuple(self.readonly_parameters))
@@ -29,6 +31,8 @@ class PipelineReadiness(TIRNode):
         if (not self.readonly_parameters or any(not x for x in self.readonly_parameters)
                 or len(set(self.readonly_parameters)) != len(self.readonly_parameters)):
             raise IRSchemaError("PipelineReadiness requires unique readonly physical formals.")
+        if type(self.arena_reuse) is not bool:
+            raise IRSchemaError("PipelineReadiness arena_reuse must be boolean.")
 
 
 __all__ = ["PipelineReadiness"]

@@ -61,7 +61,7 @@ def _tile_one_owner_programs(module, target, kernels):
             tasks[node.id] = cut
             phased |= (implementation.facts.get('phased_whole_head') is True
                        or implementation.facts.get('phased_qsa') is True
-                       or cut.symbol_kind in ('greedy_sample', 'ascend_greedy_sample'))
+                       or cut.symbol_kind in ('greedy_sample', 'ascend_greedy_sample', 'sm90_pdl_gemv'))
             if q8_vectorized:
                 vectorized.add(node.id)
     if not tasks:
@@ -268,8 +268,11 @@ def _isolated_native(node):
 
     parameters = node.attrs.get("parameters", {})
     return (parameters.get("variant") in (*VARIANTS, "sm120_two_pass")
-            or parameters.get("family") in {"gqa_decode_attn", "gdn_fused_q8", "paged_attention_split"}
-            or parameters.get("family") in NATIVE_FAMILIES
+             or parameters.get("family") in {
+                 "gqa_decode_attn", "gdn_fused_q8", "paged_attention_split",
+                 "rms_qkv_proj", "rope_kv_cache_gqa_decode", "sm90_pdl_gemv",
+             }
+             or parameters.get("family") in NATIVE_FAMILIES
             or native_norm_entry(parameters) is not None)
 
 
@@ -479,12 +482,15 @@ def plan_execution_programs(module, target, kernels):
     if 'kernel_program_partition' in module.metadata:
         return _tile_one_owner_programs(module, target, kernels)
     ordinary_decode = getattr(target, "ordinary_decode", False)
+    sm90_pdl = bool(module.metadata.get("sm90_pdl_ordinary_decode")
+                    or getattr(target, "sm90_pdl_ordinary_decode", False))
+    ordinary = ordinary_decode or sm90_pdl
     isolated = {node.id for node in kernels if _isolated_native(node)}
-    if not ordinary_decode and not isolated and not any(effective_execution_mesh(module, node) is not None for node in module.nodes):
+    if not ordinary and not isolated and not any(effective_execution_mesh(module, node) is not None for node in module.nodes):
         return module
     launch = module.metadata.get('launch_contract', {})
     data = launch.get('grid_mesh')
-    if data is None and ordinary_decode:
+    if data is None and ordinary:
         data = target.distributed_placements(module)[0].to_data()
     if data is None and isolated:
         placements = {node.type.fields[0].placement for node in kernels if node.id in isolated}
@@ -501,7 +507,7 @@ def plan_execution_programs(module, target, kernels):
     )
     programs = []
     functions, active = {}, set()
-    structured = ordinary_decode or bool(isolated)
+    structured = ordinary or bool(isolated)
 
     def emit_group(function, group):
         mesh, nodes = group['mesh'], group['nodes']
@@ -527,6 +533,7 @@ def plan_execution_programs(module, target, kernels):
             'grid': recipe.grid_upper_bound if recipe else group['key'][4] or (domain.physical_level_size('b'), 1, 1),
             'execution_mesh': mesh.to_data(),
             'program_kind': group['kind'].value,
+            **({'launch_pdl': True} if sm90_pdl else {}),
             'data_placement': domain.to_data(),
             **({'maxnreg': maxnreg} if maxnreg is not None else {}),
             **({'launch_recipe': recipe.to_data()} if recipe is not None else {}),
@@ -544,7 +551,7 @@ def plan_execution_programs(module, target, kernels):
         functions[name] = None
         steps, group = [], None
         for node in function_nodes(module, module.function_map[name]):
-            unit = _root_unit(module, node, by_id, default, name, structured=ordinary_decode)
+            unit = _root_unit(module, node, by_id, default, name, structured=ordinary)
             if unit is None:
                 continue
             if isinstance(unit, (LoopInvocation, CallInvocation)):
@@ -556,11 +563,11 @@ def plan_execution_programs(module, target, kernels):
                 plan_function(unit.callee)
                 continue
             identity, (mesh, kind, requested_warps, maxnreg, geometry, static_shared), members = unit
-            if ordinary_decode or identity in isolated:
+            if ordinary or identity in isolated:
                 kind = KernelProgramKind.ORDINARY
             # Native phase entries and independent tiles own their launches.
             # Compatible fixed single-CTA calls can share the entry launch.
-            single_cta_entry = (ordinary_decode and target.codegen_platform != "ascend"
+            single_cta_entry = (ordinary and target.codegen_platform != "ascend"
                                 and name == module.entry and identity not in isolated
                                 and mesh.fixed_size == 1 and geometry in (None, (1, 1, 1)))
             if single_cta_entry:
@@ -598,7 +605,9 @@ def plan_execution_programs(module, target, kernels):
         metadata.update(nvfp4_expert_cache=True, nvfp4_routed_full_k=True)
     if ordinary_decode:
         metadata['sm120_ordinary_decode'] = True
-    if launch.get('grid_mesh') is None and (ordinary_decode or isolated):
+    if sm90_pdl:
+        metadata['sm90_pdl_ordinary_decode'] = True
+    if launch.get('grid_mesh') is None and (ordinary or isolated):
         metadata['launch_contract'] = {**launch, 'grid_mesh': data}
     if structured:
         metadata['kernel_program_execution'] = ProgramExecution(module.entry, tuple(functions.values())).to_data()

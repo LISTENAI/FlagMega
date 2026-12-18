@@ -10,9 +10,8 @@ from flagmega.ir.distributed_type import ReduceOp, chip_data_type, local_tensor_
 from flagmega.ir.model import DistributedType, Node
 from flagmega.ir.memory_effect import MemoryEffect
 from flagmega.ir.ops.core import OpCost, OpCostFactors, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.ops.nn.norm.norm_apply import NormApply
 from flagmega.ir.ops.nn.matmul.packed_dense_matmul_glu import PackedDenseMatMulGlu
-from flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import RmsPackedDenseMatMulGlu, composition_nodes
+from flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import RmsPackedDenseMatMulGlu, composition_nodes, evaluate_rms
 from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType
 
@@ -98,7 +97,7 @@ class PartialRmsPackedDenseMatMulGlu(OpDefinition):
         # value, exactly as GatherReduceNormApply; physical peer loads belong
         # to the execution backend, not an invented broadcast [owners] type.
         with context.type_scope((*inputs, stats, normalized, glu)):
-            norm = NormApply.evaluate(normalized, (arguments[0], arguments[5], arguments[1], arguments[2]), context)
+            norm = evaluate_rms(arguments[0], arguments[5], arguments[1], arguments[2], node.attrs, context.torch)
             return PackedDenseMatMulGlu.evaluate(glu, (norm, arguments[3], arguments[4]), context)
 
     @classmethod

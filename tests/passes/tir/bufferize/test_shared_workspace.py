@@ -180,3 +180,18 @@ def test_transfer_source_alignment_is_propagated_to_actual_and_formal_buffers():
     assert actual.mem_span.buffer.alignment == 512
     assert actual.offset % 512 == 0
     assert formal.mem_span.buffer.alignment == 512
+
+
+def test_pipeline_bands_fit_adjacent_workspaces_across_reusable_calls():
+    from flagmega.passes.tir.bufferize.planner import _place_shared_pipeline_workspaces
+
+    first, second, third, last = ("first", "second", "third", "last")
+    sizes = {first: 64, second: 32, third: 80, last: 128}
+    sequence = (first, second, third, first, second, third, last)
+    offsets = _place_shared_pipeline_workspaces(
+        {name: (size, 16) for name, size in sizes.items()},
+        zip(sequence, sequence[1:]), 208,
+    )
+    for left, right in zip(sequence, sequence[1:]):
+        assert (offsets[left] + sizes[left] <= offsets[right]
+                or offsets[right] + sizes[right] <= offsets[left])

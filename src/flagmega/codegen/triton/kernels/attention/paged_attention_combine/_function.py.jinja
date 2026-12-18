@@ -1,23 +1,40 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == attention_combine_family|default("paged_attention_combine") and call.variant == "decode" %}
-{{ entry.kernel_decorator(call, prefer_inline=call.corex_combine_inline | default(false)) }}
-def {{ call.symbol }}({{ call.signature }}):
-{{ entry.mesh_coordinates() }}
-    for attention_output_start in tl.range(0, {{ call.local_capacity }}, {{ call.tile }}):
+{% set sm90 = platform | default("nvidia") == "nvidia" and target_architecture | default("sm90") == "sm90" %}
+{% set tile = call.tile if sm90 else call.portable_tile | default(call.tile) %}
+{% macro combine_output(shards, single_pass=false, compact=false) %}
+{% set scalar_writer = "attention_output_offsets" not in call.writer_active %}
+{% set cache_hot = single_pass or compact %}
+    for attention_output_start in tl.range(0, {{ call.local_capacity }}, {{ tile }}):
         attention_output_offsets = (
-            attention_output_start + tl.arange(0, {{ call.tile }})
+            attention_output_start + tl.arange(0, {{ tile }})
         )
         attention_output_mask = (
             (attention_output_offsets < {{ call.local_capacity }})
-            & ({{ call.active }}) & ({{ call.writer_active }})
+            & ({{ call.active }})
+{% if not scalar_writer %}
+            & ({{ call.writer_active }})
+{% endif %}
         )
         attention_head = {{ call.head }}
         attention_dimension = {{ call.dimension }}
-        attention_merged_max = tl.full(
-            ({{ call.tile }},), -float("inf"), tl.float32,
+{% if single_pass %}
+        attention_part: tl.constexpr = 0
+        attention_merged = tl.load(
+            {{ call.partial_accumulator }}
+            + ({{ call.partial_accumulator_owner }}) * {{ call.partial_accumulator_owner_stride }}
+            + ({{ call.partial_accumulator_offset }}),
+            mask=attention_output_mask, other=0.0, eviction_policy="evict_last",
         )
-        for attention_part in tl.static_range({{ call.context_shards }}):
+{% else %}
+        attention_merged_max = tl.full(
+            ({{ tile }},), -float("inf"), tl.float32,
+        )
+{% if compact %}
+        attention_maxima = ()
+{% endif %}
+        for attention_part in tl.static_range({{ shards }}):
             attention_index = {{ call.partial_owner }}
             attention_part_max = tl.load(
                 {{ call.partial_max }}
@@ -25,17 +42,26 @@ def {{ call.symbol }}({{ call.signature }}):
                 + ({{ call.partial_max_offset }}),
                 mask=attention_output_mask,
                 other=-float("inf"),
+{% if compact %}
+                eviction_policy="evict_last",
+{% endif %}
             ).to(tl.float32)
+{% if compact %}
+            attention_maxima += (attention_part_max,)
+{% endif %}
             attention_merged_max = tl.maximum(
                 attention_merged_max, attention_part_max,
             )
-        attention_merged_sum = tl.zeros(({{ call.tile }},), tl.float32)
+        attention_safe_merged_max = tl.where(
+            attention_merged_max == -float("inf"), 0.0, attention_merged_max,
+        )
+        attention_merged_sum = tl.zeros(({{ tile }},), tl.float32)
         attention_merged_accumulator = tl.zeros(
-            ({{ call.tile }},), tl.float32,
+            ({{ tile }},), tl.float32,
         )
 {% set sum_index = "attention_index" if call.partial_sum_owner == call.partial_owner else "attention_sum_index" %}
 {% set accumulator_index = "attention_index" if call.partial_accumulator_owner == call.partial_owner else "attention_accumulator_index" %}
-        for attention_part in tl.static_range({{ call.context_shards }}):
+        for attention_part in tl.static_range({{ shards }}):
             attention_index = {{ call.partial_owner }}
 {% if sum_index != "attention_index" %}
             attention_sum_index = {{ call.partial_sum_owner }}
@@ -43,31 +69,50 @@ def {{ call.symbol }}({{ call.signature }}):
 {% if accumulator_index != "attention_index" %}
             attention_accumulator_index = {{ call.partial_accumulator_owner }}
 {% endif %}
-            attention_factor = tl.exp(
-                tl.load(
-                    {{ call.partial_max }}
-                    + attention_index * {{ call.partial_max_owner_stride }}
-                    + ({{ call.partial_max_offset }}),
-                    mask=attention_output_mask,
-                    other=-float("inf"),
-                ).to(tl.float32) - attention_merged_max
+{% if compact %}
+            attention_part_max = attention_maxima[attention_part]
+{% else %}
+            attention_part_max = tl.load(
+                {{ call.partial_max }}
+                + attention_index * {{ call.partial_max_owner_stride }}
+                + ({{ call.partial_max_offset }}),
+                mask=attention_output_mask,
+                other=-float("inf"),
+            ).to(tl.float32)
+{% endif %}
+            attention_factor = tl.exp2(
+                (attention_part_max - attention_safe_merged_max) * 1.4426950408889634
             )
-            attention_merged_sum += tl.load(
+            attention_part_sum = tl.load(
                 {{ call.partial_sum }}
                 + {{ sum_index }} * {{ call.partial_sum_owner_stride }}
                 + ({{ call.partial_sum_offset }}),
                 mask=attention_output_mask,
                 other=0.0,
-            ).to(tl.float32) * attention_factor
+{% if compact %}
+                eviction_policy="evict_last",
+{% endif %}
+            ).to(tl.float32)
+{% if compact %}
+            if attention_part == 0:
+                attention_part_sum = tl.abs(attention_part_sum)
+{% endif %}
+            attention_merged_sum += attention_part_sum * attention_factor
             attention_value = tl.load(
                 {{ call.partial_accumulator }}
                 + {{ accumulator_index }} * {{ call.partial_accumulator_owner_stride }}
                 + ({{ call.partial_accumulator_offset }}),
                 mask=attention_output_mask,
                 other=0.0,
+{% if compact %}
+                eviction_policy="evict_last",
+{% endif %}
             ).to(tl.float32)
             attention_merged_accumulator += attention_value * attention_factor
-        attention_merged = attention_merged_accumulator / attention_merged_sum
+        attention_merged = attention_merged_accumulator / tl.where(
+            attention_merged_sum > 0.0, attention_merged_sum, 1.0,
+        )
+{% endif %}
 {% if call.family == "paged_attention_gated_combine" %}
         attention_gate = tl.load(
             {{ call.gate }} + ({{ call.gate_offset }}), mask=attention_output_mask, other=0.0,
@@ -83,7 +128,40 @@ def {{ call.symbol }}({{ call.signature }}):
             attention_merged.to({{ call.output_dtype | default(call.result ~ ".dtype.element_ty") }}),
 {% endif %}
             mask=attention_output_mask,
+{% if cache_hot %}
+            eviction_policy="evict_last",
+{% endif %}
         )
+{% endmacro %}
+{{ entry.kernel_decorator(call, prefer_inline=call.corex_combine_inline | default(false)) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% set scalar_writer = "attention_output_offsets" not in call.writer_active %}
+{% set guard_writer = scalar_writer and call.writer_active != "True" %}
+{% set mode_probe = sm90 and call.partial_sum_mode_owner is defined and scalar_writer %}
+{% set compact_shards = call.compact_context_shards | default(call.context_shards) %}
+{% if guard_writer %}
+    if {{ call.writer_active }}:
+{% endif %}
+{% filter indent(4 if guard_writer else 0, first=True) %}
+{% if mode_probe %}
+    attention_mode_sum = tl.load(
+        {{ call.partial_sum }} + ({{ call.partial_sum_mode_owner }}) * {{ call.partial_sum_owner_stride }}
+        + ({{ call.partial_sum_mode_offset }}),
+        mask={{ call.partial_sum_mode_active | default("True") }}, other=0.0, eviction_policy="evict_last",
+    ).to(tl.float32)
+    if attention_mode_sum == -0.5:
+{{ combine_output(1, single_pass=true) | indent(4, true) }}
+{% if compact_shards < call.context_shards %}
+    elif attention_mode_sum < 0.0:
+{{ combine_output(compact_shards, compact=true) | indent(4, true) }}
+{% endif %}
+    else:
+{{ combine_output(call.context_shards) | indent(4, true) }}
+{% else %}
+{{ combine_output(call.context_shards) }}
+{% endif %}
+{% endfilter %}
 
 
 {% endif %}

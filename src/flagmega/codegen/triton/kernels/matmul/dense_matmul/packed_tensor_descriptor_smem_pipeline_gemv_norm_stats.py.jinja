@@ -40,7 +40,7 @@
         [1, {{ call.input_copy_size_per_thread }}],
         [1, {{ call.worker_width }}],
         [1, {{ num_warps | default(call.consumer_warps) }}],
-        [0, 1],
+        [1, 0],
     )
 )
 {% endif %}
@@ -107,10 +107,6 @@ def {{ call.symbol }}__consumer_stage(
             + dense_k_group * {{ call.reduction_group }}
             + dense_local_k_vector
         )
-        dense_k_mask = (
-            (dense_local_k_offsets < {{ call.local_k_capacity }})
-            & ({{ call.source_active }})
-        )
 {% if call.pipeline_consumer_workspaces %}
         dense_lhs_row = tle.gpu.set_layout(
             tl.zeros(({{ call.reduction_group }},), tl.int32),
@@ -129,8 +125,11 @@ def {{ call.symbol }}__consumer_stage(
         dense_source_value = tle.gpu.set_layout(
             tl.load(
                 {{ call.source }} + ({{ call.source_offset }}),
-                mask=dense_k_mask,
+                mask=({{ call.source_active }}){% if call.local_k_capacity % call.block_k %} & (dense_local_k_offsets < {{ call.local_k_capacity }}){% endif %},
                 other=0.0,
+{% if call.retain_activations %}
+                eviction_policy="evict_last",
+{% endif %}
             ),
             {{ call.symbol }}__lhs_layout,
         ).to(tl.float32)
@@ -202,6 +201,18 @@ def {{ call.symbol }}__consumer(
 {{ entry.mesh_coordinates() }}
 {% set reader = call.pipeline_channels[0].reader_parameter %}
 {% if call.pipeline_consumer_workspaces %}
+{% if call.lhs_copy_kind == "async" and call.lhs_copy_tile == call.lhs_stage_extent == call.local_k_capacity == call.global_k_size %}
+    dense_local_k_offsets = tle.gpu.set_layout(
+        tl.arange(0, {{ call.lhs_copy_tile }})[None, :],
+        {{ call.symbol }}__input_copy_layout,
+    )
+    tle.gpu.copy(
+        {{ call.source }} + ({{ call.source_offset }}),
+        {{ call.pipeline_consumer_workspaces[0].parameter }},
+        [1, {{ call.lhs_copy_tile }}],
+        is_async=True,
+    )
+{% else %}
     # Bounded tiles keep copy registers independent of the workspace capacity.
     # Shared capacity is an allocation bound, not a request to initialize
     # padding which the reduction never reads. The last logical tile remains
@@ -238,6 +249,7 @@ def {{ call.symbol }}__consumer(
         )
         tl.store(dense_copy_pointer, dense_copy_value)
 {% endif %}
+{% endif %}
 {% if call.lhs_copy_kind == "async" %}
     tle.gpu.async_commit_group()
 {% else %}
@@ -257,10 +269,17 @@ def {{ call.symbol }}__consumer(
             tl.arange(0, {{ call.tile_n }}),
             {{ call.symbol }}__output_layout,
         )
-        dense_n_mask = (
-            (dense_local_n_offsets < {{ call.local_n_capacity }})
-            & ({{ call.result_active }})
+        dense_n_mask = ({{ call.result_active }}){% if call.local_n_capacity % call.tile_n %} & (dense_local_n_offsets < {{ call.local_n_capacity }}){% endif %}
+
+{% set hoist_residual = call.retain_activations or call.local_n_capacity == call.tile_n %}
+{% if hoist_residual %}
+        dense_residual = tl.load(
+            {{ call.residual }} + ({{ call.residual_offset }}),
+            mask=dense_n_mask,
+            other=0.0,
+            eviction_policy="evict_last",
         )
+{% endif %}
 {% if call.accumulation_mode | default("simt") == "split_k4_mma" %}
         dense_accumulator = tle.gpu.set_layout(tl.zeros((4, 16, 16), tl.float32), {{ call.symbol }}__split_mma_layout)
 {% elif call.accumulation_mode | default("simt") == "ordered_mma" %}
@@ -322,11 +341,13 @@ def {{ call.symbol }}__consumer(
 {% else %}
         dense_accumulator = tl.sum(dense_partial, axis=1)
 {% endif %}
+{% if not hoist_residual %}
         dense_residual = tl.load(
             {{ call.residual }} + ({{ call.residual_offset }}),
             mask=dense_n_mask,
             other=0.0,
         )
+{% endif %}
 {% for dtype in call.addend_cast_types %}
         dense_residual = dense_residual.to({{ dtype }})
 {% endfor %}
@@ -339,6 +360,9 @@ def {{ call.symbol }}__consumer(
             {{ call.result }} + ({{ call.result_offset }}),
             dense_value,
             mask=dense_n_mask,
+{% if hoist_residual %}
+            eviction_policy="evict_last",
+{% endif %}
         )
         # TritonGPU reductions require the SliceEncoding parent to have rank
         # at least two.  Lift the local N vector into the existing rank-2 MMA
@@ -362,6 +386,7 @@ def {{ call.symbol }}__consumer(
         {{ call.stats }} + ({{ call.stats_offset }}) + dense_stats_offset,
         dense_stats_square_sum,
         mask=dense_stats_offset == 0,
+        eviction_policy="evict_last",
     )
 
 

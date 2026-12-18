@@ -505,6 +505,13 @@ def _should_use_single_gpu_ordinary_decode(module, target):
 
 def prepare_ordinary_decode(module, target):
     """Freeze the decode domain before vectorization, packing and attention decomposition."""
+    sm90_pdl = getattr(target, "sm90_pdl_ordinary_decode", False)
+    if sm90_pdl and not module.metadata.get("sm90_pdl_ordinary_decode"):
+        from flagmega.passes.graph.attention.form_sm90_pdl_frontend import form_sm90_pdl_frontend
+        from flagmega.passes.graph.matmul.form_sm90_pdl_backend import form_sm90_pdl_backend
+
+        module = form_sm90_pdl_frontend(module)
+        module = form_sm90_pdl_backend(module, force=True)
     if (module.metadata.get("single_gpu_ordinary_decode")
             and (module.metadata.get("kernel_program_kind") not in (None, "ordinary")
                  or any(node.op == "nn.paged_attention" and not ordinary_paged_attention_supported(node, module)
@@ -512,7 +519,7 @@ def prepare_ordinary_decode(module, target):
         metadata = dict(module.metadata)
         metadata.pop("single_gpu_ordinary_decode")
         return replace(module, metadata=metadata)
-    if module.metadata.get("single_gpu_ordinary_decode") or not _should_use_single_gpu_ordinary_decode(module, target):
+    if module.metadata.get("single_gpu_ordinary_decode") or (not sm90_pdl and not _should_use_single_gpu_ordinary_decode(module, target)):
         return module
 
     from flagmega.rules import DataflowRewriter, RewriteResult, RewriteRule
@@ -552,7 +559,10 @@ def prepare_ordinary_decode(module, target):
         _ordinary(node, dynamic=True) if node.op in _DENSE_TASK_FAMILIES and node_execution_mesh(node) is None else node
         for node in module.nodes
     )
-    return replace(module, nodes=nodes, metadata={**module.metadata, "single_gpu_ordinary_decode": True})
+    metadata = {**module.metadata, "single_gpu_ordinary_decode": True}
+    if sm90_pdl:
+        metadata["sm90_pdl_ordinary_decode"] = True
+    return replace(module, nodes=nodes, metadata=metadata)
 
 
 def _ple_domains(module):

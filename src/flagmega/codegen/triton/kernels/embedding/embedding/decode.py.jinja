@@ -1,4 +1,6 @@
 # flagmega-kernel: embedding/decode{{ (" platform=" ~ embedding_platform) if embedding_platform is defined else "" }}
+{% if render_calls is not defined or render_calls | selectattr("family", "equalto", "embedding")
+    | selectattr("weight_encoding", "defined") | rejectattr("weight_encoding", "none") | list %}
 {% if embedding_native_gguf_helpers is defined %}
 {% include embedding_native_gguf_helpers %}
 {% else %}
@@ -79,6 +81,7 @@ def _flagmega_q4_k_embedding(weight, token_id, feature, mask, H: tl.constexpr, D
     q = tl.where(group % 2 == 0, packed & 0xF, packed >> 4).to(tl.float32)
     return (d * sc.to(tl.float32) * q - dmin * mn.to(tl.float32)).to(DTYPE)
 
+{% endif %}
 @triton.jit
 def _flagmega_embedding(input_ids, embedding, destination, shard_index,
                         VOCAB_SIZE: tl.constexpr, SIZE: tl.constexpr,

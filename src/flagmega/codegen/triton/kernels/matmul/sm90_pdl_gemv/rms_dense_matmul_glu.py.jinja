@@ -1,0 +1,149 @@
+{% import "kernels/matmul/sm90_pdl_gemv/_pdl_common.py.jinja" as common %}
+{% macro norm_tile(call, step) -%}
+{% if call.warp_norm -%}
+{{ call.symbol }}_norm_tile(x, norm_weight, lane_k + ({{ step }}) * BK, inverse, K, BK, BIAS)
+{%- else -%}
+{{ call.symbol }}_shared(shared, lane_k + ({{ step }}) * BK, K, BK)
+{%- endif %}
+{%- endmacro %}
+{% macro prefetch(call, rows="rows_2d") %}
+    gate = {{ call.symbol }}_weight(gate_weight, {{ rows }}, cols, N, K, TN, BK, layout, CACHE_MODE)
+    up = {{ call.symbol }}_weight(up_weight, {{ rows }}, cols, N, K, TN, BK, layout, CACHE_MODE)
+{% for name in ("second", "third", "fourth") %}
+    if PREFETCH >= {{ loop.index + 1 }} and steps > {{ loop.index }}:
+        {{ name }}_gate = {{ call.symbol }}_weight(gate_weight, {{ rows }}, cols + {{ "" if loop.first else loop.index ~ " * " }}BK, N, K, TN, BK, layout, CACHE_MODE)
+        {{ name }}_up = {{ call.symbol }}_weight(up_weight, {{ rows }}, cols + {{ "" if loop.first else loop.index ~ " * " }}BK, N, K, TN, BK, layout, CACHE_MODE)
+{% endfor %}
+{% endmacro %}
+{% macro stream_step(call) -%}
+norm_tile = {{ norm_tile(call, "step - 1") }}
+value = tle.gpu.set_layout(norm_tile[None, :], layout).to(tl.float32)
+{# Keep the evict-first hint on the prefetched weights, where its policy operand does not increase loop register pressure. #}
+{% set stream_cache = '"no_alloc_128b"' if call.release_mode == "post_fma" and call.cache_mode == "no_alloc_ef_128b" else "CACHE_MODE" %}
+next_gate = {{ call.symbol }}_weight(gate_weight, rows_2d, cols + step * BK, N, K, TN, BK, layout, {{ stream_cache }})
+gate_acc = tl.fma(value, gate.to(tl.float32), gate_acc)
+gate = next_gate
+next_up = {{ call.symbol }}_weight(up_weight, rows_2d, cols + step * BK, N, K, TN, BK, layout, {{ stream_cache }})
+up_acc = tl.fma(value, up.to(tl.float32), up_acc)
+up = next_up
+{%- endmacro %}
+{% macro project(call, final_tile="", grouped=false) %}
+{% set final_tile = "next_tile >= tiles" if call.persistent else final_tile %}
+{{ common.release(call, "final_tile", final_tile) }}
+    gate_acc = tle.gpu.set_layout(tl.zeros((ROW_TILE, BK), tl.float32), layout)
+    up_acc = tle.gpu.set_layout(tl.zeros((ROW_TILE, BK), tl.float32), layout)
+    start: tl.constexpr = min(PREFETCH, steps)
+{% for name in ("second", "third", "fourth") %}
+    if start >= {{ loop.index + 1 }}:
+        norm_tile = {{ norm_tile(call, loop.index0) }}
+        value = tle.gpu.set_layout(norm_tile[None, :], layout).to(tl.float32)
+        gate_acc = tl.fma(value, gate.to(tl.float32), gate_acc)
+        gate = {{ name }}_gate
+        up_acc = tl.fma(value, up.to(tl.float32), up_acc)
+        up = {{ name }}_up
+{% endfor %}
+    if not REGISTER_NORM:
+{{ common.stream(call, stream_step(call), final_tile) | indent(4, true) }}
+{% if call.release_mode in ("mid_k", "k5", "k6", "penultimate_k") %}
+    else:
+{{ common.release(call, call.release_mode, final_tile) | indent(4, true) }}
+{% endif %}
+{{ common.release(call, "late", final_tile) }}
+    if REGISTER_NORM:
+        norm_tile = norm_row
+    else:
+        norm_tile = {{ norm_tile(call, "steps - 1") }}
+    value = tle.gpu.set_layout(norm_tile[None, :], layout).to(tl.float32)
+    gate_acc = tl.fma(value, gate.to(tl.float32), gate_acc)
+    gate_sum = tl.sum(gate_acc, 1)
+    up_acc = tl.fma(value, up.to(tl.float32), up_acc)
+    up_sum = tl.sum(up_acc, 1)
+{{ common.release(call, "post_fma", final_tile) }}
+{% if call.persistent %}
+    # Both K-wide accumulators are dead before the successor tile enters the pipeline.
+    if next_tile < tiles:
+        next_rows_2d = tle.gpu.set_layout((next_tile * TN + lane_n)[:, None], layout)
+{{ prefetch(call, "next_rows_2d") | indent(4, true) }}
+{% elif grouped %}
+    if group + 1 < TN // ROW_TILE:
+        next_rows_2d = tle.gpu.set_layout((rows + ROW_TILE)[:, None], layout)
+{{ prefetch(call, "next_rows_2d") | indent(4, true) }}
+{% endif %}
+{% if call.gate_clamp_max is not none %}
+    gate_sum = tl.minimum(gate_sum, {{ call.gate_clamp_max }})
+{% endif %}
+{% if call.up_clamp is not none %}
+    up_sum = tl.clamp(up_sum, -{{ call.up_clamp }}, {{ call.up_clamp }})
+{% endif %}
+    act = gate_sum * tl.sigmoid(gate_sum)
+    if {{ call.round_activation }}:
+        act = act.to(tl.bfloat16).to(tl.float32)
+    tl.store(out + rows, (act * up_sum).to(tl.bfloat16), rows < N, eviction_policy="evict_last")
+{% endmacro %}
+{% for call in render_calls if call.family == "sm90_pdl_gemv" and call.variant == "rms_dense_matmul_glu" %}
+{{ common.helpers(call.symbol, call.single_round_norm | default(false)) }}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    N: tl.constexpr = {{ call.n }}
+    K: tl.constexpr = {{ call.k }}
+    TN: tl.constexpr = {{ call.tile_n }}
+    BK: tl.constexpr = {{ call.block_k }}
+    W: tl.constexpr = {{ call.num_warps }}
+    EPS: tl.constexpr = {{ call.epsilon }}
+    BIAS: tl.constexpr = {{ call.weight_bias }}
+    PDL: tl.constexpr = {{ call.use_pdl }}
+    UNROLL: tl.constexpr = {{ call.unroll }}
+    CACHE_MODE: tl.constexpr = {{ call.cache_mode | tojson }}
+    PREFETCH: tl.constexpr = min(4, max(1, {{ call.prefetch_k }}))
+    REGISTER_NORM: tl.constexpr = {{ call.register_norm }}
+    x, norm_weight, gate_weight, up_weight, out = {{ call.x }}, {{ call.norm_weight }}, {{ call.gate_weight }}, {{ call.up_weight }}, {{ call.out }}
+{% if call.persistent %}
+    ROW_TILE: tl.constexpr = TN
+{% else %}
+    ROW_TILE: tl.constexpr = W if TN > W and TN % W == 0 and N % TN == 0 and BK == 256 and not REGISTER_NORM else TN
+{% endif %}
+{{ common.tile("ROW_TILE") }}
+    steps: tl.constexpr = triton.cdiv(K, BK)
+{% if not call.warp_norm %}
+    if REGISTER_NORM:
+        tl.static_assert(BK == K)
+        scale_row = tl.load(norm_weight + lane_k, lane_k < K, 0, eviction_policy="evict_last")
+    else:
+{{ common.norm_prefetch(call.symbol) | indent(4, true) }}
+{% endif %}
+{{ prefetch(call) }}
+    if PDL:
+        {{ call.symbol }}_gdc_wait()
+{% if call.release_mode == "early" %}
+        {{ call.symbol }}_gdc_launch_dependents()
+{% endif %}
+{% if call.warp_norm %}
+    tl.static_assert(BK == 256 and not REGISTER_NORM)
+{{ common.norm_inverse(call) }}
+{% else %}
+    if REGISTER_NORM:
+        norm_row = {{ call.symbol }}_norm(x, scale_row, lane_k, K, EPS, BIAS)
+    else:
+{{ common.norm_shared(call) | indent(4, true) }}
+{% endif %}
+{% if call.persistent %}
+{{ common.persistent_grid(call) }}
+    tile = tl.program_id(0)
+    while tile < tiles:
+        rows = tile * TN + lane_n
+        rows_2d = tle.gpu.set_layout(rows[:, None], layout)
+{{ common.next_tile(call) | indent(4, true) }}
+{{ project(call) | indent(4, true) }}
+        tile = next_tile
+{{ common.reset_queue(call) }}
+{% else %}
+    if ROW_TILE < TN:
+        # Stream one row per warp at a time within a single CTA.
+        for group in tl.range(TN // ROW_TILE):
+            rows = tl.program_id(0) * TN + group * ROW_TILE + lane_n
+            rows_2d = tle.gpu.set_layout(rows[:, None], layout)
+{{ project(call, "group == TN // ROW_TILE - 1", grouped=true) | indent(8, true) }}
+    else:
+{{ project(call) | indent(4, true) }}
+{% endif %}
+{% endfor %}

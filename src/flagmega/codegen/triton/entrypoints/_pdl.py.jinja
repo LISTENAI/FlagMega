@@ -1,0 +1,8 @@
+{% macro wait() %}
+    tl.inline_asm_elementwise("griddepcontrol.wait; mov.u32 $0, 0;", constraints="=r,~{memory}",
+                              args=[], dtype=tl.int32, is_pure=False, pack=1)
+{% endmacro %}
+{% macro launch_dependents() %}
+    tl.inline_asm_elementwise("griddepcontrol.launch_dependents; mov.u32 $0, 0;", constraints="=r,~{memory}",
+                              args=[], dtype=tl.int32, is_pure=False, pack=1)
+{% endmacro %}

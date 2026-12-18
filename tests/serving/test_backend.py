@@ -1,8 +1,12 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
+import os
+from types import SimpleNamespace
+
 import pytest
 
-from flagmega.serving.backend import ArtifactBackend
+from flagmega.serving import backend as serving
+from flagmega.serving.backend import ArtifactBackend, _bind_pcie_local_cpu_affinity, _parse_cpulist
 
 
 def test_eager_abi_warmup_reset_append_sample_rewind_and_close(torch_model):
@@ -48,3 +52,210 @@ def test_layer_hidden_output_is_not_treated_as_vocabulary_logits(torch_model):
     torch_model.ir_module.metadata["vocab_size"] = 8
     with pytest.raises(ValueError, match="vocabulary logits"):
         ArtifactBackend(torch_model, cuda_graph=False)
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    (" 7 ", {7}),
+    ("2-4, 7, 9", {2, 3, 4, 7, 9}),
+    ("0-47,96-143\n", set(range(48)) | set(range(96, 144))),
+    ("", set()),
+])
+def test_parse_cpulist(text, expected):
+    assert _parse_cpulist(text) == expected
+
+
+def test_parse_cpulist_rejects_reversed_range():
+    with pytest.raises(ValueError, match="Invalid CPU range"):
+        _parse_cpulist("4-2")
+
+
+@pytest.fixture
+def pcie_affinity(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    online = tmp_path / "devices/system/cpu/online"
+    online.parent.mkdir(parents=True)
+    online.write_text("0-7\n")
+    local = tmp_path / "bus/pci/devices/0001:ab:02.0/local_cpulist"
+    local.parent.mkdir(parents=True)
+    local.write_text("0-3\n")
+    calls = []
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(8)), raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", lambda pid, cpus: calls.append((pid, cpus)), raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(pci_domain_id=1, pci_bus_id=0xab, pci_device_id=2))
+    return torch.device("cuda:0"), online, local, calls
+
+
+@pytest.mark.parametrize(("node_text", "expected"), [
+    ("0", [0]), ("2", [2]), ("-1", []), (None, []), ("unknown", []),
+])
+def test_pcie_affinity_binds_gpu_local_cpus(pcie_affinity, monkeypatch, node_text, expected):
+    device, online, local, calls = pcie_affinity
+    if node_text is not None:
+        local.with_name("numa_node").write_text(node_text)
+    nodes = []
+    monkeypatch.setattr(serving, "_bind_numa_memory", nodes.append)
+    assert _bind_pcie_local_cpu_affinity(device, sysfs_root=online.parents[3])
+    assert calls == [(0, {0, 1, 2, 3})]
+    assert nodes == expected
+
+
+@pytest.mark.parametrize("case", ["restricted", "all_local", "disjoint", "empty_online", "cpu", "missing_pci",
+                                  "missing_online", "missing_local", "invalid_local", "missing_api"])
+def test_pcie_affinity_skips_unavailable_or_unsuitable_binding(case, pcie_affinity, monkeypatch):
+    import torch
+
+    device, online, local, calls = pcie_affinity
+    local.with_name("numa_node").write_text("0")
+    monkeypatch.setattr(serving, "_bind_numa_memory", lambda node: pytest.fail("NUMA binding must be skipped"),
+                        raising=False)
+    if case == "restricted":
+        monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {1, 2})
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: pytest.fail("restricted affinity"))
+    elif case == "all_local":
+        local.write_text("0-7")
+    elif case == "disjoint":
+        local.write_text("8-11")
+    elif case == "empty_online":
+        online.write_text("")
+    elif case == "cpu":
+        device = torch.device("cpu")
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: pytest.fail("CPU device"))
+    elif case == "missing_pci":
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace())
+    elif case == "missing_online":
+        online.unlink()
+    elif case == "missing_local":
+        local.unlink()
+    elif case == "invalid_local":
+        local.write_text("3-0")
+    elif case == "missing_api":
+        monkeypatch.delattr(os, "sched_setaffinity")
+    assert not _bind_pcie_local_cpu_affinity(device, sysfs_root=online.parents[3])
+    assert calls == []
+
+
+def test_pcie_affinity_ignores_setaffinity_failure(pcie_affinity, monkeypatch):
+    device, online, _, calls = pcie_affinity
+
+    def reject(pid, cpus):
+        calls.append((pid, cpus))
+        raise OSError("affinity unavailable")
+
+    monkeypatch.setattr(os, "sched_setaffinity", reject)
+    assert not _bind_pcie_local_cpu_affinity(device, sysfs_root=online.parents[3])
+    assert calls == [(0, {0, 1, 2, 3})]
+
+
+def test_backend_binds_before_allocating_state_and_cpu_token(torch_model, monkeypatch):
+    torch = torch_model.torch
+    calls = []
+    create_state = torch_model.create_state
+    empty = torch.empty
+
+    def tracked_state():
+        calls.append("state")
+        return create_state()
+
+    def tracked_empty(*args, **kwargs):
+        if "pin_memory" in kwargs:
+            calls.append("cpu_token")
+        return empty(*args, **kwargs)
+
+    def bind(device):
+        calls.append("bind")
+        assert device == torch.device(torch_model.device)
+        return False
+
+    assert not _bind_pcie_local_cpu_affinity(torch.device(torch_model.device))
+    monkeypatch.setattr("flagmega.serving.backend._bind_pcie_local_cpu_affinity", bind)
+    monkeypatch.setattr(torch_model, "create_state", tracked_state)
+    monkeypatch.setattr(torch, "empty", tracked_empty)
+    backend = ArtifactBackend(torch_model, cuda_graph=False)
+    assert calls == ["bind", "state", "cpu_token"]
+    assert type(backend.input_ids) is torch.Tensor
+    assert not hasattr(serving, "_StreamScalarInt32Tensor")
+    assert not hasattr(serving, "_get_cu_stream_write_value32")
+    assert backend.input_ids.device == backend.device
+    assert backend.input_ids.dtype == torch.int32
+
+
+def test_backend_load_binds_before_runtime_load(torch_model, monkeypatch):
+    torch = torch_model.torch
+    calls = []
+
+    def bind(device):
+        calls.append("bind")
+        assert device == torch.device(torch_model.device)
+        return False
+
+    def load(artifact, *, device):
+        calls.append("load")
+        assert device == torch_model.device
+        return torch_model
+
+    monkeypatch.setattr("flagmega.serving.backend._bind_pcie_local_cpu_affinity", bind)
+    monkeypatch.setattr("flagmega.runtime.load", load)
+    result = ArtifactBackend.load(torch_model.artifact, device=torch_model.device, cuda_graph=False)
+    assert calls == ["bind", "load", "bind"]
+    result.close()
+
+
+@pytest.fixture
+def libnuma(monkeypatch):
+    from unittest.mock import Mock
+
+    library = SimpleNamespace(
+        numa_available=Mock(return_value=0),
+        numa_max_node=Mock(return_value=2),
+        numa_set_preferred=Mock(),
+        numa_allocate_nodemask=Mock(side_effect=[17, 23]),
+        numa_bitmask_free=Mock(),
+        numa_bitmask_setall=Mock(),
+        numa_bitmask_clearbit=Mock(),
+        numa_bitmask_setbit=Mock(),
+        numa_migrate_pages=Mock(return_value=0),
+    )
+
+    def load(name):
+        assert name == "libnuma.so.1"
+        return library
+
+    monkeypatch.setattr(serving.ctypes, "CDLL", load)
+    return library
+
+
+@pytest.mark.parametrize(("node", "migrate_result"), [(0, 0), (2, 0), (2, -1), (2, None)])
+def test_bind_numa_memory_migrates_and_frees_masks(libnuma, node, migrate_result):
+    from unittest.mock import call
+
+    if migrate_result is None:
+        libnuma.numa_migrate_pages.side_effect = OSError("migration unavailable")
+    else:
+        libnuma.numa_migrate_pages.return_value = migrate_result
+    assert serving._bind_numa_memory(node) is (migrate_result is not None)
+    libnuma.numa_set_preferred.assert_called_once_with(node)
+    libnuma.numa_bitmask_setall.assert_called_once_with(17)
+    libnuma.numa_bitmask_clearbit.assert_called_once_with(17, node)
+    libnuma.numa_bitmask_setbit.assert_called_once_with(23, node)
+    libnuma.numa_migrate_pages.assert_called_once_with(0, 17, 23)
+    assert libnuma.numa_bitmask_free.call_args_list == [call(17), call(23)]
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "out_of_range", "negative", "missing_library"])
+def test_bind_numa_memory_fails_open(libnuma, monkeypatch, failure):
+    node = 0
+    if failure == "unavailable":
+        libnuma.numa_available.return_value = -1
+    elif failure == "out_of_range":
+        node = 3
+    elif failure == "negative":
+        node = -1
+    else:
+        def missing_library(name):
+            raise OSError(name)
+
+        monkeypatch.setattr(serving.ctypes, "CDLL", missing_library)
+    assert not serving._bind_numa_memory(node)
+    libnuma.numa_set_preferred.assert_not_called()
+    libnuma.numa_migrate_pages.assert_not_called()

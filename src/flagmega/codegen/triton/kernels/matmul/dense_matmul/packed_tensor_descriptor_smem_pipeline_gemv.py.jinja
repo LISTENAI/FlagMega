@@ -6,6 +6,10 @@
    those physical axes; neither side knows a graph role or model identity. #}
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 
+{% macro reduction_range(call) -%}
+tl.{{ "static_range" if call.greedy_epilogue is defined and call.local_k_capacity == 2 * call.block_k else "range" }}(0, {{ call.local_k_capacity }}, {{ call.block_k }})
+{%- endmacro %}
+
 {% macro producer_body(call) %}
 {% set writer = call.pipeline_channels[0].writer_parameter %}
 {% if call.descriptor_kind == "table" %}
@@ -18,9 +22,7 @@
     for dense_local_n_start in tl.range(
         0, {{ call.local_n_capacity }}, {{ call.tile_n }}
     ):
-        for dense_local_k_start in tl.range(
-            0, {{ call.local_k_capacity }}, {{ call.block_k }}
-        ):
+        for dense_local_k_start in {{ reduction_range(call) }}:
             dense_pipeline_sequence = (
                 {% if call.trip_scoped_pipe | default(false) %}_flagmega_pipe_trip_base +{% endif %}
                 (dense_local_n_start // {{ call.tile_n }})
@@ -58,7 +60,38 @@
     dense_source = {{ call.source }} + ({{ call.source_owner_offset }})
     dense_source_owner_active = {{ call.source_owner_active }}
     dense_source_active_extent = {{ call.source_active_extent }}
-{% if call.pipeline_consumer_workspaces %}
+{% if call.projection_norm_stage is defined %}
+{% set norm = call.projection_norm_stage %}
+    norm_k = tle.gpu.set_layout(tl.arange(0, {{ norm.extent }})[None, :], {{ call.symbol }}__input_copy_layout)
+    norm_raw = tl.load({{ call.source }} + ({{ norm.source_offset }}), eviction_policy="evict_last").to(tl.float32)
+{% if norm.kind == "partial" %}
+    norm_owner = tl.arange(0, triton.next_power_of_2({{ norm.owners }}))
+    norm_partials = tl.load(
+        {{ norm.partial_stats }} + ({{ norm.partial_owner }}) * {{ norm.partial_stride }} + ({{ norm.partial_offset }}),
+        mask=norm_owner < {{ norm.owners }}, other=0.0, eviction_policy="evict_last",
+    )
+    norm_sum = tl.sum(norm_partials, 0)
+{% else %}
+    norm_sum = tl.sum(norm_raw * norm_raw, 1)[:, None]
+{% endif %}
+    norm_scale = tl.load({{ norm.scale }} + ({{ norm.scale_offset }}), eviction_policy="evict_last").to(tl.float32)
+{% if norm.kind == "direct" and norm.weight_bias != 0 %}
+    norm_scale = (norm_scale + {{ norm.weight_bias }}).to(tl.bfloat16).to(tl.float32)
+{% endif %}
+    norm_value = norm_raw * tl.rsqrt(norm_sum * {{ 1.0 / norm.extent }} + {{ norm.epsilon }})
+{% if norm.round_before_scale %}
+    norm_value = norm_value.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+    norm_value = norm_value * norm_scale
+{% if norm.has_bias | default(false) %}
+    norm_value += tl.load({{ norm.bias }} + ({{ norm.bias_offset }}), eviction_policy="evict_last").to(tl.float32)
+{% endif %}
+    norm_row = tle.gpu.set_layout(tl.zeros((1, {{ norm.extent }}), tl.int32), {{ call.symbol }}__input_copy_layout)
+    norm_ptr = tle.gpu.local_ptr({{ call.pipeline_consumer_workspaces[0].parameter }},
+                                (norm_row, norm_k), [1, {{ norm.extent }}])
+    tl.store(norm_ptr, norm_value.to(tl.bfloat16))
+    tl.debug_barrier()
+{% elif call.pipeline_consumer_workspaces %}
     for dense_copy_start in tl.{{ "static_range" if call.lhs_copy_kind == "async" else "range" }}(0, {{ call.local_k_capacity }}, {{ call.lhs_copy_tile }}):
         dense_local_k_offsets = dense_copy_start + tle.gpu.set_layout(
             tl.arange(0, {{ call.lhs_copy_tile }})[None, :],
@@ -97,6 +130,12 @@
     tl.debug_barrier()
 {% endif %}
 {% endif %}
+{% if call.greedy_epilogue is defined %}
+    greedy_best = tle.gpu.set_layout(tl.full(({{ call.tile_n }},), -float("inf"), tl.float32),
+                                     {{ call.symbol }}__output_layout)
+    greedy_index = tle.gpu.set_layout(tl.full(({{ call.tile_n }},), {{ call.global_n_size }}, tl.int32),
+                                      {{ call.symbol }}__output_layout)
+{% endif %}
     for dense_local_n_start in tl.range(
         0, {{ call.local_n_capacity }}, {{ call.tile_n }}
     ):
@@ -121,9 +160,7 @@
             {{ call.symbol }}__weight_layout,
         )
 {% endif %}
-        for dense_local_k_start in tl.range(
-            0, {{ call.local_k_capacity }}, {{ call.block_k }}
-        ):
+        for dense_local_k_start in {{ reduction_range(call) }}:
             dense_pipeline_sequence = (
                 {% if call.trip_scoped_pipe | default(false) %}_flagmega_pipe_trip_base +{% endif %}
                 (dense_local_n_start // {{ call.tile_n }})
@@ -174,14 +211,33 @@
 {% for line in call.fusion_post_lines | default(()) %}
         {{ line }}
 {% endfor %}
+{% if call.greedy_epilogue is defined %}
+{% if call.greedy_epilogue.round_logits %}
+        dense_accumulator = dense_accumulator.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+        dense_index = tl.where(dense_n_mask, {{ call.global_n }}, {{ call.global_n_size }}).to(tl.int32)
+        dense_value = tl.where(dense_n_mask, dense_accumulator, -float("inf"))
+        greedy_best, greedy_index = _flagmega_argmax_combine(greedy_best, greedy_index, dense_value, dense_index)
+{% endif %}
         tl.store(
             {{ call.result }} + ({{ call.result_offset }}),
             {% if call.fusion_post_lines | default(()) %}{{ call.fusion_post_value }}{% else %}dense_accumulator.to({{ call.output_type }}){% endif %},
             mask=dense_n_mask,
+{% if call.greedy_epilogue is defined %}
+            eviction_policy="evict_first",
+{% endif %}
         )
+{% if call.greedy_epilogue is defined %}
+    greedy_max, greedy_token = tl.reduce((greedy_best, greedy_index), 0, _flagmega_argmax_combine)
+    tl.store({{ call.greedy_epilogue.partial_max }} + shard_index, greedy_max, eviction_policy="evict_last")
+    tl.store({{ call.greedy_epilogue.partial_index }} + shard_index, greedy_token, eviction_policy="evict_last")
+{% endif %}
 {% endmacro %}
 
 {% if render_calls is defined %}
+{% if render_calls | selectattr("greedy_epilogue", "defined") | list %}
+{% include "kernels/sampling/greedy_sample/_reduce.py.jinja" %}
+{% endif %}
 {% for call in render_calls %}
 {% if call.family == "dense_matmul" and call.variant == "packed_tensor_descriptor_smem_pipeline_gemv" %}
 {% if call.accumulation_mode | default("simt") == "split_k4_mma" %}
@@ -334,11 +390,28 @@ def {{ call.symbol }}__producer(
 
 
 @triton.jit(noinline=True)
-def {{ call.symbol }}__consumer(
+def {{ call.symbol }}__{{ "project" if call.greedy_epilogue is defined else "consumer" }}(
     {{ (call.pipeline_consumer_parameters + (call.signature,)) | join(", ") }}{% if call.trip_scoped_pipe | default(false) %}, _flagmega_pipe_trip_base{% endif %}
 ):
 {{ entry.mesh_coordinates() }}
 {{ consumer_body(call) }}
+{% if call.greedy_epilogue is defined %}
+{% set greedy = call.greedy_epilogue %}
+@triton.jit
+def {{ call.symbol }}__consumer(
+    {{ (call.pipeline_consumer_parameters + (call.signature,)) | join(", ") }}{% if call.trip_scoped_pipe | default(false) %}, _flagmega_pipe_trip_base{% endif %}
+):
+{{ entry.mesh_coordinates() }}
+    {{ call.symbol }}__project({{ (call.pipeline_consumer_parameters + (call.signature,)) | join(", ") }}{% if call.trip_scoped_pipe | default(false) %}, _flagmega_pipe_trip_base{% endif %})
+{{ entry.stage_barrier() }}
+    if shard_index == 0:
+        owners = tl.arange(0, triton.next_power_of_2({{ greedy.owners }}))
+        values = tl.load({{ greedy.partial_max }} + owners, owners < {{ greedy.owners }}, other=-float("inf"), eviction_policy="evict_last")
+        indices = tl.load({{ greedy.partial_index }} + owners, owners < {{ greedy.owners }}, other={{ call.global_n_size }}, eviction_policy="evict_last")
+        _, token = tl.reduce((values, indices), 0, _flagmega_argmax_combine)
+        tl.store({{ greedy.token }} + ({{ greedy.token_offset }}), token)
+{% endif %}
+
 
 
 {% endif %}

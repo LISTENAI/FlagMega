@@ -31,7 +31,7 @@ class PackedQKVMicroKernelProvider:
     belong to ``TritonImplementationModel`` entries supplied by the machine.
     """
 
-    op_names = frozenset({"ftt.packed_qkv_parallel_linear_fused_rhs"})
+    op_names = frozenset({"ftt.packed_qkv_parallel_linear_fused_rhs", "ftt.rms_packed_qkv_parallel_linear_fused_rhs"})
     family = "qkv_parallel_linear"
 
     def propose(
@@ -69,6 +69,7 @@ class PackedQKVMicroKernelProvider:
             )
             if (dispatch.semantic_attrs.get("reduction_order", "relaxed") != "mma_k16"
                 or implementation.facts.get("ordered_mma_accumulation", False))
+            if bool(implementation.parameters.get("stage_rms")) == (dispatch.semantic_op == "ftt.rms_packed_qkv_parallel_linear_fused_rhs")
             if _applicable(context, implementation.contract)
         )
         if not implementations:
@@ -229,7 +230,7 @@ def _applicable(context: TIRMicroKernelContext, contract) -> bool:
             return False
     if contract.get("requires_none_optional_inputs", False) and any(
         not isinstance(parameters[name].type, NoneType)
-        for name in dispatch.arguments[2:]
+        for name in dispatch.arguments[2:11]
     ):
         return False
     return True
