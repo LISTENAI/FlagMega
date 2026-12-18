@@ -7,4 +7,4 @@ multiply boundaries are unchanged.
 
 The caller provides three FP32 workspaces.
 
-Source: [`cooperative_wgmma.py.jinja`](cooperative_wgmma.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/internals/kernels.md)
+Source: [`cooperative_wgmma.py.jinja`](cooperative_wgmma.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/design/03-targets-and-codegen.md#kernel-families)

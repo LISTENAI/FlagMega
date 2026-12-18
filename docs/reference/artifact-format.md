@@ -102,6 +102,38 @@ Older formats remain readable. New writes choose the strongest applicable form. 
 image keeps v3; multi-chip images use the chunked form; directory checkpoints that can be
 expressed as byte-address maps use v5.
 
+### Source snapshots, digest coverage, and caching
+
+The v4 image SHA-256 identifies a domain-separated ordered chunk table and its geometry.
+Hashing includes gaps and padding as bytes are written. Artifact audits check all chunks,
+while runtime mapping checks the selected chip segment. v5 audits validate source SHA-256,
+materialized chunks, byte-address maps, and complete destination coverage against the
+constant recipe and buffer plan. CUDA loading gathers from registered read-only host
+pages into the device pool. CPU reference loading applies the same verified mapping.
+
+Snapshotting uses reflinks where available and bounded copies otherwise. Linux filesystem
+aliases require inode identity before remapping. A trusted `--checkpoint-integrity-report`
+must cover the same checkpoint with successful SHA-256 records. Digest reuse checks
+device, inode, size, mtime, and ctime. Without a report, each source is hashed once during
+its first snapshot. Independent closed recipes can pack concurrently within a bound on
+live bytes. Publish the manifest only when emission and packing succeed.
+
+Pack-cache v2 keys include source identity, recipe fingerprints, the materialization
+ABI, distribution, backing layout, strides, and owner stride. Immutable cache hits
+clone reusable payloads without rereading the model weights. Equal-sized contiguous
+and cyclic layouts have distinct cache entries. Each recipe uses its own node/type
+namespace.
+
+### Triton program sources
+
+Each independent program has a hashed source section alongside the complete inspection
+source. Programs sharing an entry resolve to the same JIT object. Refreshing codegen
+keeps the verified read-only data and gives changed program sources new content identities.
+A change to one program leaves unrelated source locations and cache keys stable.
+Shared helper dependencies still invalidate dependent programs. A namespace is prepared
+once, then reused for its standalone source and the full inspection source. When replacing
+the descriptor callback, retain the registered preparer and renderer behavior.
+
 ## Host-staged decode
 
 The `host_staging` descriptor records the token hashing parameters, row storage types,
@@ -143,4 +175,4 @@ FlagMega revision may refuse an artifact rather than misread it. When upgrading:
 
 - [Artifacts guide](../guides/artifacts.md) — how to use the directory.
 - [CLI reference](cli.md) — `artifact verify` and `artifact run`.
-- [Artifacts internals](../internals/compiler-contracts.md) — packing, digests, and cache rules.
+- [ABI and runtime design](../design/04-abi-artifacts-and-runtime.md) — storage and execution contracts.

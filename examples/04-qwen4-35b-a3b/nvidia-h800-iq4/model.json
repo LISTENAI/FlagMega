@@ -1,0 +1,60 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen4-35b-a3b-nvidia-h800-iq4",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "family": "qwen4",
+    "task": "llm-decode",
+    "checkpoint": "Qwen4-35B-A3B-IQ4_XS-00001-of-00003.gguf"
+  },
+  "hardware": {
+    "vendor": "NVIDIA",
+    "device": "NVIDIA H800 SXM 80GB",
+    "target": "nvidia-sm90",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "IQ4_XS",
+    "format": "GGUF"
+  },
+  "backend": "triton-tle",
+  "performance": {
+    "metric": "Median decode throughput",
+    "value": "292.0578",
+    "unit": "tokens/s",
+    "boundary": "Host-visible batch-1 greedy decode, `64` output tokens = `63` decode intervals, median of `(last_token_ts - first_token_ts) / 63`; primary scoring workload `prompt_len = 128`, with `32 / 128 / 1024 / 2048` reported separately",
+    "flagtree_ref": "5bb7231e99cebab38d7fe418efdb61084caef0ea",
+    "workload": "Prompt 128",
+    "baseline": {
+      "name": "llama.cpp@dd3417b",
+      "value": "171.1141",
+      "speedup": "+70.68%"
+    },
+    "additional_baselines": [
+      {
+        "name": "FlagMega Out-of-the-Box Baseline (baseline-5aed6b)",
+        "value": "8.0291",
+        "speedup": "36.38x"
+      }
+    ]
+  },
+  "commands": {
+    "setup": "export PATH=\"/root/miniconda3/envs/flagtree/bin:$PATH\"\nexport PYTHONPATH=\"/root/repos/FlagMega/src:${PYTHONPATH:-}\"\nCHECKPOINT=\"/root/models/Qwen4-35B-A3B-IQ4_XS/Qwen4-35B-A3B-IQ4_XS-00001-of-00003.gguf\"\nWORK_DIR=\"/root/repos/FlagMega/examples/04-qwen4-35b-a3b/nvidia-h800-iq4\"\n\n# 1. Fetch the 3-shard Qwen4-35B-A3B IQ4_XS GGUF + PLE IQ4_NL sidecar (if not cached locally)\nbash \"$WORK_DIR/fetch_checkpoint.sh\" /root/models/Qwen4-35B-A3B-IQ4_XS\n\n# 2. Restore the tuned decision input from the repository root\nmkdir -p \"$WORK_DIR/.local\"\ngit show 1fc8128edeeb530d1fc08d611101b3e634db4b7d:examples/04-qwen4-35b-a3b-iq4/nvidia-h800/artifacts/ir/unused_functions_removed/final.py \\\n  > \"$WORK_DIR/.local/h800-boundary.py\"",
+    "compile": "python \"$WORK_DIR/compile.py\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --ir \"$WORK_DIR/.local/h800-boundary.py\" \\\n  --output \"$WORK_DIR/.local/repro-artifact\"",
+    "run": "# 5. Run the Teacher-Forced Perplexity & finite-logits numerical gate (32 / 128 / 1024 prompts)\npython \"$WORK_DIR/compile.py\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --decisions none \\\n  --output \"$WORK_DIR/.local/repro-baseline\"\n\npython \"$WORK_DIR/numerics.py\" perplexity \"$WORK_DIR/.local/repro-artifact\" \\\n  --prompts \"$WORK_DIR/prompts.json\" \\\n  --baseline-artifact \"$WORK_DIR/.local/repro-baseline\" \\\n  --device cuda:0 \\\n  --output \"$WORK_DIR/.local/repro-perplexity.json\"\n\n# 6. Run the 3-round host-visible greedy decode benchmark across Prompts 32 / 128 / 1024 / 2048\npython \"$WORK_DIR/benchmark.py\" \"$WORK_DIR/.local/repro-artifact\" \\\n  --prompts \"$WORK_DIR/prompts.json\" \\\n  --device cuda:0 \\\n  --runs 3 \\\n  --output \"$WORK_DIR/.local/repro-benchmark.json\""
+  },
+  "figures": [
+    "figures/comparison.svg",
+    "figures/history.svg",
+    "figures/operator-latency.svg",
+    "figures/graph-trace.svg"
+  ],
+  "published_artifact": "artifacts/published.json",
+  "flagrelease": {
+    "release_id": "qwen4-35b-a3b-nvidia-sm90-iq4",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

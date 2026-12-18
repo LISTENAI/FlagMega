@@ -7,6 +7,7 @@ edit_uri: edit/main/docs/
 docs_dir: docs
 hooks: [scripts/mkdocs_site_hook.py]
 extra_css: [stylesheets/extra.css]
+extra_javascript: [javascripts/catalog.js]
 copyright: Apache License 2.0 · FlagOS Contributors
 
 theme:
@@ -42,7 +43,28 @@ theme:
 
 nav:
   - Home: README.md
-  - Design:
+  - Models & Artifacts:
+      - models/index.md
+  - Compile & Optimize:
+      - Start:
+          - Installation: start/installation.md
+          - Quickstart: start/quickstart.md
+          - First model: start/first-model.md
+      - Workflows:
+          - Import checkpoints: guides/import.md
+          - Edit and resume IR: guides/edit-and-resume.md
+          - Artifacts and verification: guides/artifacts.md
+          - Serving text: guides/serving.md
+          - Benchmarking: guides/benchmarking.md
+          - Multi-GPU distributed: guides/distributed.md
+      - Agent Optimization:
+          - Agent guide: agents/README.md
+          - Prompt library: agents/prompts.md
+          - Developer skill (flagmega opt): agents/skill.md
+  - Hardware Vendors:
+      - vendors/index.md
+      - Live target and extension matrix: vendors/matrix.md
+  - Architecture & Atlas:
       - design/index.md
       - System layering and taxonomy: design/00-architecture.md
       - Core IR, fusion, and dialects: design/01-ir-and-dialects.md
@@ -50,61 +72,35 @@ nav:
       - Targets, codegen, and microkernels: design/03-targets-and-codegen.md
       - ABI, artifacts, and runtime: design/04-abi-artifacts-and-runtime.md
       - Numerical contracts, lint, and query: design/05-numerics-and-gates.md
-  - Code Atlas:
-      - atlas/index.md
-      - Review Radar: atlas/radar.md
-      - Subsystems:
-          - I/O and errors: atlas/subsystems/io.md
-          - Pattern matching and contracts: atlas/subsystems/contracts.md
-          - Core IR: atlas/subsystems/ir.md
-          - ABI: atlas/subsystems/abi.md
-          - Evaluation and rewrite engines: atlas/subsystems/engines.md
-          - Passes and stages: atlas/subsystems/passes.md
-          - Artifacts: atlas/subsystems/artifacts.md
-          - Shared code generation: atlas/subsystems/codegen.md
-          - C++ code generation: atlas/subsystems/codegen-cpp.md
-          - Triton code generation: atlas/subsystems/codegen-triton.md
-          - Dialects: atlas/subsystems/dialects.md
-          - Importers: atlas/subsystems/importer.md
-          - Targets: atlas/subsystems/targets.md
-          - Runtime: atlas/subsystems/runtime.md
-          - Hosts and developer tools: atlas/subsystems/tooling.md
-  - Start:
-      - Installation: start/installation.md
-      - Quickstart: start/quickstart.md
-      - First model: start/first-model.md
-  - Concepts:
-      - Architecture: concepts/architecture.md
-      - Pipeline: concepts/pipeline.md
-      - IR: concepts/ir.md
-      - Targets: concepts/targets.md
-      - Numerical contracts: concepts/numerical-contracts.md
-  - Guides:
-      - Import: guides/import.md
-      - Edit and resume: guides/edit-and-resume.md
-      - Artifacts: guides/artifacts.md
-      - Serving: guides/serving.md
-      - Benchmarking: guides/benchmarking.md
-      - Distributed: guides/distributed.md
-  - Agents:
-      - Agent guide: agents/README.md
-      - Prompt library: agents/prompts.md
-      - Developer skill: agents/skill.md
+      - Code Atlas:
+          - atlas/index.md
+          - Review Radar: atlas/radar.md
+          - Subsystems:
+              - I/O and errors: atlas/subsystems/io.md
+              - Pattern matching and contracts: atlas/subsystems/contracts.md
+              - Core IR: atlas/subsystems/ir.md
+              - ABI: atlas/subsystems/abi.md
+              - Evaluation and rewrite engines: atlas/subsystems/engines.md
+              - Passes and stages: atlas/subsystems/passes.md
+              - Artifacts: atlas/subsystems/artifacts.md
+              - Shared code generation: atlas/subsystems/codegen.md
+              - C++ code generation: atlas/subsystems/codegen-cpp.md
+              - Triton code generation: atlas/subsystems/codegen-triton.md
+              - Dialects: atlas/subsystems/dialects.md
+              - Importers: atlas/subsystems/importer.md
+              - Targets: atlas/subsystems/targets.md
+              - Runtime: atlas/subsystems/runtime.md
+              - Hosts and developer tools: atlas/subsystems/tooling.md
   - Reference:
       - CLI: reference/cli.md
       - Stages: reference/stages.md
       - Artifact format: reference/artifact-format.md
       - Environment: reference/environment.md
-  - Community:
-      - QQ group: community/qq.md
-  - Help:
       - FAQ: faq.md
       - Troubleshooting: troubleshooting.md
-  - Internals:
-      - Compiler contracts: internals/compiler-contracts.md
-      - Kernel families: internals/kernels.md
-  - Contributing: https://github.com/flagos-ai/FlagMega/blob/main/CONTRIBUTING.md
-  - 中文 README: https://github.com/flagos-ai/FlagMega/blob/main/README.zh-CN.md
+      - Community (QQ): community/qq.md
+      - Contributing: https://github.com/flagos-ai/FlagMega/blob/main/CONTRIBUTING.md
+      - 中文 README: https://github.com/flagos-ai/FlagMega/blob/main/README.zh-CN.md
 
 markdown_extensions:
   - admonition

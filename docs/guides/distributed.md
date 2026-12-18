@@ -92,12 +92,11 @@ pass is not evidence for the distributed path.
 - Peer-access programs require distinct synchronization channels; the initial version rejects
   unordered device rendezvous rather than guessing.
 
-Those constraints are implementation facts, not tuning knobs. Read
-[Compiler contracts](../internals/compiler-contracts.md) before changing a distributed
-schedule.
+Read [program partitions and completion](../design/04-abi-artifacts-and-runtime.md#program-partitions-and-completion)
+before changing a distributed schedule.
 
 ## Next
 
-- [Targets](../concepts/targets.md) — what the target owns.
-- [Pipeline](../concepts/pipeline.md) — where distribution sits.
+- [Targets](../design/03-targets-and-codegen.md) — what the target owns.
+- [Pipeline](../design/02-pipeline-and-selection.md) — where distribution sits.
 - [Benchmarking](benchmarking.md) — how to report a multi-chip result.

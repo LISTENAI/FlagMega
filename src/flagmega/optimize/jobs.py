@@ -49,6 +49,7 @@ KILL_GRACE_SECONDS = 5.0
 UNLAUNCHED_GRACE_SECONDS = 60.0
 
 _JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_CODEX_THREAD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _TERMINAL = ("succeeded", "failed", "cancelled")
 
 
@@ -65,6 +66,10 @@ def local_cache_dir(work_dir: str | Path) -> Path:
 
 def job_dir(work_dir: str | Path, job_id: str) -> Path:
     return jobs_root(work_dir) / job_id
+
+
+def valid_job_id(job_id: str) -> bool:
+    return bool(_JOB_ID.fullmatch(job_id))
 
 
 def done_path(work_dir: str | Path, job_id: str) -> Path:
@@ -101,6 +106,79 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return document if isinstance(document, dict) else None
+
+
+def log_records(path: Path) -> Iterator[tuple[str, dict[str, Any] | None]]:
+    """Read JSONL events and plain lines without retaining an unbounded line."""
+
+    try:
+        stream = path.open(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    with stream:
+        limit = 256 * 1024
+        while line := stream.readline(limit):
+            if len(line) == limit and not line.endswith("\n"):
+                while rest := stream.readline(limit):
+                    if rest.endswith("\n"):
+                        break
+                yield line[:399] + "…", None
+                continue
+            line = line.strip()
+            if line:
+                try:
+                    value = json.loads(line) if line.startswith("{") else None
+                except (ValueError, RecursionError):
+                    value = None
+                yield line, value if isinstance(value, dict) else None
+
+
+def _thread_from_event(event: Mapping[str, Any]) -> str | None:
+    value = event.get("thread_id")
+    return value if (
+        event.get("type") == "thread.started" and isinstance(value, str) and _CODEX_THREAD_ID.fullmatch(value)
+    ) else None
+
+
+def codex_thread_id(directory: Path, done: Mapping[str, Any]) -> str | None:
+    value = done.get("codex_thread_id")
+    if isinstance(value, str) and _CODEX_THREAD_ID.fullmatch(value):
+        return value
+    return next((thread for _, event in log_records(directory / "log.txt")
+                 if event and (thread := _thread_from_event(event))), None)
+
+
+def _pin_codex_thread(directory: Path, done: dict[str, Any]) -> None:
+    if done.get("action") == "codex" and (thread := codex_thread_id(directory, done)):
+        done["codex_thread_id"] = thread
+
+
+def _resume_codex(work: Path, action: str, job_id: str) -> tuple[str, dict[str, Any]]:
+    if action != "codex":
+        raise TaskError("--resume-job requires a Codex job")
+    if not valid_job_id(job_id):
+        raise TaskError(f"invalid previous job id {job_id!r}")
+    directory = job_dir(work, job_id)
+    command = _read_json(directory / "command.json")
+    if not command or command.get("action") != "codex":
+        raise TaskError(f"previous job {job_id!r} is not a recorded Codex job")
+    thread = codex_thread_id(directory, _read_json(directory / "done.json") or {})
+    if not thread:
+        raise TaskError(f"previous Codex job {job_id!r} has no recorded thread_id")
+    return thread, command
+
+
+def _codex_argv(codex, root, directory, model, effort, sandbox, thread):
+    config = ["-m", model, "-c", f"model_reasoning_effort={effort}"]
+    output = ["--json", "-o", str(directory / "last.md")]
+    if thread:
+        # Resume reads the working directory from the worker, and takes sandbox
+        # settings as config overrides rather than exec's fresh-session flags.
+        config += ["-c", f"sandbox_mode={json.dumps(sandbox)}"]
+        if sandbox == "workspace-write":
+            config += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(directory)])}"]
+        return [codex, "exec", "resume", thread, *config, *output, "-"]
+    return [codex, "exec", "-C", str(root), *config, "-s", sandbox, "--add-dir", str(directory), *output]
 
 
 def _read_int(path: Path) -> int | None:
@@ -228,8 +306,8 @@ def prepare(
     prompt_file: str | Path | None = None,
     argv: Sequence[str] = (),
     worktree: str | Path | None = None,
-    model: str = DEFAULT_MODEL,
-    effort: str = DEFAULT_EFFORT,
+    model: str | None = None,
+    effort: str | None = None,
     sandbox: str | None = None,
     gpus: Sequence[Any] = (),
     gpu_count: int = 0,
@@ -237,17 +315,22 @@ def prepare(
     timeout: float | None = None,
     codex: str | None = None,
     job_id: str | None = None,
+    resume_job: str | None = None,
 ) -> str:
     """Validate, create the job directory, record the job, and return its id."""
 
     if action not in ACTIONS:
         raise TaskError(f"unknown job action {action!r}; use one of {', '.join(ACTIONS)}")
     work = Path(work_dir).resolve()
+    thread, previous = _resume_codex(work, action, resume_job) if resume_job is not None else (None, {})
+    worktree = worktree or previous.get("worktree")
+    model = model or previous.get("model") or DEFAULT_MODEL
+    effort = effort or previous.get("effort") or DEFAULT_EFFORT
     root = Path(worktree).expanduser().resolve() if worktree else work
     if not root.is_dir():
         raise TaskError(f"worktree {root} is not a directory")
     identifier = job_id or new_job_id()
-    if not _JOB_ID.match(identifier):
+    if not valid_job_id(identifier):
         raise TaskError(f"job id {identifier!r} must match {_JOB_ID.pattern}")
     if gpus and gpu_count:
         raise TaskError("pass explicit GPUs or a GPU count, not both")
@@ -295,25 +378,7 @@ def prepare(
             sandbox = os.environ.get("FLAGMEGA_CODEX_SANDBOX") or sandbox
     command: list[str] = [str(part) for part in argv]
     if action == "codex":
-        command = [
-            codex or codex_binary(),
-            "exec",
-            "-C",
-            str(root),
-            "-m",
-            model,
-            "-c",
-            f"model_reasoning_effort={effort}",
-            "-s",
-            sandbox,
-            # The job directory is where result.json goes; keep it writable
-            # when the job works in a separate worktree.
-            "--add-dir",
-            str(directory),
-            "--json",
-            "-o",
-            str(directory / "last.md"),
-        ]
+        command = _codex_argv(codex or codex_binary(), root, directory, model, effort, sandbox, thread)
 
     document = {
         "schema": JOB_SCHEMA,
@@ -332,6 +397,8 @@ def prepare(
         "timeout": timeout,
         "created_at": clock.utcnow(),
     }
+    if resume_job is not None:
+        document["resume_job"] = resume_job
     _write_json(directory / "command.json", document)
     return identifier
 
@@ -579,7 +646,7 @@ def task_device(work_dir: str | Path) -> Mapping[str, Any]:
     return device
 
 
-def dispatch(work_dir: str | Path, spec: Mapping[str, Any]) -> dict[str, Any]:
+def dispatch(work_dir: str | Path, spec: Mapping[str, Any], *, resume_job: str | None = None) -> dict[str, Any]:
     """Prepare and launch a job from a mapping; return its recorded job."""
 
     action = str(spec.get("kind") or spec.get("action") or "codex")
@@ -632,6 +699,7 @@ def dispatch(work_dir: str | Path, spec: Mapping[str, Any]) -> dict[str, Any]:
         "gpu_model": model,
         "timeout": spec.get("timeout_s"),
         "job_id": spec.get("id"),
+        "resume_job": resume_job if resume_job is not None else spec.get("resume_job"),
     }
     if spec.get("model"):
         options["model"] = str(spec["model"])
@@ -876,6 +944,7 @@ def _commit_job_done_record(lifecycle_lock, work, job_id, done):
         if existing is not None and existing["status"] == "cancelled":
             _ingest(work, job_id, existing)
             return existing
+        _pin_codex_thread(job_dir(work, job_id), done)
         _write_json(done_path(work, job_id), done)
         if not _ingest(work, job_id, done):
             record = ((state_mod.load_state(work) or {}).get("jobs") or {}).get(job_id) or {}
@@ -1029,6 +1098,7 @@ def cancel(
                 "started_at": str(record.get("started_at") or clock.utcnow()),
                 "finished_at": clock.utcnow(),
             }
+            _pin_codex_thread(job_dir(work, job_id), done)
             _write_json(done_path(work, job_id), done)
 
     if worker_alive and worker_pid is not None:
@@ -1099,11 +1169,13 @@ def reconcile(work_dir: str | Path, ids: Sequence[str] | None = None) -> list[st
                     done = {
                         "schema": DONE_SCHEMA,
                         "job_id": job_id,
+                        "action": str(record.get("action") or "command"),
                         "status": "failed",
                         "exit_code": None,
                         "error": reason,
                         "finished_at": clock.utcnow(),
                     }
+                    _pin_codex_thread(job_dir(work, job_id), done)
                     _write_json(done_path(work, job_id), done)
         if _ingest(work, job_id, done):
             ended.append(job_id)

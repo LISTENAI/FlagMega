@@ -8,7 +8,7 @@ and no final K merge. N32 uses M64 and N64 uses M128 to retain the native FP8 WG
 
 Not installed in the accepted full-model profile; register and measure it explicitly.
 
-Source: [`complete_k_wgmma.py.jinja`](complete_k_wgmma.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/internals/kernels.md)
+Source: [`complete_k_wgmma.py.jinja`](complete_k_wgmma.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/design/03-targets-and-codegen.md#kernel-families)
 
 ## Ordered FP8 scale-block cooperation
 
@@ -20,4 +20,4 @@ unchanged.
 Requires fixed extents, K divisible by 128, BF16 activations, FP8 E4M3 weights, and FP32
 128×128 scales.
 
-Source: [`cooperative_wgmma.py.jinja`](cooperative_wgmma.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/internals/kernels.md)
+Source: [`cooperative_wgmma.py.jinja`](cooperative_wgmma.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/design/03-targets-and-codegen.md#kernel-families)

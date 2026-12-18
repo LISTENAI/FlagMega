@@ -6,4 +6,4 @@ observable, so there is no implicit partial sum.
 
 The SM90 task assigns complete `(partition, token, N tile)` work to CTAs.
 
-Source: [`platforms/nvidia/sm90/`](platforms/nvidia/sm90/) · Notes: [Kernel families](../../../../../../../docs/internals/kernels.md)
+Source: [`platforms/nvidia/sm90/`](platforms/nvidia/sm90/) · Notes: [Kernel families](../../../../../../../docs/design/03-targets-and-codegen.md#kernel-families)

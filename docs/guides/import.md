@@ -111,7 +111,7 @@ flagmega import --model "$CHECKPOINT" --full-model --mode decode-1 \
 ```
 
 The default is `nncase`. The profile is recorded and cannot be changed on a later
-`compile --input`. See [Numerical contracts](../concepts/numerical-contracts.md) for what a
+`compile --input`. See [Numerical contracts](../design/05-numerics-and-gates.md) for what a
 profile promises.
 
 ## Integrity reports

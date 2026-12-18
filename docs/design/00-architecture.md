@@ -4,7 +4,7 @@
 identify its host, and check whether the proposed source path follows the taxonomy.
 
 **Prerequisites.** Read the [design hub](index.md) and the
-[pipeline overview](../concepts/pipeline.md). Run source queries from a
+[pipeline overview](02-pipeline-and-selection.md). Run source queries from a
 [FlagMega checkout](../start/installation.md).
 
 ```mermaid
@@ -31,6 +31,16 @@ This diagram shows representative paths. The [Atlas layer view](../atlas/index.m
 shows observed import counts. The runtime's L4 access is limited to specific artifact
 reader modules. L4 plugins also have narrower permissions than a layer-level diagram can show.
 
+| Layer | Packages | Responsibility |
+| --- | --- | --- |
+| **L0** | `io/` | Checkpoint storage, byte ranges, hashing, and atomic writes. |
+| **L1** | `ir/`, `pattern_match/`, `contracts/` | Typed SSA IR, `@op_definition` registry, pattern matchers, and extension protocols. |
+| **L2** | `abi/`, `evaluator/`, `rules/`, `egraph/`, `diagnostics/` | Execution package ABI (`abi.package/v1`, `abi.programs/v1`), `MaterializationContract/v2`, reference evaluation providers, rewrite engines, and diagnostics. |
+| **L3** | `passes/`, `stages.py`, `selection/` | Target-independent pass groups, named stage boundaries, and selection mechanics. |
+| **L4** | `dialects/`, `importer/`, `targets/`, `codegen/`, `artifacts/` | Concrete dialects, model importers, target machine/policy plugins, Triton/C++ backends, and artifact codecs. |
+| **L5** | `runtime/` | Standalone artifact loading, `BaseCallGraphRuntime`, peer `TritonCallGraphRuntime` and `CppCallGraphRuntime`, and `DeviceHal` plugins. |
+| **L6** | `hosting/`, `compiler.py`, `cli.py`, `lint/`, `query/`, `optimize/`, `analyze/`, `serving/` | Compiler and runtime composition, user entry points, and developer tools. |
+
 ## Four pillars from nncase
 
 | Pillar | Review question |
@@ -55,6 +65,13 @@ the artifact supplies the backend identity and typed package information used by
 
 ## Key trade-offs and invariants
 
+### Dependency rules
+
+Compiler plugins depend on narrow contracts at their insertion points. L4 backends are peers
+and may share L4 codegen infrastructure. The L5 runtime consumes the L2 ABI and a restricted
+artifact reader surface. Compiler and runtime share data schemas without a dependency on each
+other's concrete implementations. L6 owns composition and may depend on either layer.
+
 ### Five axes for file placement
 
 | Axis | Placement decision | Example |
@@ -73,6 +90,13 @@ Native sources and Jinja partials have dedicated locations.
 The axes identify ownership even when a particular role does not use all five in its path.
 Use the role query for each kind of file involved in a change. A microkernel and its
 runtime helper live in different places even when both are specific to the same chip.
+
+The [live placement matrix](../vendors/matrix.md#five-axis-placement) gives role-specific
+paths and the [built-in targets](../vendors/matrix.md#built-in-targets) map platform
+directories to target names. Shared platform implementations use `common/`. FTT's RISC-V
+vector support lives under `riscv64/rvv` in the native headers. Source names use canonical
+platform spellings such as `ascend/c220` and `iluvatar/bi_v150`. Omit redundant role suffixes
+and architecture prefixes already represented by the enclosing directories.
 
 ### Zero-legacy boundary contracts
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Build the documentation site and check that its architecture pages were emitted."""
+"""Build the documentation site and check that its portal and Atlas pages were emitted."""
 
 import argparse
 import os
@@ -14,9 +14,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def missing_pages(output: Path) -> list[str]:
     sys.path.insert(0, str(ROOT / "src"))
-    from flagmega.query import build_codebase_graph
+    from flagmega.query import build_codebase_graph, load_example_catalog
 
     pages = [
+        "models/index.html", "vendors/index.html", "vendors/matrix/index.html",
+        *(f"models/{entry['id']}/index.html" for entry in load_example_catalog(ROOT)),
         "index.html", "design/index.html", "atlas/index.html", "atlas/radar/index.html",
         *(f"atlas/subsystems/{key}/index.html" for key in build_codebase_graph(ROOT).subsystems),
     ]

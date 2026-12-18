@@ -155,12 +155,17 @@ def _parser() -> argparse.ArgumentParser:
         _compiler_options(command)
 
     analyze = subparsers.add_parser(
-        "analyze", help="Analyze every kernel of an executable artifact")
-    analyze.add_argument("--artifact", required=True)
+        "analyze", help="Analyze executable kernels, Triton cache evidence, or compare analyses")
+    analyze.add_argument("--artifact", help="Executable artifact (required for artifact analysis and TTGIR)")
     analyze.add_argument(
-        "subject", nargs="?", choices=("ttgir",),
-        help="Optional evidence subject: collect TTGIR dumps instead of kernel findings")
+        "subject", nargs="?", choices=("ttgir", "cubin", "diff"),
+        help="Collect TTGIR evidence, analyze a Triton cache, or compare analysis documents")
     analyze.add_argument("--dump-dir", help="Triton IR dump directory (TRITON_DUMP_DIR) for analyze ttgir")
+    analyze.add_argument("--cache-dir", help="Triton cache directory for analyze cubin")
+    analyze.add_argument("--target", help="Target for analyze cubin, for example nvidia-sm90")
+    analyze.add_argument("--disassemble", action="store_true", help="Use cuobjdump when cached SASS is absent")
+    analyze.add_argument("--lhs", help="Before analysis JSON document for analyze diff")
+    analyze.add_argument("--rhs", help="After analysis JSON document for analyze diff")
     analyze.add_argument(
         "--ttgir-evidence",
         help="Pinned TTGIR evidence directory; its convert_layout findings join the analysis",
@@ -749,7 +754,50 @@ def _artifact_run_device(requested: str, torch) -> str:
     return f"{kind}:{index}"
 
 
+def _analysis_output(args: argparse.Namespace, command: str, key: str, data: dict, report: str, **fields):
+    if args.output:
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        text = report if args.format == "markdown" else json.dumps(data, indent=2, sort_keys=True) + "\n"
+        output.write_text(text, encoding="utf-8")
+    return _ok(command, format=args.format, report=report, **{key: data}, **fields)
+
+
+def _run_analysis_cubin(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.analyze import collect_cubin_facts, render_cubin_report, run_cubin_analysis
+
+    if not args.cache_dir:
+        raise FlagMegaError("analyze cubin requires --cache-dir DIR.")
+    facts = collect_cubin_facts(
+        args.cache_dir, artifact=args.artifact, target=args.target, disassemble=args.disassemble,
+        verify_rdata_payload=not args.skip_rdata_verify,
+    )
+    document = run_cubin_analysis(facts, packs=args.packs, rules=args.rules)
+    return _analysis_output(
+        args, "analyze.cubin", "analysis", document.to_data(), render_cubin_report(document), artifact=facts.artifact,
+    )
+
+
+def _run_analysis_diff(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.analyze import diff_analysis_documents, render_diff_report
+
+    if not args.lhs or not args.rhs:
+        raise FlagMegaError("analyze diff requires --lhs FILE and --rhs FILE.")
+    try:
+        lhs, rhs = (json.loads(Path(path).read_text(encoding="utf-8")) for path in (args.lhs, args.rhs))
+    except (OSError, ValueError) as error:
+        raise FlagMegaError(f"Cannot read analysis JSON: {error}.") from error
+    diff = diff_analysis_documents(lhs, rhs)
+    return _analysis_output(args, "analyze.diff", "diff", diff, render_diff_report(diff))
+
+
 def _run_analyze(args: argparse.Namespace) -> dict[str, Any]:
+    if args.subject == "cubin":
+        return _run_analysis_cubin(args)
+    if args.subject == "diff":
+        return _run_analysis_diff(args)
+    if not args.artifact:
+        raise FlagMegaError("Artifact analysis and analyze ttgir require --artifact DIR.")
     if args.subject == "ttgir":
         from flagmega.analyze.ttgir import collect_ttgir_evidence, write_ttgir_evidence
 
@@ -919,7 +967,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _exit_code(error)
     if getattr(args, "json_output", False):
         print(json.dumps(_json_value(result), sort_keys=True))
-    elif (args.command == "analyze" and getattr(args, "subject", None) is None
+    elif (args.command == "analyze" and getattr(args, "subject", None) != "ttgir"
           and getattr(args, "format", "json") == "markdown"):
         print(result["report"])
     else:

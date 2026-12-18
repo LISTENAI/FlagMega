@@ -74,7 +74,7 @@ def published_bundle() -> Path:
 
 def test_example_01_directory_layout_keeps_root_clean() -> None:
     entries = {entry.name for entry in EXAMPLE.iterdir() if entry.name not in {".local", "__pycache__"}}
-    assert entries == {".gitignore", "README.md", "compile.py", "artifacts", "benchmark", "figures"}
+    assert entries == {".gitignore", "README.md", "compile.py", "model.json", "artifacts", "benchmark", "figures"}
     for name in ("benchmark.py", "benchmark_sota.py", "measure_e2e.py", "numerics.py",
                  "prompts.json", "reference_ppl.json", "sota_per_op_bench.py"):
         assert (EXAMPLE / "benchmark" / name).is_file(), name

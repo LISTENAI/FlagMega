@@ -3,7 +3,7 @@
 **Outcome and time.** In 10 minutes you will be able to trace a proposed change from its
 layer boundary to the owning module, its symbols, and the evidence needed to review it.
 
-**Prerequisites.** Start with the [pipeline overview](../concepts/pipeline.md) if the staged
+**Prerequisites.** Start with the [pipeline overview](../design/02-pipeline-and-selection.md) if the staged
 compiler is new to you. The browser covers the walkthrough. Use a source checkout and
 [FlagMega installation](../start/installation.md) for the CLI examples.
 
@@ -93,48 +93,48 @@ reproduction commands.
 ### NVIDIA RTX 5060 Ti · Qwen3.8 27B IQ4_XS
 
 <figure class="review-figure" markdown="1">
-![Measured decode throughput by MTP depth on RTX 5060 Ti](../assets/figures/rtx5060ti-iq4-comparison.svg)
+![Measured decode throughput by MTP depth on RTX 5060 Ti](../models/assets/qwen3.8-27b-nvidia-rtx5060ti-iq4/comparison.svg)
 <figcaption markdown="1">
 FlagMega `g003` versus `llama.cpp@aa631e0` on a single 16 GB SM120 GPU with FlagTree
 `649f646c0dc5ef4c563f153425113215be359304`. The batch-one greedy sweep times host-visible
 decode across five MTP depths with 127 timed output tokens after a shared 32-token prefill.
 Dashed bars denote unavailable Strata end-to-end measurements.
-[Open SVG](../assets/figures/rtx5060ti-iq4-comparison.svg) ·
+[Open SVG](../models/assets/qwen3.8-27b-nvidia-rtx5060ti-iq4/comparison.svg) ·
 [Method and runs](https://github.com/flagos-ai/FlagMega/blob/main/examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/README.md)
 </figcaption>
 </figure>
 
 <figure class="review-figure" markdown="1">
-![Device program timeline for one Qwen3.8 verification step](../assets/figures/rtx5060ti-iq4-graph-trace.svg)
+![Device program timeline for one Qwen3.8 verification step](../models/assets/qwen3.8-27b-nvidia-rtx5060ti-iq4/graph-trace.svg)
 <figcaption markdown="1">
 The `g003` `verify_t6` trace shows device activity during one multi-row verification
 step. The throughput chart includes draft, acceptance, state commit, and host readback
 across the full speculative decode run.
-[Open SVG](../assets/figures/rtx5060ti-iq4-graph-trace.svg)
+[Open SVG](../models/assets/qwen3.8-27b-nvidia-rtx5060ti-iq4/graph-trace.svg)
 </figcaption>
 </figure>
 
 ### NVIDIA H800 · Llama 3.2 1B BF16
 
 <figure class="review-figure" markdown="1">
-![Measured BF16 decode throughput on H800](../assets/figures/h800-llama3-comparison.svg)
+![Measured BF16 decode throughput on H800](../models/assets/llama3.2-1b-nvidia-h800-bf16/comparison.svg)
 <figcaption markdown="1">
 FlagMega `g008` versus Hazy Megakernels `7309cec8` on a single H800 (SM90) with FlagTree
 `32c8240b9201d92dbe1d39c822543a3869d62334`. The median covers five runs of host-visible
 batch-one greedy BF16 decode, with a 32-token input and 256-token output, CUDA Graph replay,
 token delivery to the host, and stream synchronization.
-[Open SVG](../assets/figures/h800-llama3-comparison.svg) ·
+[Open SVG](../models/assets/llama3.2-1b-nvidia-h800-bf16/comparison.svg) ·
 [Method and runs](https://github.com/flagos-ai/FlagMega/blob/main/examples/01-llama3.2-1b/nvidia-h800-bf16/README.md)
 </figcaption>
 </figure>
 
 <figure class="review-figure" markdown="1">
-![Device program timeline for one H800 BF16 decode step](../assets/figures/h800-llama3-graph-trace.svg)
+![Device program timeline for one H800 BF16 decode step](../models/assets/llama3.2-1b-nvidia-h800-bf16/graph-trace.svg)
 <figcaption markdown="1">
 One `g008` device step shows program activity relative to a common clock. The legend
 distinguishes recorded intervals from envelopes and inferred ranges. Use the end-to-end
 runs to assess host-visible performance.
-[Open SVG](../assets/figures/h800-llama3-graph-trace.svg)
+[Open SVG](../models/assets/llama3.2-1b-nvidia-h800-bf16/graph-trace.svg)
 </figcaption>
 </figure>
 

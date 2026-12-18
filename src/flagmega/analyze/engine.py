@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from flagmega.analyze.cubin import CubinFacts
 from flagmega.analyze.facts import ArtifactFacts
 from flagmega.analyze.model import (
     SEVERITIES,
@@ -25,7 +26,7 @@ from flagmega.errors import UnsupportedSelectionError
 
 RULESET_SCHEMA = "flagmega.analysis-ruleset/v1"
 
-SUBJECT_KINDS = ("artifact", "ttgir")
+SUBJECT_KINDS = ("artifact", "ttgir", "cubin")
 
 RuleCheck = Callable[[Any, Any], Sequence[Finding]]
 
@@ -87,10 +88,11 @@ class RulePack:
 def registered_packs() -> tuple[RulePack, ...]:
     """Return every built-in pack in registration order."""
 
+    from flagmega.analyze.packs.cubin import CUBIN_PACK
     from flagmega.analyze.packs.kernel import KERNEL_PACK
     from flagmega.analyze.packs.ttgir import TTGIR_PACK
 
-    return (KERNEL_PACK, TTGIR_PACK)
+    return (KERNEL_PACK, TTGIR_PACK, CUBIN_PACK)
 
 
 def select_packs(
@@ -201,11 +203,17 @@ def run_analysis(
     """Run every selected rule over every kernel and return the document."""
 
     selected = select_packs(packs=packs, rules=rules, subject="artifact")
+    return _run_rules(facts, facts.kernels, analysis_subject(facts), selected)
+
+
+def _run_rules(
+    facts: Any, programs: Sequence[Any], subject: Mapping[str, Any], selected: Sequence[RulePack],
+) -> AnalysisDocument:
     findings: list[Finding] = []
     for pack in selected:
         for rule in pack.rules:
-            for kernel in facts.kernels:
-                produced = rule.check(facts, kernel)
+            for program in programs:
+                produced = rule.check(facts, program)
                 for finding in produced:
                     if finding.rule != rule.name:
                         raise ValueError(
@@ -213,7 +221,7 @@ def run_analysis(
                         )
                     findings.append(finding)
     return AnalysisDocument(
-        subject=analysis_subject(facts),
+        subject=subject,
         ruleset=build_ruleset(selected),
         facts=jsonable(facts.to_data()),
         findings=ordered_findings(findings),
@@ -229,23 +237,24 @@ def run_ttgir_analysis(
     """Run every selected TTGIR rule over every pinned program."""
 
     selected = select_packs(packs=packs, rules=rules, subject="ttgir")
-    findings: list[Finding] = []
-    for pack in selected:
-        for rule in pack.rules:
-            for program in facts.programs:
-                produced = rule.check(facts, program)
-                for finding in produced:
-                    if finding.rule != rule.name:
-                        raise ValueError(
-                            f"Rule {rule.name!r} produced a finding for {finding.rule!r}."
-                        )
-                    findings.append(finding)
-    return AnalysisDocument(
-        subject=ttgir_subject(facts),
-        ruleset=build_ruleset(selected),
-        facts=jsonable(facts.to_data()),
-        findings=ordered_findings(findings),
-    )
+    return _run_rules(facts, facts.programs, ttgir_subject(facts), selected)
+
+
+def run_cubin_analysis(
+    facts: CubinFacts, *, packs: Sequence[str] = (), rules: Sequence[str] = (),
+) -> AnalysisDocument:
+    """Run the selected static microarchitecture rules over the cache facts."""
+
+    selected = select_packs(packs=packs, rules=rules, subject="cubin")
+    subject = {
+        "kind": "cubin",
+        "cache_dir": facts.cache_dir,
+        "target": facts.target,
+        "artifact": facts.artifact,
+        "manifest_sha256": facts.manifest_sha256,
+        "programs": len(facts.programs),
+    }
+    return _run_rules(facts, facts.programs, subject, selected)
 
 
 def finding_data(finding: Finding) -> Mapping[str, Any]:

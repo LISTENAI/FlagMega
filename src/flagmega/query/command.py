@@ -8,9 +8,11 @@ import argparse
 import json
 import sys
 
+from flagmega.errors import ArtifactError
 from flagmega.lint.command import CLI_SCHEMA
 from flagmega.lint.sources import find_repo_root
 from flagmega.query import domain
+from flagmega.query.artifact import query_artifact, query_kernel
 from flagmega.query.graph import build_codebase_graph
 
 _HELP = "Inspect FlagMega source, architecture, registries, and change recipes"
@@ -38,6 +40,14 @@ def add_query_subparser(subparsers) -> None:
     where.add_argument("--dtype")
     radar = queries.add_parser("radar", help="Rank source architecture and complexity metrics")
     radar.add_argument("--top", type=int, default=15, metavar="N")
+    artifact = queries.add_parser("artifact", help="Inspect an artifact's kernel summary, generated source or IR")
+    artifact.add_argument("artifact_dir")
+    artifact.add_argument("--kernel")
+    artifact.add_argument("--section", choices=("summary", "source", "ir"), default="summary")
+    artifact.add_argument("--max-lines", type=int, default=200, metavar="N")
+    kernel = queries.add_parser("kernel", help="Trace a kernel or operator name through compiler source")
+    kernel.add_argument("name")
+    kernel.add_argument("--artifact")
     for command in queries.choices.values():
         command.add_argument("--json", action="store_true", dest="json_output", help="Emit the stable JSON envelope")
 
@@ -48,6 +58,8 @@ def _result(args: argparse.Namespace) -> dict:
         return domain.query_where(args.role, args.platform, args.category, args.dtype)
     if command == "recipe":
         return domain.query_recipe(args.task)
+    if command == "artifact":
+        return query_artifact(args.artifact_dir, kernel=args.kernel, section=args.section, max_lines=args.max_lines)
     root = find_repo_root()
     graph = build_codebase_graph(root)
     if command == "radar":
@@ -56,6 +68,8 @@ def _result(args: argparse.Namespace) -> dict:
         return domain.query_deps(graph, args.target)
     if command == "symbols":
         return domain.query_symbols(graph, args.target)
+    if command == "kernel":
+        return query_kernel(graph, root, args.name, artifact=args.artifact)
     handlers = {
         "op": domain.query_op, "target": domain.query_target, "stage": domain.query_stage, "ext": domain.query_ext,
     }
@@ -89,7 +103,7 @@ def run_query_command(args: argparse.Namespace) -> int:
     envelope = {"schema": CLI_SCHEMA, "command": "query", "subcommand": args.query_command}
     try:
         result = _result(args)
-    except (OSError, SyntaxError, ValueError) as error:
+    except (ArtifactError, OSError, SyntaxError, ValueError) as error:
         if args.json_output:
             print(json.dumps({**envelope, "ok": False, "error": {
                 "code": "query_error", "message": str(error), "stage": None, "node_id": None,

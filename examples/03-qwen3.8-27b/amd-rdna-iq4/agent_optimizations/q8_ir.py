@@ -1,8 +1,10 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Record the tutorial's q8_1 activation choice in the editable IR.
 
 ``--q8-activations on`` is a numerical choice, so it lives in the typed IR:
 every native IQ4_XS ``math.block_scaled_matmul`` and ``nn.matmul_glu`` gets
-``activation_quantization='q8_1_rne'`` (see docs/concepts/numerical-contracts.md),
+``activation_quantization='q8_1_rne'`` (see docs/design/05-numerics-and-gates.md),
 and the module metadata records the acceptance criteria the tutorial checks.
 The attribute is part of the semantic hash, survives resume, and is sealed in
 the artifact's IR; the RDNA templates implement exactly the calls that carry it.

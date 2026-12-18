@@ -194,8 +194,10 @@ def cached_findings(
 
 
 def find_repo_root(start: Path | None = None) -> Path:
-    start = (start or Path.cwd()).resolve()
-    for candidate in (start, *start.parents, Path(__file__).resolve().parents[3]):
+    origin = (start or Path.cwd()).resolve()
+    cwd = Path.cwd().resolve()
+    candidates = (origin, *origin.parents, cwd, *cwd.parents, Path(__file__).resolve().parents[3])
+    for candidate in candidates:
         if (candidate / SOURCE_DIRECTORY).is_dir():
             return candidate
-    return start
+    return origin

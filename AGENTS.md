@@ -121,7 +121,7 @@ unsupported selection, 30 review required, 40 codegen, 50 artifact, 60 runtime, 
 | Question | File |
 | --- | --- |
 | How do I install FlagTree? | [`docs/start/installation.md`](docs/start/installation.md) |
-| What is the architecture and directory taxonomy? | [`docs/concepts/architecture.md`](docs/concepts/architecture.md) |
+| What is the architecture and directory taxonomy? | [`docs/design/00-architecture.md`](docs/design/00-architecture.md) |
 | What is the stage order? | [`docs/reference/stages.md`](docs/reference/stages.md) |
 | What does this flag do? | [`docs/reference/cli.md`](docs/reference/cli.md) |
 | How do I edit and resume? | [`docs/guides/edit-and-resume.md`](docs/guides/edit-and-resume.md) |

@@ -1,0 +1,55 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen3.8-27b-amd-rdna-iq4",
+  "model": {
+    "name": "Qwen3.8 27B",
+    "family": "qwen3.8",
+    "task": "llm-decode",
+    "checkpoint": "qwen3.8-27b-IQ4_XS-pure.gguf"
+  },
+  "hardware": {
+    "vendor": "AMD",
+    "device": "R9700 / W7900",
+    "target": "amd-gfx1201",
+    "cards": 1,
+    "additional_targets": [
+      "amd-gfx1100"
+    ]
+  },
+  "precision": {
+    "quantization": "IQ4_XS",
+    "format": "GGUF"
+  },
+  "backend": "triton-tle",
+  "performance": {
+    "metric": "Decode throughput",
+    "value": "38.25",
+    "unit": "tok/s",
+    "boundary": "- Measured with `benchmark.py --measurement host-token`: graph replay, GPU\n  sampling and one token returned to the host per step, the same boundary as\n  `llama_performance.py`.",
+    "flagtree_ref": "ci/flagtree-ref.txt",
+    "workload": "Radeon AI PRO R9700 (gfx1201) · Synthetic32",
+    "baseline": {
+      "name": "llama.cpp (HIP)",
+      "value": "34.03",
+      "speedup": "1.12x"
+    }
+  },
+  "commands": {
+    "setup": "env FLAGTREE_BACKEND=amd FLAGTREE_TLE=1 python -m pip install /path/to/FlagTree\npython -m pip install -e '.[gguf]'\n\nexport EXAMPLE=\"$PWD/examples/03-qwen3.8-27b/amd-rdna-iq4\"\nexport LOCAL=\"$EXAMPLE/.local\"\nexport CHECKPOINT=\"$LOCAL/checkpoint/qwen3.8-27b-IQ4_XS-pure.gguf\"\nexport TRITON_CACHE_DIR=\"$LOCAL/triton-cache\"\nexport ARCH=gfx1201   # gfx1100 on a W7900\n# State that this GPU runs nothing else (see \"Launch\"); without it HIP's rejection stands.\nexport FLAGMEGA_RDNA_RESIDENT_LAUNCH=1\npython -m pip install -r \"$EXAMPLE/protocol/requirements.txt\"\npython \"$EXAMPLE/protocol/download_checkpoint.py\" --output \"$LOCAL/checkpoint\"",
+    "compile": "python \"$EXAMPLE/compile.py\" --checkpoint \"$CHECKPOINT\" --arch $ARCH --trial \"$LOCAL/trials/$ARCH\"",
+    "run": "python \"$EXAMPLE/run.py\" --artifact \"$LOCAL/trials/$ARCH/artifact\" --steps 4"
+  },
+  "figures": [
+    "figures/backend-comparison.svg",
+    "figures/graph-trace.svg",
+    "figures/operator-latency.svg"
+  ],
+  "published_artifact": null,
+  "flagrelease": {
+    "release_id": "qwen3.8-27b-amd-rdna-iq4",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

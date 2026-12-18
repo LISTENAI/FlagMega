@@ -69,6 +69,13 @@ CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 | `CODEX_HOME` | `~/.codex` | Where Codex looks for skills; the developer skill goes under `$CODEX_HOME/skills`. |
 | `FLAGMEGA_CODEX_SANDBOX` | `danger-full-access` | Sandbox mode passed to `codex exec -s` for `flagmega opt dispatch --kind codex`. An empty value uses the default. |
 
+## Documentation build
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `FLAGMEGA_DOCS_GITHUB_REF` | `main` | GitHub revision for source links in the generated portal and Atlas. |
+| `FLAGMEGA_FLAGRELEASE_INDEX` | `ci/flagrelease-index.json` when present | Path to a FlagRelease CI index that adds downloads to the model catalog. |
+
 ## Internal knobs
 
 `FLAGMEGA_*` variables fall into a few groups:

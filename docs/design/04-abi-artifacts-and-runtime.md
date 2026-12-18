@@ -74,6 +74,70 @@ This keeps deployment focused on the emitted package and the prerequisites of th
 adapter and device. Inspect the exact source and library named in the manifest when
 reviewing deployment behavior.
 
+## Physical storage and bufferization
+
+![White-box static memory pool, dual backends, and static bottleneck scanners](../assets/diagrams/whitebox-ir-analysis.svg)
+
+`MemSpan` analysis tracks aliases, lifetimes, alignment, and capacities. Contiguous
+same-owner slices proved in both logical and local-shard coordinates become typed
+`F.tir.buffer_subspan` views that retain their parent's stride and lifetime. Non-contiguous
+reads, changed owners, mandatory snapshots, and incompatible escaping ABIs require a
+materialized copy. Read-only aliases need a typed proof such as
+`OpDefinition.zero_copy_input_index`. Byte preservation alone cannot authorize a view
+of an opaque or strided layout.
+
+`PlanTIRAlignments` sets `T.prim_parameter(..., alignment_bytes=...)` before
+`LowerTensorSubspans` and microkernel proposal. Alignment follows aliases and reusable
+function boundaries, with padded owner strides where necessary. Candidate admission
+uses that ABI. Change storage trade-offs by resuming before alignment and subspan
+lowering. Same-chip Boxing across owners declares chip-scoped reads and uses proven
+component strides and owner coordinates, preserving lanes without a canonical staging copy.
+
+Choose `--bufferize-opt-level fast` for deterministic first-fit or `optimized` for
+CP-SAT high-water minimization followed by optional reuse-conflict reduction. Both modes
+share verification and synchronization checks. The solver shares one budget across
+objectives and records bounds and proof status. A matching aligned live-peak bound
+certifies simultaneous-root optimality. Resume from before Bufferize to change the mode.
+Resuming an allocated checkpoint without the flag preserves the saved mode.
+
+Persistent windows declare byte size, alignment, zero initialization, and ordered program
+users. Verified disjoint ranges follow the chip scratch arena and persist for the module
+lifecycle. Ordinary functions retain their original scratch bounds. Programs must still
+prove peer-read completion before reusing memory. The planner derives completion
+lifetimes from dependencies and fences, and final synchronization rechecks every reuse
+hazard. Targets can serialize a `memory_synchronization_protocol` which participates in the
+module hash and is refreshed on target-policy resume.
+
+## Program partitions and completion
+
+`kernel_program_partition` binds symbols, launch geometry, and selected call identities to
+a full legalized entry. Serial launches preserve the original storage owners and replace
+local grid ordering with completion on the caller's stream. Cross-chip ordering remains
+explicit.
+
+A straight-line partition with `depends_on` on every program uses
+`flagmega.kernel-programs/v3-dag-completion`. Lifetimes include unordered users and codegen
+rejects conflicting unordered effects. Streams follow a chain cover, while events protect
+joins, output publication, and scratch reuse. The runtime verifies combined resource
+residency against maximal concurrent frontiers and selects a common preferred
+shared-memory carveout before capture. Peer-access programs need device rendezvous and
+cooperative residency. Unordered peer programs requiring independent rendezvous
+channels, writable external aliases, and incompatible physical grids are rejected.
+
+`flagmega.kernel-programs/v4-functions` lets several calls reuse one compiled GPU
+entry. The identity includes callee, geometry, physical strides, and retained fences.
+Each invocation keeps its own addresses, values, descriptor origins, and scratch.
+Runtime reconstructs join and binding proofs from typed TIR. `FunctionStage` and
+`outline_function_stages` can expose reusable pure phases at a graph checkpoint before
+allocation. They retain mutable effects in the first stage and require fresh ABI,
+allocation, and synchronization proofs after changing function boundaries.
+
+A `tasks_per_owner` extension permits a flat grid when the selected implementation
+proves a complete, disjoint output partition for each logical owner. The physical grid
+orders owner then task and preserves storage coordinates. Donation in a DAG requires
+all other readers to precede the donating call, including through views and wrappers.
+An unordered reader keeps the value borrowed.
+
 ## Code-enforced guardrails
 
 ```sh

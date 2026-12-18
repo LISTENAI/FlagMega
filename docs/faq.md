@@ -31,7 +31,7 @@ Unsupported families fail with a named importer error rather than a best-effort 
 ## Which hardware?
 
 Targets: `nvidia-sm90`, `nvidia-sm89`, `nvidia-sm120`, `amd-gfx1100`, `amd-gfx1201`,
-`iluvatar-bi-v150`. See [Targets](concepts/targets.md). The CLI defaults to
+`iluvatar-bi-v150`. See [Targets](design/03-targets-and-codegen.md). The CLI defaults to
 `nvidia-sm90`; pass `--target` explicitly.
 
 ## Do I need a GPU to try it?
@@ -62,7 +62,7 @@ different prompt length, import a graph for that extent.
 
 Yes. A model needs a `ModelImporterSpec` registered with its architecture/model-type keys and
 an importer implementation. A target needs a machine/capability and the policies it owns. See
-[Targets](concepts/targets.md) and `CONTRIBUTING.md`. Both need tests; a registration
+[Targets](design/03-targets-and-codegen.md) and `CONTRIBUTING.md`. Both need tests; a registration
 without a test is not support.
 
 ## Is there a Python API?

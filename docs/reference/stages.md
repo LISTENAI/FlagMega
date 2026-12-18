@@ -141,5 +141,5 @@ requirements again when resuming an edited checkpoint.
 ## Next
 
 - [CLI reference](cli.md) — `stage`, `--stop-after`, and `--decisions`.
-- [Pipeline](../concepts/pipeline.md) — the reading map and the guarantees.
+- [Pipeline](../design/02-pipeline-and-selection.md) — the reading map and the guarantees.
 - [Edit and resume](../guides/edit-and-resume.md) — using a boundary in practice.

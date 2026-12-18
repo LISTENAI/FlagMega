@@ -10,7 +10,7 @@ By contributing, you agree that your contribution is licensed under
 
 - Read [`AGENTS.md`](AGENTS.md) if you use a coding agent; it is the short contract for
   working in this repository.
-- Read [`docs/concepts/architecture.md`](docs/concepts/architecture.md) for the L0–L6
+- Read [`docs/design/00-architecture.md`](docs/design/00-architecture.md) for the L0–L6
   layer DAG, zero-legacy boundary contracts, 5-axis directory taxonomy, and lint rules.
 - Read [`docs/README.md`](docs/README.md) for the documentation map.
 - For a substantial change, open an issue first and describe the use case, the target, and
@@ -107,7 +107,7 @@ exercise artifact loading with compiler imports blocked.
 
 Files follow the 5-axis orthogonal taxonomy (`Layer × Role × Platform (<vendor>/<arch>) ×
 OpCategory × DataType/Format`) documented in
-[`docs/concepts/architecture.md`](docs/concepts/architecture.md):
+[`docs/design/00-architecture.md`](docs/design/00-architecture.md):
 
 - Use canonical `<vendor>/<arch>/` directories (`nvidia/{sm89,sm90,sm120,common}`,
   `amd/{gfx1100,gfx1201,common}`, `ascend/{c220,common}`, `iluvatar/{bi_v150,common}`) — no
@@ -119,9 +119,8 @@ OpCategory × DataType/Format`) documented in
   underscores for Jinja partials (`kernels/_shared/`), `__init__.py`, `__main__.py`, and
   `_version.py`.
 
-The long-form engineering reference is
-[`docs/internals/compiler-contracts.md`](docs/internals/compiler-contracts.md). It describes
-the contracts a change must preserve; read the section you are touching before editing it.
+Use the [Design Review Hub](docs/design/index.md) to find the contract for the subsystem
+you are changing. Backend integrations start with the [vendor guide](docs/vendors/index.md).
 
 Before opening a PR, run the 16-rule architecture, taxonomy, static, and style gate
 (including zero-baseline Ruff with `C901 <= 18` and `E501 <= 120`, no `# noqa: C901`/`E501`

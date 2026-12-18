@@ -28,16 +28,16 @@ def test_link_check_rejects_existing_target_outside_docs(tmp_path, link):
     (tmp_path / "LICENSE").touch()
     (tmp_path / "README.md").write_text("[License](LICENSE)\n", encoding="utf-8")
     docs = tmp_path / "docs"
-    (docs / "internals").mkdir(parents=True)
+    (docs / "design").mkdir(parents=True)
     (docs / "README.md").write_text("# Home\n", encoding="utf-8")
-    (docs / "internals" / "page.md").write_text(
+    (docs / "design" / "page.md").write_text(
         f"[Home](../README.md#home)\n\n{link}\n", encoding="utf-8",
     )
     result = subprocess.run(
         [sys.executable, str(CHECK_LINKS), str(tmp_path)], capture_output=True, text=True,
     )
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "docs/internals/page.md: link escapes docs/: ../../LICENSE" in result.stdout
+    assert "docs/design/page.md: link escapes docs/: ../../LICENSE" in result.stdout
 
 
 @pytest.mark.parametrize("fence", ["`", "~"])
@@ -75,6 +75,9 @@ def test_link_check_resolves_live_atlas_pages_and_anchors(tmp_path, target, erro
     (runtime / "example.py").write_text("def run():\n    pass\n", encoding="utf-8")
     design = tmp_path / "docs" / "design"
     design.mkdir(parents=True)
+    vendors = design.parent / "vendors"
+    vendors.mkdir()
+    (vendors / "index.md").write_text("# Hardware vendors\n", encoding="utf-8")
     (design / "index.md").write_text(f"[Atlas]({target})\n", encoding="utf-8")
 
     result = subprocess.run(

@@ -307,11 +307,13 @@ def _subsystem(atlas: _Atlas, item: SubsystemInfo) -> str:
     )) + "\n"
 
 
-def render_atlas_pages(repo_root: str | Path, locale: str = "en", github_ref: str = "main") -> dict[str, str]:
+def render_atlas_pages(
+    repo_root: str | Path, locale: str = "en", github_ref: str = "main", graph: CodebaseGraph | None = None,
+) -> dict[str, str]:
     """Generate localized Markdown keyed by Atlas URI without writing any files."""
     if locale not in {"en", "zh"}:
         raise ValueError(f"Unknown Atlas locale {locale!r}; choose en or zh.")
-    atlas = _Atlas(build_codebase_graph(repo_root), locale, github_ref)
+    atlas = _Atlas(graph or build_codebase_graph(repo_root), locale, github_ref)
     return {
         "atlas/index.md": _index(atlas),
         "atlas/radar.md": _radar(atlas),

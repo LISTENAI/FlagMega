@@ -286,7 +286,7 @@ def test_cli_prints_the_analysis_envelope(tmp_path, capsys):
 def test_registered_packs_are_stable():
     packs = registered_packs()
 
-    assert [pack.name for pack in packs] == ["kernel-v1", "triton-ttgir-v1"]
+    assert [pack.name for pack in packs] == ["kernel-v1", "triton-ttgir-v1", "triton-cubin-v1"]
     assert [rule.name for rule in packs[0].rules] == [
         "kernel/concat",
         "kernel/slice",

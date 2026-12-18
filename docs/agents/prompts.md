@@ -89,7 +89,7 @@ minimal reproduction command.
 Goal: add a FlagMega target for <chip> with the same contracts as an existing target.
 
 Steps:
-1. Read docs/concepts/targets.md and docs/internals/compiler-contracts.md.
+1. Read docs/vendors/index.md and docs/design/03-targets-and-codegen.md.
 2. Model the target on <closest existing target>; implement the machine/capability and
    the policies the target owns.
 3. Register it and add the codegen platform/architecture.

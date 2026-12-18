@@ -30,7 +30,7 @@ from typing import Any
 from flagmega import lint
 from flagmega.optimize import artifacts as artifacts_mod
 from flagmega.optimize import brief as brief_mod
-from flagmega.optimize import clock, gates, generalization_gate, hook, jobs, resources, stage_ir
+from flagmega.optimize import clock, gates, generalization_gate, hook, jobs, resources, stage_ir, workflow
 from flagmega.optimize import evidence as evidence_mod
 from flagmega.optimize import figures as figures_mod
 from flagmega.optimize import kernel_trace as kernel_trace_mod
@@ -111,6 +111,7 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
     """Register the ``opt`` subcommands on ``parser``."""
 
     subparsers = parser.add_subparsers(dest="opt_command", required=True)
+    workflow.add_parsers(subparsers, _json_option)
 
     init = subparsers.add_parser("init", help="Set up a work directory and draft or freeze its task contract")
     init.add_argument("--work-dir", help="The work directory (default: $FLAGMEGA_OPT_WORK_DIR, else the cwd)")
@@ -162,6 +163,7 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
     dispatch.add_argument("--label", default="")
     dispatch.add_argument("--prompt", help="Prompt text (`-` reads stdin)")
     dispatch.add_argument("--prompt-file")
+    dispatch.add_argument("--resume-job", help="Continue a previous Codex job's recorded session")
     dispatch.add_argument("argv", nargs="*", help="The command for --kind command, after `--`")
     dispatch.add_argument("--worktree", help="Directory the job runs in (default: the work dir)")
     dispatch.add_argument("--gpu", help="GPU index, or 'auto' to lease free cards matching the task device")
@@ -176,6 +178,7 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
     wait.add_argument("--job", dest="jobs", action="append")
     wait.add_argument("--any", action="store_true", help="Return when the first job finishes")
     wait.add_argument("--timeout", type=float)
+    wait.add_argument("--with-brief", action="store_true", help="Include completed job summaries and the run brief")
     wait.add_argument("--follow-state", action="store_true", help="Wait through gaps between background jobs")
     wait.add_argument("--since-revision", type=int, help="Observe a state revision after this one")
     wait.add_argument("--takeover", action="store_true",
@@ -427,6 +430,11 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
 
     job = subparsers.add_parser("job", help="Background job bookkeeping")
     job_subparsers = job.add_subparsers(dest="job_command", required=True)
+
+    job_summary = job_subparsers.add_parser("summary", help="Read a bounded summary of a job")
+    job_summary.add_argument("job_id")
+    job_summary.add_argument("--work-dir")
+    _json_option(job_summary)
 
     job_record = job_subparsers.add_parser("record")
     job_record.add_argument("--work-dir")
@@ -933,12 +941,13 @@ def _cmd_dispatch(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
         "kind": args.kind,
         "id": args.job_id or jobs.new_job_id(),
         "label": args.label,
-        "cwd": args.worktree or str(root),
+        "cwd": args.worktree,
         "gpu": args.gpu,
         "gpus": args.gpus,
         "timeout_s": args.timeout_s,
         "model": args.model,
         "effort": args.effort,
+        "resume_job": args.resume_job,
     }
     if args.kind == "codex":
         if args.argv:
@@ -971,6 +980,9 @@ def _cmd_wait(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
         if "revision" in report and not report["running"]:
             raise JobError(f"timed out waiting for state after revision {report['revision']}")
         raise JobError("timed out; still running: " + ", ".join(report["running"]))
+
+    if args.with_brief and report["jobs"]:
+        return workflow.with_wait_brief(root, report)
 
     lines = []
     for job in report["jobs"]:
@@ -1706,6 +1718,9 @@ def _cmd_verify(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
 
 def _cmd_job(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     root = _root(args)
+    if args.job_command == "summary":
+        summary = workflow.summarize_job(root, args.job_id)
+        return summary, workflow.render_job_summary(summary)
     if args.job_command == "record":
         event: dict[str, Any] = {
             "type": "record_job",
@@ -1957,6 +1972,10 @@ _HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[dict[str, Any], list[s
     "check": _cmd_check,
     "figures": _cmd_figures,
     "artifact": _cmd_artifact,
+    "schema": workflow.run_schema,
+    "validate": workflow.run_validate,
+    "context-pack": workflow.run_context,
+    "eval": workflow.run_evaluation,
 }
 
 #: Commands that change the run and so end with the brief's next action,
@@ -2006,7 +2025,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
             if worker_job:
                 raise JobError(hook.worker_command_error(args.opt_command, worker_job))
     data, lines = handler(args)
-    if args.opt_command in _NEXT_AFTER and not _has_next(lines):
+    if args.opt_command in _NEXT_AFTER and subcommand != "summary" and not _has_next(lines):
         state = state_mod.load_state(_root(args))
         if state is not None:
             action = brief_mod.next_action(state)
@@ -2032,6 +2051,8 @@ def main(args: argparse.Namespace) -> int:
         return exit_code(error)
 
     _emit(args, data, lines)
+    if args.opt_command == "eval":
+        return data["exit_code"]
     if data.get("pass") is False or data.get("accepted") is False:
         return 1
     return 0

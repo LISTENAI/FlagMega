@@ -86,5 +86,5 @@ If a step fails, the script stops at that step; the error names the stage or the
 ## Next
 
 - [Llama 3.2 1B on H800](../../01-llama3.2-1b/nvidia-h800-bf16/README.md) — the NVIDIA path.
-- [Targets](../../../docs/concepts/targets.md) — what `gfx1100` and `gfx1201` own.
+- [Targets](../../../docs/design/03-targets-and-codegen.md) — what `gfx1100` and `gfx1201` own.
 - [Benchmarking](../../../docs/guides/benchmarking.md) — how to report the result.

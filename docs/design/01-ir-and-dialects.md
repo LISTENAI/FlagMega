@@ -3,8 +3,7 @@
 **Outcome and time.** In 12 minutes you will be able to follow an operator declaration
 into a typed checkpoint and review a fusion or dialect change at its ownership boundary.
 
-**Prerequisites.** Read [System layering](00-architecture.md) and the
-[IR concept guide](../concepts/ir.md). Use the [quickstart](../start/quickstart.md) to obtain
+**Prerequisites.** Read [System layering](00-architecture.md). Use the [quickstart](../start/quickstart.md) to obtain
 a small trusted checkpoint for the verification command below.
 
 ```mermaid
@@ -40,6 +39,34 @@ placement and launch decisions.
 | L2 evaluator providers | Reference behavior for registered operations | Which hardware candidate will implement a call |
 
 ## Key trade-offs and invariants
+
+### Module identity and serialization
+
+An `IRModule` contains typed SSA functions, an entry function, constant recipes, compiler
+metadata, and stage and dialect declarations. Tensor types carry dimensions and element
+types. Vector types include lane geometry and distributed types carry placement and SBP.
+A checkpoint records its semantic hash and parent hash so an edit can be traced through
+later stages.
+
+```python
+from flagmega import ir
+
+builder = ir.IRBuilder(dialect="high_level", stage="imported")
+tensor = ir.tensor_type("bfloat16", [1, 128])
+x = builder.var("x", tensor, id="x")
+y = builder.call("math.silu", [x], tensor, id="y")
+builder.function("main", [x], [y])
+ir.emit_module(builder.build(entry="main"), "silu.py")
+```
+
+`emit_module` writes executable Python builders. Loading executes those builders, so use
+trusted checkpoints. The CLI verifies the result against the boundary and can render a
+readable `.script` or `.il` companion. Its local SSA names retain original node IDs in
+trailing comments. The `weights { ... }` group uses a separate `%w0` display sequence for
+proven constant expressions and frozen recipes. Proof of constant parameters uses every
+call site. With incomplete caller context, those expressions stay in the compute body.
+Splats remain compressed and printing requires no weight payload. These display choices
+leave the Python source, semantic identity, and selection IDs unchanged.
 
 ### One operator declaration
 
@@ -81,6 +108,61 @@ flowchart LR
 
 If an op gains a new fusion, review both the semantic behavior and the supported lowering
 path. A type-correct body can still require explicit support from the boundary emitter.
+
+### Fusion admission and concrete boundaries
+
+`F.with_ops` binds PreOps through typed input descriptors such as `Softmax.value` and
+PostOps through result fields. Visitors can enter these bodies. `body.rewrite(rules)` runs
+dataflow rewrites in the fusion's own SSA scope. The PyFTT path forms unary casts and
+activations around elementwise and scalar-axis softmax. Coordinate-preserving casts on
+`BroadcastTo` and `ReduceSum` retain the reduction tree and base rounding. Materialized
+Boxing copies can cast at the destination store, preserving source ownership and peer
+reads. Identity copies, exclusive or partial values, and effects require separate support.
+
+Private casts can commute through shard views and lane-preserving bitcasts when type and
+ownership are unchanged. Every conversion still rounds in order. Shared or exported
+producers retain their original behavior. Backend admission rejects unsupported bodies.
+
+`FTT.PagedAttentionGatedCombine` takes the max, sum, accumulator partials, and gate as
+explicit operands. It preserves both BF16 producer roundings and the result type. The
+gate and output have identical types and owners, and a released partial axis may become
+an output split. Formation applies to private attention results, before resource planning.
+
+`nn.qkv_parallel_linear` uses explicit Q, K, and V before separate gate projection.
+The importer unpacks per-head checkpoint interleaving through constant views. In
+`QKVRoPEWithCache`, Q and K are materialized and the two FP32 norm statistics are
+separate mandatory operands. The type relation permits head-dimension sharding only
+with same-owner rotary pairs. `rotary_dim` is a positive even prefix length measured in
+scalar coordinates across vector lanes, bounded by the head width. Apply keeps the
+normalized tail and cache/position effects.
+
+`F.nn.update_paged_attention_kv_cache_pair` takes a BF16 `[T,H,2D]` input with K and V
+adjacent within each head. Its reference supplies cache geometry and lanes. Both fields
+read the same old position, and the sequence advances by `T` only after all owners
+finish and the call requests advancement. Every chip needs a complete chunk. Formation
+from separate K and V updates preserves shared users and rejects intermediate-state
+observers or intervening effects.
+
+`FTT.AddNormStats` accepts a materialized or Sum-partial addend and returns the rounded
+sum and additive statistics. `FTT.MatMulNormStats` separately owns the projection.
+The older `MatMulNormStatsCombine` name requires regenerating from an earlier boundary.
+`NormApply.output_dtype` converts after input-dtype rounding, and
+`MatMulNormStats.addend_cast_dtypes` specifies ordered conversions before the add.
+
+## Representation and ownership
+
+The optional `output_lanes` attribute on block-scaled MatMul, ReduceSum, and KDA
+recurrent operations divides the last result dimension into vector lanes while
+preserving dtype and rounding. FP8 weight packing uses its own K layout. For KDA,
+output lanes apply only to the activation field. Recurrent state keeps its scalar FP32
+type and mutation order.
+
+`nn.sparse_experts` decomposes into Dispatch, GateUp, per-route FP32 Down, and Combine
+before distribution. Dispatch maps `[T,H]` to `[T,R,H]` where `R` indexes chosen route
+slots. The expert-bank axis remains broadcast. Private Dispatch/GateUp and
+Down/WeightedSum pairs can fuse after distribution. Route and split-K reductions
+stay explicit Boxing operations before the final cast. Qwen3.5 shared experts run as a
+separate always-active group with their own sigmoid coefficient and intermediate width.
 
 ## Code-enforced guardrails
 

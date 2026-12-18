@@ -1,8 +1,7 @@
 # FlagMega package
 
-This directory contains the Python package and CLI. The long-form engineering reference that
-used to live here is now in
-[`docs/internals/compiler-contracts.md`](../../docs/internals/compiler-contracts.md).
+This directory contains the Python package and CLI. Start at the
+[Design Review Hub](../../docs/design/index.md) to find the current compiler and runtime contracts.
 
 Start with:
 

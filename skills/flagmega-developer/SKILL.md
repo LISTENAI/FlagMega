@@ -24,16 +24,16 @@ them again before recording.
 | Executors (one per plan or kernel) | `codex exec` `gpt-6.2-sol`, effort `high` (`xhigh` only for open-ended root-cause debugging) | Code, measurements, `result.json` |
 | Collector | `codex exec` | `flagmega opt figures collect` output only |
 
-Fill the bracketed fields in the [role prompts](assets/prompts/) before dispatch.
-Experts write plans and rationale. Jobs measure on the task device, and
-`flagmega opt measure` records the numbers.
+Fill the [role prompts](assets/prompts/) before dispatch. Experts write plans and rationale.
+Jobs measure on the task device, and `flagmega opt measure` records the numbers.
 
 ## Every turn
 
-1. Run `flagmega opt brief` and do what its last line says.
+1. Read the latest `flagmega opt brief` or the brief returned by
+   `flagmega opt wait --with-brief`. Follow its next action.
 2. Change the run only through `flagmega opt` commands.
 3. Start long work with `flagmega opt dispatch`, then
-   `flagmega opt wait --any` in the background, and end the turn. Never poll:
+   `flagmega opt wait --any --with-brief` in the background, and end the turn. Never poll:
    with jobs running, `sleep`, `watch`, `tail -f`, and short `opt wait
    --timeout` slices are refused by the project hook, and so is a turn that
    ends with no waiter.
@@ -49,9 +49,14 @@ trace`. Run targeted tests during kernel iteration. Run the full non-GPU CPU
 use targeted tests.
 
 Follow the [L0–L6 placement rules](references/workflow.md#source-placement-and-verification).
-Orchestrators and executors use `flagmega query` with `--json` before grepping (where, op, target, deps, symbols).
-Refresh operator stubs with `python scripts/generate_op_stubs.py --write` when definitions change.
-Run `flagmega lint --json` in the edited worktree before a full-model build and final handoff.
+Refresh changed op stubs with `python scripts/generate_op_stubs.py --write`
+and run `flagmega lint --json` before full builds and handoff.
+Use `flagmega opt job summary` and `flagmega opt dispatch --resume-job ID --prompt-file continuation.md` for jobs.
+Build role handoffs with `flagmega opt context-pack`, check files with `flagmega opt schema` and
+`flagmega opt validate`, and run build checks with `flagmega opt eval`.
+Start with `flagmega query kernel`, `flagmega query artifact`, `flagmega analyze cubin`, and
+`flagmega analyze diff` before raw searches or disassembly.
+[Role handoffs and command examples](references/roles.md#compact-job-handoffs)
 
 ## Before the first number
 
@@ -72,8 +77,7 @@ put E2E/SOTA/numerics harnesses and `prompts.json` / `reference_tokens.json` in
 Commit curated scripts, reports, and SVGs. Git ignores generated
 `artifacts/**/*.py` and `figures/**/*.json` for local publication and verification.
 
-`examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/` is a full worked run on one
-RTX 5060 Ti. Start your work dir from it when the task is similar.
+`examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/` is a full worked run on one RTX 5060 Ti.
 
 ## Phase 1 — match SOTA, then stop
 
@@ -84,10 +88,9 @@ counterpart. Each kernel is a small loop: attempt, dispatch, measure, dispute
 or accept. Then integrate, build, `flagmega opt loop artifact` (which runs
 `flagmega artifact verify` itself), measure the candidate, decide.
 
-The stage-1 gate is both per operator and end to end at `goal.sota.ratio`. If
-it does not pass, `flagmega opt decide` says `s1_blocked` and the run pauses on
-you: report the measured gap, then ask the user whether to extend stage 1,
-waive named failing checks, or stop.
+The stage-1 gate applies per operator and end to end at `goal.sota.ratio`.
+On `s1_blocked`, report the gap and ask whether to extend stage 1, waive
+named failing checks, or stop.
 
 ## Phase 2 — free optimization
 
@@ -98,11 +101,8 @@ consecutive no-gain loops, on budget, or when the user says stop.
 
 ## Profiling
 
-A loop starts with a tool-owned profile: `flagmega opt profile capture` runs
-the artifact inside a dispatched job, then `flagmega opt profile --file ...
---job ...` records its derived hotspot table. The table comes from device
-time, not from an agent's opinion. See
-[`references/profiling.md`](references/profiling.md).
+`flagmega opt profile capture` runs in a job. Record its device hotspots with
+`flagmega opt profile --file ... --job ...`. [Profiling](references/profiling.md)
 
 ## Measurements
 

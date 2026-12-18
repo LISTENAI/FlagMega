@@ -87,7 +87,7 @@ and analyzed without parsing stdout.
 - It does not import vLLM, Transformers' model classes, or a third-party inference engine.
   `transformers` is only an optional extra for the tokenizer helper.
 - It does not promise cross-framework token equality. See
-  [Numerical contracts](../concepts/numerical-contracts.md).
+  [Numerical contracts](../design/05-numerics-and-gates.md).
 
 ## A sane first session
 

@@ -1,0 +1,80 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen4-35b-a3b-nvidia-rtx5060ti-nvfp4",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "family": "qwen4",
+    "task": "llm-decode",
+    "checkpoint": "RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103d041"
+  },
+  "hardware": {
+    "vendor": "NVIDIA",
+    "device": "NVIDIA GeForce RTX 5060 Ti 16GB",
+    "target": "nvidia-sm120",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "NVFP4",
+    "format": "safetensors"
+  },
+  "backend": "triton-tle",
+  "performance": {
+    "metric": "Median decode throughput",
+    "value": "120.1040",
+    "unit": "tokens/s",
+    "boundary": "Host-visible batch-1 greedy decode without MTP (`temperature=0`, no speculative/suffix drafting), `64` generated tokens = `63` timed decode intervals after prefill (`(last_token_ns - first_token_ns) / 63`), excluding model load, JIT, CUDA-graph capture, warmup, and prefill; primary scoring workload `prompt_len = 128`, with `32 / 1024 / 2048` reported separately",
+    "flagtree_ref": "649f646c0dc5ef4c563f153425113215be359304",
+    "workload": "Prompt 128",
+    "baseline": {
+      "name": "Basalt base-q8ple@8a71034",
+      "value": "109.6894",
+      "speedup": "109.49%"
+    },
+    "additional_baselines": [
+      {
+        "name": "FlagMega Out-of-the-Box Baseline (baseline-f21a56)",
+        "value": "4.3734",
+        "speedup": "27.46x"
+      },
+      {
+        "name": "SGLang PR #55182",
+        "value": "8.8801",
+        "speedup": "13.53x"
+      },
+      {
+        "name": "llama.cpp@e0c4891 (nvfp4-auto)",
+        "value": "56.0942",
+        "speedup": "2.14x"
+      },
+      {
+        "name": "llama.cpp@e0c4891 (nvfp4-q6k)",
+        "value": "84.1079",
+        "speedup": "+42.80%"
+      },
+      {
+        "name": "Basalt i8-iq4ple",
+        "value": "105.2677",
+        "speedup": "+14.10%"
+      }
+    ]
+  },
+  "commands": {
+    "setup": "export CUDA_VISIBLE_DEVICES=0\nWORK_DIR=\"examples/04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4\"\nCHECKPOINT=\"/path/to/RadixArk-Qwen4-35B-A3B-NVFP4\"\nEXPERT_PROFILE=\"/path/to/qwen4exp-40x256.prof\"\nOUT_ROOT=\"/path/to/scratch-volume\"",
+    "compile": "FLAGMEGA_HOST_Q8_CACHE_DIR=\"$OUT_ROOT/host-q8-tables\" \\\n  python \"$WORK_DIR/compile.py\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --expert-profile \"$EXPERT_PROFILE\" \\\n  --hybrid-q6k-q8 \\\n  --output \"$OUT_ROOT/qwen4-sm120-hybrid\"\n\npython -m flagmega artifact verify \"$OUT_ROOT/qwen4-sm120-hybrid\" --json",
+    "run": "python \"$WORK_DIR/benchmark/numerics.py\" \\\n  \"$OUT_ROOT/qwen4-sm120-hybrid\" \\\n  --device cuda:0 \\\n  --output \"$OUT_ROOT/numerics.json\"\n\n# 4. Run the 6-round host-visible batch-1 greedy decode benchmark across Prompts 128 / 32 / 1024 / 2048\npython \"$WORK_DIR/benchmark/benchmark.py\" \\\n  \"$OUT_ROOT/qwen4-sm120-hybrid\" \\\n  --prompts \"$WORK_DIR/benchmark/prompts.json\" \\\n  --device cuda:0 \\\n  --runs 6 \\\n  --output \"$OUT_ROOT/benchmark.json\" \\\n  --runs-json \"$OUT_ROOT/runs.json\""
+  },
+  "figures": [
+    "figures/comparison.svg",
+    "figures/history.svg",
+    "figures/operator-latency.svg",
+    "figures/graph-trace.svg"
+  ],
+  "published_artifact": "artifacts/published.json",
+  "flagrelease": {
+    "release_id": "qwen4-35b-a3b-nvidia-sm120-nvfp4",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

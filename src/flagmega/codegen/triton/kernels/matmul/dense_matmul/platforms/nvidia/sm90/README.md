@@ -8,7 +8,7 @@ accumulator is FP32; `accumulation_splits` must be a power of two and K must be 
 
 `weight_load_layout` selects the coalesced N8/K16 load layout or the older direct layout.
 
-Source: [`packed_k_major_mma_accumulator.py.jinja`](packed_k_major_mma_accumulator.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/internals/kernels.md)
+Source: [`packed_k_major_mma_accumulator.py.jinja`](packed_k_major_mma_accumulator.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/design/03-targets-and-codegen.md#kernel-families)
 
 ## Ordered packed BF16 MMA prefetch
 
@@ -18,4 +18,4 @@ XOR-swizzled shared rows to avoid the bank conflicts seen with plain 2048-byte r
 
 The GLM profile selects it; the generic SM90 catalog does not.
 
-Source: [`packed_k_major_mma_prefetch.py.jinja`](packed_k_major_mma_prefetch.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/internals/kernels.md)
+Source: [`packed_k_major_mma_prefetch.py.jinja`](packed_k_major_mma_prefetch.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/design/03-targets-and-codegen.md#kernel-families)

@@ -66,7 +66,7 @@ Accepted by `stage`, `compile`, `resume`, and `replay`:
 | Option | Meaning |
 | --- | --- |
 | `--target NAME` | Target; default `nvidia-sm90`. Choices include `ascend-910` for Ascend 910B and 910C. |
-| `--topology PROFILE` | Select a device topology preset for the target platform. `auto` probes the first visible NPU for Ascend or the first visible CUDA device for NVIDIA. NVIDIA detection requires an exact compute capability match. See [Targets](../concepts/targets.md#device-topology) for preset names. The topology updates the default cooperative placement unless `--placement` is also provided. |
+| `--topology PROFILE` | Select a device topology preset for the target platform. `auto` probes the first visible NPU for Ascend or the first visible CUDA device for NVIDIA. NVIDIA detection requires an exact compute capability match. See [Targets](../vendors/index.md#device-topology) for preset names. The topology updates the default cooperative placement unless `--placement` is also provided. |
 | `--placement SPEC` | Explicit physical placement, e.g. `cyx=4x8x16/cbb`; target must support it. |
 | `--work-dir DIR` | Dump/diagnostic directory; required when dump flags are set. |
 | `--bufferize-opt-level {fast,optimized}` | Allocation policy; must be set before bufferize. |
@@ -249,6 +249,9 @@ entry, validated against the artifact target). The envelope's `ttgir` field is t
 flagmega analyze --artifact PATH [--ttgir-evidence DIR] [--pack NAME ...] \
   [--rule NAME ...] [--format json|markdown] [--output PATH] [--skip-rdata-verify] [--json]
 flagmega analyze ttgir --artifact PATH --dump-dir DIR --output DIR [--json]
+flagmega analyze cubin --cache-dir DIR [--artifact DIR] [--target TARGET] [--disassemble] \
+  [--pack NAME ...] [--rule NAME ...] [--format json|markdown] [--output FILE] [--skip-rdata-verify] [--json]
+flagmega analyze diff --lhs FILE --rhs FILE [--format json|markdown] [--output FILE] [--json]
 ```
 
 The subject is the executable artifact: every program in its launch graph is one operator.
@@ -256,7 +259,7 @@ The default `kernel-v1` pack reports a program whose entire work is pointwise ar
 a reduction, and any kernel that materializes a concat or a slice. Findings are
 deterministic: each names its rule, location, structural evidence and a fingerprint derived
 from that evidence. `--pack`/`--rule` select a subset; a pack names the subject it analyzes
-(`artifact` or `ttgir`), and selecting it for the wrong subject or an unknown name exits 20.
+(`artifact`, `ttgir`, or `cubin`), and selecting it for the wrong subject or an unknown name exits 20.
 `--skip-rdata-verify` reads a large artifact without re-hashing its packed weights.
 
 `--ttgir-evidence DIR` reads a pinned TTGIR evidence directory and joins its findings to the
@@ -279,6 +282,26 @@ profile by default, together with a device graph trace of one decode step
 step's first launch. The trace records what actually ran and when, so the graph plan
 reasons about the shipped artifact instead of a pasted timeline. The loop cannot leave
 PROFILE without both the profile and its trace.
+
+`analyze cubin` recursively reads Triton cache metadata, PTX, and SASS. Use
+`--artifact` to restrict the scan to matching program entries and infer the
+target, or use `--target` to filter a standalone cache. `--disassemble` invokes
+`cuobjdump` for cubins without cached SASS. PTX and metadata provide fallback
+facts when the tool is unavailable. `--skip-rdata-verify` skips packed-weight
+payload verification when an artifact is supplied.
+
+The default `triton-cubin-v1` pack reports `cubin/register-spill`,
+`cubin/low-occupancy`, `cubin/narrow-global-loads`, and
+`cubin/asymmetric-pdl`. The occupancy column estimates resident CTAs per SM
+from registers, shared memory, and warps on NVIDIA SM89, SM90, and SM120.
+Use `--format markdown` for the per-program table and `--output FILE` to save
+the report or the analysis document.
+
+`analyze diff` takes two `flagmega.analysis/v1` documents with the same
+subject kind. Use JSON files saved with `--output` or extract the `analysis`
+field from CLI JSON. For a combined artifact and TTGIR file, extract the same
+subject from each file. The result records finding additions and removals by
+fingerprint and shows only changed program metrics in Markdown.
 
 ## schedule
 
@@ -328,6 +351,8 @@ the built-ins declared by the checkout.
 | Command | Result |
 | --- | --- |
 | `query op NAME` | Operator definitions, parameters, and attributes. Includes source references in evaluators, rules, passes, codegen, and tests. Accepts an exact op ID or a substring. |
+| `query artifact DIR [--kernel NAME] [--section summary\|source\|ir] [--max-lines N]` | Inspect artifact metadata and kernel launch options, slice a generated function, or show matching final IR calls. |
+| `query kernel NAME [--artifact DIR]` | Trace a kernel, hotspot, or operator name to compiler definitions, passes, policies, codegen, templates, tests, and example benchmarks. Artifact matches supply generated source spans and semantic lookup terms. |
 | `query target [NAME]` | Built-in target list or details for one target, including policies, catalogs, passes, HAL, platform kernels and assets, and tests. |
 | `query stage [NAME]` | Pipeline stages in order, or one stage by name or alias. Includes input and output states, dialects, selection flags, and executable pass references. |
 | `query ext [PROTOCOL]` | Extension contracts, method signatures, concrete subclasses, structural implementations, and built-in registrations. |
@@ -350,6 +375,13 @@ Add `--json` after any subcommand for a `flagmega.cli/v1` object with `command` 
 `query`, the `subcommand` name, an `ok` boolean, and the payload under `result`.
 Unknown subjects and invalid placement values exit with code 1 and return an
 `error` object with `code` set to `query_error` and a `message`.
+
+`query artifact` accepts executable artifacts and lightweight publications
+with matching entries in `published.json`. It reads source and IR as text
+and syntax. The `source` and `ir` sections require `--kernel`. Exact
+entry matches take priority over case-insensitive substrings.
+`--max-lines` defaults to 200 per generated function or across the IR snippets.
+Use 0 to remove the limit.
 
 ```sh
 flagmega query op nn.rms_norm --json
@@ -406,7 +438,12 @@ By default, `opt dispatch` uses high Codex reasoning effort (`--effort high`). A
 | `analyze [--artifact D] [--ttgir-evidence D]` | Run the rule packs frozen at stage 1 over the artifact the loop would ship, write `analysis/<loop>/<subject>.{json,md}` in the run directory, and record the findings (`TTGIR` from the profile's pinned evidence unless given). |
 | `plan --file F` | Record the loop's graph plan, dispositioning every open finding as `fix` or `accept` (with a rationale). |
 | `gate --stage S [--record]`, `decide` | Evaluate a gate or the loop decision without changing the run. |
-| `dispatch --kind codex\|command ...`, `wait [--any]`, `job` | Detached jobs with GPU leases; block until one ends. |
+| `dispatch --kind codex\|command ... [--resume-job ID]`, `wait [--any] [--job ID ...] [--with-brief]` | Start a detached job with optional GPU leases, or block until jobs finish. |
+| `job summary ID` | Read a bounded receipt with status, result summary, Codex thread ID and recorded token usage. |
+| `schema plan\|result\|profile\|task\|kernel-trace` | Show a compact JSON skeleton and its constraints. |
+| `validate --kind plan\|result --file PATH` | Check a document. With an active run, dry-run plan coverage and finding dispositions against current state. Result fields over 16 KiB produce warnings. |
+| `context-pack --role graph-expert\|kernel-expert\|executor [--kernel NAME] [--artifact DIR] [--cache-dir DIR] [--output FILE]` | Build a run snapshot with loop history, hotspots, open findings, optional cubin facts and kernel source pointers, and the role's output schema. |
+| `eval --artifact DIR [--gates LIST] [--cache-dir DIR] [--numerics-cmd CMD] [--bench-cmd CMD] [--log-dir DIR] [--continue-on-error]` | Run selected post-build checks and get a compact receipt for each gate. |
 | `scale --max-parallel-jobs N --reason R` | Change the concurrency limit with an event-recorded reason. |
 | `worktree prepare [--slots N] [--sync-dirty]` | Prepare detached `slot-N` worktrees; optionally synchronize dirty `src/` and `tests/` paths. |
 | `block`, `unblock`, `waive` | Ask the user and pause the clock; record the answer (optionally waiving findings with `--waive-finding FP=REASON` and accepted kernels' swimlanes with `--waive-trace K`); waive named failing checks. |
@@ -415,6 +452,29 @@ By default, `opt dispatch` uses high Codex reasoning effort (`--effort high`). A
 | `artifact publish [--artifact D] [--subdir S] [--stage-checkpoint STAGE=PATH] [--supersedes-artifact-sha256 SHA256]` | Export lightweight reviewable IR/TIR checkpoints and `generated_kernels.py` (without binary weight `.bin` files, `.gitkeep`, or `__pycache__`) into `DIR/artifacts/` and pin every exported file by SHA-256 in `published.json`. The optional supersedes digest must match the same entry's prior artifact digest or its verified historical digest. Publication checks that the prior exported kernel file matches its recorded SHA-256 and the new kernel bytes, then records `supersedes_kernels_sha256` alongside the historical artifact digest. |
 | `finish --reason R`, `report --file F` | Stop at the user's request; record the final report, refresh derived and published figures, and verify embedded `figures/*.svg` links. |
 | `check --action A` | Dry-run an action against the current state. A refused action lists every missing requirement with the command that records it. |
+
+`dispatch --resume-job ID` continues a Codex session using the thread ID from
+`done.json` or the job log. The prior worktree, model, and reasoning effort
+are defaults. Pass `--worktree`, `--model`, or `--effort` to override them.
+Supply the continuation via `--prompt` or `--prompt-file` as for a fresh job.
+`wait --with-brief` includes `job_summaries` and the run `brief` when jobs
+finish. The brief names the next action.
+
+`context-pack` prints Markdown by default. With `--json`, the envelope
+contains `context_pack`. `--output` saves the Markdown or the JSON payload.
+When `--artifact` is omitted, the pack uses the current loop's artifact or
+the best recorded artifact when available.
+
+`eval` runs selected gates in this order: `verify,lint,generalization,cubin,numerics,bench`.
+The default includes the first three and any optional gate whose input flag
+is passed. Cubin requires `--cache-dir`. Numerics and benchmark gates run
+the supplied shell commands in the work directory, or the current directory
+outside a run. A nonzero command status fails the gate, as does an explicit
+JSON `ok: false` or `pass: false`. `--log-dir` writes separate full stdout
+and stderr logs for each subprocess. The default stops at the first failed
+gate. With `--continue-on-error`, all selected gates run. Evaluation exits
+0 when every selected gate passes, 50 when artifact verification fails,
+and 1 for other gate failures. Evaluation leaves run state untouched.
 
 For both `opt profile capture` and `opt kernel trace`, `--device` defaults to
 `npu:0` for Ascend tasks and `cuda:0` otherwise. Graph and kernel traces use NPU

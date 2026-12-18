@@ -7,4 +7,4 @@ the independent raw dots but keeps the original ordered FP32 recurrence and the 
 Requires one token, complete K128 blocks, BF16 scalar activations, N-major FP8 weights, FP32
 scales, and one contiguous N owner. Private scratch and split-K are rejected.
 
-Source: [`cooperative_wgmma.py.jinja`](cooperative_wgmma.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/internals/kernels.md)
+Source: [`cooperative_wgmma.py.jinja`](cooperative_wgmma.py.jinja) · Notes: [Kernel families](../../../../../../../../../../docs/design/03-targets-and-codegen.md#kernel-families)

@@ -24,7 +24,7 @@ python examples/04-qwen4-35b-a3b/ascend-910-q4_0/compile.py \
 
 The script uses target `ascend-910` and verifies the emitted artifact. Pass
 `--topology auto` to resolve the visible device or choose a documented
-[Ascend topology](../../../docs/concepts/targets.md#device-topology).
+[Ascend topology](../../../docs/vendors/index.md#device-topology).
 
 ## Decode
 

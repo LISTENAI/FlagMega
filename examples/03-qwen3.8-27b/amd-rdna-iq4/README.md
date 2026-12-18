@@ -197,7 +197,7 @@ Compile options:
   `compile.py` records the choice in the imported IR before compiling
   (`agent_optimizations/q8_ir.py`): every native IQ4_XS projection gets
   `activation_quantization='q8_1_rne'` and the module metadata gets the acceptance
-  criteria checked below (see [numerical contracts](../../../docs/concepts/numerical-contracts.md#activation-quantization)).
+  criteria checked below (see [numerical contracts](../../../docs/design/05-numerics-and-gates.md#activation-quantization)).
   The choice is part of the IR's semantic hash, survives resume and is sealed in the
   artifact; the RDNA templates implement exactly the calls that carry it.
 - `--mesh 8x16`: the gfx1100 target's default mesh instead of 8x24.

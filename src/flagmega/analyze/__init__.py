@@ -8,6 +8,15 @@ can record what was found, waive what it accepts, and later prove the finding
 disappeared by re-running the same ruleset.
 """
 
+from flagmega.analyze.cubin import (
+    CUBIN_SCHEMA,
+    CubinFacts,
+    CubinProgramFacts,
+    collect_cubin_facts,
+    load_cubin_evidence,
+    write_cubin_evidence,
+)
+from flagmega.analyze.diff import ANALYSIS_DIFF_SCHEMA, diff_analysis_documents, render_diff_report
 from flagmega.analyze.engine import (
     RULESET_SCHEMA,
     SUBJECT_KINDS,
@@ -17,6 +26,7 @@ from flagmega.analyze.engine import (
     build_ruleset,
     registered_packs,
     run_analysis,
+    run_cubin_analysis,
     run_ttgir_analysis,
     select_packs,
     ttgir_subject,
@@ -35,7 +45,7 @@ from flagmega.analyze.model import (
     canonical_json,
     finding_fingerprint,
 )
-from flagmega.analyze.report import render_report, render_ttgir_report
+from flagmega.analyze.report import render_cubin_report, render_report, render_ttgir_report
 from flagmega.analyze.ttgir import (
     ConvertLayoutOp,
     TtgirFacts,
@@ -46,7 +56,9 @@ from flagmega.analyze.ttgir import (
 )
 
 __all__ = [
+    "ANALYSIS_DIFF_SCHEMA",
     "ANALYSIS_SCHEMA",
+    "CUBIN_SCHEMA",
     "RULESET_SCHEMA",
     "SEVERITIES",
     "SUBJECT_KINDS",
@@ -54,6 +66,8 @@ __all__ = [
     "ArtifactFacts",
     "CallFact",
     "ConvertLayoutOp",
+    "CubinFacts",
+    "CubinProgramFacts",
     "Finding",
     "KernelFact",
     "Rule",
@@ -64,15 +78,22 @@ __all__ = [
     "TtgirFacts",
     "TtgirProgramFacts",
     "collect_artifact_facts",
+    "collect_cubin_facts",
     "collect_ttgir_facts",
+    "diff_analysis_documents",
     "finding_fingerprint",
+    "load_cubin_evidence",
     "parse_convert_layouts",
     "require_matching_artifact",
     "registered_packs",
+    "render_cubin_report",
+    "render_diff_report",
     "render_report",
     "render_ttgir_report",
     "run_analysis",
+    "run_cubin_analysis",
     "run_ttgir_analysis",
     "select_packs",
     "ttgir_subject",
+    "write_cubin_evidence",
 ]

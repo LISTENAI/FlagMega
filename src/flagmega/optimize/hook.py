@@ -178,7 +178,9 @@ def active_worker_job(work: Path, state: Mapping[str, Any] | None = None) -> str
 
 
 def worker_command_allowed(command: str, subcommand: str | None = None) -> bool:
-    return command == "devices" or (command, subcommand) in {("profile", "capture"), ("kernel", "trace")}
+    return command in {"devices", "schema", "validate", "context-pack", "eval"} or (command, subcommand) in {
+        ("profile", "capture"), ("kernel", "trace"), ("job", "summary"),
+    }
 
 
 def worker_command_error(command: str, job_id: str) -> str:

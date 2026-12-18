@@ -7,11 +7,39 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from flagmega.analyze.engine import run_cubin_analysis as run_cubin_analysis
 from flagmega.analyze.model import AnalysisDocument
 
 
 def _evidence_text(evidence: Any) -> str:
     return json.dumps(evidence, sort_keys=True, indent=2, ensure_ascii=False)
+
+
+def render_cubin_report(document: AnalysisDocument) -> str:
+    """Render program resources, instruction counts and structural findings."""
+
+    lines = [
+        "# Cubin analysis", "",
+        f"- cache: `{document.subject['cache_dir']}`",
+        f"- target: `{document.subject.get('target') or 'mixed or unknown'}`",
+        f"- findings: {document.summary['total']}", "",
+        "| Symbol | Regs | Stack / local R/W | Smem | Warps | Waves | LDG128 / TMA | PDL wait / release |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for p in document.facts["programs"]:
+        lines.append(
+            f"| `{p['symbol']}` | {p['registers']} | "
+            f"{p['stack_frame_bytes']} B / {p['local_loads']}/{p['local_stores']} | "
+            f"{p['shared_memory_bytes']} B | {p['num_warps']} | {p['theoretical_occupancy_waves']} | "
+            f"{p['ld_global_128']}/{p['tma_bulk_loads']} | {p['pdl_wait_count']}/{p['pdl_launch_dependents_count']} |"
+        )
+    if document.findings:
+        lines.extend(["", "## Findings", ""])
+        lines.extend(
+            f"- `{f.rule}` ({f.severity}) `{f.location['entry_symbol']}` — {f.remedy}"
+            for f in document.findings
+        )
+    return "\n".join(lines) + "\n"
 
 
 def render_report(document: AnalysisDocument) -> str:

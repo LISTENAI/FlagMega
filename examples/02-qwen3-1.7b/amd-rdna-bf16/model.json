@@ -1,0 +1,39 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen3-1.7b-amd-rdna-bf16",
+  "model": {
+    "name": "Qwen3 1.7B",
+    "family": "qwen3",
+    "task": "llm-decode",
+    "checkpoint": "Qwen3 1.7B BF16 safetensors checkpoint"
+  },
+  "hardware": {
+    "vendor": "AMD",
+    "device": "RDNA3 / RDNA4",
+    "target": "amd-gfx1100",
+    "cards": 1,
+    "additional_targets": [
+      "amd-gfx1201"
+    ]
+  },
+  "precision": {
+    "quantization": "BF16",
+    "format": "safetensors"
+  },
+  "backend": "triton",
+  "performance": null,
+  "commands": {
+    "setup": null,
+    "compile": null,
+    "run": "python examples/02-qwen3-1.7b/amd-rdna-bf16/run.py \\\n    --checkpoint /path/to/Qwen3-1.7B --arch gfx1100 \\\n    --work-dir \"$(mktemp -d)\""
+  },
+  "figures": [],
+  "published_artifact": null,
+  "flagrelease": {
+    "release_id": "qwen3-1.7b-amd-rdna-bf16",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

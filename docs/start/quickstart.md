@@ -109,5 +109,5 @@ You now have the unit of work the rest of the compiler moves around. The next st
 checkpoint:
 
 - [First model](first-model.md) — import, compile, verify, and run.
-- [IR](../concepts/ir.md) — the full model: dialects, builders, text dumps, and hashes.
+- [IR](../design/01-ir-and-dialects.md) — the full model: dialects, builders, text dumps, and hashes.
 - [Edit and resume](../guides/edit-and-resume.md) — stop a compile at a boundary and change it.

@@ -7,17 +7,7 @@ rewriting from committing a selection, and review an edited checkpoint before re
 commands, use the [edit and resume guide](../guides/edit-and-resume.md) to set up a trusted
 checkpoint and work directory.
 
-```mermaid
-flowchart LR
-  I["Imported typed SSA"] --> R["Decompose, rewrite, pack"]
-  R --> P["Propose compatible candidates"]
-  P --> C["Candidate checkpoint"]
-  C -->|"choose and record rationale"| S["Commit selection"]
-  C -->|"edit Python, verify boundary"| C
-  S --> T["Lower to TIR"]
-  T --> B["Plan buffers and verify final IR"]
-  B --> A["Emit executable package"]
-```
+![46-stage white-box pipeline and independent compiler gates](../assets/diagrams/staged-pipeline-gates.svg)
 
 The registry contains 46 shared named stages and nine target-extension stages at this
 revision. A target resolves the path applicable to its compile. Consult the
@@ -34,6 +24,22 @@ states, and dialects.
 | Selection | Candidate identity, default or explicit decision, and rationale | Rewriting checkpoint source on the user's behalf |
 
 ## Key trade-offs and invariants
+
+### Stage groups and verification
+
+Import produces `high_level` IR. The early passes bind shape buckets, decompose operators,
+and propose vectorization and packing before propagating function boundary layouts.
+Distribution chooses ownership, explicit reshards, and communication. TIR selection,
+lowering, microkernel selection, memory placement, allocation, and synchronization then
+produce `bufferized_tir`.
+
+The pass manager verifies input structure, checks the accepted stage and dialect, runs
+the transform, verifies the output and target invariants, and records provenance.
+`--require-adapter-free` checks adapter inventory at the stages that declare it.
+`compile` runs these groups, `stage` runs one transition, and `resume` or `replay`
+continues from the supplied checkpoint. `--stop-after` accepts a stage, group, or output
+state. Compile stops before executable emission produce a `compiler_ir` artifact.
+Use `--work-dir` with `--dump-flags` to inspect pass dumps and diagnostics.
 
 ### Equivalence and extraction
 
@@ -84,6 +90,41 @@ flagmega artifact verify "$WORK_DIR/artifact"
 
 Review the semantic diff before accepting the new artifact. Keep any changes to the graph
 in Python IR, where the compiler can validate them and recompute dependent decisions.
+
+## Packing and distribution
+
+- `HoistCallInvariantExpressions` moves pure expressions over identical immutable SSA
+  arguments to their caller. `LiftConstantParameterExpressions` proves fixed-size,
+  immutable inputs across all call sites, including nested wrappers. It computes each
+  caller's expressions separately even when weights differ and refines the common callee
+  ABI. The `constant_parameters_lifted` boundary exposes these expressions before freezing.
+- `PackResultProducers` moves embedding feature packing to the lookup table and gives
+  rotary-table producers vector results. Shared scalar consumers and the single position
+  read stay visible. Widening elements may split a vector packet into two components on
+  the same logical axis. The representation extraction rule prefers packed results
+  for equivalent operations, including tuple fields and views. Its preference is
+  independent of the physical cost model. `LowerVectorizationContracts` retains legal
+  byte-view chains.
+- `pre-distribution-freeze` outlines deterministic constant islands as opaque
+  `const_asset` leaves without loading weights. The solver still chooses runtime layouts
+  and reshard edges. `post-distribution-thaw` restores ordinary expressions with the
+  chosen boundary types and explicit Boxing. CSE, constant lifting, and final freeze
+  close the resulting read-only recipes. Generic rewrites respect the frozen boundary.
+- Distribution providers infer forward and inverse type relations. Each inverse tuple
+  must reproduce the requested output exactly in forward inference. A monotone worklist
+  reaches producer and consumer layouts before CP-SAT. Keep SplitStage coordinate order
+  and treat `SBPPartial.axes` as an owner set. Old proposals retain their saved choices.
+- Cost models use per-chip bandwidth, scale local traffic by executing block axes, and
+  preserve masked and ragged ownership using the busiest shard. Shared immutable views
+  and multi-result publication can share completion cost once per call. Partial
+  reductions and independent producers keep their own price. The solver can jointly
+  price a private packed MatMul/AddNormStats pair if the layout and analytic costs are
+  compatible. Allow for buffer-reuse barriers and subsequent fusion when validating a
+  selected plan on the device.
+- `fuse-attention-gate` forms the private gated combine from selected distributed types
+  before freezing constants. The later distributed fusion pass also recognizes old
+  resumable checkpoints. During uninterrupted compilation the analysis manager can
+  reuse a proven unchanged proposal, while resume constructs a fresh manager.
 
 ## Code-enforced guardrails
 

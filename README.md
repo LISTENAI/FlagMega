@@ -7,7 +7,7 @@
   <a href="https://github.com/flagos-ai/FlagMega/actions/workflows/docs.yml"><img src="https://github.com/flagos-ai/FlagMega/actions/workflows/docs.yml/badge.svg?branch=main" alt="Docs"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
   <a href="docs/start/installation.md"><img src="https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-3776AB" alt="Python 3.10–3.12"></a>
-  <a href="docs/concepts/targets.md"><img src="https://img.shields.io/badge/backends-NVIDIA%20%7C%20AMD%20%7C%20Iluvatar-76B900" alt="Backends"></a>
+  <a href="docs/design/03-targets-and-codegen.md"><img src="https://img.shields.io/badge/backends-NVIDIA%20%7C%20AMD%20%7C%20Iluvatar-76B900" alt="Backends"></a>
   <a href="docs/community/qq.md"><img src="https://img.shields.io/badge/QQ%20group-1085142103-12B7F5" alt="QQ group 1085142103"></a>
 </p>
 
@@ -201,7 +201,7 @@ support is `safetensors` (directory) or `GGUF`, installed as extras.
 | DFlash | `dflash` | decode-1 |
 
 **Targets** — `nvidia-sm90`, `nvidia-sm89`, `nvidia-sm120`, `amd-gfx1100`,
-`amd-gfx1201`, `iluvatar-bi-v150`, `ascend-910`. See [Targets](docs/concepts/targets.md).
+`amd-gfx1201`, `iluvatar-bi-v150`, `ascend-910`. See [Targets](docs/design/03-targets-and-codegen.md).
 
 **Backends** — Triton Language Extensions (TLE) kernels by default; an ahead-of-time C++
 backend through FTT. Both consume the same buffer plan and call ABI.
@@ -217,14 +217,15 @@ Start with the path that matches what you are doing:
 | Path | Start here | Time |
 | --- | --- | --- |
 | Run a model | [Installation](docs/start/installation.md) → [Quickstart](docs/start/quickstart.md) → [First model](docs/start/first-model.md) | ~30 min |
-| Understand the compiler | [Architecture](docs/concepts/architecture.md) → [Pipeline](docs/concepts/pipeline.md) → [IR](docs/concepts/ir.md) → [Targets](docs/concepts/targets.md) | ~50 min |
+| Understand the compiler | [Architecture](docs/design/00-architecture.md) → [Pipeline](docs/design/02-pipeline-and-selection.md) → [IR](docs/design/01-ir-and-dialects.md) → [Targets](docs/design/03-targets-and-codegen.md) | ~50 min |
 | Review a design change | [Design Review Hub](docs/design/index.md) → [Code Atlas](https://flagos-ai.github.io/FlagMega/atlas/) → [Review Radar](https://flagos-ai.github.io/FlagMega/atlas/radar/) | ~10 min to get oriented |
 | Change decisions | [Edit and resume](docs/guides/edit-and-resume.md) → [Artifacts](docs/guides/artifacts.md) | ~20 min |
 | Drive it with an agent | [Agent guide](docs/agents/README.md) → [Prompts](docs/agents/prompts.md) → [Skill](docs/agents/skill.md) | ~15 min |
 | Look up a command | [CLI reference](docs/reference/cli.md) → [Stages](docs/reference/stages.md) | — |
 
-The full map, including concepts, guides, reference, internals, FAQ, and troubleshooting,
-is [`docs/README.md`](docs/README.md). `llms.txt` is the compact machine-readable index.
+The [model and artifact catalog](https://flagos-ai.github.io/FlagMega/models/) lists runnable
+configurations and published downloads. The [vendor guide](docs/vendors/index.md) covers
+backend integration. See [`llms.txt`](llms.txt) for the machine-readable index.
 
 ## Repository layout
 

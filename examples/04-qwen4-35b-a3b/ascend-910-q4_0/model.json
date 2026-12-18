@@ -1,0 +1,36 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen4-35b-a3b-ascend-910-q4_0",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "family": "qwen4",
+    "task": "llm-decode",
+    "checkpoint": "Qwen4-35B-A3B Q4_0 GGUF checkpoint"
+  },
+  "hardware": {
+    "vendor": "Ascend",
+    "device": "Ascend 910",
+    "target": "ascend-910",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "Q4_0",
+    "format": "GGUF"
+  },
+  "backend": "triton",
+  "performance": null,
+  "commands": {
+    "setup": null,
+    "compile": "python examples/04-qwen4-35b-a3b/ascend-910-q4_0/compile.py \\\n  --checkpoint \"$CHECKPOINT\" --output \"$ARTIFACT\" --topology ascend-910c-24aic",
+    "run": "flagmega artifact run \"$ARTIFACT\" --input \"$INPUT\" --device npu:0 --output \"$OUTPUT\""
+  },
+  "figures": [],
+  "published_artifact": null,
+  "flagrelease": {
+    "release_id": "qwen4-35b-a3b-ascend-910-q4_0",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

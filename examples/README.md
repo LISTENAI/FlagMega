@@ -16,6 +16,7 @@ The shared Qwen3 performance gate lives in `02-qwen3-1.7b/benchmark/`.
 | [04](04-qwen4-35b-a3b/nvidia-h800-iq4/README.md) | Qwen4 35B A3B IQ4_XS | NVIDIA H800 (SM90) | GGUF | Tuned MoE decode, CUDA Graph replay, and a perplexity gate |
 | [04](04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4/README.md) | Qwen4 35B A3B NVFP4 | NVIDIA RTX 5060 Ti 16 GB (SM120) | safetensors (ModelOpt NVFP4) | Tiered GPU/CPU/PCIe MoE + PLE offloading, hybrid Q6_K/hc8/Q8_0/NVFP4 kernels, two-phase CUDA Graph decode |
 | [04](04-qwen4-35b-a3b/ascend-910-q4_0/README.md) | Qwen4 35B A3B Q4_0 | Ascend 910 | GGUF | Native Q4_0 decode with a Q8_0 PLE companion and verified Triton artifacts |
+| [05](05-qwen-image-2.1-nvfp4/nvidia-rtx5060ti/README.md) | Qwen-Image-2.1 NVFP4 | NVIDIA RTX 5060 Ti (SM120) | safetensors | Text-to-image compilation, numerical parity, and end-to-end comparisons |
 
 ## Before you run
 
@@ -66,3 +67,23 @@ the first pass.
 - [First model](../docs/start/first-model.md) — the generic version of example 01.
 - [Benchmarking](../docs/guides/benchmarking.md) — how example 03 justifies its numbers.
 - [QQ group 1085142103](../docs/community/qq.md) — ask about a target-specific failure.
+
+## GitHub Pages catalog
+
+When adding or updating a runnable example, keep its `model.json` next to its README.
+Use schema `flagmega.example-catalog/v1` and a stable example ID and release ID. Copy
+the recorded benchmark and reproduction commands exactly. Use `null` for unreported
+performance and when there is no tracked `artifacts/published.json`. The `figures`
+list selects SVGs for the detail page. The site serves the files from the example's
+`figures/` directory.
+
+The checked-in release slot has status `source_only`. CI can provide
+`ci/flagrelease-index.json` or set `FLAGMEGA_FLAGRELEASE_INDEX` to an index path. The
+index uses schema `flagmega.flagrelease-index/v1` and a `releases` object keyed by
+`release_id`. An `available` release supplies a public HTTPS URL to a tar archive,
+its SHA-256 digest, and the pinned `flagtree_ref`. Include the executable layout
+described in the example README so users can verify and run the extracted artifact.
+
+The [live catalog](https://flagos-ai.github.io/FlagMega/models/) discovers examples
+at build time. Run `python scripts/check_docs_links.py` and
+`python scripts/build_docs_site.py --strict --output /tmp/flagmega-docs` from the repository root.

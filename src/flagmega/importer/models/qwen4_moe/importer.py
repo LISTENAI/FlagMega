@@ -106,7 +106,7 @@ NUMERICAL_ACCEPTANCE = {
         "accumulation differences can change a near-tied argmax, and each subsequent greedy step "
         "conditions on that choice. First-token agreement and logit cosine use fixed FlagMega references, "
         "and teacher-forced perplexity measures next-token likelihood on identical inputs. "
-        "See docs/concepts/numerical-contracts.md#what-to-compare."
+        "See docs/design/05-numerics-and-gates.md#what-to-compare."
     ),
 }
 _HYBRID_QKV_GROUP = ("self_attn.qkv_proj.weight", _INT8_ATTENTION_GROUPS["full_attention"][1][:-1])

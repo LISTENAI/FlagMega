@@ -586,7 +586,7 @@ def test_published_artifacts_manifest_and_mtp_suite_checkpoints(published_bundle
 
 def test_example_03_directory_layout_keeps_root_clean() -> None:
     entries = {entry.name for entry in EXAMPLE.iterdir() if entry.name not in {".local", "__pycache__"}}
-    assert entries == {".gitignore", "README.md", "compile.py", "artifacts", "benchmark", "figures", "mtp"}
+    assert entries == {".gitignore", "README.md", "compile.py", "model.json", "artifacts", "benchmark", "figures", "mtp"}
     assert (EXAMPLE / "benchmark" / "prompts.json").is_file()
     assert (EXAMPLE / "benchmark" / "reference_tokens.json").is_file()
     assert (EXAMPLE / "benchmark" / "benchmark.py").is_file()

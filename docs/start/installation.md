@@ -53,7 +53,7 @@ python -m pip install ./FlagTree
 ```
 
 ROCm's `gfx1100` (RDNA3) and `gfx1201` (RDNA4) are the validated targets. See
-[Targets](../concepts/targets.md) for the mapping.
+[Targets](../design/03-targets-and-codegen.md) for the mapping.
 
 ### Ascend
 

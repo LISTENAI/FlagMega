@@ -7,4 +7,4 @@ convolution, activations, low-rank projections, normalization, and state remain 
 K stays complete; heads shard, low-rank matrices replicate. SM90 WGMMA variants need complete
 K512 tiles; `mma` covers other K with masked K32 tails.
 
-Source: [`platforms/nvidia/sm90/`](platforms/nvidia/sm90/) · Notes: [Kernel families](../../../../../../../docs/internals/kernels.md)
+Source: [`platforms/nvidia/sm90/`](platforms/nvidia/sm90/) · Notes: [Kernel families](../../../../../../../docs/design/03-targets-and-codegen.md#kernel-families)

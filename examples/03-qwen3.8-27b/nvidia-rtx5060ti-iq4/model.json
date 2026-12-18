@@ -1,0 +1,53 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen3.8-27b-nvidia-rtx5060ti-iq4",
+  "model": {
+    "name": "Qwen3.8 27B",
+    "family": "qwen3.8",
+    "task": "llm-decode",
+    "checkpoint": "/home/sunnycase/.cache/flagtree-gguf-validation/qwen3.8-27b-IQ4_XS-pure.gguf"
+  },
+  "hardware": {
+    "vendor": "NVIDIA",
+    "device": "NVIDIA GeForce RTX 5060 Ti",
+    "target": "nvidia-sm120",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "IQ4_XS",
+    "format": "GGUF"
+  },
+  "backend": "triton-tle",
+  "performance": {
+    "metric": "Median speculative decode throughput",
+    "value": "73.6387",
+    "unit": "tok/s",
+    "boundary": "Batch-1 greedy speculative decode sweep over `k in {1, 2, 3, 4, 5}` built-in `blk.64` NextN draft proposals/step and batched `T = k + 1 in {2, 3, 4, 5, 6}` target verification rows/step, generating `128` tokens after untimed prefill of the shared 32-token prompt in `prompts.json` (`127` timed host-visible tokens, **including** `k` draft steps, batched `T=k+1` target verification, greedy prefix acceptance, GDN ping-pong prefix commit, headless `draft_kv` synchronization, and host CPU readback; excluding load, JIT, CUDA Graph capture, warmup, and prefill)",
+    "flagtree_ref": "649f646c0dc5ef4c563f153425113215be359304",
+    "workload": "mtp=5",
+    "baseline": {
+      "name": "llama.cpp@aa631e0",
+      "value": "48.1126",
+      "speedup": "+53.05%"
+    }
+  },
+  "commands": {
+    "setup": "export PATH=\"/home/sunnycase/miniconda3/envs/flagtree/bin:$PATH\"\nexport PYTHONPATH=\"/mnt/home-nas/work/repo/FlagMega/src:/mnt/home-nas/work/repo/flagtree/python:${PYTHONPATH:-}\"\nCHECKPOINT=\"/home/sunnycase/.cache/flagtree-gguf-validation/qwen3.8-27b-IQ4_XS-pure.gguf\"\nWORK_DIR=\"/mnt/home-nas/work/repo/FlagMega/examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4\"",
+    "compile": "python \"$WORK_DIR/mtp/build_mtp_suite.py\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --placement x=1/b \\\n  --suite \"$WORK_DIR/.local/repro-mtp-suite\"",
+    "run": "python \"$WORK_DIR/mtp/numerics_mtp.py\" \\\n  --suite \"$WORK_DIR/.local/repro-mtp-suite\" \\\n  --device cuda:0\n\n# 3. Run the 3-round end-to-end mtp = 1..5 benchmark (32-token prefill + 127 timed host-visible tokens/depth)\npython \"$WORK_DIR/mtp/benchmark_mtp.py\" \\\n  --suite \"$WORK_DIR/.local/repro-mtp-suite\" \\\n  --device cuda:0 \\\n  --runs 3 \\\n  --runs-json \"$WORK_DIR/.local/repro-mtp-runs.json\" \\\n  --detail-json \"$WORK_DIR/.local/repro-mtp-detail.json\""
+  },
+  "figures": [
+    "figures/comparison.svg",
+    "figures/history.svg",
+    "figures/operator-latency.svg",
+    "figures/graph-trace.svg"
+  ],
+  "published_artifact": "artifacts/published.json",
+  "flagrelease": {
+    "release_id": "qwen3.8-27b-nvidia-sm120-iq4",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

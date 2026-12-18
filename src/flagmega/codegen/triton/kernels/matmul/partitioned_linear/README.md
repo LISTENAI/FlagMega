@@ -7,4 +7,4 @@ final rounding is not equivalent.
 K may be chip-sharded only when each owner holds one complete semantic partition. FP8 weights
 are not supported.
 
-Source: [`platforms/nvidia/sm90/`](platforms/nvidia/sm90/) · Notes: [Kernel families](../../../../../../../docs/internals/kernels.md)
+Source: [`platforms/nvidia/sm90/`](platforms/nvidia/sm90/) · Notes: [Kernel families](../../../../../../../docs/design/03-targets-and-codegen.md#kernel-families)
