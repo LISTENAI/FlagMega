@@ -217,16 +217,25 @@ tl.inline_asm_elementwise(
 )
 {% endmacro %}
 
+{% macro oproj_weight(call, step) %}
+_pdl_oproj_weight({{ call.oproj_weight }}, oproj_rows[:, None], lane_k[None, :] + {{ step }} * OPROJ_BK,
+                  OPROJ_N, OPROJ_K, OPROJ_TN, OPROJ_BK, OPROJ_LAYOUT, OPROJ_CACHE)
+{% endmacro %}
+
 {% macro oproj_load_weights(call) %}
 oproj_weights = ()
 for step in tl.static_range(OPROJ_STEPS):
-    oproj_weights += (_pdl_oproj_weight({{ call.oproj_weight }}, oproj_rows[:, None], lane_k[None, :] + step * OPROJ_BK,
-                                 OPROJ_N, OPROJ_K, OPROJ_TN, OPROJ_BK, OPROJ_LAYOUT, OPROJ_CACHE),)
+    oproj_weights += ({{ oproj_weight(call, "step") | trim }},)
 {% endmacro %}
 
-{% macro oproj_accumulate(call, step) %}
+{% macro oproj_accumulate(call, step, prefetched=true) %}
 oproj_val = tl.load({{ call.oproj_x }} + lane_k + {{ step }} * OPROJ_BK, cache_modifier=".cg").to(tl.float32)
-oproj_acc = tl.fma(tle.gpu.set_layout(oproj_val[None, :], OPROJ_LAYOUT), oproj_weights[{{ step }}].to(tl.float32), oproj_acc)
+{% if prefetched %}
+oproj_tile_weights = oproj_weights[{{ step }}]
+{% else %}
+oproj_tile_weights = {{ oproj_weight(call, step) | trim }}
+{% endif %}
+oproj_acc = tl.fma(tle.gpu.set_layout(oproj_val[None, :], OPROJ_LAYOUT), oproj_tile_weights.to(tl.float32), oproj_acc)
 {% endmacro %}
 
 {% macro oproj_store(call) %}
@@ -297,11 +306,11 @@ cta_sum_sq = sum_sq
     {% endif %}
 for tile in range(oproj_pid + {{ call.oproj_ctas }}, {{ call.oproj_tiles }}, {{ call.oproj_ctas }}):
     oproj_rows = tile * OPROJ_TN + lane_n
-{{ oproj_load_weights(call) | trim | indent(4, true) }}
     oproj_skip = tl.load({{ call.oproj_residual }} + oproj_rows, oproj_rows < OPROJ_N, 0, eviction_policy="evict_last")
     oproj_acc = tle.gpu.set_layout(tl.zeros((OPROJ_TN, OPROJ_BK), tl.float32), OPROJ_LAYOUT)
-    for step in tl.static_range(OPROJ_STEPS):
-{{ oproj_accumulate(call, "step") | trim | indent(8, true) }}
+    # Keep the tail loop rolled so only one K tile's weights are live at once.
+    for tail_step in tl.range(OPROJ_STEPS, loop_unroll_factor=1):
+{{ oproj_accumulate(call, "tail_step", prefetched=false) | trim | indent(8, true) }}
 {{ oproj_store(call) | trim | indent(4, true) }}
     {% if call.oproj_sharded_sum_output %}
     cta_sum_sq += sum_sq
@@ -680,7 +689,9 @@ for s in tl.static_range(NUM_SLICES):
     {% else %}
     for group in tl.static_range(HEADS_PER_CTA):
         query = {{ chunk_query(call, keep_queries) }}
-        maxima += (tl.sum(query * key.to(tl.float32), 0) * {{ call.scale }},)
+        # Keep the self-token score in the same lane layout as the history loads.
+        self_score = tle.gpu.set_layout(query * key.to(tl.float32), tle.gpu.SlicedEncoding(0, layout))
+        maxima += (tl.sum(self_score, 0) * {{ call.scale }},)
         sums += (tl.full((), 1.0, tl.float32),)
         accumulators += (value.to(tl.float32),)
     {% endif %}

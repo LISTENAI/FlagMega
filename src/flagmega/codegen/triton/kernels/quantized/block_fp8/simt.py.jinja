@@ -624,7 +624,7 @@ def _flagmega_block_linear_local_tile(
         weight_value = tl.load(
             weight + weight_row_offsets[:, None] + k_offsets[None, :],
             mask=n_mask[:, None] & k_mask[None, :],
-            other=0,
+            other=0.0 if weight.dtype.element_ty.is_floating() else 0,
         )
         if ACTIVATION_QUANTIZATION == "none" and weight.dtype.element_ty == tl.uint8:
             weight_value = weight_value.to(tl.int8, bitcast=True)

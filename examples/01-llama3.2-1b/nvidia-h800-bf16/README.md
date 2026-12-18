@@ -108,17 +108,34 @@ Consistent with prior cooperative-megakernel profiling (~`193–295 us/tok` of 1
 
 ### CI decode gate with random weights
 
-The NVIDIA FlagMega test workflow generates a seeded BF16 safetensors checkpoint for the full
-16-layer model. It compiles batch-one decode for `nvidia-sm90`, verifies the executable and
-its PDL launches, then checks finite logits, greedy token selection, and KV cache lengths over
-128 prompt tokens and 100 greedy decode steps.
+The NVIDIA FlagMega test workflow selects `llama` in the shared
+[example gate runner](../../../ci/run-performance-gates.py). The gate generates a seeded BF16
+safetensors checkpoint for the full 16-layer model, compiles batch-one decode for `nvidia-sm90`,
+and verifies the executable and its PDL launches. It checks finite logits, greedy token selection,
+and KV cache lengths over 128 prompt tokens and 100 greedy decode steps.
+
+After those checks pass, five samples measure synchronized host time for 100 greedy decode steps
+with GPU token selection and feedback. Each sample starts after the same 128 prompt tokens.
+Checkpoint generation, compilation, loading, JIT, and prompt ingestion occur before timing.
+The gate compares the median with the [recorded baseline](benchmark/random_weights_baseline.json)
+for the same GPU, SM count, application clocks, and power cap when the baseline records it.
+The limit is 10% median slowdown. The original H800 baseline did not record the power cap.
+Other SM90 configurations report their measured latency in the CI table. The catalog result above
+uses the Instruct checkpoint and measures CUDA Graph replay with host token delivery.
 
 Run the gate from the repository root with FlagTree, FlagMega, PyTorch, and `safetensors` installed:
 
 ```sh
-CUDA_VISIBLE_DEVICES=0 FLAGTREE_TLE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  python examples/01-llama3.2-1b/nvidia-h800-bf16/benchmark/random_weights_gate.py
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  python ci/run-performance-gates.py --model llama --candidate-revision "$FLAGTREE_COMMIT" \
+  --candidate-flagmega "$(git rev-parse HEAD)"
 ```
+
+Run the command twice for local comparisons and retain both logs. Each log includes the five
+samples, median throughput in tokens/s, artifact hash, workload, hardware, power cap, driver,
+PyTorch, CUDA, and both source revisions.
+Use `--record-baseline --result-json <path>` on `benchmark/random_weights_gate.py` to collect
+samples for a new SM90 configuration. Record the FlagTree build and power cap with the baseline.
 
 ## 5. Reproduction
 

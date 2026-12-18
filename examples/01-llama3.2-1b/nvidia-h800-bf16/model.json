@@ -25,6 +25,7 @@
     "boundary": "Host-visible batch-1 greedy decode on `1x NVIDIA H800`, **`ISL 32 -> OSL 256`** (`255` timed decode steps after untimed 32-token prefill and first output token `83017`, CUDA Graph replay enabled, pinned-host token D2H delivery, `stream.synchronize()`, and host scalar readback **included**; checkpoint load, Triton JIT, CUDA Graph capture, `3` warmups, and prefill **excluded**), `5` measured runs per evaluation (`median` primary statistic, `noise_pct = 1.0%`)",
     "flagtree_ref": "32c8240b9201d92dbe1d39c822543a3869d62334",
     "workload": "g008",
+    "note": "The published comparison uses the Instruct checkpoint. The [CI decode gate with random weights](https://github.com/flagos-ai/FlagMega/blob/main/examples/01-llama3.2-1b/nvidia-h800-bf16/README.md#ci-decode-gate-with-random-weights) uses its own seeded BF16 workload and hardware-specific latency baseline.",
     "baseline": {
       "name": "HazyResearch/Megakernels@7309cec8",
       "value": "967.5589",

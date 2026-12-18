@@ -7,8 +7,9 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
-from flagmega.compiler import Compiler
 from flagmega.runtime import load
+from flagmega.targets import NvidiaSm90Target
+from tests.compiler_host import compiler_for_target
 from tests.devices import is_nvidia_sm90
 
 
@@ -52,14 +53,14 @@ def test_stats_publishes_internal_results(tmp_path, private_residual, dtype, var
             stats = fm.F.distributed.force_boxing(stats, stats.type.tensor)
             self.function("main", (source, residual), (value, stats))
 
-    compiler = Compiler()
-    model = compiler.target.triton_implementation_model
+    model = NvidiaSm90Target().triton_implementation_model
     identity = f"tir.add_norm_stats.{variant}"
-    compiler.target.triton_implementation_model = replace(
+    model = replace(
         model, preferences={
             **model.preferences,
             "add_norm_stats": (identity, ),
         })
+    compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=model))
     module = compiler.compile(
         Graph(
             dialect="distributed",

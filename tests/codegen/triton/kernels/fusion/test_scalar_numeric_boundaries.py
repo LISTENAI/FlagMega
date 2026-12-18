@@ -130,7 +130,6 @@ def test_device_numeric_boundaries_preserve_all_output_bits(mode, tiled, tmp_pat
     import torch
     from math import prod
     from flagmega.artifacts import write_artifact
-    from flagmega.compiler import Compiler
     from flagmega.options import CompileOptions
     from flagmega.runtime import load
     from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Run
@@ -147,10 +146,15 @@ def test_device_numeric_boundaries_preserve_all_output_bits(mode, tiled, tmp_pat
         catalog = replace(catalog, implementations=(*catalog.implementations, impl),
                           preferences={**catalog.preferences, 'reduce_sum': (impl.id, )})
 
-    class Target(NvidiaSm90Target):
+    class FusedTarget(NvidiaSm90Target):
 
         def pre_post_ops_rules(self):
-            return fusion_rules() if self.fused else ()
+            return fusion_rules()
+
+    class UnfusedTarget(NvidiaSm90Target):
+
+        def pre_post_ops_rules(self):
+            return ()
 
     runtimes = []
     outputs = []
@@ -168,8 +172,9 @@ def test_device_numeric_boundaries_preserve_all_output_bits(mode, tiled, tmp_pat
 
     try:
         for fused in (False, True):
-            compiler = compiler_for_target(Target(triton_implementation_model=catalog).with_placement(mesh), CompileOptions(placement=mesh))
-            compiler.target.fused = fused
+            target_type = FusedTarget if fused else UnfusedTarget
+            target = target_type(triton_implementation_model=catalog).with_placement(mesh)
+            compiler = compiler_for_target(target, CompileOptions(placement=mesh))
             compiled = compiler.compile(source).module
             assert (not any(k.dispatch.semantic_op == 'tensors.cast' for k in compiled.kernel_definitions)) == fused
             runtime = load(write_artifact(compiled, tmp_path / str(fused), target='nvidia-sm90', emit_executable=True),

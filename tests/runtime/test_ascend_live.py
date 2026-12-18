@@ -128,6 +128,7 @@ def test_ascend_host_staging_graph(ascend_workload, monkeypatch):
     runtime = object.__new__(GeneratedHostStagedDecodeModule)
     runtime._device = device
     runtime._staging_device = True
+    runtime._staging_cuda = False
     runtime._graph_compatible = True
     runtime._graph_stream = None
     runtime._cuda_graphs = OrderedDict()
@@ -144,7 +145,7 @@ def test_ascend_host_staging_graph(ascend_workload, monkeypatch):
     def gather_into(token, context, buffer):
         pinned.fill_(token + 2)
 
-    runtime._tables = ((SimpleNamespace(gather_into=gather_into), {}),)
+    runtime._staged_rows = runtime._tables = ((SimpleNamespace(gather_into=gather_into), {}),)
 
     def launch(values, stream=None):
         src, output, token_output = values

@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Run the selected decode performance gates and publish a single CI table."""
+"""Run the selected decode gates and publish a single CI table."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 MODELS = {
+    "llama": ("Llama 3.2 1B BF16", ["examples/01-llama3.2-1b/nvidia-h800-bf16/benchmark/random_weights_gate.py"]),
     "qwen3": ("Qwen3-1.7B BF16", ["examples/02-qwen3-1.7b/benchmark/performance_gate.py"]),
     "qwen4": ("Qwen4-35B-A3B IQ4_XS", ["-m", "tests.integration.qwen4.performance_gate"]),
     "qwen4-ascend": ("Qwen4-35B-A3B Q4_0", ["-m", "tests.integration.qwen4.performance_gate", "--target", "ascend-910"]),
@@ -21,7 +22,7 @@ MODELS = {
 
 def run_gates(args):
     rows = [
-        "### FlagMega decode performance",
+        "### FlagMega decode gates",
         "",
         f"FlagTree `{args.candidate_revision}` · FlagMega `{args.candidate_flagmega}`",
         "",
@@ -35,7 +36,11 @@ def run_gates(args):
         for model in args.model:
             name, entrypoint = MODELS[model]
             result_path = Path(directory) / f"{model}.json"
-            env = {**environment, "DIST_DEV": "1"} if model == "qwen3" else environment
+            env = environment.copy()
+            if model == "llama":
+                env["FLAGTREE_TLE"] = "1"
+            elif model == "qwen3":
+                env["DIST_DEV"] = "1"
             print(f"Running the {name} decode performance gate", flush=True)
             status = subprocess.run([
                 sys.executable, *entrypoint,
@@ -48,12 +53,16 @@ def run_gates(args):
                 gpu = f"{result['gpu']} (`{result['target']}`)"
                 baseline = result["baseline_median_ms_per_token"]
                 candidate = result["candidate_median_ms_per_token"]
-                change = candidate / baseline - 1
                 verdict = "Fail" if status else "Pass"
-                rows.append(
-                    f"| {name} | {gpu} | {baseline:.6f} | {candidate:.6f} | "
-                    f"{change:+.2%} | {result['max_slowdown']:.0%} | {verdict} |"
-                )
+                if baseline is None:
+                    verdict = "Fail" if status else "Measured"
+                    rows.append(f"| {name} | {gpu} | — | {candidate:.6f} | — | — | {verdict} |")
+                else:
+                    change = candidate / baseline - 1
+                    rows.append(
+                        f"| {name} | {gpu} | {baseline:.6f} | {candidate:.6f} | "
+                        f"{change:+.2%} | {result['max_slowdown']:.0%} | {verdict} |"
+                    )
             else:
                 print(f"{name} gate exited with status {status} without a complete measurement.", flush=True)
                 rows.append(f"| {name} | — | — | — | — | — | Error |")

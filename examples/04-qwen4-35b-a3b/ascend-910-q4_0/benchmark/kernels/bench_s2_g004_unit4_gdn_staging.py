@@ -230,7 +230,8 @@ def host_workload(directory):
     runtime._io_device = torch.device(DEVICE)
     runtime._config = dict(vocab_size=257, eos_token_id=0, ngram_size=3)
     runtime._capacity = 4096
-    runtime._tables = ((table, descriptor),)
+    runtime._staged_rows = runtime._tables = ((table, descriptor),)
+    runtime._staging_cuda = False
     runtime._graph_compatible = runtime._staging_device = True
     runtime._cuda_graphs = OrderedDict()
     runtime._seen_cuda_graph_keys = OrderedDict()

@@ -1,0 +1,36 @@
+{
+  "workload": {
+    "model": "Llama 3.2 1B BF16",
+    "target": "nvidia-sm90",
+    "weight_seed": 2026,
+    "prompt": "128000, then 1009 * step % 128256",
+    "prompt_tokens": 128,
+    "timed_tokens": 100,
+    "metric": "synchronized greedy decode ms/token"
+  },
+  "baselines": [
+    {
+      "gpu": "NVIDIA H800",
+      "sm_count": 132,
+      "application_clocks_mhz": [
+        1980,
+        2619
+      ],
+      "driver": "580.173.02",
+      "pytorch": "2.10.0+cu128",
+      "cuda": "12.8",
+      "flagtree_revision": "c4133920ea8851ec60f756f3c8b2a75425b7c778",
+      "flagmega_revision": "3a9e3f6a168088c9e5e6a507a6d49dc4a7ac555f",
+      "artifact_semantic_hash": "657c03bc6d5a2005bc7a35a1ab34e724ee1b7288547bb1bbf5a2fc33e888e84e",
+      "samples_ms_per_token": [
+        0.8506052300799638,
+        0.8491326903458685,
+        0.8556506293825805,
+        0.8542979694902897,
+        0.8542117802426219
+      ],
+      "flagtree_build": "FlagTree Python checkout with native libtriton build ID f9e9dfd969dbbecb206004200ca7f97f1e537fba",
+      "source": "Local NVIDIA H800 measurement using random_weights_gate.py --record-baseline"
+    }
+  ]
+}

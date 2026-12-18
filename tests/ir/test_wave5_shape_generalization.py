@@ -108,12 +108,13 @@ def test_bf16_router_uses_four_rows_per_cta(tmp_path):
 def test_bf16_router_preserves_fp32_reduction_and_expert_ids():
     import torch
 
-    from flagmega.codegen.triton.renderers.moe.fp32_router_logits import (
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires NVIDIA SM120")
+
+    from flagmega.runtime.backends.triton.kernels.nvidia.common.fp32_router_logits import (
         router_four_rows_k256, router_row_k256,
     )
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("requires NVIDIA SM120")
     generator = torch.Generator(device="cuda").manual_seed(170)
     weights = torch.randn((256, 2048), device="cuda", dtype=torch.bfloat16, generator=generator)
     legacy_weights = weights.float()

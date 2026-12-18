@@ -858,10 +858,13 @@ def test_fused_oproj_topology(warps, sm_count, grid):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize(("warps", "split_kv", "heads_per_cta"), ((4, 1, 1), (4, 1, 2), (4, 2, 1), (8, 1, 1)))
-@pytest.mark.parametrize("chunks", (1, 4))
 @pytest.mark.parametrize("release", ("early", "mid_handoff", "after_gqa"))
-@pytest.mark.parametrize("persistent", (False, True))
-def test_fused_gqa_oproj_gpu(tmp_path, sm90_device, warps, split_kv, heads_per_cta, chunks, release, persistent):
+@pytest.mark.parametrize(("persistent", "chunks", "compile_options"), (
+    (False, 1, {}), (False, 4, {}), (True, 1, {}), (True, 4, {}),
+    pytest.param(True, 1, {"enable_fp_fusion": False}, id="persistent-without-fp-fusion"),
+))
+def test_fused_gqa_oproj_gpu(tmp_path, sm90_device, warps, split_kv, heads_per_cta, chunks, release, persistent,
+                             compile_options):
     import torch
 
     device = sm90_device
@@ -921,7 +924,8 @@ def test_fused_gqa_oproj_gpu(tmp_path, sm90_device, warps, split_kv, heads_per_c
         shards.zero_()
         return kernel[(gqa_ctas + oproj_ctas,)](
             query, cache, seq, table, slot, start, attention, arrival, epoch, ready, weight,
-            residual, result, clear, shards, *partials, num_warps=warps, maxnreg=128, launch_pdl=True)
+            residual, result, clear, shards, *partials, num_warps=warps, maxnreg=128, launch_pdl=True,
+            **compile_options)
 
     def reference(sign):
         x = (value * sign).repeat_interleave(4, dim=0).float().flatten()

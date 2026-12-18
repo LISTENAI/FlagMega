@@ -7,7 +7,6 @@ from tests.compiler_host import compiler_for_target
 import pytest
 
 from flagmega.artifacts import write_artifact
-from flagmega.compiler import Compiler
 from flagmega.importer import MemoryCheckpoint, TensorInfo
 from flagmega.ir import DType
 from flagmega.runtime import load
@@ -21,10 +20,14 @@ def test_packed_pipeline_in_sixteen_warp_entry(tmp_path):
     torch = pytest.importorskip("torch")
     if not is_nvidia_sm90():
         pytest.skip("requires SM90")
-    target = NvidiaSm90Target()
-    ordinary_launch = target.launch_planner
-    target.launch_planner = lambda module, nodes: {**ordinary_launch(module, nodes), "num_warps": 16}
-    compiler = compiler_for_target(target)
+    class SixteenWarpTarget(NvidiaSm90Target):
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            ordinary_launch = self.launch_planner
+            self.launch_planner = lambda module, nodes: {**ordinary_launch(module, nodes), "num_warps": 16}
+
+    compiler = compiler_for_target(SixteenWarpTarget())
     module = _packed_descriptor_pipeline_module(compiler=compiler)
     k = n = 2048
     weight = ((torch.arange(n)[:, None] + torch.arange(k)[None, :]) % 7 - 3).bfloat16()

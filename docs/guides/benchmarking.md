@@ -129,11 +129,23 @@ A chart without provenance is decoration. A chart with provenance is evidence.
 ## Decode performance gates in FlagTree CI
 
 FlagTree's `FlagMega-Test` reuses the current job's installed FlagTree and
-FlagMega. A single step runs Qwen3 on NVIDIA and AMD pull requests to `main`
-and Qwen4 IQ4_XS on the H100 job for those pull requests or manual runs.
-The job summary shows the baseline and candidate medians, change, threshold,
-and verdict for each model. The job log retains all samples and the revisions
-and measurement boundaries.
+FlagMega. The existing example step runs Llama, Qwen3 and Qwen4 IQ4_XS on
+NVIDIA, Qwen3 on AMD, and Qwen4 Q4_0 on Ascend for pull requests to `main`.
+The shared `ci/run-performance-gates.py` runner reports each model's median
+decode latency, its baseline comparison when available, and the result. Each
+gate logs its raw samples, revisions and measurement boundary.
+
+The [Llama 3.2 1B example](https://github.com/flagos-ai/FlagMega/blob/main/examples/01-llama3.2-1b/nvidia-h800-bf16/README.md#ci-decode-gate-with-random-weights)
+compiles all 16 BF16 layers from a local seed-2026 checkpoint, verifies the
+`nvidia-sm90` PDL artifact, then checks finite logits, greedy selection and KV
+lengths. It measures five samples of synchronized host time for 100 greedy
+decode steps after 128 fixed prompt tokens. The timer includes GPU token
+selection and GPU feedback. Checkpoint generation, artifact load, JIT and prompt
+ingestion are outside the timer. The H800 baseline stores the raw samples and
+build provenance. A matching configuration enforces the 10% median slowdown
+limit. An SM90 configuration with no matched baseline reports measured latency
+without a comparison. The published H800 catalog result uses the Instruct
+checkpoint, CUDA Graph replay and host token readback.
 
 The Qwen3 gate builds one temporary Qwen3-1.7B BF16 artifact with locally
 generated random weights (seed 2026), verifies it, and checks that logits are

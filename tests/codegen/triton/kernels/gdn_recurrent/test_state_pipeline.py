@@ -6,7 +6,8 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.compiler import Compiler
+from flagmega.targets import NvidiaSm90Target
+from tests.compiler_host import compiler_for_target
 from tests.codegen.triton.kernels.gdn_recurrent.helpers import execute_recurrent
 from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_case, recurrent_reference
 from tests.devices import is_nvidia_sm90
@@ -29,11 +30,10 @@ def test_state_pipeline_matches_repeated_recurrence(tmp_path, dimension, value_d
         pytest.skip("SM90 CUDA required")
     key_tile = max(32, 1 << (dimension - 1).bit_length())
     identity = f"tir.gdn_recurrent.state_smem_pipeline_k{key_tile}_v{tile}"
-    compiler = Compiler()
-    model = compiler.target.triton_implementation_model
+    model = NvidiaSm90Target().triton_implementation_model
     assert model.implementation(identity) is not None
-    compiler.target.triton_implementation_model = replace(
-        model, preferences={**model.preferences, "gdn_recurrent": (identity, )})
+    candidate_model = replace(model, preferences={**model.preferences, "gdn_recurrent": (identity, )})
+    compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=candidate_model))
     config, attrs, types, values = recurrent_case(dimension=dimension, value_dimension=value_dimension,
                                                   qk_norm_mode="add", qk_norm_epsilon=1e-6, round_core=True)
     values["projection_input"][:, 0] = torch.tensor([1., -2., .5]).bfloat16()
@@ -43,14 +43,12 @@ def test_state_pipeline_matches_repeated_recurrence(tmp_path, dimension, value_d
     source = (tmp_path / "artifact/generated_kernels.py").read_text()
     assert "gdn_recurrent/state_smem_pipeline" in source
     assert "_fm_state_slot" in source and "is_async=True" in source
-    baseline = Compiler()
-    baseline_model = baseline.target.triton_implementation_model
     baseline_id = "tir.gdn_recurrent.persistent" + (f"_k{key_tile}" if key_tile > 128 else "")
-    reference_impl = baseline_model.implementation(baseline_id)
+    reference_impl = model.implementation(baseline_id)
     reference_impl = replace(reference_impl, parameters={**reference_impl.parameters, "tile_state": (key_tile, tile)})
-    baseline.target.triton_implementation_model = replace(
-        baseline_model, implementations=tuple(reference_impl if impl.id == baseline_id else impl
-                                              for impl in baseline_model.implementations))
+    baseline_model = replace(model, implementations=tuple(reference_impl if impl.id == baseline_id else impl
+                                                          for impl in model.implementations))
+    baseline = compiler_for_target(NvidiaSm90Target(triton_implementation_model=baseline_model))
     gpu_expected, gpu_states = execute_recurrent(tmp_path / "consumer_reference", torch, config, attrs, types, values,
                                                  compiler=baseline, placement=fm.Placement(mesh, "yx",
                                                                                            "bb"), split_policy=policy)

@@ -143,7 +143,6 @@ def test_device_copy_conversion_preserves_inputs_guards_and_rounding(mode, tmp_p
     import torch
     from math import prod
     from flagmega.artifacts import write_artifact
-    from flagmega.compiler import Compiler
     from flagmega.options import CompileOptions
     from flagmega.runtime import load
     from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Run
@@ -154,10 +153,15 @@ def test_device_copy_conversion_preserves_inputs_guards_and_rounding(mode, tmp_p
     source = graph(mode)
     mesh = source.node_map["x"].type.placement
 
-    class Target(NvidiaSm90Target):
+    class FusedTarget(NvidiaSm90Target):
 
         def pre_post_ops_rules(self):
-            return fusion_rules() if self.fused else ()
+            return fusion_rules()
+
+    class UnfusedTarget(NvidiaSm90Target):
+
+        def pre_post_ops_rules(self):
+            return ()
 
     runtimes = []
     outputs = []
@@ -175,8 +179,8 @@ def test_device_copy_conversion_preserves_inputs_guards_and_rounding(mode, tmp_p
 
     try:
         for fused in (False, True):
-            c = compiler_for_target(Target().with_placement(mesh), CompileOptions(placement=mesh))
-            c.target.fused = fused
+            target_type = FusedTarget if fused else UnfusedTarget
+            c = compiler_for_target(target_type().with_placement(mesh), CompileOptions(placement=mesh))
             m = c.compile(source).module
             assert (not any(k.dispatch.semantic_op in {"tensors.cast", "ftt.vectorized_cast"}
                             for k in m.kernel_definitions)) == fused

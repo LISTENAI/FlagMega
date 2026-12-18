@@ -327,10 +327,11 @@ def _packed_operand_access(operand_abi, result_abi, domain, packing):
     if not isinstance(flat_lane, str):
         raise CodegenError('Packed binary result has no scalar lane coordinate.')
     components = _lane_components(flat_lane, result_lanes)
+    packed_components = components[:len(lanes)]
 
     def expand(coordinates):
         coordinates = list(coordinates)
-        for axis, lane, component in zip(axes, lanes, components, strict=True):
+        for axis, lane, component in zip(axes, lanes, packed_components, strict=True):
             coordinates[axis] = f'(({coordinates[axis]}) * {lane} + ({component}))'
         return tuple(coordinates)
 
