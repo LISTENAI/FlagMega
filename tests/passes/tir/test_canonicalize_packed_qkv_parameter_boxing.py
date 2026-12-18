@@ -11,9 +11,8 @@ not leave newly-created semantic compute after TIR selection.
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.constants import freeze_constant_islands
-from flagmega.passes.tir.packed_qkv_weights import (
-    canonicalize_packed_qkv_weights, )
+from flagmega.passes.core.constants import freeze_constant_islands
+from flagmega.passes.tir.lowering.canonicalize_packed_qkv_weights import canonicalize_packed_qkv_weights
 
 from .test_canonicalize_packed_qkv_weights import (
     _selected_module,

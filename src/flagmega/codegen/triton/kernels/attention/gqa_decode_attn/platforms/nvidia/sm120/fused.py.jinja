@@ -1,0 +1,36 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.gqa_decode import (
+    flagmega_main_gqa_decode_attn_fused as _gqa_decode,
+    flagmega_main_gqa_decode_attn_fused_m as _gqa_decode_m,
+    flagmega_main_gqa_advance_seq as _gqa_advance,
+)
+
+{% for call in render_calls if call.family == "gqa_decode_attn" %}
+{% set default_geometry = (call.num_q_heads, call.num_kv_heads, call.head_dim, call.rotary_dim, call.block_size, call.scale, call.epsilon) == (24, 4, 256, 64, 256, 0.0625, 1e-6) %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.native_phase == "gqa_decode_attn_fused" %}
+    _gqa_decode({{ call.query }}, {{ call.gate }}, {{ call.key }}, {{ call.value }},
+                {{ call.query_weight }}, {{ call.key_weight }}, {{ call.cosine }}, {{ call.sine }},
+                {{ call.cache }}, {{ call.seq_lens }}, {{ call.slot_mapping }}, {{ call.block_table }},
+                {{ call.result }}, {{ call.layer_id }}, {{ call.num_pages }}, {{ call.num_layers }},
+                {{ call.parameters.block_n }}, {{ num_warps }}, {{ call.parameters.num_stages }},
+                {{ call.parameters.issue_v_with_k }}, {{ call.parameters.clamped_tiles }}, True,
+                {{ call.query_start_loc }}{% if not default_geometry %}, {{ call.num_q_heads }}, {{ call.num_kv_heads }}, {{ call.head_dim }},
+                {{ call.rotary_dim }}, {{ call.block_size }}, {{ call.scale }}, {{ call.epsilon }}{% endif %})
+{% elif call.native_phase == "gqa_decode_attn_fused_m" %}
+    _gqa_decode_m({{ call.query }}, {{ call.gate }}, {{ call.key }}, {{ call.value }},
+                  {{ call.query_weight }}, {{ call.key_weight }}, {{ call.cosine }}, {{ call.sine }},
+                  {{ call.cache }}, {{ call.seq_lens }}, {{ call.slot_mapping }}, {{ call.block_table }},
+                  {{ call.result }}, {{ call.layer_id }}, {{ call.num_pages }}, {{ call.num_layers }},
+                  {{ call.rows }}, {{ call.parameters.heads_per_cta }}, {{ call.parameters.rows_per_cta }},
+                  {{ num_warps }}, {{ call.parameters.kv_unroll }}, {{ call.parameters.num_stages }},
+                  {{ call.parameters.issue_v_with_k }}, {{ call.parameters.q_in_bf16 }},
+                  {{ call.parameters.clamped_tiles }}, True, {{ call.query_start_loc }}{% if not default_geometry %}, {{ call.num_q_heads }}, {{ call.num_kv_heads }}, {{ call.head_dim }},
+                {{ call.rotary_dim }}, {{ call.block_size }}, {{ call.scale }}, {{ call.epsilon }}{% endif %})
+{% else %}
+    if {{ call.advance }}:
+        _gqa_advance({{ call.seq_lens }}, {{ call.rows | default(1) }})
+{% endif %}
+{% endfor %}

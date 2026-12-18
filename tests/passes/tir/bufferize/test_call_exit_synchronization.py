@@ -17,8 +17,10 @@ def _kernel(name, value_type, input_effect, result_type=None):
             & fm.MemoryAccessMode.WRITE else fm.PrimParameterRole.INPUT)
     dispatch = fm.KernelDispatch(
         semantic_op=f"test.{name}",
-        candidate=f"test.{name}",
-        parameters={"family": "test", "variant": name},
+        semantic_candidate=f"test.{name}",
+        microkernel=fm.TIRMicroKernelSelection(
+            f"test.{name}", "test", name, parameters={"family": "test", "variant": name},
+        ),
         arguments=("input", ),
         outputs=("result", ),
         reads=reads,

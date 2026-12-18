@@ -17,7 +17,7 @@ pytestmark = pytest.mark.nvidia
 
 
 def test_public_loader_has_explicit_frozen_native_keyword():
-    from flagmega.runtime.loader import load
+    from flagmega.runtime.core.loader import load
     assert 'frozen_native' in inspect.signature(load).parameters
 
 
@@ -43,7 +43,7 @@ class Pointer:
 
 @pytest.fixture
 def fixture(tmp_path, monkeypatch):
-    from flagmega.runtime import frozen_native as frozen
+    from flagmega.runtime.memory import frozen_native as frozen
     from triton.compiler.compiler import ASTSource
     root = tmp_path
     source = root / 'entry.py'
@@ -100,7 +100,7 @@ def fixture(tmp_path, monkeypatch):
 
 
 def _bundle(data):
-    from flagmega.runtime.frozen_native import FrozenNativeSpecializations
+    from flagmega.runtime.memory.frozen_native import FrozenNativeSpecializations
     return FrozenNativeSpecializations.from_data(data)
 
 
@@ -196,7 +196,7 @@ def test_raw_metadata_target_numeric_aliases_reject(fixture, value):
 
 
 def test_loaded_runtime_path_or_mapping_mismatch_rejects(fixture, monkeypatch):
-    from flagmega.runtime import frozen_native as frozen
+    from flagmega.runtime.memory import frozen_native as frozen
     monkeypatch.setattr(frozen, '_runtime_library_path', lambda: Path('/different/runtime.so'))
     with pytest.raises(ArtifactError, match='loaded extension'):
         _bound(fixture)
@@ -208,7 +208,7 @@ def test_loaded_runtime_path_or_mapping_mismatch_rejects(fixture, monkeypatch):
 
 
 def test_prepare_uses_existing_resource_and_static_alignment_checks(fixture):
-    from flagmega.runtime.prepared import ResourceContract, PreparedKernel
+    from flagmega.runtime.core.prepared import ResourceContract, PreparedKernel
     bound = _bound(fixture)
     compiled = _resource_carrier(bound)
     result = bound.prepare(fixture[3], (Pointer(), Pointer()), (0, ), grid=(1, 1, 1), contract=ResourceContract(4, 1),
@@ -223,7 +223,7 @@ def test_prepare_uses_existing_resource_and_static_alignment_checks(fixture):
 
 @pytest.mark.parametrize('argument', [Pointer(260), SimpleNamespace(dtype=tl.float32, data_ptr=lambda: 256)])
 def test_projected_live_specialization_mismatch_rejects_before_resource_loading(fixture, argument):
-    from flagmega.runtime.prepared import ResourceContract
+    from flagmega.runtime.core.prepared import ResourceContract
     bound = _bound(fixture)
     with pytest.raises(ArtifactError, match='projected live'):
         bound.prepare(fixture[3], (argument, Pointer()), (0, ), grid=(1, 1, 1), contract=ResourceContract(4, 1))
@@ -231,8 +231,8 @@ def test_projected_live_specialization_mismatch_rejects_before_resource_loading(
 
 
 def _public_fixture(fixture, monkeypatch):
-    from flagmega.runtime import loader, module as runtime
-    from flagmega.runtime.prepared import ResourceContract
+    from flagmega.runtime.core import loader, module as runtime
+    from flagmega.runtime.core.prepared import ResourceContract
     root, manifest, data, kernel = fixture
     model = runtime.GeneratedTirCallGraphModule.__new__(runtime.GeneratedTirCallGraphModule)
     model.artifact, model.manifest, model.codegen = root, manifest, manifest['codegen']
@@ -248,18 +248,20 @@ def _public_fixture(fixture, monkeypatch):
     model._materialize_tensor_descriptors = lambda args: ()
     model._mark_prepared = lambda: None
     factory = lambda *args: model
-    monkeypatch.setattr(loader, 'load_artifact', lambda *args, **kwargs: (manifest, None))
-    monkeypatch.setattr(loader, 'create_tir_runtime', factory)
-    monkeypatch.setattr(loader.package_registry, 'resolve', lambda *args: SimpleNamespace(factory=factory))
+    monkeypatch.setattr(loader, 'load_artifact', lambda *args, **kwargs: (manifest, None, None))
+    monkeypatch.setattr(loader.package_registry, 'resolve', lambda *args: SimpleNamespace(factory=factory, configure_host=False, python_source=True, supports_specializations=True))
     monkeypatch.setattr(loader, '_import_source', lambda *args: SimpleNamespace(entry=kernel))
-    monkeypatch.setattr(runtime, '_requires_grid_wide_sync', lambda ir: False)
-    monkeypatch.setattr(runtime, '_resource_contract', lambda *args, **kwargs: ResourceContract(4, 1))
-    monkeypatch.setattr(runtime, 'compilation_options', lambda *args, **kwargs: {'num_warps': 4})
+    from contextlib import nullcontext
+    model.hal = SimpleNamespace(
+        build_resource_contract=lambda *args, **kwargs: ResourceContract(4, 1),
+        compilation_options=lambda *args, **kwargs: {"num_warps": 4},
+        compilation_knobs=lambda *args: nullcontext(),
+    )
     return loader, model
 
 
 def test_public_runtime_load_and_program_projection_use_frozen_route(fixture, monkeypatch):
-    from flagmega.runtime import module as runtime
+    from flagmega.runtime.backends.triton import runtime as runtime
     root, manifest, data, kernel = fixture
     loader, model = _public_fixture(fixture, monkeypatch)
     monkeypatch.setattr(runtime, 'prepare_jit_kernel', lambda *args, **kwargs: pytest.fail('selected path called JIT'))
@@ -285,14 +287,14 @@ def test_default_public_route_retains_normal_jit_preparation(fixture, monkeypatc
 
 @pytest.mark.parametrize('change', ['cpp', 'sequence', 'schema'])
 def test_unsupported_package_or_program_sequence_rejects_before_factory(fixture, monkeypatch, change):
-    from flagmega.runtime import loader
+    from flagmega.runtime.core import loader
     root, manifest, data, kernel = fixture
     if change == 'cpp': manifest['codegen']['kind'] = 'tir_call_graph_cpp/v1'
     if change == 'sequence': manifest['codegen']['kernels'] = [dict(symbol='entry')]
     if change == 'schema': manifest['codegen']['kernel_program_schema'] = 'flagmega.kernel-programs/v4-functions'
     data['artifact_identity'] = _write(root / 'artifact.json', manifest)
     data['compiler_provenance']['evidence_refs'] = [data['artifact_identity']]
-    monkeypatch.setattr(loader, 'load_artifact', lambda *args, **kwargs: (manifest, None))
+    monkeypatch.setattr(loader, 'load_artifact', lambda *args, **kwargs: (manifest, None, None))
     monkeypatch.setattr(loader.package_registry, 'resolve', lambda *args: pytest.fail('adapter factory reached'))
     with pytest.raises(ArtifactError, match='unsupported artifact/package/program'):
         loader.load(root, device='cuda:0', frozen_native=_bundle(data))
@@ -321,7 +323,7 @@ def test_changed_runtime_identity_rejected_after_binding(fixture):
 
 
 def test_frozen_options_do_not_silently_change_the_selected_binary(fixture):
-    from flagmega.runtime.prepared import ResourceContract
+    from flagmega.runtime.core.prepared import ResourceContract
     bound = _bound(fixture)
     with pytest.raises(ArtifactError, match='external library'):
         bound.prepare(fixture[3], (Pointer(), Pointer()), (0, ), grid=(1, 1, 1), contract=ResourceContract(4, 1),
@@ -379,7 +381,7 @@ def test_serving_consumes_selector_before_backend_constructor(monkeypatch):
 
 
 def test_public_loader_rejects_untyped_selector_before_artifact_or_device(monkeypatch):
-    from flagmega.runtime import loader
+    from flagmega.runtime.core import loader
     monkeypatch.setattr(loader, 'load_artifact', lambda *args, **kwargs: pytest.fail('artifact decoded'))
     with pytest.raises(ArtifactError, match='typed FrozenNative'):
         loader.load('/missing/artifact', device='cuda:0', frozen_native={})

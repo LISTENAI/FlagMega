@@ -21,12 +21,11 @@ the collapsed sublayer input; ``pre`` is consumed internally by the collapse.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from math import prod
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import SBP, DistributedType, IRType, Node, TupleType, tensor_type
+from flagmega.ir.core.model import SBP, DistributedType, IRType, Node, TupleType, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -35,8 +34,9 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("nn.mhc_pre", namespace="nn", functional_name="mhc_pre",
@@ -70,7 +70,7 @@ class MhcPre(OpDefinition):
     numerical contract, independent of the final collapse precision.
 
     ``contiguous_tf32`` partitions flattened streams into ``projection_splits``
-    contiguous slices. SM90 TF32 WGMMA accumulates each slice in ascending
+    contiguous slices. TF32 warp-group matrix multiplication accumulates each slice in ascending
     64-element blocks, then FP32 additions combine slices in ascending order.
     Each square-sum slice uses four lanes, ascending blocks and pairs of
     elements four positions apart, followed by a descending four-lane
@@ -160,9 +160,11 @@ class MhcPre(OpDefinition):
         lanes = tuple(attrs.get("output_lanes", ()))
         if hidden % prod(lanes):
             raise IRSchemaError("MhcPre hidden must be divisible by output_lanes.")
-        if attrs.get("projection_reduction", "parallel") == "stream_fma_128":
-            if hidden % (128 * attrs.get("projection_splits", 1)):
-                raise IRSchemaError("MhcPre stream_fma_128 hidden must be divisible by 128 * projection_splits.")
+        if (
+            (attrs.get('projection_reduction', 'parallel') == 'stream_fma_128')
+            and (hidden % (128 * attrs.get('projection_splits', 1)))
+        ):
+            raise IRSchemaError("MhcPre stream_fma_128 hidden must be divisible by 128 * projection_splits.")
         if (attrs.get("projection_reduction") == "contiguous_tf32"
                 and (not 1 <= hc <= 4 or hc * hidden % (64 * attrs.get("projection_splits", 1)))):
             raise IRSchemaError("MhcPre contiguous_tf32 requires 1 <= hc <= 4 and a multiple of 64 elements per split.")
@@ -200,57 +202,6 @@ class MhcPre(OpDefinition):
         return TupleType(tuple(
             DistributedType(field, tuple(SBP.broadcast() for _ in field.shape), placement)
             for field in (post, comb, collapsed)))
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        torch = context.torch
-        streams = cls.streams.read(arguments)
-        projection = cls.projection.read(arguments).float()
-        base = cls.base.read(arguments).float()
-        scale = cls.scale.read(arguments).float()
-        attrs = node.attrs
-        epsilon = float(attrs["epsilon"])
-        sinkhorn_epsilon = float(attrs["sinkhorn_epsilon"])
-        hc = streams.shape[-2]
-        flat = streams.reshape(streams.shape[0], -1).float()
-        # RMS normalization over the flattened streams, without a mean term.
-        if attrs.get("projection_reduction", "parallel") == "stream_fma_128":
-            from flagmega.ir.ops.nn.residual._mhc_ordered_projection import ordered_stream_projection
-            products, squares = ordered_stream_projection(streams, projection, attrs["projection_splits"], torch)
-            mixes = products * torch.rsqrt(squares[:, None] / flat.shape[-1] + epsilon)
-        elif attrs.get("projection_reduction") == "contiguous_tf32":
-            from flagmega.ir.ops.nn.residual._mhc_contiguous_projection import contiguous_tf32_projection
-            products, squares = contiguous_tf32_projection(streams, projection, attrs["projection_splits"], torch)
-            mixes = products * torch.rsqrt(squares[:, None] / flat.shape[-1] + epsilon)
-        else:
-            mixes = (flat @ projection.t()) * torch.rsqrt(
-                flat.square().mean(-1, keepdim=True) + epsilon)
-        # The floor on pre_mix is vLLM's ``hc_eps``, which this op carries as
-        # sinkhorn_epsilon -- not the RMS epsilon above. GLM-5.3 sets them to
-        # 1e-6 and 1e-5, so confusing the two biases every stream coefficient.
-        pre = torch.sigmoid(mixes[:, :hc] * scale[0] + base[:hc]) + sinkhorn_epsilon
-        post = torch.sigmoid(mixes[:, hc:2 * hc] * scale[1] + base[hc:2 * hc]) \
-            * float(attrs["post_multiplier"])
-        comb = mixes[:, 2 * hc:].reshape(-1, hc, hc) * scale[2] + base[2 * hc:].reshape(1, hc, hc)
-        comb = torch.softmax(comb, dim=-1) + sinkhorn_epsilon
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + sinkhorn_epsilon)
-        for _ in range(int(attrs["sinkhorn_iterations"]) - 1):
-            comb = comb / (comb.sum(dim=-1, keepdim=True) + sinkhorn_epsilon)
-            comb = comb / (comb.sum(dim=-2, keepdim=True) + sinkhorn_epsilon)
-        collapsed_dtype = (getattr(torch, attrs["collapsed_dtype"])
-                           if attrs.get("collapsed_dtype") is not None else streams.dtype)
-        plane = (streams.to(getattr(torch, attrs["collapse_input_dtype"]))
-                 if attrs.get("collapse_input_dtype") is not None else streams).float()
-        if attrs.get("collapse_reduction", "sum") == "sequential_fma":
-            collapsed = torch.zeros_like(plane[:, 0])
-            for source in range(hc):
-                collapsed = torch.addcmul(collapsed, pre[:, source, None], plane[:, source])
-        else:
-            collapsed = (pre.unsqueeze(-1) * plane).sum(dim=1)
-        collapsed = collapsed.to(collapsed_dtype)
-        lanes = tuple(attrs.get("output_lanes", ()))
-        collapsed = collapsed.reshape(streams.shape[0], streams.shape[-1] // prod(lanes), *lanes)
-        return post, comb, collapsed
 
     @classmethod
     def cost(cls, node):

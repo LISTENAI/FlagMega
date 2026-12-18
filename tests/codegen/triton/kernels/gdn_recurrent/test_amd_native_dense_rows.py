@@ -23,8 +23,9 @@ def test_amd_targets_resolve_the_amd_lookup_template(kernel, variant, architectu
     family = {"gdn_recurrent": "recurrent/gdn_recurrent", "embedding": "embedding/embedding"}[kernel]
     # gfx1201 GDN wraps the AMD template with its nontemporal state store.
     amd = f"kernels/{family}/platforms/amd/{variant}.py.jinja"
-    if (kernel, architecture) == ("gdn_recurrent", "gfx1201"):
-        amd = f"kernels/{family}/platforms/amd/gfx1201/{variant}.py.jinja"
+    if kernel == "gdn_recurrent":
+        directory = "gfx1201" if architecture == "gfx1201" else "common"
+        amd = f"kernels/{family}/platforms/amd/{directory}/{variant}.py.jinja"
     assert registry.resolve(KernelTemplateSpec(kernel, variant, "amd", architecture)) == amd
     assert registry.resolve(KernelTemplateSpec(kernel, variant, "nvidia", "sm90")) == \
         f"kernels/{family}/{variant}.py.jinja"

@@ -163,12 +163,12 @@ From the repository root with the NVIDIA FlagTree build and `flagmega[gguf]` ins
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  python -m tests.qwen4.performance_gate \
+  python -m tests.integration.qwen4.performance_gate \
   --candidate-revision "$FLAGTREE_REVISION" \
   --candidate-flagmega "$(git rev-parse HEAD)"
 ```
 
-The default [H100 baseline](../../../tests/qwen4/performance_baseline.json) is
+The default [H100 baseline](../../../tests/integration/qwen4/performance_baseline.json) is
 measured on the FlagTree CI runner. To measure a matching baseline on an H800,
 use `--record-baseline /path/to/baseline.json --flagtree-build "build details"`
 and then pass the recorded file to `--baseline`.

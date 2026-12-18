@@ -4,7 +4,7 @@
 
 from types import SimpleNamespace
 
-from flagmega.codegen.triton.abi.function_pool_abi import CALL_RECORD, OFFSET_TABLE
+from flagmega.abi.memory.function_pool_abi import CALL_RECORD, OFFSET_TABLE
 from flagmega.codegen.triton.programs.function_programs import _actual_bindings
 
 

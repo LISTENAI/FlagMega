@@ -4,8 +4,8 @@
 add + statistics formation applies; other targets keep the cast."""
 
 from flagmega import ir as fm
-from flagmega.passes.functions.add_norm_stats import form_add_norm_stats
-from flagmega.passes.graph.norm.norm_stats import fold_widening_norm_stats_casts
+from flagmega.passes.functions.form_function_add_norm_stats import form_add_norm_stats
+from flagmega.passes.graph.norm.form_norm_stats import fold_widening_norm_stats_casts
 from flagmega.targets import get_target
 
 

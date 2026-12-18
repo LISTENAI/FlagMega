@@ -1,7 +1,7 @@
 {# Copyright 2026 FlagOS Contributors. SPDX-License-Identifier: Apache-2.0 #}
 # flagmega-kernel: gated_residual_inject/q4_0_planar platform=ascend architecture=c220
-from flagmega.codegen.triton.renderers.quantized.ascend_small_block_proj import planar_q4_matrix as _flagmega_planar_q4_matrix, planar_q4_source as _flagmega_planar_q4_source
-from flagmega.codegen.triton.renderers.quantized.ascend_shared_expert_planar import shared_expert_source as _flagmega_shared_expert_source, shared_expert_tile as _flagmega_shared_expert_tile
+from flagmega.runtime.backends.triton.kernels.ascend.c220.small_block_proj import planar_q4_matrix as _flagmega_planar_q4_matrix, planar_q4_source as _flagmega_planar_q4_source
+from flagmega.runtime.backends.triton.kernels.ascend.c220.shared_expert_planar import shared_expert_source as _flagmega_shared_expert_source, shared_expert_tile as _flagmega_shared_expert_tile
 
 {% macro stream_gates(call) %}
     _fm_inject_stream_ids = tl.arange(0, {{ call.stream_tile }})

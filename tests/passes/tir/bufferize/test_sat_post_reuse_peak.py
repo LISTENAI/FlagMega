@@ -11,11 +11,11 @@ from flagmega.ir.bufferization import (
     MemorySpace,
 )
 from flagmega.passes.tir.bufferize.allocation import BufferLifetime, verify_allocation
-from flagmega.passes.tir.bufferize.sat_allocator import SATBufferAllocator
+from flagmega.passes.tir.bufferize.allocators.sat import SATBufferAllocator
 
 
 def _exercise_reclaim_handoff(monkeypatch):
-    from flagmega.passes.tir.bufferize import sat_allocator
+    from flagmega.passes.tir.bufferize.allocators import sat as sat_allocator
     # Isolate handoff correctness when no extra proof closes the peak gap.
     monkeypatch.setattr(sat_allocator, "_disjoint_clique_lower_bound", lambda *args: 0, raising=False)
 
@@ -89,7 +89,7 @@ def test_reclaim_starts_with_the_current_feasible_layout(monkeypatch):
 
 def test_exhausted_reclaim_budget_keeps_the_proven_feasible_layout(monkeypatch):
     _exercise_reclaim_handoff(monkeypatch)
-    from flagmega.passes.tir.bufferize import sat_allocator
+    from flagmega.passes.tir.bufferize.allocators import sat as sat_allocator
     real_solve = cp_model.CpSolver.solve
     real_clock = sat_allocator.perf_counter
     solves = []
@@ -129,7 +129,7 @@ def test_zero_conflict_clique_proves_reclaimed_peak_without_another_solve(monkey
 def test_disjoint_clique_bound_is_valid_against_exhaustive_graph_oracle():
     from itertools import combinations
     from random import Random
-    from flagmega.passes.tir.bufferize.sat_allocator import _disjoint_clique_lower_bound
+    from flagmega.passes.tir.bufferize.allocators.sat import _disjoint_clique_lower_bound
 
     random = Random(19)
     for case in range(40):

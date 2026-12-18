@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from flagmega.ir.model import Node
+from flagmega.ir.core.model import Node
 from flagmega.pattern_match.pattern import Pattern
 
 

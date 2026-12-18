@@ -12,7 +12,7 @@ from flagmega.evaluator import (
 )
 from flagmega.ir.ops.nn.matmul.packed_dense_matmul_glu import (
     unpack_k_major_n8_k16_weight, )
-from flagmega.passes.constants import FreezeConstantIslandsPass
+from flagmega.passes.core.constants import FreezeConstantIslandsPass
 
 
 def _dense_glu_module():

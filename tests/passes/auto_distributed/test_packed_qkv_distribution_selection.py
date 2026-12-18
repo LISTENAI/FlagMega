@@ -4,12 +4,7 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import (
-    CandidateBucket,
-    DistributedCandidate,
-    SearchGraph,
-    solve_search_graph,
-)
+from flagmega.passes.distributed import CandidateBucket, DistributedCandidate, SearchGraph, solve_search_graph
 from flagmega.targets import NvidiaSm90Target
 
 

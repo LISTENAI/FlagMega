@@ -5,7 +5,7 @@ from collections import Counter
 
 from flagmega import ir as fm
 from flagmega.ir.ops.tensors.reshape import Reshape
-from flagmega.passes.auto_distributed import AutoDistributedPass
+from flagmega.passes.distributed import AutoDistributedPass
 from flagmega.targets import NvidiaSm90Target
 
 

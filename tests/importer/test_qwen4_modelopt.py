@@ -11,8 +11,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from flagmega.importer.checkpoint import DirectoryCheckpoint
-from flagmega.importer.qwen4_moe.ple_staging import PleHostTable
+from flagmega.importer.core.checkpoint import DirectoryCheckpoint
+from flagmega.importer.models.qwen4_moe.ple_staging import PleHostTable
 
 PREFIX = "model.language_model."
 TABLE = PREFIX + "layers.0.ple.ple_embedding."
@@ -20,7 +20,7 @@ EMBEDDING = TABLE + "ngram_embedding"
 
 
 def test_wave6_nvfp4_projection_policy():
-    from flagmega.importer.qwen4_moe.importer import Qwen4MoeImporter
+    from flagmega.importer.models.qwen4_moe.importer import Qwen4MoeImporter
     from flagmega.ir import DType, tensor_type
 
     importer = Qwen4MoeImporter.__new__(Qwen4MoeImporter)
@@ -47,7 +47,7 @@ def test_wave6_nvfp4_projection_policy():
 
 
 def test_q6_k_head_pack_preserves_rows_and_zero_blocks():
-    from flagmega.ir.ops.math._quantized import decode_native_rows
+    from flagmega.ir.formats.quantized import decode_native_rows
     from flagmega.ir.ops.nn.quantized.pack_q6_k_weight import PackQ6KWeight
 
     weights = torch.randn((3, 512), generator=torch.Generator().manual_seed(42)).bfloat16() / 64
@@ -61,7 +61,7 @@ def test_q6_k_head_pack_preserves_rows_and_zero_blocks():
 
 
 def test_q6_k_dense_policy_keeps_other_projections_int8():
-    from flagmega.importer.qwen4_moe.importer import Qwen4MoeImporter
+    from flagmega.importer.models.qwen4_moe.importer import Qwen4MoeImporter
     from flagmega.ir import tensor_type
 
     importer = Qwen4MoeImporter.__new__(Qwen4MoeImporter)
@@ -148,7 +148,7 @@ def test_fp8_ple_reads_table_scale_across_shards(fp8_ple):
 @pytest.fixture
 def modelopt_checkpoint(fp8_ple):
     from safetensors.torch import load_file
-    from flagmega.importer.qwen4_moe.config import Qwen4MoeConfig
+    from flagmega.importer.models.qwen4_moe.config import Qwen4MoeConfig
 
     checkpoint, _ = fp8_ple
     root = checkpoint.root
@@ -191,7 +191,7 @@ def modelopt_checkpoint(fp8_ple):
 
 
 def test_modelopt_import_preserves_dense_storage(modelopt_checkpoint):
-    from flagmega.importer.model import import_model
+    from flagmega.importer.core.model import import_model
     from flagmega.ir import DType
     from flagmega.ir.bufferization.memory_pool import ExpertBank
 
@@ -206,7 +206,7 @@ def test_modelopt_import_preserves_dense_storage(modelopt_checkpoint):
 
 
 def test_modelopt_fp32_int8_projections_keep_host_embedding_and_merge_hc_and_gdn(modelopt_checkpoint, monkeypatch):
-    from flagmega.importer.model import import_model
+    from flagmega.importer.core.model import import_model
     from flagmega.ir import DType
 
     monkeypatch.setenv("FLAGMEGA_QWEN4_PACK_DENSE_INT8", "1")
@@ -230,7 +230,7 @@ def test_modelopt_fp32_int8_projections_keep_host_embedding_and_merge_hc_and_gdn
 
 
 def test_modelopt_merges_same_input_int8_projections(modelopt_checkpoint, monkeypatch):
-    from flagmega.importer.model import import_model
+    from flagmega.importer.core.model import import_model
 
     monkeypatch.setenv("FLAGMEGA_QWEN4_PACK_DENSE_INT8", "1")
     monkeypatch.setenv("FLAGMEGA_QWEN4_FUSE_INT8_PROJECTIONS", "1")
@@ -251,7 +251,7 @@ def test_modelopt_merges_same_input_int8_projections(modelopt_checkpoint, monkey
 def test_modelopt_routes_and_plans_in_one_program(modelopt_checkpoint, monkeypatch, tmp_path, slots):
     from flagmega.codegen.triton.tir_package import describe_tir_package
     from flagmega.compiler import Compiler
-    from flagmega.importer.model import import_model
+    from flagmega.importer.core.model import import_model
     from flagmega.options import CompileOptions, parse_placement
 
     for feature in ("PACK_DENSE_INT8", "INT8_FP32_STREAMS", "OVERLAP_GATHER", "PREACTIVATE_NVFP4"):
@@ -282,7 +282,7 @@ def test_modelopt_compiles_verified_artifact(modelopt_checkpoint, tmp_path, monk
     from flagmega import cli
     from flagmega.artifacts.host_staging import pack_host_staging
     from flagmega.ir import load_module
-    from flagmega.runtime.host_staging import ArtifactHostLookupTable, ArtifactHostTokenEmbedding
+    from flagmega.runtime.memory.host_staging import ArtifactHostLookupTable, ArtifactHostTokenEmbedding
 
     monkeypatch.delenv("FLAGMEGA_JOB_DIR", raising=False)
     monkeypatch.setenv("FLAGMEGA_QWEN4_PACK_DENSE_INT8", "1" if pack_dense else "0")
@@ -342,8 +342,8 @@ def test_ranked_modelopt_bank_packs_global_top_experts(modelopt_checkpoint, tmp_
         nvfp4_bank, pack_modelopt_expert_bank, read_expert_bank_assets, validate_expert_bank_tables,
     )
     from flagmega.errors import ArtifactError, ImporterError
-    from flagmega.importer.qwen4_moe.importer import Qwen4MoeImporter
-    from flagmega.importer.qwen4_moe.modelopt import ranked_resident_experts
+    from flagmega.importer.models.qwen4_moe.importer import Qwen4MoeImporter
+    from flagmega.importer.models.qwen4_moe.modelopt import ranked_resident_experts
 
     profile = tmp_path / "experts.prof"
     ranked = [(1, 2), (1, 0), (1, 1), (0, 2), (0, 0), (0, 1)]
@@ -379,7 +379,7 @@ def test_ranked_modelopt_bank_packs_global_top_experts(modelopt_checkpoint, tmp_
 
 
 def test_wave2_import_stages_embedding_and_packs_projections(modelopt_checkpoint, monkeypatch):
-    from flagmega.importer.model import import_model
+    from flagmega.importer.core.model import import_model
     from flagmega.ir import DType
 
     monkeypatch.setenv("FLAGMEGA_QWEN4_PACK_DENSE_INT8", "1")

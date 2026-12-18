@@ -158,7 +158,7 @@ def test_residual_rounds_at_attention_boundary_not_at_layer_return(model):
 
 
 def test_profile_residual_rounding_survives_normal_decomposition(model):
-    from flagmega.passes.target_independent import decompose_complex_ops
+    from flagmega.passes.core.target_independent import decompose_complex_ops
 
     selected = apply_qwen3_vllm_profile(model)
     lowered = decompose_complex_ops(selected)
@@ -184,7 +184,7 @@ def test_profile_residual_rounding_survives_normal_decomposition(model):
     ("decode_layer_mlp_down", "decode_layer_output.projection_wide"),
 ))
 def test_profile_projection_rounding_survives_normal_decomposition(model, projection, wide):
-    from flagmega.passes.target_independent import decompose_complex_ops
+    from flagmega.passes.core.target_independent import decompose_complex_ops
 
     selected = apply_qwen3_vllm_profile(model)
     matmul = selected.node_map[projection]
@@ -207,7 +207,7 @@ def test_profile_projection_rounding_survives_normal_decomposition(model, projec
 
 
 def test_import_profile_and_normal_pass_preserve_wide_activation(model, tmp_path):
-    from flagmega.passes.target_independent import decompose_complex_ops
+    from flagmega.passes.core.target_independent import decompose_complex_ops
 
     specialized = apply_numerical_profile(model, VLLM_INDUCTOR_LEVEL3)
     fused = decompose_complex_ops(specialized)
@@ -241,7 +241,7 @@ def test_profile_ir_loads_and_runs_normal_passes_without_tutorial_imports(model,
     subprocess.run([
         sys.executable, "-c",
         ("import sys; from flagmega.ir import load_module; "
-         "from flagmega.passes.target_independent import decompose_complex_ops; "
+         "from flagmega.passes.core.target_independent import decompose_complex_ops; "
          "from flagmega.passes.graph.attention.form_qkv_rope_with_cache import form_qkv_rope_with_cache; "
          f"m=load_module({str(path)!r}); assert m.semantic_hash == {selected.semantic_hash!r}; "
          "m=form_qkv_rope_with_cache(decompose_complex_ops(m)); "

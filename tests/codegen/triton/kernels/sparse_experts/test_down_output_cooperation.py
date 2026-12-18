@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wide resident expert projections preserve FP8 scales, owners and rounding."""
 
+from tests.compiler_host import compiler_for_target
+
 import ast
 from dataclasses import replace
 from math import prod
@@ -15,7 +17,7 @@ from flagmega.errors import CodegenError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.options import CompileOptions
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Run
 from flagmega.selection import apply_plan, override_plan
 from flagmega.targets import NvidiaSm90Target
 from tests.devices import is_nvidia_sm90
@@ -98,8 +100,7 @@ def compile_graph(module, tile=None, *, identity=IDENTITY):
 
     target = Target(
         triton_implementation_model=replace(base, implementations=tuple(configure(v) for v in base.implementations)))
-    c = Compiler(CompileOptions(placement=mesh))
-    c.target = target
+    c = compiler_for_target(target, CompileOptions(placement=mesh))
     result = c.compile(module).module
     assert len(result.kernel_definitions) == 1
     assert result.kernel_definitions[0].dispatch.microkernel.implementation == identity

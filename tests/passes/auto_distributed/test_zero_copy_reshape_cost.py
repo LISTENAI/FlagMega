@@ -4,8 +4,8 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed.candidates import DistributedCandidateContext
-from flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
+from flagmega.passes.distributed.search.candidates import DistributedCandidateContext
+from flagmega.passes.distributed.providers.core import TypeInferenceCandidateProvider
 from flagmega.targets.nvidia.machine import NvidiaSm90Machine
 
 

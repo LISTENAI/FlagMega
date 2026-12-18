@@ -90,18 +90,38 @@ def test_executable_codegen_descriptor_must_match_source_section(tmp_path):
         load_artifact(root)
 
 
-def test_existing_v1_artifact_remains_readable_but_writer_is_v2(tmp_path):
-    root, module = _write(tmp_path)
+def test_resume_source_only_artifact_verifies_generated_source(tmp_path, capsys):
+    _, module = _write(tmp_path)
+    checkpoint = emit_module(module, tmp_path / "source.py")
+    output = tmp_path / "source-only"
+    assert cli.main([
+        "resume", "--input", str(checkpoint), "--target", "nvidia-sm90", "--emit-source",
+        "--output", str(output), "--json",
+    ]) == 0, capsys.readouterr().out
+    manifest, restored = load_artifact(output)
+    assert restored.semantic_hash == module.semantic_hash
+    assert manifest["status"] == "compiler_ir"
+    assert manifest["codegen"] is None and manifest["rdata"] is None
+
+    source, = (section for section in manifest["sections"] if section["name"] == "codegen.source")
+    path = output / source["path"]
+    path.write_bytes(path.read_bytes() + b"# tampered\n")
+    assert cli.main(["artifact", "verify", str(output), "--json"]) == 50
+
+
+def test_v1_artifact_is_rejected(tmp_path):
+    root, _ = _write(tmp_path)
     manifest = _manifest(root)
+    assert manifest["flagmega_artifact_version"] == 2
     manifest["flagmega_artifact_version"] = 1
     manifest.pop("schema")
     manifest.pop("sections")
     manifest.pop("abi")
     _replace_manifest(root, manifest)
 
-    legacy, loaded = load_artifact(root)
-    assert legacy["flagmega_artifact_version"] == 1
-    assert loaded.semantic_hash == module.semantic_hash
+    with pytest.raises(ArtifactError, match="Unsupported FlagMega artifact version"):
+        load_artifact(root)
+    assert cli.main(["artifact", "verify", str(root), "--json"]) == 50
 
 
 def test_section_hashing_streams_instead_of_using_read_bytes(tmp_path, monkeypatch):
@@ -174,20 +194,24 @@ def test_verify_invalid_status_has_artifact_exit_code(tmp_path, capsys, status):
 
 
 @pytest.mark.parametrize("split_sources", [False, True])
-def test_legacy_v2_triton_artifact_loads_relocated_jit_helpers(tmp_path, capsys, split_sources):
+@pytest.mark.parametrize("retired_paths", [False, True])
+def test_triton_artifact_imports_require_canonical_jit_helpers(tmp_path, capsys, split_sources, retired_paths):
     from triton.runtime.jit import JITFunction
 
     root, _ = _write(tmp_path, executable=True)
     manifest = _manifest(root)
     codegen = manifest["codegen"]
     helpers = (
-        ("ggml_quantization", "renderers.quantized.ggml_quantization", "q8_1_quantize"),
+        ("ggml_quantization", "portable.ggml_dequant", "q8_1_quantize"),
         ("kernels.gdn_recurrent.whole_head_sm90_phased",
-         "kernels.recurrent.gdn_recurrent.whole_head_sm90_phased", "whole_head_sm90_prep_v4"),
-        ("iq4_q8_warp_row", "renderers.quantized.iq4_q8_warp_row", "iq4_q8_gemv_warp_row"),
+         "nvidia.sm90.gdn_whole_head_phased", "whole_head_sm90_prep_v4"),
+        ("iq4_q8_warp_row", "nvidia.sm120.iq4_xs_q8_1.warp_row", "iq4_q8_gemv_warp_row"),
     )
-    prefix = "flagmega.codegen.triton."
-    imports = "".join(f"from {prefix}{legacy} import {name}\n" for legacy, _, name in helpers)
+    prefix = "flagmega.codegen.triton." if retired_paths else "flagmega.runtime.backends.triton.kernels."
+    imports = "".join(
+        f"from {prefix}{legacy if retired_paths else canonical} import {name}\n"
+        for legacy, canonical, name in helpers
+    )
     source = root / codegen["source"]
     source.write_text(source.read_text() + "\n" + imports)
     records = codegen.pop("program_sources", [])
@@ -214,6 +238,11 @@ def test_legacy_v2_triton_artifact_loads_relocated_jit_helpers(tmp_path, capsys,
     _replace_manifest(root, manifest)
 
     assert cli.main(["artifact", "verify", str(root), "--json"]) == 0, capsys.readouterr().out
+    if retired_paths:
+        with pytest.raises(ArtifactError, match="Cannot import generated kernel source") as error:
+            load(root)
+        assert isinstance(error.value.__cause__, ModuleNotFoundError)
+        return
     generated = load(root).kernel
     assert isinstance(generated, JITFunction)
     for _, canonical, name in helpers:
@@ -222,12 +251,12 @@ def test_legacy_v2_triton_artifact_loads_relocated_jit_helpers(tmp_path, capsys,
         assert generated.fn.__globals__[name] is symbol
 
 
-@pytest.mark.parametrize("partially_relocated", [False, True])
-def test_verify_legacy_vectorized_q8_artifact(tmp_path, capsys, partially_relocated):
+@pytest.mark.parametrize("tamper_all_sources", [False, True])
+def test_verify_vectorized_q8_artifact_rejects_tampering(tmp_path, capsys, tamper_all_sources):
     import numpy as np
 
     from flagmega import ir as fm
-    from flagmega.codegen.triton.kernel_programs import verify_q8_schedule_export
+    from flagmega.codegen.triton.programs.kernel_programs import verify_q8_schedule_export
 
     gguf = pytest.importorskip("gguf")
     n, k = 512, 2048
@@ -295,8 +324,7 @@ def test_verify_legacy_vectorized_q8_artifact(tmp_path, capsys, partially_reloca
     schedule = codegen["q8_schedule"]
     assert schedule["resolved"] == "vectorized"
     [launch] = [kernel for kernel in codegen["kernels"] if kernel["calls"] == schedule["vectorized_calls"]]
-    current_import = b"from flagmega.codegen.triton.renderers.quantized.ggml_quantization import "
-    legacy_import = b"from flagmega.codegen.triton.ggml_quantization import "
+    current_import = b"from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import "
     [program] = [record for record in codegen["program_sources"] if record["symbol"] == launch["symbol"]]
     assert (root / program["source"]).read_bytes().count(current_import) >= 2
 
@@ -308,24 +336,29 @@ def test_verify_legacy_vectorized_q8_artifact(tmp_path, capsys, partially_reloca
         section.update(updated.to_data())
         record["source_sha256"] = updated.sha256
 
-    program_section = f"codegen.program.{program['symbol']}"
-    sources = [(codegen, "codegen.source"), *(
-        (record, f"codegen.program.{record['symbol']}") for record in codegen["program_sources"]
-    )]
-    for record, section_name in sources:
-        source = (root / record["source"]).read_bytes()
-        legacy = source.replace(current_import, legacy_import, 1 if partially_relocated else -1)
-        update_source(record, section_name, legacy)
-    with pytest.raises(ArtifactError, match="Q8_0 source differs from the resolved schedule"):
-        verify_q8_schedule_export(manifest, final_module, records)
-    _replace_manifest(root, manifest)
-    assert cli.main(verify) == 0, capsys.readouterr().out
+    from copy import deepcopy
+
+    from tests.artifacts.test_launch_verification import strip_program_attestation
+
+    incomplete = deepcopy(manifest)
+    strip_program_attestation(incomplete)
+    _replace_manifest(root, incomplete)
+    with pytest.raises(ArtifactError, match="package_abi"):
+        load_artifact(root)
+    assert cli.main(verify) == 50
     capsys.readouterr()
 
-    source = (root / program["source"]).read_bytes()
-    assert b"# Generated by " in source
-    tampered = source.replace(b"# Generated by ", b"# generated by ", 1)
-    update_source(program, program_section, tampered)
+    sources = [(program, f"codegen.program.{program['symbol']}")]
+    if tamper_all_sources:
+        sources = [(codegen, "codegen.source"), *(
+            (record, f"codegen.program.{record['symbol']}") for record in records
+        )]
+    for record, section_name in sources:
+        source = (root / record["source"]).read_bytes()
+        assert b"# Generated by " in source
+        update_source(record, section_name, source.replace(b"# Generated by ", b"# generated by ", 1))
+    with pytest.raises(ArtifactError, match="Q8_0 source differs from the resolved schedule"):
+        verify_q8_schedule_export(manifest, final_module, records)
     _replace_manifest(root, manifest)
     assert cli.main(verify) == 50
     error = json.loads(capsys.readouterr().out)["error"]

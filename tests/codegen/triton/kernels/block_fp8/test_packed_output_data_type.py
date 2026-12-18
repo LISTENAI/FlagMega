@@ -10,7 +10,7 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_inference import tensor_of
 from flagmega.options import CompileOptions
 
 N, K, BLOCK_N, BLOCK_K = 256, 1024, 128, 128
@@ -103,7 +103,7 @@ def test_packed_float32_projection_matches_the_evaluator(tmp_path, declared):
     torch = pytest.importorskip("torch")
     from flagmega.evaluator import DictWeightResolver, TorchEvaluator
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
     target = _executable_target(torch)
     if target not in TARGETS:

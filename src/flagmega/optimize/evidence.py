@@ -12,9 +12,10 @@ the workflow here rather than a soft instruction to remember.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from flagmega.optimize.errors import EvidenceMissing
 

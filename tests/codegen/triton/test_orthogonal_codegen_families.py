@@ -29,7 +29,7 @@ def test_block_format_traits(encoding, k, size, alignment):
 ])
 def test_gdn_slice_planner(profile, heads, slices):
     from flagmega.codegen.triton.families.adaptive_gdn_recurrent import adaptive_gdn_recurrent_family
-    from flagmega.targets.topology import resolve_device_topology
+    from flagmega.targets.core.topology import resolve_device_topology
 
     plan = adaptive_gdn_recurrent_family(resolve_device_topology(profile), heads, 128)
     assert plan.value_slices == slices
@@ -69,9 +69,9 @@ def test_routed_hidden_q8_shape():
 def test_nvfp4_routed_stages_share_one_buffer_owner_on_sm120():
     from flagmega import ir
     from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout
-    from flagmega.ir.execution_mesh import ExecutionMesh, node_execution_mesh, placement_for_execution_mesh
+    from flagmega.ir.schemas.execution_mesh import ExecutionMesh, node_execution_mesh, placement_for_execution_mesh
     from flagmega.ir.ops.core import construction_scope
-    from flagmega.passes.auto_distributed.independent_task_domain import apply_independent_task_domains
+    from flagmega.passes.distributed.search.independent_task_domain import apply_independent_task_domains
     from flagmega.targets import NvidiaSm120Target
 
     layout = NVFP4ExpertLayout(1, 3, 2, 256, 32, 1)

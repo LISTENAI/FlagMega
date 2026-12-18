@@ -3,12 +3,12 @@
 """Expand tokens into explicitly owned TopK slots, including always-active slots."""
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import DistributedType, tensor_type
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import local_tensor_type
-from flagmega.ir.ops.core import OpDefinition, OpCost, OpCostFactors, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.ops.nn.moe._sparse_experts import ROUTER_IDS, distributed_inputs, floating_tensor, role_axes
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import DistributedType, tensor_type
+from flagmega.ir.ops.core import OpCost, OpCostFactors, OpDefinition, input_parameter, op_definition, tensor_nbytes
+from flagmega.ir.ops.nn.moe.sparse_experts_common import ROUTER_IDS, distributed_inputs, floating_tensor, role_axes
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import local_tensor_type
 
 
 @op_definition("nn.sparse_experts_dispatch", namespace="nn", functional_name="sparse_experts_dispatch",
@@ -34,11 +34,6 @@ class SparseExpertsDispatch(OpDefinition):
         route = ids.axis_policies[1]
         role_axes(token, route, hidden)
         return DistributedType(output, (token, route, hidden), placement)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value, ids = arguments
-        return value.unsqueeze(1).expand(value.shape[0], ids.shape[1], *value.shape[1:]).contiguous()
 
     @classmethod
     def cost(cls, node):

@@ -3,16 +3,22 @@
 This is the map. Pick the path that matches what you are doing; every page states its
 prerequisites, what you will have at the end, and where to go next.
 
+The [FlagMega documentation site](https://flagos-ai.github.io/FlagMega/) includes the
+[Design Review Hub](design/index.md) and a [Code Atlas](atlas/index.md) generated from
+the source checkout at build time. For local source lookup, use
+[`flagmega query`](reference/cli.md#query).
+
 ## Choose a path
 
 | You are… | Read this, in order | You will end with |
 | --- | --- | --- |
 | **Running a model** | [Installation](start/installation.md) → [Quickstart](start/quickstart.md) → [First model](start/first-model.md) | A verified artifact and one decode step on a real checkpoint |
-| **Understanding the compiler** | [Pipeline](concepts/pipeline.md) → [IR](concepts/ir.md) → [Targets](concepts/targets.md) → [Numerical contracts](concepts/numerical-contracts.md) | A mental model of stages, decisions, and artifacts |
+| **Understanding the compiler** | [Architecture](concepts/architecture.md) → [Pipeline](concepts/pipeline.md) → [IR](concepts/ir.md) → [Targets](concepts/targets.md) → [Numerical contracts](concepts/numerical-contracts.md) | A mental model of layers, taxonomy, stages, decisions, and artifacts |
+| **Reviewing a design change** | [Design Review Hub](design/index.md) → [Code Atlas](atlas/index.md) → [Review Radar](atlas/radar.md) | The owning boundary, source dependencies, and symbols to inspect |
 | **Changing compiler decisions** | [Import](guides/import.md) → [Edit and resume](guides/edit-and-resume.md) → [Artifacts](guides/artifacts.md) | A hand-edited IR checkpoint that compiles and verifies |
 | **Serving text** | [Serving](guides/serving.md) → [Benchmarking](guides/benchmarking.md) | A chat CLI run with per-response metrics |
 | **Driving it with an agent** | [Agent guide](agents/README.md) → [Prompts](agents/prompts.md) → [Skill](agents/skill.md) → [`AGENTS.md`](https://github.com/flagos-ai/FlagMega/blob/main/AGENTS.md) | An agent that compiles, edits, verifies, and measures without hand-holding |
-| **Extending the compiler** | [Compiler contracts](internals/compiler-contracts.md) → [`CONTRIBUTING.md`](https://github.com/flagos-ai/FlagMega/blob/main/CONTRIBUTING.md) → [Stages reference](reference/stages.md) | A new pass, target, or backend with tests |
+| **Extending the compiler** | [Architecture](concepts/architecture.md) → [Compiler contracts](internals/compiler-contracts.md) → [`CONTRIBUTING.md`](https://github.com/flagos-ai/FlagMega/blob/main/CONTRIBUTING.md) → [Stages reference](reference/stages.md) | A new pass, target, or backend that passes all lint and test gates |
 
 ## Full map
 
@@ -24,10 +30,22 @@ prerequisites, what you will have at the end, and where to go next.
 
 ### Concepts
 
+- [Architecture](concepts/architecture.md) — L0–L6 layer DAG, zero-legacy boundary contracts, 5-axis directory taxonomy, and `flagmega lint` gates.
 - [Pipeline](concepts/pipeline.md) — stage groups, where the editable boundaries are, and how resume works.
 - [IR](concepts/ir.md) — typed Python IR, builders, dialects, semantic hashes, and text dumps.
 - [Targets](concepts/targets.md) — the target matrix, what a target owns, placement, and selection points.
 - [Numerical contracts](concepts/numerical-contracts.md) — import profiles, rounding boundaries, and relaxed transforms.
+
+### Design review and Code Atlas
+
+- [Design Review Hub](design/index.md) — layer overview, review paths, and measured figures.
+- [System layering and taxonomy](design/00-architecture.md) — layers, host composition, and source placement.
+- [Core IR, fusion, and dialects](design/01-ir-and-dialects.md) — typed operators and extension isolation.
+- [Staged pipeline, rewrites, and selection](design/02-pipeline-and-selection.md) — editable boundaries and decisions.
+- [Targets, codegen, and microkernels](design/03-targets-and-codegen.md) — capabilities, policies, catalogs, and backend emission.
+- [ABI, artifacts, and runtime](design/04-abi-artifacts-and-runtime.md) — verification and compiler-free execution.
+- [Numerical contracts, lint, and query](design/05-numerics-and-gates.md) — numerical evidence, optimization gates, and source lookup.
+- [Code Atlas](atlas/index.md) · [Review Radar](atlas/radar.md) — live module graphs, symbol inventories, and source metrics.
 
 ### Guides
 
@@ -66,6 +84,8 @@ prerequisites, what you will have at the end, and where to go next.
 - [Compiler contracts](internals/compiler-contracts.md) — the long-form engineering reference moved
   from the package README: IR semantics, packing, distribution, FTT, numerical behavior, and
   validated state. It is precise, dense, and not the first thing to read.
+- [Kernel families](internals/kernels.md) — optional Triton and C++ kernel variants, category
+  import ordering, and template/runtime-kernel layout.
 
 ## Documentation conventions
 

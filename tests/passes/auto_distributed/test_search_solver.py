@@ -1,7 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-from flagmega.passes.auto_distributed import (
+from flagmega.passes.distributed import (
     DistributedCandidateProviderRegistry,
     DistributedMaterializer,
     build_search_graph,

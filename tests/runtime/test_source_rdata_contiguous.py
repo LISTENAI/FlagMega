@@ -16,7 +16,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.errors import ArtifactError
-from flagmega.runtime import source_rdata as loader
+from flagmega.runtime.memory import source_rdata as loader
 
 
 def geometry(shape=(2, 3, 4), *, axis=0, source=0, src=13, dst=7):
@@ -212,7 +212,7 @@ def simulated_cuda_loader(tmp_path, monkeypatch):
                        tensor=lambda data, **kwargs: torch.tensor(data, dtype=kwargs['dtype']),
                        cuda=SimpleNamespace(device=lambda _: nullcontext(), synchronize=lambda _: None))
     monkeypatch.setitem(sys.modules, 'torch', fake)
-    monkeypatch.setitem(sys.modules, 'flagmega.runtime.source_rdata_kernel',
+    monkeypatch.setitem(sys.modules, 'flagmega.runtime.memory.source_rdata_kernel',
                         SimpleNamespace(gather_source_bytes=object()))
 
     def unavailable(*args, **kwargs):
@@ -290,7 +290,7 @@ def test_permuted_source_stages_when_readonly_registration_is_unsupported(
 
     def unsupported(source_path, offset, count):
         assert (source_path, offset, count) == (path, PAGESIZE, 64)
-        raise loader._ReadonlyRegistrationUnsupported('GPU cannot register readonly source pages: driver status 801.')
+        raise loader._ReadonlyRegistrationUnsupportedError('GPU cannot register readonly source pages: driver status 801.')
 
     def empty(length, *, dtype, device):
         nonlocal staged_ref
@@ -325,7 +325,7 @@ def test_permuted_source_stages_when_readonly_registration_is_unsupported(
     monkeypatch.setattr(loader, '_RegisteredFile', unsupported)
     monkeypatch.setattr(fake_torch, 'empty', empty)
     monkeypatch.setattr(fake_torch.cuda, 'synchronize', synchronize)
-    kernel = sys.modules['flagmega.runtime.source_rdata_kernel']
+    kernel = sys.modules['flagmega.runtime.memory.source_rdata_kernel']
     monkeypatch.setattr(kernel, 'gather_source_bytes', Gather())
     actual = loader.load_source_rdata(root, index, object(), chip=0, device='cuda', buffer_ids=selected).value
     expected = torch.zeros(80, dtype=torch.uint8)

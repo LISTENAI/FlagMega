@@ -12,10 +12,9 @@ from flagmega.evaluator import (
     TorchEvaluator,
     create_paged_attention_state,
 )
-from flagmega.ir.ops.nn.attention._paged_attention_state import (
-    PagedAttentionStateConfig, )
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 from flagmega.rules import DataflowRewriter, RewriteRule
-from flagmega.rules.ftt.vectorize import VectorizeQKVRoPEWithCache
+from flagmega.dialects.ftt.rules.vectorize import VectorizeQKVRoPEWithCache
 
 
 class _FusedModule(fm.Module):

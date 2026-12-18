@@ -14,7 +14,7 @@ def test_device_graph_advances_state_and_reuses_prefix(torch_model, cuda_graph):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
-    from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
+    from flagmega.runtime.states.paged_attention import create_paged_attention_state
     device = "cuda:0"
     torch_model.device = device
     torch_model.create_state = lambda: create_paged_attention_state(torch_model.state_config, device=device)

@@ -5,8 +5,8 @@ import pytest
 import torch
 from flagmega import ir as fm
 from flagmega.evaluator import TorchEvaluator, DictWeightResolver
-from flagmega.passes.rewriter import DataflowPass
-from flagmega.rules.neutral.fuse_norm_stats_input_cast import fuse_norm_stats_input_cast_rule
+from flagmega.passes.core.rewriter import DataflowPass
+from flagmega.rules.neutral.fusion.fuse_norm_stats_input_cast import fuse_norm_stats_input_cast_rule
 
 
 def module(*, packed=False, packet=False, order='unspecified', shared=False, source='bfloat16', nonfinal=False):

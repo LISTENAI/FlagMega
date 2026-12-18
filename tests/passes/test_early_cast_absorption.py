@@ -7,10 +7,10 @@ from dataclasses import replace
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig, create_paged_attention_state
-from flagmega.passes.functions.post_boundary_pack import post_function_boundary_pack_propagation
+from flagmega.passes.functions.propagate_post_boundary_pack import post_function_boundary_pack_propagation
 from flagmega.targets import NvidiaSm90Target
 from flagmega.ir.ops.core import get_definition
-from flagmega.ir.memory_effect import MemoryEffect
+from flagmega.ir.core.memory_effect import MemoryEffect
 
 
 def residual_graph(axes=(1, )):
@@ -169,7 +169,7 @@ def test_no_fusion_relations_delegate_to_original_protocols():
 
 
 def test_postops_output_and_inverse_use_preconversion_result_type():
-    from flagmega.ir.op_fusion import _inverse_post_types
+    from flagmega.ir.fusion.op_fusion import _inverse_post_types
     raw = fm.tensor_type("bfloat16", (4, ))
 
     @fm.fusion(raw)

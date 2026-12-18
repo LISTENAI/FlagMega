@@ -6,16 +6,14 @@ from dataclasses import replace
 
 from flagmega import ir as fm
 from flagmega.codegen.triton.microkernels.materialization import materialize_shared_workspace_buffers
-from flagmega.ir.tir.kernel_definition import replace_kernel_callables, replace_kernel_dispatch
-from flagmega.passes.tir import (
-    bind_prim_function_buffers,
-    materialize_execution_functions,
-    materialize_kernel_prim_functions,
-)
+from flagmega.ir.tir.kernels.kernel_definition import replace_kernel_callables, replace_kernel_dispatch
+from flagmega.passes.tir import materialize_kernel_prim_functions
+from flagmega.passes.tir.lowering.bind_prim_function_buffers import bind_prim_function_buffers
+from flagmega.passes.tir.lowering.materialize_execution_functions import materialize_execution_functions
 from flagmega.passes.tir.bufferize import plan_memory_synchronization
 from flagmega.targets.nvidia import NvidiaSm90Machine
 
-from tests.gdn.recurrent_helpers import recurrent_case
+from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_case
 
 
 def gdn_state_calls(*, repeated_recurrent=False, distributed=False):

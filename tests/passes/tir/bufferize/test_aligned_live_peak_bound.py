@@ -133,7 +133,7 @@ def test_real_decode_roots_prove_their_exact_aligned_peak(roots):
     ),
 )
 def test_mixed_alignment_bound_preserves_the_exact_raw_objective(granularity, windows):
-    from flagmega.passes.tir.bufferize.sat_allocator import _aligned_live_peak_lower_bound
+    from flagmega.passes.tir.bufferize.allocators.sat import _aligned_live_peak_lower_bound
 
     for sizes in ((1, 2, 3), (3, 5, 2), (4, 4, 1)):
         alignments = (granularity, granularity * 2, granularity)

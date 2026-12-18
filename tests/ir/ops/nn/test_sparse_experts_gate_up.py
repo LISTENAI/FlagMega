@@ -8,7 +8,7 @@ from flagmega import ir as fm
 from flagmega.errors import EvaluationError, IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
-from tests.sparse_experts.helpers import build_module, operands, operand_types, values_for
+from tests.codegen.triton.kernels.sparse_experts.helpers import build_module, operands, operand_types, values_for
 
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])

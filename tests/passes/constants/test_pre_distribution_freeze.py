@@ -13,8 +13,8 @@ from flagmega.evaluator import (
     materialize_constant_assets,
 )
 from flagmega.importer import MemoryCheckpoint, TensorInfo
-from flagmega.passes.auto_distributed import AutoDistributedPass
-from flagmega.passes.constants import ConstnessAnalysis, freeze_constant_islands, thaw_constant_islands
+from flagmega.passes.distributed import AutoDistributedPass
+from flagmega.passes.core.constants import ConstnessAnalysis, freeze_constant_islands, thaw_constant_islands
 from flagmega.stages import next_stage
 from flagmega.targets import NvidiaSm90Target
 from tests.devices import is_nvidia_sm90
@@ -174,7 +174,7 @@ def test_pre_distribution_freeze_keeps_dynamic_expressions_in_search():
 
 
 def test_vector_contract_lowering_preserves_offline_physical_expressions():
-    from flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+    from flagmega.passes.distributed.policy import lower_vectorization_contracts
 
     class Graph(fm.Module):
 

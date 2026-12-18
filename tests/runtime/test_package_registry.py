@@ -76,3 +76,11 @@ def test_single_tensor_prepare_arguments_cover_entry_inputs_not_its_output(tmp_p
     assert len(slots) == 2
     assert len(runtime.external_arguments) == 3
     assert {str(slot["buffer"]) for slot in slots} < published
+
+
+@pytest.mark.parametrize("kind", ["elementwise_add/v1", "elementwise/v2"])
+def test_builtin_registry_rejects_retired_elementwise_packages(kind):
+    from flagmega.hosting.runtime_host import default_runtime_host
+
+    with pytest.raises(ArtifactError, match=kind):
+        default_runtime_host().packages.resolve(kind, "nvidia-sm90")

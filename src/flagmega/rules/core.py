@@ -90,7 +90,7 @@ class RewriteRule:
     def apply(self, node: Node, module: IRModule) -> RuleOutput | None:
         if self.root_ops is not None and node.op not in self.root_ops:
             return None
-        from flagmega.ir.op_fusion import has_ops
+        from flagmega.ir.fusion.op_fusion import has_ops
         if not self.supports_fusion and has_ops(node.attrs):
             return None
         if self.pattern is not None:
@@ -112,7 +112,7 @@ class RewriteRule:
 
         if self.pattern is None:
             raise TypeError("Predicate rewrite rules do not accept MatchResult values.")
-        from flagmega.ir.op_fusion import has_ops
+        from flagmega.ir.fusion.op_fusion import has_ops
         # Existing rules describe naked operators. A fused call has additional
         # semantic expressions, even though its base op name is unchanged.
         if not self.supports_fusion and any(isinstance(value, Node) and has_ops(value.attrs)

@@ -32,7 +32,7 @@ SCRIPT = Path(__file__).resolve()
 
 def build_graph(*, residual=False, injection=True, cofusion=None, callee=False):
     from flagmega import ir
-    from flagmega.importer.qwen4_moe.decoder import hyper_mix_primitives
+    from flagmega.importer.models.qwen4_moe.decoder import hyper_mix_primitives
 
     class HcPrologue(ir.Module):
         def forward(self):
@@ -221,7 +221,7 @@ def capture_bindings(artifact, inputs, widths):
 
 def reference(weights, streams, residual=None):
     import torch
-    from flagmega.ir.ops.math._quantized import decode_native_rows
+    from flagmega.ir.formats.quantized import decode_native_rows
 
     updated = streams if residual is None else streams + residual
     grouped = updated.reshape(1, COUNT, WIDTH)

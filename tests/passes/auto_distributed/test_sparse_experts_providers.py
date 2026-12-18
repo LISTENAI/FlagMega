@@ -9,10 +9,10 @@ from flagmega import ir as fm
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine
-from flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
-from flagmega.passes.auto_distributed.policy import FttDistributionPolicy
-from flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
-from tests.sparse_experts.helpers import build_module, operand_types
+from flagmega.passes.distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
+from flagmega.passes.distributed.policy import FttDistributionPolicy
+from flagmega.targets.ftt.pyftt_split import PyFttDistributedSplitCandidateProvider
+from tests.codegen.triton.kernels.sparse_experts.helpers import build_module, operand_types
 
 
 def context_for(definition, *, rounded=False, vector=False, mesh=(2, 2)):

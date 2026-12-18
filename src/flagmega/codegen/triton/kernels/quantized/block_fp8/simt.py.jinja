@@ -1,17 +1,17 @@
 # flagmega-kernel: block_fp8/simt platform={{ block_fp8_simt_platform | default("generic") }}
 {% if render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | selectattr("weight_encoding", "in", ("Q4_0", "Q8_0")) | list %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import small_block_dot as _flagmega_small_block_dot
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import small_block_dot as _flagmega_small_block_dot
 {% endif %}
 {% if platform | default("") == "nvidia" %}
 {% if render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | selectattr("iq4_schedule", "defined") | list %}
-from flagmega.codegen.triton.renderers.quantized.iq4_xs_dp4a import iq4_xs_dp4a_rows as _flagmega_iq4_xs_dp4a_rows
+from flagmega.runtime.backends.triton.kernels.nvidia.common.iq4_xs_dp4a import iq4_xs_dp4a_rows as _flagmega_iq4_xs_dp4a_rows
 {% if render_calls | selectattr("fused_collapse", "defined") | list %}
-from flagmega.codegen.triton.renderers.quantized.iq4_xs_dp4a import _flagmega_iq4_k256_collapse_fp32
+from flagmega.runtime.backends.triton.kernels.nvidia.common.iq4_xs_dp4a import _flagmega_iq4_k256_collapse_fp32
 {% endif %}
 {% endif %}
 {% endif %}
 {% if platform | default("") == "ascend" and render_calls | selectattr("wide_schedule", "defined") | selectattr("wide_schedule", "equalto", "proj") | list %}
-from flagmega.codegen.triton.renderers.quantized.ascend_small_block_proj import (
+from flagmega.runtime.backends.triton.kernels.ascend.c220.small_block_proj import (
     planar_q4_k_major as _flagmega_planar_q4_k_major,
     planar_q4_matrix as _flagmega_planar_q4_matrix,
     planar_q4_source as _flagmega_planar_q4_source,
@@ -27,24 +27,24 @@ from flagmega.codegen.triton.renderers.quantized.ascend_small_block_proj import 
 {% if platform | default("") == "nvidia" %}
 {% set iq4_calls = render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | selectattr("iq4_xs_dp4a", "defined") | list %}
 {% if iq4_calls | rejectattr("iq4_xs_dp4a_v2", "defined") | rejectattr("iq4_schedule", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_iq4_xs_dp4a.py.jinja" %}
+{% include "kernels/_shared/ggml/_iq4_xs_dp4a.py.jinja" %}
 {% endif %}
 {% if iq4_calls | selectattr("iq4_xs_dp4a_v2", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_iq4_xs_dp4a_v2.py.jinja" %}
+{% include "kernels/_shared/ggml/_iq4_xs_dp4a_v2.py.jinja" %}
 {% endif %}
 {% endif %}
 {% set native_calls = render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | list %}
 {% if native_calls | selectattr("fused_collapse", "defined") | selectattr("fused_collapse.q8_result", "defined") | list %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import store_q8_1_group as _flagmega_store_q8_1_group
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import store_q8_1_group as _flagmega_store_q8_1_group
 {% endif %}
 {% if native_calls | selectattr("int8_plane_screen", "defined") | list %}
-from flagmega.codegen.triton.microkernels.quantized.sm120_int8_head import (
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.int8_head import (
     compact as _flagmega_head_compact, max_blocks as _flagmega_head_max, project as _flagmega_head_project,
     select_seeds as _flagmega_head_select_seeds,
 )
 {% endif %}
 {% if native_calls | selectattr("nvfp4_weight_only", "defined") | list %}
-from flagmega.codegen.triton.microkernels.quantized.sm120_nvfp4_gemv import nvfp4_gemv_tile as _flagmega_nvfp4_gemv_tile
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.nvfp4_gemv import nvfp4_gemv_tile as _flagmega_nvfp4_gemv_tile
 {% endif %}
 {% if render_calls is not defined or native_calls | rejectattr("weight_encoding", "defined") | list
       or native_calls | selectattr("weight_encoding", "none") | list %}
@@ -55,38 +55,38 @@ from flagmega.codegen.triton.microkernels.quantized.sm120_nvfp4_gemv import nvfp
 {% endif %}
 {% if platform | default("") == "nvidia" %}
 {% if render_calls | default(()) | selectattr("q6_k_dp4a_prequantized", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_q6_k_dp4a_q8.py.jinja" %}
+{% include "kernels/_shared/ggml/_q6_k_dp4a_q8.py.jinja" %}
 {% endif %}
 {% if render_calls | default(()) | selectattr("q6_k_dp4a", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_q6_k_dp4a.py.jinja" %}
+{% include "kernels/_shared/ggml/_q6_k_dp4a.py.jinja" %}
 {% endif %}
 {% if render_calls | default(()) | selectattr("q5_k_dp4a", "defined") | list
       or render_calls | default(()) | selectattr("q5_k_dp4a_v2", "defined") | list
       or render_calls | default(()) | selectattr("q5_k_dp4a_v3", "defined") | list
       or render_calls | default(()) | selectattr("q5_k_dp4a_v4", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_q5_k_dp4a.py.jinja" %}
+{% include "kernels/_shared/ggml/_q5_k_dp4a.py.jinja" %}
 {% endif %}
 {% if render_calls | default(()) | selectattr("q5_k_dp4a_v2", "defined") | list
       or render_calls | default(()) | selectattr("q5_k_dp4a_v3", "defined") | list
       or render_calls | default(()) | selectattr("q5_k_dp4a_v4", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_q5_k_dp4a_v2.py.jinja" %}
+{% include "kernels/_shared/ggml/_q5_k_dp4a_v2.py.jinja" %}
 {% endif %}
 {% if render_calls | default(()) | selectattr("q5_k_dp4a_v3", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_q5_k_dp4a_v3.py.jinja" %}
+{% include "kernels/_shared/ggml/_q5_k_dp4a_v3.py.jinja" %}
 {% endif %}
 {% if render_calls | default(()) | selectattr("q5_k_dp4a_v4", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_q5_k_dp4a_v4.py.jinja" %}
+{% include "kernels/_shared/ggml/_q5_k_dp4a_v4.py.jinja" %}
 {% endif %}
 {% endif %}
 {% if platform | default("") == "ascend" %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import ascend_q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import ascend_q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
 {% else %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
 {% endif %}
 {% if platform | default("") == "ascend" %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import ascend_q8_1_quantize as _flagmega_ggml_q8_1_quantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import ascend_q8_1_quantize as _flagmega_ggml_q8_1_quantize
 {% else %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_quantize as _flagmega_ggml_q8_1_quantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import q8_1_quantize as _flagmega_ggml_q8_1_quantize
 {% endif %}
 
 {% set use_native_tle = platform | default("") == "nvidia" and use_tle | default(false) %}
@@ -100,7 +100,7 @@ from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_q
 {% endif %}
 {% endfor %}
 {% if generic_iq4.required %}
-{% include "kernels/quantized/block_fp8/_iq4_xs_simt.py.jinja" %}
+{% include "kernels/_shared/ggml/_iq4_xs_simt.py.jinja" %}
 {% endif %}
 
 {% set q45_calls = render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | selectattr("weight_encoding", "in", ("Q4_K", "Q5_K")) | list %}
@@ -282,7 +282,7 @@ def _flagmega_q8_0_linear_local_tile(
     tl.store(destination + destination_offsets, accumulator.to(destination.dtype.element_ty), mask=n_mask)
 
 {% if platform | default("") == "ascend" and render_calls | selectattr("weight_encoding", "defined") | selectattr("weight_encoding", "equalto", "IQ4_NL") | list %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import iq4_value as _flagmega_iq4_value
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import iq4_value as _flagmega_iq4_value
 
 @triton.jit
 def _flagmega_iq4_nl_linear_local_tile(

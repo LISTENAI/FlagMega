@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 from flagmega.ir.bufferization import MemorySynchronizationPlan, SynchronizationEvent
 from flagmega.passes.tir.bufferize import BufferPlanner, synchronization
-from flagmega.passes.tir.bufferize.reuse_preferences import dominates_memory_schedule
+from flagmega.passes.tir.bufferize.allocators.reuse_preferences import dominates_memory_schedule
 from .test_barrier_aware_placement import _case
 
 
@@ -65,7 +65,7 @@ def test_nvidia_declares_the_protocol_of_its_selected_entry(cooperative, cta_bar
 
 
 def test_a_derived_foreign_backend_does_not_inherit_nvidia_counts():
-    from flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Machine
+    from flagmega.targets.iluvatar.machine import IluvatarBiV150Machine
     module, _ = _case()
     module = replace(module, metadata={"codegen_package_plan": {"launch": {"cooperative_grid": True}}})
     assert IluvatarBiV150Machine().memory_synchronization_protocol(module) is None

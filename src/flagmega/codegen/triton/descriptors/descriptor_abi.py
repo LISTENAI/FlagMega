@@ -5,6 +5,7 @@
 from math import prod
 
 from flagmega.errors import CodegenError
+
 from .tensor_descriptor_planner import _DTYPE_ITEM_SIZES
 
 
@@ -27,9 +28,13 @@ def device_descriptor_request(request, workspaces):
         # R7 two-row destination packs both 2720-byte rows into the front
         # of a 5632-byte slot through an aliasing reshape. The remaining
         # 192 bytes belong to slot alignment, outside the logical TMA box.
-        padded_iq4 = (request["dtype"] == "uint8"
-            and (shared_shape[1:], block_shape) in (
-                ((1,592,16),(1,578,16)), ((1,176,16),(1,170,16)), ((2,176,16),(2,170,16)), ((4,176,16),(4,170,16)), ((8,176,16),(8,170,16))))
+        padded_iq4 = request["dtype"] == "uint8" and (shared_shape[1:], block_shape) in (
+            ((1, 592, 16), (1, 578, 16)),
+            ((1, 176, 16), (1, 170, 16)),
+            ((2, 176, 16), (2, 170, 16)),
+            ((4, 176, 16), (4, 170, 16)),
+            ((8, 176, 16), (8, 170, 16)),
+        )
         if shared_shape[1:] != block_shape and not padded_iq4:
             continue
         width = 0

@@ -5,9 +5,12 @@ from collections import Counter
 from itertools import product
 import pytest
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import DistributedCandidateContext
-from flagmega.passes.auto_distributed.providers import GdnConvolutionCandidateProvider, GdnRecurrentCandidateProvider
-from flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagmega.passes.distributed import DistributedCandidateContext
+from flagmega.passes.distributed.providers.registry import (
+    GdnConvolutionCandidateProvider,
+    GdnRecurrentCandidateProvider,
+)
+from flagmega.targets.ftt.pyftt_split import PyFttDistributedSplitCandidateProvider
 from .test_candidate_provider import _provider_module
 
 

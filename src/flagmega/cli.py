@@ -7,16 +7,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
+from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
+from flagmega.abi.programs.schedule import describe_function_schedule
 from flagmega.artifacts import load_artifact, write_artifact
-from flagmega.codegen.triton.programs.function_schedule import (
-    describe_function_schedule, )
-from flagmega.codegen.triton.abi.runtime_binding import (
-    describe_function_runtime_binding, )
 from flagmega.compiler import Compiler
 from flagmega.diagnostics import DumpFlags, dump_flags_text, parse_dump_flags
 from flagmega.errors import (
@@ -30,19 +28,17 @@ from flagmega.errors import (
     RuntimeContractError,
     UnsupportedSelectionError,
 )
+from flagmega.importer import Checkpoint, checkpoint_from_path, import_model, import_model_layer, importer_registry
 from flagmega.ir import IRModule, companion_suffix, emit_module, load_module
-from flagmega.importer.registry import EXECUTION_MODES
-from flagmega.importer import Checkpoint, DirectoryCheckpoint, checkpoint_from_path, import_model, import_model_layer
+from flagmega.lint.command import CLI_SCHEMA
 from flagmega.optimize import cli as _optimize_cli
 from flagmega.optimize import stage_ir
-from flagmega.options import CompileOptions
-from flagmega.options import parse_placement
+from flagmega.options import CompileOptions, parse_placement
+from flagmega.query.command import add_query_subparser, run_query_command
+from flagmega.runtime import load as load_runtime
 from flagmega.selection import emit_plan, load_plan, override_plan
 from flagmega.stages import stage_names
 from flagmega.targets import target_names
-from flagmega.runtime import load as load_runtime
-
-CLI_SCHEMA = "flagmega.cli/v1"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -90,7 +86,7 @@ def _parser() -> argparse.ArgumentParser:
     import_command.add_argument("--numerical-profile", default="nncase", help="Explicit importer numerical contract")
     import_command.add_argument("--layer", type=int, default=0)
     import_command.add_argument("--full-model", action="store_true")
-    import_command.add_argument("--mode", choices=EXECUTION_MODES, default="decode-1")
+    import_command.add_argument("--mode", choices=importer_registry.execution_modes, default="decode-1")
     import_command.add_argument("--num-tokens", type=int, default=1, help="Static text or condition-prefix token count")
     import_command.add_argument("--output", required=True)
     _json_option(import_command)
@@ -108,10 +104,14 @@ def _parser() -> argparse.ArgumentParser:
     compile_source.add_argument("--input")
     compile_source.add_argument("--model")
     compile_command.add_argument("--revision")
-    compile_command.add_argument("--numerical-profile", help="Importer contract; with --input it must match the saved IR")
+    compile_command.add_argument(
+        "--numerical-profile", help="Importer contract; with --input it must match the saved IR"
+    )
     compile_command.add_argument("--layer", type=int, default=0)
     compile_command.add_argument("--full-model", action="store_true")
-    compile_command.add_argument("--mode", choices=EXECUTION_MODES, help="Execution phase selected at model import")
+    compile_command.add_argument(
+        "--mode", choices=importer_registry.execution_modes, help="Execution phase selected at model import"
+    )
     compile_command.add_argument("--num-tokens", type=int, help="Static prompt token count selected at model import")
     compile_command.add_argument(
         "--checkpoint",
@@ -121,7 +121,10 @@ def _parser() -> argparse.ArgumentParser:
     compile_command.add_argument("--stop-after")
     compile_command.add_argument("--emit-executable", action="store_true")
     _codegen_option(compile_command)
-    compile_command.add_argument("--checkpoint-integrity-report", help="Completed local checkpoint SHA-256 audit to reuse for unchanged source files")
+    compile_command.add_argument(
+        "--checkpoint-integrity-report",
+        help="Completed local checkpoint SHA-256 audit to reuse for unchanged source files",
+    )
     compile_rdata_cache = compile_command.add_mutually_exclusive_group()
     compile_rdata_cache.add_argument("--rdata-cache-dir")
     compile_rdata_cache.add_argument("--no-rdata-cache", action="store_true")
@@ -134,9 +137,17 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--output", required=True)
         command.add_argument("--stop-after")
         command.add_argument("--checkpoint", help="Checkpoint root used to materialize executable rdata")
-        command.add_argument("--emit-executable", action="store_true")
+        emission = command.add_mutually_exclusive_group()
+        emission.add_argument("--emit-executable", action="store_true")
+        emission.add_argument(
+            "--emit-source", action="store_true",
+            help="Render verified Triton source for a bufferized IR artifact without packing weights",
+        )
         _codegen_option(command)
-        command.add_argument("--checkpoint-integrity-report", help="Completed local checkpoint SHA-256 audit to reuse for unchanged source files")
+        command.add_argument(
+            "--checkpoint-integrity-report",
+            help="Completed local checkpoint SHA-256 audit to reuse for unchanged source files",
+        )
         rdata_cache = command.add_mutually_exclusive_group()
         rdata_cache.add_argument("--rdata-cache-dir")
         rdata_cache.add_argument("--no-rdata-cache", action="store_true")
@@ -190,6 +201,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Dump every compiled program's TTGIR into this directory and pin a hashed manifest")
     _json_option(artifact_run)
 
+    from flagmega.lint import command as lint_command
+
+    lint_command.add_options(subparsers.add_parser("lint", help=lint_command.HELP))
+    add_query_subparser(subparsers)
+
     opt = subparsers.add_parser("opt", help="SOTA-first optimization workflow")
     _optimize_cli.add_parser(opt)
     return parser
@@ -213,7 +229,7 @@ def _codegen_option(
     default_backend: str | None = "triton",
     include_cpp_executable_options: bool = True,
 ) -> None:
-    from flagmega.artifacts.module import CODEGEN_BACKENDS
+    from flagmega.hosting import default_compiler_host
 
     help_text = (
         f"Executable source backend (default: {default_backend})"
@@ -222,7 +238,12 @@ def _codegen_option(
         "codegen_backend unset (None) and preserves target-defined stage defaults. An explicit backend such "
         "as cpp can change which rewrites run."
     )
-    parser.add_argument("--codegen-backend", choices=CODEGEN_BACKENDS, default=default_backend, help=help_text)
+    parser.add_argument(
+        "--codegen-backend",
+        choices=default_compiler_host().codegen_backends.names,
+        default=default_backend,
+        help=help_text,
+    )
     if include_cpp_executable_options:
         parser.add_argument("--cpp-operator-profile", choices=("cta-globaltimer-v1", "cta-globaltimer-v2"),
                             help="Separate eager diagnostic operator timestamps; ordinary timing ineligible")
@@ -231,12 +252,12 @@ def _codegen_option(
 
 
 def _compiler_options(parser: argparse.ArgumentParser) -> None:
-    from flagmega.targets.topology import topology_preset_names
+    from flagmega.hosting import default_compiler_host
 
     parser.add_argument("--target", choices=target_names(), default="nvidia-sm90")
     parser.add_argument(
         "--topology",
-        choices=("auto", *topology_preset_names()),
+        choices=("auto", *sorted(default_compiler_host().topology_presets)),
         help="Device topology profile preset or 'auto' to probe the active GPU; "
              "updates default placement unless --placement is also given",
     )
@@ -322,273 +343,319 @@ def _selection_points(module: IRModule) -> list[dict[str, object]]:
     ]
 
 
-def _run(args: argparse.Namespace) -> dict[str, Any]:
-    if args.command == "verify":
-        module = load_module(args.input, expected_stage=args.expect_stage, expected_dialect=args.expect_dialect)
-        return _ok(args.command, input_semantic_hash=module.semantic_hash, module=_summary(module))
-    if args.command == "inspect":
-        module = load_module(args.input)
-        return _ok(
-            args.command,
-            input_semantic_hash=module.semantic_hash,
-            module=_summary(module),
-            metadata=dict(module.metadata),
-            constant_recipes=[{
-                "id": recipe.id,
-                "fingerprint": recipe.fingerprint,
-                "nodes": len(recipe.nodes),
-                "outputs": list(recipe.outputs),
-            } for recipe in module.constant_recipes],
-            selection_points=_selection_points(module),
-        )
-    if args.command == "schedule":
-        module = load_module(
-            args.input,
-            expected_stage="bufferized_tir",
-            expected_dialect="bufferized_tir",
-        )
-        schedule = describe_function_schedule(
-            module,
-            function_name=args.function,
-        )
-        runtime_binding = describe_function_runtime_binding(
-            module,
-            function_name=args.function,
-        )
-        return _ok(
-            args.command,
-            input_semantic_hash=module.semantic_hash,
-            schedule=schedule,
-            runtime_binding=runtime_binding,
-        )
-    if args.command == "diff":
-        lhs = load_module(args.lhs)
-        rhs = load_module(args.rhs)
-        lhs_nodes = {node.id: node.to_data() for node in lhs.nodes}
-        rhs_nodes = {node.id: node.to_data() for node in rhs.nodes}
-        changed = sorted(node_id for node_id in lhs_nodes.keys() & rhs_nodes.keys()
-                         if lhs_nodes[node_id] != rhs_nodes[node_id])
-        lhs_recipes = {recipe.id: recipe.to_data() for recipe in lhs.constant_recipes}
-        rhs_recipes = {recipe.id: recipe.to_data() for recipe in rhs.constant_recipes}
-        changed_recipes = sorted(recipe_id for recipe_id in lhs_recipes.keys() & rhs_recipes.keys()
-                                 if lhs_recipes[recipe_id] != rhs_recipes[recipe_id])
-        return _ok(
-            args.command,
-            input_semantic_hash=lhs.semantic_hash,
-            output_semantic_hash=rhs.semantic_hash,
-            equal=lhs.semantic_hash == rhs.semantic_hash,
-            added_nodes=sorted(rhs_nodes.keys() - lhs_nodes.keys()),
-            removed_nodes=sorted(lhs_nodes.keys() - rhs_nodes.keys()),
-            changed_nodes=changed,
-            added_constant_recipes=sorted(rhs_recipes.keys() - lhs_recipes.keys()),
-            removed_constant_recipes=sorted(lhs_recipes.keys() - rhs_recipes.keys()),
-            changed_constant_recipes=changed_recipes,
-        )
-    if args.command == "candidates":
-        module = load_module(args.input)
-        return _ok(
-            args.command,
-            input_semantic_hash=module.semantic_hash,
-            selection_points=_selection_points(module),
-            next_actions=[{"argv": ["flagmega", "select", args.input, "--point", "POINT", "--candidate", "CANDIDATE"]}],
-        )
-    if args.command == "select":
-        module = load_module(args.input)
-        plan = override_plan(module, ((args.point, args.candidate), ), rationale=args.rationale)
-        output = emit_plan(plan, args.output)
-        return _ok(
-            args.command,
-            input_semantic_hash=module.semantic_hash,
-            outputs=[str(output)],
-            selection_records=[record.to_data() for record in plan.records],
-        )
-    if args.command == "import":
-        module = (import_model(args.model, revision=args.revision, numerical_profile=args.numerical_profile,
-                               mode=args.mode, num_tokens=args.num_tokens) if args.full_model else import_model_layer(
-                                   args.model, layer=args.layer, revision=args.revision,
-                                   numerical_profile=args.numerical_profile, mode=args.mode,
-                                   num_tokens=args.num_tokens))
-        output = emit_module(module, args.output)
-        return _ok(
-            args.command,
-            output_semantic_hash=module.semantic_hash,
-            outputs=[str(output), str(output.with_suffix(companion_suffix(module)))],
-            module=_summary(module),
-        )
-    if args.command == "stage":
-        module = load_module(args.input)
-        plan = None if args.decisions is None else load_plan(args.decisions)
-        compiler = Compiler(_options(args))
-        result = compiler.run_stage(module, args.stage, plan=plan, output=args.output)
-        return _ok(
-            args.command,
-            input_semantic_hash=module.semantic_hash,
-            output_semantic_hash=result.module.semantic_hash,
-            outputs=[
-                str(result.checkpoint or args.output),
-                str(Path(result.checkpoint or args.output).with_suffix(companion_suffix(result.module))),
-            ],
-            module=_summary(result.module),
-            selection_points=_selection_points(result.module),
-            dump_flags=dump_flags_text(compiler.options.effective_dump_flags),
-        )
-    if args.command in {"compile", "resume", "replay"}:
-        from flagmega.codegen.cpp.build import validate_cpp_max_registers
-        validate_cpp_max_registers(
-            args.cpp_max_registers, target=args.target, codegen_backend=args.codegen_backend,
-            emit_executable=args.emit_executable)
-        if args.cpp_operator_profile is not None:
-            from flagmega.codegen.cpp.operator_profile import validate_option
-            validate_option(args.cpp_operator_profile, target=args.target,
-                            codegen_backend=args.codegen_backend, emit_executable=args.emit_executable)
-        source = ((import_model(args.model, revision=args.revision, numerical_profile=args.numerical_profile
-                                or "nncase", mode=args.mode or "decode-1",
-                                num_tokens=1 if args.num_tokens is None else args.num_tokens) if args.full_model else
-                   import_model_layer(args.model, layer=args.layer, revision=args.revision,
-                                      numerical_profile=args.numerical_profile or "nncase", mode=args.mode
-                                      or "decode-1", num_tokens=1 if args.num_tokens is None else args.num_tokens))
-                  if args.command == "compile" and args.model is not None else load_module(args.input))
-        compiler = Compiler(_options(args))
-        if args.command == "compile" and args.input is not None:
-            if args.mode is not None and args.mode != source.metadata.get("mode", "decode-1"):
-                raise IRSchemaError("--mode does not match the saved IR; select execution phase at import.")
-            if args.num_tokens is not None and args.num_tokens != source.metadata.get("tokens_per_call", 1):
-                raise IRSchemaError("--num-tokens does not match the saved IR; select token extent at import.")
-        if (args.command == "compile" and args.input is not None and args.numerical_profile is not None
-                and args.numerical_profile != source.metadata.get("numerical_contract", "nncase")):
-            raise IRSchemaError("--numerical-profile does not match the saved IR; select the contract at import.")
-        evidence = None
-        with stage_ir.capture(args.dump_stages, executable=args.emit_executable) as capture:
-            result = compiler.compile(source, stop_after=args.stop_after,
-                                      on_boundary=capture.record if capture is not None else None)
-            if capture is not None:
-                capture.check_requested()
-            checkpoint_path = (args.model if args.command == "compile" and args.model is not None else getattr(
-                args, "checkpoint", None))
-            checkpoint = None if checkpoint_path is None else checkpoint_from_path(checkpoint_path)
-            integrity_report = getattr(args, "checkpoint_integrity_report", None)
-            if integrity_report is not None:
-                attach_report = getattr(checkpoint, "attach_integrity_report", None)
-                if attach_report is None:
-                    raise CheckpointError("Checkpoint integrity reports require a safetensors or GGUF checkpoint.")
-                attach_report(integrity_report)
-            rdata_cache_dir = _rdata_cache_dir(args, checkpoint)
-            artifact = write_artifact(
-                result.module,
-                args.output,
-                target=args.target,
-                checkpoint=checkpoint,
-                emit_executable=args.emit_executable,
-                codegen_backend=args.codegen_backend,
-                cpp_max_registers=args.cpp_max_registers,
-                cpp_operator_profile=args.cpp_operator_profile,
-                dumper=compiler.diagnostics.dumper,
-                rdata_cache_dir=rdata_cache_dir,
-            )
-            if capture is not None:
-                evidence = capture.publish(artifact)
-        return _ok(
-            args.command,
-            input_semantic_hash=source.semantic_hash,
-            output_semantic_hash=result.module.semantic_hash,
-            outputs=[str(artifact)],
-            module=_summary(result.module),
-            reports=[report.to_data() for report in result.reports],
-            dump_flags=dump_flags_text(compiler.options.effective_dump_flags),
-            rdata_cache_dir=(None if rdata_cache_dir is None else str(rdata_cache_dir)),
-            **({"stage_evidence": str(evidence)} if evidence is not None else {}),
-        )
-    if args.command == "analyze":
-        return _run_analyze(args)
-    if args.command == "artifact" and args.artifact_command == "verify":
-        manifest, module = load_artifact(args.path)
-        return _ok(
-            "artifact.verify",
-            input_semantic_hash=module.semantic_hash,
-            artifact=manifest,
-            module=_summary(module),
-        )
-    if args.command == "artifact" and args.artifact_command == "refresh-codegen":
-        from flagmega.artifacts import refresh_artifact_codegen
+def _handle_verify(args: argparse.Namespace) -> dict[str, Any]:
+    module = load_module(args.input, expected_stage=args.expect_stage, expected_dialect=args.expect_dialect)
+    return _ok(args.command, input_semantic_hash=module.semantic_hash, module=_summary(module))
 
-        artifact = refresh_artifact_codegen(args.path, target=args.target, input_ir=args.input)
-        return _ok("artifact.refresh-codegen", output=str(artifact), target=args.target,
-                   codegen_backend=args.codegen_backend)
-    if args.command == "artifact" and args.artifact_command == "run":
-        try:
-            import torch
-        except ImportError as error:
-            raise RuntimeContractError("Artifact CLI run requires PyTorch tensor serialization.") from error
-        dump_ttgir = getattr(args, "dump_ttgir", None)
-        device = _artifact_run_device(args.device, torch)
-        inputs = tuple(torch.load(path, map_location=device, weights_only=True) for path in args.inputs)
-        if args.steps <= 0:
-            raise RuntimeContractError("Artifact run --steps must be positive.")
-        runtime = load_runtime(args.path, device=device)
-        try:
-            if dump_ttgir is not None:
-                import os
 
-                from flagmega.analyze.ttgir import supports_ttgir
+def _handle_inspect(args: argparse.Namespace) -> dict[str, Any]:
+    module = load_module(args.input)
+    return _ok(
+        args.command,
+        input_semantic_hash=module.semantic_hash,
+        module=_summary(module),
+        metadata=dict(module.metadata),
+        constant_recipes=[{
+            "id": recipe.id,
+            "fingerprint": recipe.fingerprint,
+            "nodes": len(recipe.nodes),
+            "outputs": list(recipe.outputs),
+        } for recipe in module.constant_recipes],
+        selection_points=_selection_points(module),
+    )
 
-                target = str(runtime.manifest.get("target", ""))
-                if not supports_ttgir(target):
-                    raise ArtifactError(f"TTGIR evidence is unavailable for {target!r} (Triton NPU backend).")
-                os.environ["TRITON_KERNEL_DUMP"] = "1"
-                os.environ["TRITON_DUMP_DIR"] = str((Path(dump_ttgir) / "raw").resolve())
-            if hasattr(runtime, "run_cli_steps"):
-                if len(inputs) not in {1, args.steps}:
-                    raise RuntimeContractError(
-                        "Stateful artifact expects one reusable input tensor or exactly "
-                        f"--steps tensors, got {len(inputs)} inputs for {args.steps} steps."
-                    )
-                step_inputs = inputs * args.steps if len(inputs) == 1 else inputs
-                serialized_output = runtime.run_cli_steps(step_inputs)
-            elif hasattr(runtime, "create_state"):
+
+def _handle_schedule(args: argparse.Namespace) -> dict[str, Any]:
+    module = load_module(
+        args.input,
+        expected_stage="bufferized_tir",
+        expected_dialect="bufferized_tir",
+    )
+    schedule = describe_function_schedule(
+        module,
+        function_name=args.function,
+    )
+    runtime_binding = describe_function_runtime_binding(
+        module,
+        function_name=args.function,
+    )
+    return _ok(
+        args.command,
+        input_semantic_hash=module.semantic_hash,
+        schedule=schedule,
+        runtime_binding=runtime_binding,
+    )
+
+
+def _handle_diff(args: argparse.Namespace) -> dict[str, Any]:
+    lhs = load_module(args.lhs)
+    rhs = load_module(args.rhs)
+    lhs_nodes = {node.id: node.to_data() for node in lhs.nodes}
+    rhs_nodes = {node.id: node.to_data() for node in rhs.nodes}
+    changed = sorted(node_id for node_id in lhs_nodes.keys() & rhs_nodes.keys()
+                     if lhs_nodes[node_id] != rhs_nodes[node_id])
+    lhs_recipes = {recipe.id: recipe.to_data() for recipe in lhs.constant_recipes}
+    rhs_recipes = {recipe.id: recipe.to_data() for recipe in rhs.constant_recipes}
+    changed_recipes = sorted(recipe_id for recipe_id in lhs_recipes.keys() & rhs_recipes.keys()
+                             if lhs_recipes[recipe_id] != rhs_recipes[recipe_id])
+    return _ok(
+        args.command,
+        input_semantic_hash=lhs.semantic_hash,
+        output_semantic_hash=rhs.semantic_hash,
+        equal=lhs.semantic_hash == rhs.semantic_hash,
+        added_nodes=sorted(rhs_nodes.keys() - lhs_nodes.keys()),
+        removed_nodes=sorted(lhs_nodes.keys() - rhs_nodes.keys()),
+        changed_nodes=changed,
+        added_constant_recipes=sorted(rhs_recipes.keys() - lhs_recipes.keys()),
+        removed_constant_recipes=sorted(lhs_recipes.keys() - rhs_recipes.keys()),
+        changed_constant_recipes=changed_recipes,
+    )
+
+
+def _handle_candidates(args: argparse.Namespace) -> dict[str, Any]:
+    module = load_module(args.input)
+    return _ok(
+        args.command,
+        input_semantic_hash=module.semantic_hash,
+        selection_points=_selection_points(module),
+        next_actions=[{"argv": ["flagmega", "select", args.input, "--point", "POINT", "--candidate", "CANDIDATE"]}],
+    )
+
+
+def _handle_select(args: argparse.Namespace) -> dict[str, Any]:
+    module = load_module(args.input)
+    plan = override_plan(module, ((args.point, args.candidate), ), rationale=args.rationale)
+    output = emit_plan(plan, args.output)
+    return _ok(
+        args.command,
+        input_semantic_hash=module.semantic_hash,
+        outputs=[str(output)],
+        selection_records=[record.to_data() for record in plan.records],
+    )
+
+
+def _handle_import(args: argparse.Namespace) -> dict[str, Any]:
+    module = (import_model(args.model, revision=args.revision, numerical_profile=args.numerical_profile,
+                           mode=args.mode, num_tokens=args.num_tokens) if args.full_model else import_model_layer(
+                               args.model, layer=args.layer, revision=args.revision,
+                               numerical_profile=args.numerical_profile, mode=args.mode,
+                               num_tokens=args.num_tokens))
+    output = emit_module(module, args.output)
+    return _ok(
+        args.command,
+        output_semantic_hash=module.semantic_hash,
+        outputs=[str(output), str(output.with_suffix(companion_suffix(module)))],
+        module=_summary(module),
+    )
+
+
+def _handle_stage(args: argparse.Namespace) -> dict[str, Any]:
+    module = load_module(args.input)
+    plan = None if args.decisions is None else load_plan(args.decisions)
+    compiler = Compiler(_options(args))
+    result = compiler.run_stage(module, args.stage, plan=plan, output=args.output)
+    return _ok(
+        args.command,
+        input_semantic_hash=module.semantic_hash,
+        output_semantic_hash=result.module.semantic_hash,
+        outputs=[
+            str(result.checkpoint or args.output),
+            str(Path(result.checkpoint or args.output).with_suffix(companion_suffix(result.module))),
+        ],
+        module=_summary(result.module),
+        selection_points=_selection_points(result.module),
+        dump_flags=dump_flags_text(compiler.options.effective_dump_flags),
+    )
+
+
+def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.codegen.cpp.build import validate_cpp_max_registers
+    validate_cpp_max_registers(
+        args.cpp_max_registers, target=args.target, codegen_backend=args.codegen_backend,
+        emit_executable=args.emit_executable)
+    if args.cpp_operator_profile is not None:
+        from flagmega.codegen.cpp.operator_profile import validate_option
+        validate_option(args.cpp_operator_profile, target=args.target,
+                        codegen_backend=args.codegen_backend, emit_executable=args.emit_executable)
+    source = ((import_model(args.model, revision=args.revision, numerical_profile=args.numerical_profile
+                            or "nncase", mode=args.mode or "decode-1",
+                            num_tokens=1 if args.num_tokens is None else args.num_tokens) if args.full_model else
+               import_model_layer(args.model, layer=args.layer, revision=args.revision,
+                                  numerical_profile=args.numerical_profile or "nncase", mode=args.mode
+                                  or "decode-1", num_tokens=1 if args.num_tokens is None else args.num_tokens))
+              if args.command == "compile" and args.model is not None else load_module(args.input))
+    compiler = Compiler(_options(args))
+    if args.command == "compile" and args.input is not None:
+        if args.mode is not None and args.mode != source.metadata.get("mode", "decode-1"):
+            raise IRSchemaError("--mode does not match the saved IR; select execution phase at import.")
+        if args.num_tokens is not None and args.num_tokens != source.metadata.get("tokens_per_call", 1):
+            raise IRSchemaError("--num-tokens does not match the saved IR; select token extent at import.")
+    if (args.command == "compile" and args.input is not None and args.numerical_profile is not None
+            and args.numerical_profile != source.metadata.get("numerical_contract", "nncase")):
+        raise IRSchemaError("--numerical-profile does not match the saved IR; select the contract at import.")
+    evidence = None
+    with stage_ir.capture(args.dump_stages, executable=args.emit_executable) as capture:
+        result = compiler.compile(source, stop_after=args.stop_after,
+                                  on_boundary=capture.record if capture is not None else None)
+        if capture is not None:
+            capture.check_requested()
+        checkpoint_path = (args.model if args.command == "compile" and args.model is not None else getattr(
+            args, "checkpoint", None))
+        checkpoint = None if checkpoint_path is None else checkpoint_from_path(checkpoint_path)
+        integrity_report = getattr(args, "checkpoint_integrity_report", None)
+        if integrity_report is not None:
+            attach_report = getattr(checkpoint, "attach_integrity_report", None)
+            if attach_report is None:
+                raise CheckpointError("Checkpoint integrity reports require a safetensors or GGUF checkpoint.")
+            attach_report(integrity_report)
+        # An early stop writes an editable IR artifact. Keep the original
+        # checkpoint available to resume, when readonly buffers exist.
+        if args.stop_after is not None and not args.emit_executable and result.module.stage != "bufferized_tir":
+            checkpoint = None
+        rdata_cache_dir = _rdata_cache_dir(args, checkpoint)
+        artifact = write_artifact(
+            result.module,
+            args.output,
+            target=args.target,
+            checkpoint=checkpoint,
+            emit_executable=args.emit_executable,
+            emit_source=getattr(args, "emit_source", False),
+            codegen_backend=args.codegen_backend,
+            cpp_max_registers=args.cpp_max_registers,
+            cpp_operator_profile=args.cpp_operator_profile,
+            dumper=result.diagnostics.dumper,
+            rdata_cache_dir=rdata_cache_dir,
+        )
+        if capture is not None:
+            evidence = capture.publish(artifact)
+    return _ok(
+        args.command,
+        input_semantic_hash=source.semantic_hash,
+        output_semantic_hash=result.module.semantic_hash,
+        outputs=[str(artifact)],
+        module=_summary(result.module),
+        reports=[report.to_data() for report in result.reports],
+        dump_flags=dump_flags_text(compiler.options.effective_dump_flags),
+        rdata_cache_dir=(None if rdata_cache_dir is None else str(rdata_cache_dir)),
+        **({"stage_evidence": str(evidence)} if evidence is not None else {}),
+    )
+
+
+def _handle_artifact_verify(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.artifacts.reader import read_artifact_manifest
+    from flagmega.hosting.compiler_host import default_compiler_host
+
+    descriptor = read_artifact_manifest(Path(args.path).resolve())
+    backend = None
+    if descriptor.get("flagmega_artifact_version") == 2 and descriptor.get("status") == "executable":
+        registry = default_compiler_host().codegen_backends
+        name = descriptor.get("codegen_backend")
+        if isinstance(name, str) and name in registry.names:
+            backend = registry.get(name)
+    manifest, module = load_artifact(args.path, backend=backend)
+    return _ok(
+        "artifact.verify",
+        input_semantic_hash=module.semantic_hash,
+        artifact=manifest,
+        module=_summary(module),
+    )
+
+
+def _handle_artifact_refresh(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.artifacts import refresh_artifact_codegen
+    from flagmega.hosting.compiler_host import default_compiler_host
+
+    artifact = refresh_artifact_codegen(
+        args.path, target=args.target, input_ir=args.input,
+        backend=default_compiler_host().codegen_backends.get(args.codegen_backend),
+    )
+    return _ok(
+        "artifact.refresh-codegen", output=str(artifact), target=args.target, codegen_backend=args.codegen_backend,
+    )
+
+
+def _handle_artifact_run(args: argparse.Namespace) -> dict[str, Any]:
+    try:
+        import torch
+    except ImportError as error:
+        raise RuntimeContractError("Artifact CLI run requires PyTorch tensor serialization.") from error
+    dump_ttgir = getattr(args, "dump_ttgir", None)
+    device = _artifact_run_device(args.device, torch)
+    inputs = tuple(torch.load(path, map_location=device, weights_only=True) for path in args.inputs)
+    if args.steps <= 0:
+        raise RuntimeContractError("Artifact run --steps must be positive.")
+    runtime = load_runtime(args.path, device=device)
+    try:
+        if dump_ttgir is not None:
+            import os
+
+            from flagmega.analyze.ttgir import supports_ttgir
+
+            target = str(runtime.manifest.get("target", ""))
+            if not supports_ttgir(target):
+                raise ArtifactError(f"TTGIR evidence is unavailable for {target!r} (Triton NPU backend).")
+            os.environ["TRITON_KERNEL_DUMP"] = "1"
+            os.environ["TRITON_DUMP_DIR"] = str((Path(dump_ttgir) / "raw").resolve())
+        if hasattr(runtime, "run_cli_steps"):
+            if len(inputs) not in {1, args.steps}:
                 raise RuntimeContractError(
-                    f"Stateful runtime {type(runtime).__name__!r} does not implement run_cli_steps()."
+                    "Stateful artifact expects one reusable input tensor or exactly "
+                    f"--steps tensors, got {len(inputs)} inputs for {args.steps} steps."
                 )
-            else:
-                if args.steps != 1:
-                    raise RuntimeContractError("Stateless artifacts only support --steps 1.")
-                if hasattr(runtime, "run"):
-                    runtime.prepare(*inputs)
-                    serialized_output = runtime.run(*inputs).detach().cpu()
-                else:
-                    serialized_output = _run_raw_tir_artifact(runtime, inputs, torch)
-            # The FlagCX context replaces the CUDA-side state used by the caller's
-            # NCCL process group.  Do not issue a second NCCL barrier here: the
-            # generated cooperative kernel already synchronizes its participating
-            # ranks, and rank zero serializes only after its own stream is idle.
-            rank = _artifact_run_rank()
-            output_path = Path(args.output)
-            if rank is None or rank == 0:
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(serialized_output, output_path)
-            ttgir = None
-            if dump_ttgir is not None and (rank is None or rank == 0):
-                from flagmega.analyze.ttgir import collect_ttgir_evidence, write_ttgir_evidence
-
-                raw = Path(dump_ttgir) / "raw"
-                evidence = collect_ttgir_evidence(args.path, raw)
-                ttgir = write_ttgir_evidence(evidence, dump_ttgir, dump_dir=raw)
-            result = _ok(
-                "artifact.run",
-                input_semantic_hash=runtime.ir_module.semantic_hash,
-                outputs=[str(output_path)],
-                device=device,
-                steps=args.steps,
-                prepare_count=runtime.prepare_count,
-                resources=runtime.resource_report,
-                **({"ttgir": ttgir} if ttgir is not None else {}),
+            step_inputs = inputs * args.steps if len(inputs) == 1 else inputs
+            serialized_output = runtime.run_cli_steps(step_inputs)
+        elif hasattr(runtime, "create_state"):
+            raise RuntimeContractError(
+                f"Stateful runtime {type(runtime).__name__!r} does not implement run_cli_steps()."
             )
-            return result
-        finally:
-            # Release FlagCX even when a validation, compilation, or launch
-            # error aborts this rank.  The process group ownership policy in
-            # communication.py decides whether the caller group is retained.
-            runtime.close(synchronize=False)
-    raise AssertionError(f"Unhandled command {args.command!r}.")
+        else:
+            if args.steps != 1:
+                raise RuntimeContractError("Stateless artifacts only support --steps 1.")
+            if hasattr(runtime, "run"):
+                runtime.prepare(*inputs)
+                serialized_output = runtime.run(*inputs).detach().cpu()
+            else:
+                serialized_output = _run_raw_tir_artifact(runtime, inputs, torch)
+        # The FlagCX context replaces the CUDA-side state used by the caller's
+        # NCCL process group.  Do not issue a second NCCL barrier here: the
+        # generated cooperative kernel already synchronizes its participating
+        # ranks, and rank zero serializes only after its own stream is idle.
+        rank = _artifact_run_rank()
+        output_path = Path(args.output)
+        if rank is None or rank == 0:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(serialized_output, output_path)
+        ttgir = None
+        if dump_ttgir is not None and (rank is None or rank == 0):
+            from flagmega.analyze.ttgir import collect_ttgir_evidence, write_ttgir_evidence
+
+            raw = Path(dump_ttgir) / "raw"
+            evidence = collect_ttgir_evidence(args.path, raw)
+            ttgir = write_ttgir_evidence(evidence, dump_ttgir, dump_dir=raw)
+        result = _ok(
+            "artifact.run",
+            input_semantic_hash=runtime.ir_module.semantic_hash,
+            outputs=[str(output_path)],
+            device=device,
+            steps=args.steps,
+            prepare_count=runtime.prepare_count,
+            resources=runtime.resource_report,
+            **({"ttgir": ttgir} if ttgir is not None else {}),
+        )
+        return result
+    finally:
+        # Release FlagCX even when a validation, compilation, or launch
+        # error aborts this rank.  The process group ownership policy in
+        # communication.py decides whether the caller group is retained.
+        runtime.close(synchronize=False)
+
+
+def _run(args: argparse.Namespace) -> dict[str, Any]:
+    command = (args.command, args.artifact_command) if args.command == "artifact" else args.command
+    handler = _COMMAND_HANDLERS.get(command)
+    if handler is None:
+        raise AssertionError(f"Unhandled command {args.command!r}.")
+    return handler(args)
 
 
 def _rdata_cache_dir(
@@ -624,7 +691,7 @@ def _artifact_run_rank() -> int | None:
 
 
 def _run_raw_tir_artifact(runtime, inputs, torch):
-    from flagmega.runtime.module import _torch_dtype
+    from flagmega.runtime.core.module import _torch_dtype
 
     arguments = runtime.external_arguments
     if len(inputs) != len(arguments):
@@ -650,7 +717,7 @@ def _artifact_run_device(requested: str, torch) -> str:
     """Resolve the default accelerator device to each torchrun worker's local rank."""
     import os
 
-    from flagmega.runtime._device_backend import device_namespace
+    from flagmega.runtime.core.device_backend import device_namespace
 
     kind = requested.partition(":")[0]
     if kind == "npu":
@@ -789,6 +856,25 @@ def _json_value(value: Any) -> Any:
     return value
 
 
+_COMMAND_HANDLERS = {
+    'verify': _handle_verify,
+    'inspect': _handle_inspect,
+    'schedule': _handle_schedule,
+    'diff': _handle_diff,
+    'candidates': _handle_candidates,
+    'select': _handle_select,
+    'import': _handle_import,
+    'stage': _handle_stage,
+    'compile': _handle_compile,
+    'resume': _handle_compile,
+    'replay': _handle_compile,
+    'analyze': _run_analyze,
+    ('artifact', 'verify'): _handle_artifact_verify,
+    ('artifact', 'refresh-codegen'): _handle_artifact_refresh,
+    ('artifact', 'run'): _handle_artifact_run,
+}
+
+
 def _exit_code(error: BaseException) -> int:
     if isinstance(error, (IRSchemaError, IRVerificationError, CheckpointError)):
         return 10
@@ -812,6 +898,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "opt":
         return _optimize_cli.main(args)
+    if args.command == "query":
+        return run_query_command(args)
+    if args.command == "lint":
+        from flagmega.lint import command as lint_command
+
+        return lint_command.run(args)
     try:
         result = _run(args)
     except Exception as error:

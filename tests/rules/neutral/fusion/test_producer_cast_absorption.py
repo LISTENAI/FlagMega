@@ -9,8 +9,8 @@ import torch
 from flagmega import ir as fm
 from flagmega.codegen.triton.layout.fusion import fusion_rules
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig, create_paged_attention_state
-from flagmega.passes.rewriter import DataflowPass
-from flagmega.passes.functions.post_boundary_pack import post_function_boundary_pack_propagation
+from flagmega.passes.core.rewriter import DataflowPass
+from flagmega.passes.functions.propagate_post_boundary_pack import post_function_boundary_pack_propagation
 from flagmega.targets import NvidiaSm90Target
 
 
@@ -232,7 +232,7 @@ def test_corex_dense_override_preserves_projection_rounding(n):
                 fusion_post_lines=('_fm_producer_post_0 = ((dense_result).to(tl.bfloat16)).to(tl.float32)', ),
                 fusion_post_value='_fm_producer_post_0')
     source = TritonTemplateRegistry().render_kernel(
-        KernelTemplateSpec('dense_matmul', 'packed_k_major_gemv', 'corex', 'bi_v150'),
+        KernelTemplateSpec('dense_matmul', 'packed_k_major_gemv', 'iluvatar', 'bi_v150'),
         dict(render_calls=[call], num_warps=16, distributed_entry=False, mesh_hierarchy=(1, 1)),
     ).source
     compile(source, 'corex_projection_cast.py', 'exec')

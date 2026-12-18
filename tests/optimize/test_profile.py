@@ -288,7 +288,7 @@ class FakeGraphClock:
 def _no_real_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     """The fake runner launches programs; the boundary underneath must not run one."""
 
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.core.prepared import PreparedKernel
 
     monkeypatch.setattr(PreparedKernel, "launch", lambda self, *arguments, stream=None: None)
 
@@ -322,7 +322,7 @@ class FakeBackend:
                 backend.resets += 1
 
             def step(self) -> None:
-                from flagmega.runtime.prepared import PreparedKernel
+                from flagmega.runtime.core.prepared import PreparedKernel
 
                 backend.steps += 1
                 for name in backend.kernels:
@@ -433,7 +433,7 @@ def test_capture_profiles_warmup_control_and_the_profiled_window(tmp_path: Path)
 
 
 def test_capture_pins_a_device_timeline_of_one_step(tmp_path: Path) -> None:
-    from flagmega.runtime.graph_trace import GRAPH_TRACE_SCHEMA
+    from flagmega.runtime.profiling.graph_trace import GRAPH_TRACE_SCHEMA
 
     backend = fake_backend()
     document = capture(tmp_path, backend)
@@ -890,7 +890,7 @@ def test_underattributed_native_profile_retries_with_matched_eager_windows(
 def test_event_profiler_merges_launches_by_kernel_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.core.prepared import PreparedKernel
 
     class Event:
         def __init__(self, milliseconds: float) -> None:
@@ -996,7 +996,7 @@ def test_capture_pins_ttgir_evidence_and_restores_the_environment(
 def test_capture_recompiles_only_when_verified_ttgir_is_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warm_source: str
 ) -> None:
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.core.prepared import PreparedKernel
 
     ttgir = 'module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:120"} {}\n'
     artifact, _ = write_artifact(tmp_path / "evidence-artifact", json.dumps({

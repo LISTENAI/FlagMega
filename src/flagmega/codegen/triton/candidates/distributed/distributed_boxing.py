@@ -107,7 +107,7 @@ def _reads_peer_chips(source, target) -> bool:
     while pending:
         source, target = pending.pop()
         if isinstance(source, TupleType) and isinstance(target, TupleType):
-            pending.extend(zip(source.fields, target.fields))
+            pending.extend(zip(source.fields, target.fields, strict=True))
             continue
         if boxing_reads_peer_chips(source, target):
             return True
@@ -141,7 +141,7 @@ def _peer_gather(source, target, tile) -> bool:
         if isinstance(before, TupleType) and isinstance(after, TupleType):
             if len(before.fields) != len(after.fields):
                 return False
-            pending.extend(zip(before.fields, after.fields))
+            pending.extend(zip(before.fields, after.fields, strict=True))
             continue
         if (not isinstance(before, DistributedType) or before.partial is not None
                 or before.exclusive is not None or not boxing_reads_peer_chips(before, after)):
@@ -164,7 +164,7 @@ def _peer_partial_reduce(source, target, tile) -> bool:
         if isinstance(before, TupleType) and isinstance(after, TupleType):
             if len(before.fields) != len(after.fields):
                 return False
-            pending.extend(zip(before.fields, after.fields))
+            pending.extend(zip(before.fields, after.fields, strict=True))
             continue
         if (not isinstance(before, DistributedType) or before.partial is None or before.exclusive is not None
                 or not boxing_reads_peer_chips(before, after)):
@@ -217,7 +217,7 @@ def _leaf_transitions(source, target) -> tuple[str, ...]:
                 or len(source.fields) != len(target.fields)
             ):
                 return ()
-            pending.extend(reversed(tuple(zip(source.fields, target.fields))))
+            pending.extend(reversed(tuple(zip(source.fields, target.fields, strict=True))))
             continue
         source_tensor = source.tensor if isinstance(source, DistributedType) else source
         target_tensor = target.tensor if isinstance(target, DistributedType) else target

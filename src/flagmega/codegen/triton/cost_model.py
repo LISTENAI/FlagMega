@@ -5,12 +5,23 @@
 from dataclasses import dataclass
 from math import ceil, inf, isfinite, prod, sqrt
 
-from flagmega.ir import Candidate, IRModule, LaunchGeometry, Node, RefType, TensorType, TupleType, local_tensor_type, logical_type
-from flagmega.ir.execution_mesh import effective_execution_mesh
-from flagmega.ir.launch_recipe import TaskLaunchRecipe
-from flagmega.ir.tir.kernel_dispatch import kernel_dispatch_of
-from flagmega.ir.tir.microkernel_registry import MicroKernelCostContext
-from flagmega.targets.selection import candidate_requirements
+from flagmega.codegen.triton.implementation import implementation_catalog_for
+from flagmega.contracts.requirements import candidate_requirements
+from flagmega.ir import (
+    Candidate,
+    IRModule,
+    LaunchGeometry,
+    Node,
+    RefType,
+    TensorType,
+    TupleType,
+    local_tensor_type,
+    logical_type,
+)
+from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.tir.kernels.kernel_dispatch import kernel_dispatch_of
+from flagmega.ir.tir.kernels.microkernel_registry import MicroKernelCostContext
 
 
 @dataclass(frozen=True)
@@ -115,7 +126,7 @@ def static_shared_memory_bytes(implementation):
 
 def shared_memory_legal_candidates(target, candidates):
     """Keep oversize choices only when needed for the existing diagnostics."""
-    model = target.triton_implementation_model
+    model = implementation_catalog_for(target)
     limit = getattr(target.capability, "max_shared_memory_bytes", inf)
     legal = tuple(candidate for candidate in candidates
                   if (impl := model.implementation(candidate.id)) is None
@@ -263,7 +274,11 @@ def score_implementation(context, implementation, *, candidate=None, geometry=No
     q6_prepared = params.get("prequantize_q8_1")
     warps = (geometry.num_warps if geometry is not None else None) or (
         params.get("consumer_warps", 0) + params.get("producer_warps", 0)
-        or (4 if q6_prepared else params.get("compute_num_warps")) or params.get("num_warps") or params.get("dp4a_warps") or 4)
+        or (4 if q6_prepared else params.get("compute_num_warps"))
+        or params.get("num_warps")
+        or params.get("dp4a_warps")
+        or 4
+    )
     threads = warps * capability.warp_size
     if threads > capability.max_threads_per_block:
         return inf
@@ -302,6 +317,78 @@ def score_implementation(context, implementation, *, candidate=None, geometry=No
         # or compute work for the first wave.
         wave_efficiency *= resident / min(resident, ceil(grid / sm_count))
 
+    mem, l2, streaming = _estimate_memory_cycles(
+        topology,
+        work,
+        tc,
+        grid,
+        params,
+        implementation,
+        requires,
+        pipelined,
+        q6_prepared,
+        coverage,
+        occupancy,
+        wave_efficiency,
+        spill,
+        sm_count,
+        warps,
+        waves,
+        context,
+    )
+
+    compute = _estimate_compute_cycles(
+        topology,
+        tc,
+        amd,
+        capability,
+        implementation,
+        hopper,
+        work,
+        dp4a,
+        params,
+        grid,
+        sm_count,
+        context,
+        active,
+        wave_efficiency,
+        spill,
+    )
+    mem, compute = _adjust_family_cycles(
+        params, mem, warps, compute, implementation, facts, topology, dp4a, tile, streaming, registers, floor, work
+    )
+    sync = facts.get("internal_grid_barriers", 0) + ("grid_sync" in requires) + bool(params.get("split_k"))
+    phases = (
+        2
+        if facts.get("phased_whole_head")
+        else 1
+        if q6_prepared or params.get("single_owner") or implementation.variant in ("gqa_split_kv", "ordinary_split_kv")
+        else 0
+    )
+    fusion = _fusion_credit(context, params, work, l2, topology.ordinary_launch_cycles)
+    return (max(mem, compute) + 0.15 * min(mem, compute)
+            + sync * topology.grid_sync_cycles + phases * 0.15 * topology.ordinary_launch_cycles - fusion)
+
+
+def _estimate_memory_cycles(
+    topology,
+    work,
+    tc,
+    grid,
+    params,
+    implementation,
+    requires,
+    pipelined,
+    q6_prepared,
+    coverage,
+    occupancy,
+    wave_efficiency,
+    spill,
+    sm_count,
+    warps,
+    waves,
+    context,
+):
     dram = topology.dram_bandwidth_gbps * 1000 / topology.clock_mhz
     l2 = 4 * dram
     read_bytes = work.read_bytes
@@ -325,10 +412,21 @@ def score_implementation(context, implementation, *, candidate=None, geometry=No
 
     cache_factor = 0.94 if streaming and working_set > topology.l2_cache_bytes / 4 else 1
     bandwidth = l2_fraction * l2 + (1 - l2_fraction) * dram
-    efficiency = (0.96 if "tma" in requires and "warp_specialize" in requires
-                  else 0.92 if pipelined else 0.82 if params.get("prefetch") or tc
-                  or params.get("coalesced128") or params.get("iq4_schedule") or params.get("iq4_int8_dp4a") or q6_prepared
-                  or implementation.variant == "split_n_gemv" else 0.55)
+    efficiency = (
+        0.96
+        if "tma" in requires and "warp_specialize" in requires
+        else 0.92
+        if pipelined
+        else 0.82
+        if params.get("prefetch")
+        or tc
+        or params.get("coalesced128")
+        or params.get("iq4_schedule")
+        or params.get("iq4_int8_dp4a")
+        or q6_prepared
+        or implementation.variant == "split_n_gemv"
+        else 0.55
+    )
     bandwidth_factor = coverage * occupancy * efficiency * wave_efficiency
     mem = cache_factor * working_set / (bandwidth * bandwidth_factor) * spill
     if work.activation_bytes and work.activation_bytes <= topology.l2_cache_bytes:
@@ -354,7 +452,26 @@ def score_implementation(context, implementation, *, candidate=None, geometry=No
         if implementation.variant == "warp":
             mem /= max(1, 4 / warps) * 4
         mem *= params["elements_per_program"]
+    return mem, l2, streaming
 
+
+def _estimate_compute_cycles(
+    topology,
+    tc,
+    amd,
+    capability,
+    implementation,
+    hopper,
+    work,
+    dp4a,
+    params,
+    grid,
+    sm_count,
+    context,
+    active,
+    wave_efficiency,
+    spill,
+):
     simt = topology.simt_fma_per_sm_cycle
     throughput = simt
     dequant = quantize = 0
@@ -371,6 +488,12 @@ def score_implementation(context, implementation, *, candidate=None, geometry=No
             and context.node.attrs.get("weight_encoding") in ("IQ4_XS", "Q5_K", "Q6_K")):
         dequant = 1.5 if params.get("iq4_schedule") == "fp32_simt" or "v4" in implementation.variant else 6
     compute = work.macs * (1 + dequant) / (active * throughput * wave_efficiency) * spill + quantize
+    return compute
+
+
+def _adjust_family_cycles(
+    params, mem, warps, compute, implementation, facts, topology, dp4a, tile, streaming, registers, floor, work
+):
     if params.get("dp4a_vector_header"):
         # Four vector lanes share each scale and minimum load. The aligned
         # header pipeline also overlaps decode with the next K block load.
@@ -422,13 +545,7 @@ def score_implementation(context, implementation, *, candidate=None, geometry=No
     if implementation.family == "dense_matmul" and implementation.variant == "mma" and work.rows > 1:
         # Unpacked tiled TC loads reuse the same K tile over the local rows.
         compute *= 0.75
-    sync = (facts.get("internal_grid_barriers", 0) + ("grid_sync" in requires) + bool(params.get("split_k")))
-    phases = (2 if facts.get("phased_whole_head") else
-              1 if q6_prepared or params.get("single_owner")
-              or implementation.variant in ("gqa_split_kv", "ordinary_split_kv") else 0)
-    fusion = _fusion_credit(context, params, work, l2, topology.ordinary_launch_cycles)
-    return (max(mem, compute) + 0.15 * min(mem, compute)
-            + sync * topology.grid_sync_cycles + phases * 0.15 * topology.ordinary_launch_cycles - fusion)
+    return mem, compute
 
 
 def choose_best_implementation(model, family, available, context):
@@ -497,7 +614,7 @@ def choose_best_implementation(model, family, available, context):
 
 def choose_best_launch_geometry(module, node, target, base_candidate, candidates):
     """Change the implementation launch only for a material modeled gain."""
-    impl = target.triton_implementation_model.implementation(base_candidate.id)
+    impl = implementation_catalog_for(target).implementation(base_candidate.id)
     if impl is None:
         return "default"
     context = CostContext(module, target, node, (base_candidate,))

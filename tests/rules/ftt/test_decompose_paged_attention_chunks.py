@@ -9,7 +9,7 @@ from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.ftt.decompose_paged_attention import decompose_paged_attention_rule
+from flagmega.dialects.ftt.rules.decompose_paged_attention import decompose_paged_attention_rule
 from tests.rules.ftt.test_decompose_paged_attention import _Graph
 
 

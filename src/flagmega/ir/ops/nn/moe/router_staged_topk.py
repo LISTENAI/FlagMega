@@ -2,15 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """IR definition for a fused router projection and staged TopK."""
 
-from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import Node, NoneType
+from flagmega.ir.core.model import Node, NoneType
 from flagmega.ir.ops.core import NodeRef, OpDefinition, PythonCall, attribute_parameter, input_parameter, op_definition
-from flagmega.ir.ops.math.matmul import MatMul
 from flagmega.ir.ops.nn.moe.fp32_router_logits import Fp32RouterLogits
 from flagmega.ir.ops.nn.moe.staged_routing import StagedRouting
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("nn.router_staged_topk", display_name="NN.RouterStagedTopK")
@@ -37,11 +35,6 @@ class RouterStagedTopK(OpDefinition):
         return StagedRouting.infer_type((
             Node("logits", "builtin.var", (), logits), Node("bias", "builtin.none", (), NoneType()),
         ), attrs["routing"])
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        logits = MatMul.evaluate(replace(node, attrs={"transpose_a": False, "transpose_b": True}), arguments, context)
-        return StagedRouting.evaluate(replace(node, attrs=node.attrs["routing"]), (logits, None), context)
 
     @classmethod
     def python_call(cls, node):

@@ -25,7 +25,7 @@ from flagmega.artifacts.materialized_source import (
 from flagmega.artifacts.source_layout import content_digest
 from flagmega.artifacts.source_verification import file_identity
 from flagmega.errors import ArtifactError
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 from flagmega.passes.tir.bufferize.planner import BufferizationOptions
 from flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
@@ -43,10 +43,10 @@ def save(p, obj):
 
 class Checkpoint:
 
-    def __init__(self, path):
+    def __init__(self, path, *, dtype="float32"):
         self.path = path
         path.write_bytes(b'synthetic checkpoint identity')
-        self.values = {'w': np.arange(16, dtype=np.float32) - 8, 'other': np.arange(16, dtype=np.float32) + 70}
+        self.values = {'w': (np.arange(16) - 8).astype(dtype), 'other': (np.arange(16) + 70).astype(dtype)}
         self.calls = 0
 
     def cache_identity(self, keys):
@@ -54,7 +54,7 @@ class Checkpoint:
         return dict(
             path=str(self.path), device=stat.st_dev, inode=stat.st_ino, size=stat.st_size, mtime_ns=stat.st_mtime_ns,
             tensors=[
-                dict(key=k, shape=[16], dtype='float32',
+                dict(key=k, shape=[16], dtype=self.values[k].dtype.name,
                      content_sha256=hashlib.sha256(self.values[k].tobytes()).hexdigest()) for k in sorted(keys)
             ])
 
@@ -89,7 +89,7 @@ def module(*, current=False, weight='w', literal=1.0, zero=0.0):
     outputs = [w, affine, z1]
     if current:
         outputs.append(b.call('tensors.pack', (z, ), v8, attrs={'axes': (0, ), 'lanes': (8, )}, id=prefix + 'z2'))
-    from flagmega.ir.distributed_inference import tensor_of
+    from flagmega.ir.types.distributed_inference import tensor_of
     owned = []
     for out in outputs:
         dt = fm.DistributedType(tensor_of(out.type), (fm.SBP.broadcast(), ), fm.Placement((2, ), 'x', 'b'))
@@ -100,11 +100,33 @@ def module(*, current=False, weight='w', literal=1.0, zero=0.0):
     return replace(m, stage='bufferized_tir')
 
 
+def _uint8_module():
+    builder = fm.IRBuilder(dialect="tir", stage="selected_tir")
+    tensor = fm.tensor_type("uint8", (16,))
+    weight = builder.weight("weight", tensor, source="checkpoint", key="w", id="weight")
+    literal = builder.call("builtin.splat_const", (), tensor, attrs={"value": 7}, id="literal")
+    owned = fm.DistributedType(tensor, (fm.SBP.broadcast(),), fm.Placement((2,), "x", "b"))
+    outputs = tuple(builder.call("distributed.sharded_view", (node,), owned, attrs={"new_type": owned},
+                                 id=node.id + ".owner") for node in (weight, literal))
+    builder.function("main", (), outputs)
+    module = freeze_constant_islands(builder.build(entry="main"))
+    module = FttBufferizationPolicy(BufferizationOptions.generic(alignment=16)).bufferize(module)
+    return replace(module, stage="bufferized_tir")
+
+
 @pytest.fixture
 def example(tmp_path):
-    cp = Checkpoint(tmp_path / 'checkpoint.bin')
-    old = module()
-    current = module(current=True)
+    return create_example(tmp_path)
+
+
+def create_example(tmp_path, *, dtype="float32", source_root=None):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    cp = Checkpoint(tmp_path / "checkpoint.bin", dtype=dtype)
+    if dtype == "uint8":
+        old = current = _uint8_module()
+    else:
+        old = module()
+        current = module(current=True)
     old_artifact = tmp_path / 'old'
     cache = tmp_path / 'cache'
     write_artifact(old, old_artifact, target='nvidia-sm120', checkpoint=cp, rdata_cache_dir=cache)
@@ -118,7 +140,8 @@ def example(tmp_path):
     q = dict(same_original_content=True, path=str(cp.path), identity=list(file_identity(cp.path)),
              sha256=hashlib.sha256(cp.path.read_bytes()).hexdigest())
     qp = save(evidence / 'qualification.json', q)
-    source_root = Path(__file__).resolve().parents[2]
+    if source_root is None:
+        source_root = Path(__file__).resolve().parents[2]
     receipt = dict(cache_key=key, semantic_hash=old.semantic_hash, rdata=manifest['rdata'],
                    checkpoint={'sha256': q['sha256']}, source_tree=str(source_root))
     rp = save(evidence / 'receipt.json', receipt)
@@ -138,7 +161,7 @@ def example(tmp_path):
 
 @pytest.mark.requires_reflink
 def test_writer_loader_cache_and_move(example, tmp_path):
-    from flagmega.runtime.source_rdata import load_source_rdata
+    from flagmega.runtime.memory.source_rdata import load_source_rdata
     cp, old, current, source, _, _ = example
     proof = prove_output_reuse(current, source)
     assert len(proof['bindings']) == 4
@@ -239,3 +262,25 @@ def test_unknown_snapshot_proof_does_not_hash(tmp_path):
     p.write_bytes(b'tiny')
     with pytest.raises(ArtifactError, match='no existing'):
         rdata._verified_snapshot_identity(p, hashlib.sha256(b'tiny').hexdigest(), require_existing=True)
+
+
+def test_v2_contract_survives_source_formatting(tmp_path):
+    from flagmega.evaluator.core import materialization_contract
+    from flagmega.evaluator.core.materialization_contract import current_materialization_contract
+
+    tree = tmp_path / "historical"
+    package = tree / "src" / "flagmega"
+    declaration = package / "evaluator" / "materialization_contract.py"
+    declaration.parent.mkdir(parents=True)
+    declaration.write_text(
+        "# Reformatted historical source\n" + Path(materialization_contract.__file__).read_text()
+        + '\nraise AssertionError("historical source was executed")\n',
+        encoding="utf-8",
+    )
+    (package / "evaluator" / "numpy_backend.py").write_text("# Changed formatting\n", encoding="utf-8")
+    _, _, _, source, _, _ = create_example(tmp_path, source_root=tree)
+    assert source.table["numerical_contract"] == current_materialization_contract().to_data()
+
+    declaration.write_text(declaration.read_text().replace("rdata.writer/v2-uint8", "rdata.writer/changed"))
+    with pytest.raises(ArtifactError, match="historical numerical definitions differ"):
+        create_example(tmp_path / "changed", source_root=tree)

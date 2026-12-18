@@ -18,7 +18,7 @@ def _convert(target, paths, records, width, *, fp8):
     import numpy as np
     import torch
 
-    from flagmega.ir.ops.nn.quantized.pack_int8_weight import quantize_int8_blocks
+    from flagmega.evaluator.providers.nn.quantized import quantize_int8_blocks
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     # Bound temporary storage independently of the source shard size.

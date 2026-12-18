@@ -6,16 +6,7 @@ from itertools import combinations
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import (
-    SBP,
-    SBPBroadCast,
-    SBPPartial,
-    SBPSplit,
-    local_tensor_type,
-    scale_split_units,
-)
-from flagmega.ir.model import DistributedType, DType, TensorType, VectorType, tensor_type
+from flagmega.ir.core.model import DistributedType, DType, TensorType, VectorType, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -25,7 +16,16 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import (
+    SBP,
+    SBPBroadCast,
+    SBPPartial,
+    SBPSplit,
+    local_tensor_type,
+    scale_split_units,
+)
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 def _chip_policy(policy, placement):
@@ -100,9 +100,11 @@ class PartitionedLinear(OpDefinition):
             raise IRSchemaError("PartitionedLinear requires one BF16 token and scalar BF16 [N,K] weights.")
         k, n = w.shape[1].fixed_value, w.shape[0].fixed_value
         if x.shape[1].fixed_value * input_lanes != k or k % (parts * splits) or n % prod(lanes):
-            raise IRSchemaError("PartitionedLinear K must match and divide into complete parts and accumulation splits; N must divide by lanes.")
-        output = tensor_type(VectorType(DType.BFLOAT16, lanes) if lanes else DType.BFLOAT16,
-                             (1, n // prod(lanes)))
+            raise IRSchemaError(
+                "PartitionedLinear K must match and divide into complete parts and accumulation splits; N must divide "
+                "by lanes."
+            )
+        output = tensor_type(VectorType(DType.BFLOAT16, lanes) if lanes else DType.BFLOAT16, (1, n // prod(lanes)))
         if not isinstance(x_kind, DistributedType) and not isinstance(w_kind, DistributedType):
             return output
         if not isinstance(x_kind, DistributedType) or not isinstance(w_kind, DistributedType):
@@ -124,9 +126,10 @@ class PartitionedLinear(OpDefinition):
             if owners != parts or (k // parts) % input_lanes:
                 raise IRSchemaError("PartitionedLinear K sharding requires exactly one complete partition per owner.")
             partial = SBPPartial(k_policy.hierarchy_axes)
-        packed_n = (scale_split_units(n_policy, 1, prod(lanes))
-                    if isinstance(n_policy, SBPSplit) else n_policy)
-        n_owners = prod(placement.hierarchy[axis] for axis in n_policy.hierarchy_axes) if isinstance(n_policy, SBPSplit) else 1
+        packed_n = scale_split_units(n_policy, 1, prod(lanes)) if isinstance(n_policy, SBPSplit) else n_policy
+        n_owners = (
+            prod(placement.hierarchy[axis] for axis in n_policy.hierarchy_axes) if isinstance(n_policy, SBPSplit) else 1
+        )
         if packed_n is None or n % (n_owners * prod(lanes)):
             raise IRSchemaError("PartitionedLinear N owners must hold complete result lane groups.")
         return DistributedType(output, (SBP.broadcast(), packed_n), placement, partial=partial)
@@ -177,33 +180,13 @@ class PartitionedLinear(OpDefinition):
             results.append(DistributedType(output_type, (SBP.broadcast(),) * 2, placement))
             for count in range(1, len(axes) + 1):
                 for owner_axes in combinations(axes, count):
-                    results.append(DistributedType(output_type, (SBP.broadcast(), SBP.split_contiguous(owner_axes)), placement))
+                    results.append(
+                        DistributedType(output_type, (SBP.broadcast(), SBP.split_contiguous(owner_axes)), placement)
+                    )
                     if prod(placement.hierarchy[axis] for axis in owner_axes) == attrs["partitions"]:
                         results.append(DistributedType(output_type, (SBP.broadcast(),) * 2, placement,
                                                        partial=SBPPartial(owner_axes)))
         return tuple(results)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        x, w = arguments[0].reshape(1, -1).float(), arguments[1].float()
-        parts, span = node.attrs["partitions"], w.shape[1] // node.attrs["partitions"]
-        total = context.torch.zeros((1, w.shape[0]), dtype=context.torch.float32, device=x.device)
-        for part in range(parts):
-            start, end = part * span, (part + 1) * span
-            if node.attrs.get("accumulation_splits", 1) == 1:
-                rounded = (x[:, start:end] @ w[:, start:end].T).bfloat16()
-            else:
-                splits = node.attrs["accumulation_splits"]
-                inner_span = span // splits
-                partial = context.torch.zeros_like(total)
-                for split in range(splits):
-                    lower = start + split * inner_span
-                    upper = lower + inner_span
-                    partial = partial + x[:, lower:upper] @ w[:, lower:upper].T
-                rounded = partial.bfloat16()
-            total = total + rounded.float()
-        kind = tensor_of(node.type)
-        return total.bfloat16().reshape(*(d.fixed_value for d in kind.shape), *getattr(kind.dtype, "lanes", ()))
 
     @classmethod
     def cost(cls, node):

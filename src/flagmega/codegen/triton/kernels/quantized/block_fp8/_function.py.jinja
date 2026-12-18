@@ -1,6 +1,6 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% if render_calls | selectattr("wide_schedule", "defined") | selectattr("wide_schedule", "equalto", "proj") | selectattr("ascend_split_k_vocab", "defined") | list %}
-from flagmega.codegen.triton.renderers.quantized.ascend_vocab_gemv import (
+from flagmega.runtime.backends.triton.kernels.ascend.c220.vocab_gemv import (
     inline_f16_q4_0_gemv as _flagmega_inline_f16_q4_0_gemv,
     reduce_inline_f16_q4_0_gemv as _flagmega_reduce_inline_f16_q4_0_gemv,
 )

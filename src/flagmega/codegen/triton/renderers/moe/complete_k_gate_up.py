@@ -11,7 +11,7 @@ from flagmega.codegen.triton.renderers.moe.cooperative_gate_up import (
     gate_up_peer_context,
 )
 from flagmega.codegen.triton.renderers.moe.cooperative_geometry import cooperative_gate_geometry
-from flagmega.codegen.triton.renderers.tensor.tensor_transform_renderers import _tensor_type
+from flagmega.codegen.triton.renderers.tensor.tensor_transform import _tensor_type
 from flagmega.errors import CodegenError
 
 
@@ -40,9 +40,13 @@ def complete_k_gate_up_context(raw, context, operands, result):
     require_chip_shared(quantized, "quantized_activations", owner="Complete-K experts")
     quantized_shape = (geometry.tokens, geometry.chip_routes, geometry.reduction)
     qabi = quantized["abi"]
-    if (qabi.get("coordinate_space") != "canonical_global" or qabi.get("scalar_dtype") != "float8_e4m3fn"
-            or qabi.get("scalar_lane_count") != 1 or tuple(qabi["local_capacity_shape"]) != quantized_shape
-            or tuple(qabi["scalar_storage_strides"]) != (geometry.chip_routes * geometry.reduction, geometry.reduction, 1)):
+    if (
+        qabi.get("coordinate_space") != "canonical_global"
+        or qabi.get("scalar_dtype") != "float8_e4m3fn"
+        or qabi.get("scalar_lane_count") != 1
+        or tuple(qabi["local_capacity_shape"]) != quantized_shape
+        or tuple(qabi["scalar_storage_strides"]) != (geometry.chip_routes * geometry.reduction, geometry.reduction, 1)
+    ):
         raise CodegenError("Complete-K experts require dense FP8 quantized activation scratch.")
     _workspace(scales, geometry.scale_shape, "activation_scales")
     coordinates = _peer_coordinates(geometry, route="_fm_route_owner", row="_fm_row_owner")

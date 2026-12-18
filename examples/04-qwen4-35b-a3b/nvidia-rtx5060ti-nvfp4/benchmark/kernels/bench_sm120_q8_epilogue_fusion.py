@@ -16,11 +16,13 @@ import triton
 import triton.language as tl
 from triton.experimental.tle.language import gpu
 
-from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_phased import whole_head_sm90_norm_v5
-from flagmega.codegen.triton.renderers.moe.fp32_router_logits_renderer import router_four_rows_k256, router_row_k256
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_quantize
-from flagmega.codegen.triton.renderers.residual.gated_residual_inject import gated_residual_inject
-from flagmega.codegen.triton.renderers.residual.hc_collapse_q8 import collapse_q8
+from flagmega.runtime.backends.triton.kernels.nvidia.sm90.gdn_whole_head_phased import whole_head_sm90_norm_v5
+from flagmega.runtime.backends.triton.kernels.nvidia.common.fp32_router_logits import (
+    router_four_rows_k256, router_row_k256,
+)
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import q8_1_quantize
+from flagmega.runtime.backends.triton.kernels.portable.residual_inject import gated_residual_inject
+from flagmega.runtime.backends.triton.kernels.portable.hc_collapse_q8 import collapse_q8
 
 
 @triton.jit

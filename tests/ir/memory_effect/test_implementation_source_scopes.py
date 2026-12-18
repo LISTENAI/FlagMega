@@ -11,7 +11,7 @@ from flagmega.codegen.triton.microkernels import (
     default_triton_microkernel_registry,
 )
 from flagmega.errors import IRVerificationError
-from flagmega.ir.memory_effect import implementation_memory_effect
+from flagmega.ir.core.memory_effect import implementation_memory_effect
 from flagmega.passes.tir import materialize_kernel_prim_functions
 
 from tests.codegen.triton.microkernels.helpers import StubTarget, semantic_packed_qkv_module

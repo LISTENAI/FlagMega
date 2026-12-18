@@ -1,7 +1,7 @@
 # CLI reference
 
-`flagmega` is the compiler's public interface. `python -m flagmega` is equivalent. Every
-command prints a JSON envelope; `--json` selects the single-line machine form.
+`flagmega` is the compiler's public interface. `python -m flagmega` is equivalent.
+Use `--json` for the single-line machine-readable envelope.
 
 > Loading a checkpoint executes its Python builders. Only load trusted checkpoints.
 
@@ -21,7 +21,7 @@ On failure:
 | Stream | Success | Failure |
 | --- | --- | --- |
 | `--json` | One JSON object on stdout | One JSON object on stdout |
-| default | Pretty JSON on stdout | `flagmega: <code>: <message>` on stderr |
+| default | Pretty JSON or command-specific text on stdout | Error message on stderr |
 
 Exit codes are part of the contract:
 
@@ -52,8 +52,11 @@ Exit codes are part of the contract:
 | `resume` | Continue from a Python checkpoint. |
 | `replay` | Alias of `resume` with the same behavior. |
 | `artifact verify` | Verify an artifact directory. |
+| `artifact refresh-codegen` | Rebuild Triton code against verified readonly assets. |
 | `artifact run` | Run an executable artifact on a device; optionally dump TTGIR. |
 | `analyze` | Analyze every kernel of an artifact; collect pinned TTGIR evidence. |
+| `lint` | Check the source architecture, taxonomy, and style. |
+| `query` | Look up source definitions, dependencies, placement, and change recipes. |
 | `opt` | Drive an optimization run (task contract, loops, jobs, gates, figures). |
 
 ## Shared compiler options
@@ -191,13 +194,15 @@ read-only data.
 
 ```sh
 flagmega resume --input FILE.py --output DIR \
-  [--stop-after BOUNDARY] [--checkpoint PATH] [--emit-executable]
+  [--stop-after BOUNDARY] [--checkpoint PATH] [--emit-executable | --emit-source]
   [--dump-stages all|none|STAGE,...]
   [--checkpoint-integrity-report FILE] [--rdata-cache-dir DIR | --no-rdata-cache]
   [codegen options] [compiler options]
 ```
 
 Continues from a checkpoint. It does not replay history; it runs the remaining stages.
+`--emit-source` includes hashed generated Triton source in a bufferized `compiler_ir`
+artifact for inspection and publication. It requires no checkpoint.
 `replay` is the same command under a second name.
 
 ## artifact verify
@@ -208,6 +213,18 @@ flagmega artifact verify PATH [--json]
 
 Loads the manifest and final IR, checks the artifact/schema version, and verifies recorded
 sections. It does not re-run codegen.
+
+## artifact refresh-codegen
+
+```sh
+flagmega artifact refresh-codegen PATH --target TARGET --codegen-backend triton \
+  [--input BUFFERIZED.py] [--json]
+```
+
+Re-render an executable Triton artifact using its existing verified readonly assets.
+A replacement `bufferized_tir` checkpoint can change transient allocations and launch
+boundaries while preserving readonly recipes, host staging, and checkpoint identity.
+The target must match the existing artifact.
 
 ## artifact run
 
@@ -272,6 +289,80 @@ flagmega schedule INPUT [--function NAME] [--json]
 Requires a `bufferized_tir` checkpoint. Prints the physical call schedule and runtime binding
 for the selected function.
 
+## lint
+
+```sh
+flagmega lint [--changed-only] [--pack arch|taxonomy|static|style] [--rule RULE] [--json]
+```
+
+Run from a FlagMega source checkout with the `test` extra installed. By default,
+the command runs all 16 rules. Repeat `--pack` or `--rule` to select multiple
+checks. `--changed-only` reports findings on staged, unstaged, and untracked
+paths. Cross-file checks still read the full tree.
+
+| Pack | Rules |
+| --- | --- |
+| `arch` | `arch/layer-dag`, `arch/core-purity`, `arch/plugin-isolation`, `arch/runtime-isolation`, `arch/module-hygiene` |
+| `taxonomy` | `taxonomy/platform-vocab`, `taxonomy/platform-placement`, `taxonomy/no-redundant-affix`, `taxonomy/dtype-vocab`, `taxonomy/max-flat-files`, `taxonomy/file-extension-and-partials`, `taxonomy/transform-verb-prefix` |
+| `static` | `static/jinja-ast`, `static/stubs-and-types`, `static/safety` |
+| `style` | `style/ruff` |
+
+Ruff checks all of `src/flagmega/` using the profile in `pyproject.toml`.
+The taxonomy pack checks platform and dtype vocabulary, naming and placement,
+package size, source extensions, and Jinja partial references.
+
+The `flagmega.cli/v1` JSON envelope includes the selected rules and findings.
+Each finding has a repository-relative path, line, rule ID, and message.
+Findings set `ok` to `false` and exit with code 1 and error code `lint_error`.
+
+Run `flagmega lint --json` from the build worktree before recording an
+optimization artifact. `flagmega opt loop artifact` checks source lint again
+and records the result as the unwaivable `architecture` gate.
+
+## query
+
+Run from a FlagMega source checkout. The queries read Python syntax and related files.
+They work on CPU with the standard library and a source checkout. Registries describe
+the built-ins declared by the checkout.
+
+| Command | Result |
+| --- | --- |
+| `query op NAME` | Operator definitions, parameters, and attributes. Includes source references in evaluators, rules, passes, codegen, and tests. Accepts an exact op ID or a substring. |
+| `query target [NAME]` | Built-in target list or details for one target, including policies, catalogs, passes, HAL, platform kernels and assets, and tests. |
+| `query stage [NAME]` | Pipeline stages in order, or one stage by name or alias. Includes input and output states, dialects, selection flags, and executable pass references. |
+| `query ext [PROTOCOL]` | Extension contracts, method signatures, concrete subclasses, structural implementations, and built-in registrations. |
+| `query where --role ROLE [--platform VENDOR/ARCH] [--category CATEGORY] [--dtype FORMAT]` | Canonical directory, filename convention, layer, allowed import layers, and verification commands. |
+| `query recipe [TASK]` | Available recipes or the ordered steps, examples, and verification commands for one recipe. |
+| `query deps TARGET` | Outgoing internal imports by layer and domain, incoming dependents, and internal and cross-subpackage edges. |
+| `query symbols TARGET` | Class bases, fields, methods, top-level functions, and imports, with source lines and complexity. |
+| `query radar [--top N]` | Rankings for fan-out, fan-in, LOC, function complexity, and cross-subpackage edges. Also lists directories with at least 14 Python files. The default ranking length is 15. |
+
+`deps` and `symbols` accept a qualified or short module name, a package prefix, or a
+source path. Placement roles are `op`, `dialect-op`, `evaluator`, `rule`, `pass`,
+`target`, `target-pass`, `renderer`, `microkernel`, `candidate`, `catalog`, `template`,
+`cuda-asset`, `runtime-kernel`, `hal`, `importer`, and `test`. CUDA assets use
+`nvidia/<arch>` platforms. A quantization format appears in the filename hint for
+microkernels and platform-specific renderers, and in the directory for portable renderers.
+For `runtime-kernel` and `hal`, `allowed_import_domains` lists the permitted runtime artifact
+reader modules within L4. The architecture lint gate checks the applicable import restrictions.
+
+Add `--json` after any subcommand for a `flagmega.cli/v1` object with `command` set to
+`query`, the `subcommand` name, an `ok` boolean, and the payload under `result`.
+Unknown subjects and invalid placement values exit with code 1 and return an
+`error` object with `code` set to `query_error` and a `message`.
+
+```sh
+flagmega query op nn.rms_norm --json
+flagmega query target nvidia-sm120 --json
+flagmega query stage lower-tir
+flagmega query ext DeviceHal
+flagmega query where --role microkernel --platform nvidia/sm120 --category quantized --json
+flagmega query recipe add-importer
+flagmega query deps targets.nvidia.sm120 --json
+flagmega query symbols src/flagmega/targets/nvidia/sm120/target.py --json
+flagmega query radar --top 5 --json
+```
+
 ## flagmega opt
 
 ```sh
@@ -290,15 +381,12 @@ details every stage.
 For a new run, it creates `.local/optimize/` with the draft contract and directories for
 state, jobs, and derived figures. It adds `/.local` to the work directory's `.gitignore`
 and creates `artifacts/` (with a `.gitkeep`), `benchmark/` (including `benchmark/kernels/`),
-and `figures/` for curated scripts and published output. In both layouts, `init`
-adds `/artifacts/**/*.py` and `/figures/**/*.json` to the work directory's
+and `figures/` for curated scripts and published output. `init` adds `/artifacts/**/*.py` and `/figures/**/*.json` to the work directory's
 `.gitignore`. Publication still writes the complete bundles for local verification.
-Pass `--apply` to freeze the answered contract. If `optimize/task.yaml` or `optimize/state`
-already exists, the run stays in `optimize/`, `init` also ignores
-`/optimize/figures/**/*.json`, and it prints a one-time layout hint.
+Pass `--apply` to freeze the answered contract.
 
 Other commands use `--work-dir`, then `$FLAGMEGA_OPT_WORK_DIR`, then the project pointer
-if present or the nearest ancestor with `.local/optimize/task.yaml` or `optimize/task.yaml`.
+if present or the nearest ancestor with `.local/optimize/task.yaml`.
 JSON output uses the `flagmega.optimize.cli/v1` envelope. Commands that change the run
 end with the next action.
 
@@ -321,10 +409,9 @@ By default, `opt dispatch` uses high Codex reasoning effort (`--effort high`). A
 | `dispatch --kind codex\|command ...`, `wait [--any]`, `job` | Detached jobs with GPU leases; block until one ends. |
 | `scale --max-parallel-jobs N --reason R` | Change the concurrency limit with an event-recorded reason. |
 | `worktree prepare [--slots N] [--sync-dirty]` | Prepare detached `slot-N` worktrees; optionally synchronize dirty `src/` and `tests/` paths. |
-| `migrate-layout` | Move a legacy `optimize/` run into `.local/optimize/`. |
 | `block`, `unblock`, `waive` | Ask the user and pause the clock; record the answer (optionally waiving findings with `--waive-finding FP=REASON` and accepted kernels' swimlanes with `--waive-trace K`); waive named failing checks. |
 | `verify-measurement --id I --status S` | Promote or dispute a measurement (accepted while blocked). |
-| `figures collect\|render\|publish [--clean]` | Derive figures and the dashboard from the state (`history`, `comparison`, `operator-latency`, `graph-trace`, `kernel-*`, `kernel-swimlane-*`), draw one source, or publish a clean self-contained bundle to `DIR/figures/` (`DIR/optimize/figures/` for legacy runs). Use `publish --output DIR` to override the destination, or `--no-clean` to retain pre-existing files. |
+| `figures collect\|render\|publish [--clean]` | Derive figures and the dashboard from the state (`history`, `comparison`, `operator-latency`, `graph-trace`, `kernel-*`, `kernel-swimlane-*`), draw one source, or publish a clean self-contained bundle to `DIR/figures/`. Use `publish --output DIR` to override the destination, or `--no-clean` to retain pre-existing files. |
 | `artifact publish [--artifact D] [--subdir S] [--stage-checkpoint STAGE=PATH] [--supersedes-artifact-sha256 SHA256]` | Export lightweight reviewable IR/TIR checkpoints and `generated_kernels.py` (without binary weight `.bin` files, `.gitkeep`, or `__pycache__`) into `DIR/artifacts/` and pin every exported file by SHA-256 in `published.json`. The optional supersedes digest must match the same entry's prior artifact digest or its verified historical digest. Publication checks that the prior exported kernel file matches its recorded SHA-256 and the new kernel bytes, then records `supersedes_kernels_sha256` alongside the historical artifact digest. |
 | `finish --reason R`, `report --file F` | Stop at the user's request; record the final report, refresh derived and published figures, and verify embedded `figures/*.svg` links. |
 | `check --action A` | Dry-run an action against the current state. A refused action lists every missing requirement with the command that records it. |

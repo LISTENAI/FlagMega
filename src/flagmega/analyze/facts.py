@@ -228,6 +228,20 @@ def _single_program_events(codegen: Mapping[str, Any]) -> tuple[Mapping[str, Any
     return tuple(events)
 
 
+def _call_identities(module) -> dict[str, tuple[str | None, str | None]]:
+    calls_by_node: dict[str, tuple[str | None, str | None]] = {}
+    for node in module.nodes:
+        if node.op != "tir.call":
+            continue
+        callee = node.attrs.get("callee")
+        lowered_from = node.metadata.get("lowered_from")
+        calls_by_node[node.id] = (
+            None if callee is None else str(callee),
+            None if lowered_from is None else str(lowered_from),
+        )
+    return calls_by_node
+
+
 def collect_artifact_facts(
     path: str | Path,
     *,
@@ -255,16 +269,7 @@ def collect_artifact_facts(
             getattr(dispatch, "semantic_candidate", None),
         )
 
-    calls_by_node: dict[str, tuple[str | None, str | None]] = {}
-    for node in module.nodes:
-        if node.op != "tir.call":
-            continue
-        callee = node.attrs.get("callee")
-        lowered_from = node.metadata.get("lowered_from")
-        calls_by_node[node.id] = (
-            None if callee is None else str(callee),
-            None if lowered_from is None else str(lowered_from),
-        )
+    calls_by_node = _call_identities(module)
 
     invocations, execution = _program_declarations(
         artifact, codegen.get("program_sources"), single_program=single_program)
@@ -364,7 +369,7 @@ def collect_artifact_facts(
         entry=str(manifest.get("entry", "")),
         semantic_hash=str(manifest.get("semantic_hash", "")),
         manifest_sha256=sha256((artifact / "artifact.json").read_bytes()).hexdigest(),
-        codegen_backend=str(manifest.get("codegen_backend", "triton")),
+        codegen_backend=str(manifest.get("codegen_backend")),
         functions=functions,
         kernels=tuple(kernels),
         launches=sum(kernel.launches for kernel in kernels),

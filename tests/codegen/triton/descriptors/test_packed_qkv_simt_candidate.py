@@ -12,7 +12,7 @@ from flagmega.codegen.triton.microkernels import (
     PackedQKVMicroKernelProvider,
     TIRMicroKernelContext,
 )
-from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 
 IMPLEMENTATION = "tir.qkv_parallel_linear.packed_gemv_smem_pipeline"
 

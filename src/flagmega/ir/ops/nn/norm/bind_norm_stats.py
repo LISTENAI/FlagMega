@@ -4,11 +4,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import DistributedType, IRType, Node
+from flagmega.ir.core.model import DistributedType, IRType, Node
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -17,7 +17,7 @@ from flagmega.ir.ops.core import (
     op_definition,
 )
 from flagmega.ir.ops.nn.norm.norm_stats import NormStats
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition(
@@ -59,11 +59,6 @@ class BindNormStats(OpDefinition):
         if isinstance(stats_type, DistributedType) and stats_type.partial is not None:
             raise IRSchemaError("BindNormStats requires materialized non-partial statistics.")
         return stats_type
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        del node, context
-        return cls.stats.read(arguments)
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

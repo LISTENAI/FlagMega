@@ -10,7 +10,7 @@ import pytest
 from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 
 from tests.codegen.triton.kernels.sparse_experts.test_complete_k_wgmma import compile_complete
 from tests.codegen.triton.kernels.sparse_experts.test_cooperative_wgmma import (

@@ -5,60 +5,71 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Collection, Iterator
-from pathlib import Path
 import re
+from collections.abc import Collection, Iterator, Mapping
+from pathlib import Path
 from typing import Any
 
-from flagmega.ir._legacy_launch_recipes import LEGACY_EXPERIMENT_SOURCE_PATHS
+from flagmega.abi.formats.iq4_xs_q8_1.contract import INTERFACE, NUMERICAL_PROFILE, SCHEMA, WIDE_ALIGNED_VARIANTS
+from flagmega.abi.formats.iq4_xs_q8_1.launch_recipes import (
+    OCCUPANCY_ROW_SCHEMA,
+    PERSISTENT_ROW_SCHEMA,
+    TRANSPORT_ROW_SCHEMA,
+)
+from flagmega.artifacts.source_layout import EXPERT_PACK_SCHEMA, RANKED_EXPERT_PACK_SCHEMA, ROUTE_PROFILE_SCHEMA
+from flagmega.ir.schemas.states.gdn import GDN_STATE_REF_KIND
 
 GENERALIZATION_GATE_SCHEMA = "flagmega.optimize.generalization-gate/v1"
 
-# Existing compiler compatibility paths slated for the subsequent refactors.
-# Keep this frozen so a new source file always gets checked.
-LEGACY_PRE_REFACTOR_ALLOWLIST: frozenset[str] = LEGACY_EXPERIMENT_SOURCE_PATHS | frozenset({
-    "src/flagmega/artifacts/source_layout.py",
-    "src/flagmega/codegen/cpp/renderer.py",
-    "src/flagmega/codegen/triton/renderers/quantized/iq4_q8_kernels.py",
-    "src/flagmega/codegen/triton/renderers/quantized/iq4_q8_occupancy_renderer.py",
-    "src/flagmega/codegen/triton/renderers/quantized/iq4_q8_persistent_renderer.py",
-    "src/flagmega/codegen/triton/renderers/quantized/iq4_q8_pipeline_renderer.py",
-    "src/flagmega/codegen/triton/renderers/quantized/iq4_q8_renderer.py",
-    "src/flagmega/codegen/triton/renderers/quantized/iq4_q8_transport_renderer.py",
-    "src/flagmega/codegen/triton/renderers/quantized/iq4_streaming_renderer.py",
-    "src/flagmega/codegen/triton/kernel_call_renderers.py",
+FROZEN_VARIANT_TEMPLATE_PATHS = frozenset({
     "src/flagmega/codegen/triton/kernels/_shared/_iq4_streaming.py.jinja",
-    "src/flagmega/evaluator/iq4_q8.py",
-    "src/flagmega/ir/functional.py",
-    "src/flagmega/ir/ops/math/_iq4_q8.py",
-    "src/flagmega/ir/ops/nn/__init__.py",
-    "src/flagmega/ir/ops/nn/recurrent/_gdn_state.py",
-    "src/flagmega/ir/ops/nn/attention/dsa_indexer.py",
-    "src/flagmega/ir/ops/nn/attention/dsa_paged_attention.py",
-    "src/flagmega/ir/ops/nn/recurrent/gdn_recurrent_core.py",
-    "src/flagmega/ir/ops/nn/recurrent/gdn_state_slice.py",
-    "src/flagmega/ir/ops/nn/attention/packed_qwen3_paged_attention.py",
-    "src/flagmega/ir/ops/nn/attention/paged_attention.py",
-    "src/flagmega/ir/ops/nn/attention/qkv_rope_with_cache.py",
-    "src/flagmega/ir/ops/nn/attention/qsa_indexer.py",
-    "src/flagmega/ir/ops/nn/attention/qwen3_paged_attention.py",
-    "src/flagmega/ir/ops/nn/residual/qwen4_hc_pre.py",
-    "src/flagmega/ir/ops/nn/moe/staged_routing.py",
-    "src/flagmega/ir/ops/nn/attention/update_paged_attention_kv_cache.py",
-    "src/flagmega/ir/ops/nn/attention/update_paged_attention_kv_cache_pair.py",
-    "src/flagmega/ir/tir/serialization.py",
-    "src/flagmega/passes/tir/kernel_definitions.py",
-    "src/flagmega/passes/tir/split_k_dense_glu.py",
-    "src/flagmega/targets/portable_triton_implementations.py",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/_r047_accumulate_pair.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/_r047_fixed_columns.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/_r047_multiwarp.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/q8_r003_v2.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/q8_r006_consumer_barrier_v3.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/r006_glu_persistent_v1.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/r006_glu_transport_t1.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/r006_glu_transport_t2.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/r006_glu_transport_t3.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/r047_glu_occupancy_v1.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_glu/r047_glu_occupancy_ws_v1.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_interleaved/q8_r003_v2.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_interleaved/q8_r006_consumer_barrier_v3.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_projection/q8_r003_v2.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_projection/q8_r006_consumer_barrier_v3.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/iq4_q8_projection/r006_glu_transport_t3.py.jinja",
+    "src/flagmega/codegen/triton/kernels/quantized/q8_1_prepare/q8_r003_v2.py.jinja",
+    "src/flagmega/codegen/triton/renderers/quantized/iq4_xs_q8_1/occupancy.py",
+    "src/flagmega/codegen/triton/renderers/quantized/iq4_xs_q8_1/persistent.py",
+    "src/flagmega/codegen/triton/renderers/quantized/iq4_xs_q8_1/pipeline.py",
+    "src/flagmega/codegen/triton/renderers/quantized/iq4_xs_q8_1/projection.py",
+    "src/flagmega/codegen/triton/renderers/quantized/iq4_xs_q8_1/transport.py",
+    "src/flagmega/codegen/triton/renderers/quantized/iq4_xs_q8_1/streaming.py",
 })
+
+# These decoded strings are persisted protocol values.
+_REJECTED_METADATA_KEY = "r004_native_model_request"
+_FROZEN_VARIANT_IDS = frozenset(("r001", "r003", "r006", "r047", "h001", "h003"))
+FROZEN_WIRE_SCHEMA_LITERALS: Mapping[str, tuple[str, ...]] = {
+    "src/flagmega/ir/formats/iq4_xs_q8_1.py": (INTERFACE, NUMERICAL_PROFILE, SCHEMA),
+    "src/flagmega/abi/formats/iq4_xs_q8_1/contract.py": (*WIDE_ALIGNED_VARIANTS,),
+    "src/flagmega/abi/formats/iq4_xs_q8_1/launch_recipes.py": (
+        PERSISTENT_ROW_SCHEMA, TRANSPORT_ROW_SCHEMA, OCCUPANCY_ROW_SCHEMA,
+    ),
+    "src/flagmega/artifacts/source_layout.py": (EXPERT_PACK_SCHEMA, RANKED_EXPERT_PACK_SCHEMA, ROUTE_PROFILE_SCHEMA),
+    "src/flagmega/targets/nvidia/sm90/passes/split_k_dense_glu.py": ("qwen3.layer.mlp.paired_gu.weight",),
+    "src/flagmega/ir/schemas/states/gdn.py": (GDN_STATE_REF_KIND,),
+    "src/flagmega/runtime/hal/nvidia/residency.py": (PERSISTENT_ROW_SCHEMA, TRANSPORT_ROW_SCHEMA, OCCUPANCY_ROW_SCHEMA),
+    "src/flagmega/dialects/quantized/iq4_xs_q8_1/ops/__init__.py": (_REJECTED_METADATA_KEY,),
+    "src/flagmega/optimize/generalization_gate.py": (
+        *FROZEN_VARIANT_TEMPLATE_PATHS, *_FROZEN_VARIANT_IDS, _REJECTED_METADATA_KEY,
+    ),
+}
 
 _SOURCE = Path("src/flagmega")
 _MODEL_SCOPES = frozenset(("ir", "passes", "targets", "codegen", "runtime", "stages.py"))
-_EXEMPT_COMPAT_SHIMS = frozenset({
-    _SOURCE / "ir/_legacy_launch_recipes.py",
-    _SOURCE / "runtime/_legacy_residency.py",
-})
-_TOPOLOGY = _SOURCE / "targets/topology.py"
+_TOPOLOGY = _SOURCE / "targets/core/topology.py"
 _ROUND_RULE = "gen/no-experiment-round-id"
 _MODEL_RULE = "gen/no-model-or-node-id-leak"
 _DIVISOR_RULE = "gen/no-hardcoded-sm-divisor"
@@ -80,7 +91,33 @@ def _literal_hits(value: str, check_model: bool) -> Iterator[tuple[str, str]]:
             yield _MODEL_RULE, match[0]
 
 
-def _python_hits(source: str, check_model: bool, check_divisor: bool) -> Iterator[tuple[int, str, str]]:
+def _node_strings(node: ast.AST) -> tuple:
+    if isinstance(node, ast.Constant):
+        return (node.value,)
+    if isinstance(node, ast.Name):
+        return (node.id,)
+    if isinstance(node, ast.Attribute):
+        return (node.attr,)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.MatchAs, ast.MatchStar)):
+        return (node.name,)
+    if isinstance(node, ast.alias):
+        return (node.name, node.asname)
+    if isinstance(node, ast.ImportFrom):
+        return (node.module,)
+    if isinstance(node, ast.arg):
+        return (node.arg,)
+    if isinstance(node, ast.keyword):
+        return (node.arg,)
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return node.names
+    if isinstance(node, ast.ExceptHandler):
+        return (node.name,)
+    if isinstance(node, ast.MatchMapping):
+        return (node.rest,)
+    return ()
+
+
+def _python_hits(source: str, check_model: bool, check_divisor: bool) -> Iterator[tuple[int, str, str, str | None]]:
     folded = source.lower()
     check_literals = (
         _ROUND_TOKEN.search(folded)
@@ -98,42 +135,16 @@ def _python_hits(source: str, check_model: bool, check_divisor: bool) -> Iterato
     if not (check_literals or check_divisor):
         return
     for node in ast.walk(ast.parse(source)):
-        # These AST nodes carry identifiers and decoded literals. Comments
-        # never enter the tree.
-        if isinstance(node, ast.Constant):
-            values = (node.value,)
-        elif isinstance(node, ast.Name):
-            values = (node.id,)
-        elif isinstance(node, ast.Attribute):
-            values = (node.attr,)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.MatchAs, ast.MatchStar)):
-            values = (node.name,)
-        elif isinstance(node, ast.alias):
-            values = (node.name, node.asname)
-        elif isinstance(node, ast.ImportFrom):
-            values = (node.module,)
-        elif isinstance(node, ast.arg):
-            values = (node.arg,)
-        elif isinstance(node, ast.keyword):
-            values = (node.arg,)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            values = node.names
-        elif isinstance(node, ast.ExceptHandler):
-            values = (node.name,)
-        elif isinstance(node, ast.MatchMapping):
-            values = (node.rest,)
-        else:
-            values = ()
-        for value in values:
-            if check_literals and isinstance(value, str):
+        for value in _node_strings(node) if check_literals else ():
+            if isinstance(value, str):
                 for rule, match in _literal_hits(value, check_model):
-                    yield node.lineno, rule, match
+                    yield node.lineno, rule, match, value if isinstance(node, ast.Constant) else None
         if not check_divisor:
             continue
         if (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.FloorDiv, ast.Mod))
                 and isinstance(node.right, ast.Constant) and node.right.value == 36):
             op = "//" if isinstance(node.op, ast.FloorDiv) else "%"
-            yield node.lineno, _DIVISOR_RULE, f"{op} 36"
+            yield node.lineno, _DIVISOR_RULE, f"{op} 36", None
         if isinstance(node, ast.keyword):
             names, value = (node.arg,), node.value
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -143,24 +154,27 @@ def _python_hits(source: str, check_model: bool, check_divisor: bool) -> Iterato
         else:
             continue
         if "physical_sm_count" in names and isinstance(value, ast.Constant) and value.value == 132:
-            yield node.lineno, _DIVISOR_RULE, "physical_sm_count=132"
+            yield node.lineno, _DIVISOR_RULE, "physical_sm_count=132", None
 
 
-def _template_hits(source: str, check_model: bool) -> Iterator[tuple[int, str, str]]:
+def _template_hits(source: str, check_model: bool) -> Iterator[tuple[int, str, str, None]]:
     source = _TEMPLATE_COMMENTS.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m[0]), source)
     for line, text in enumerate(source.splitlines(), 1):
         for rule, match in _literal_hits(text, check_model):
-            yield line, rule, match
+            yield line, rule, match, None
     for match in _TEMPLATE_ARITHMETIC.finditer(source):
-        yield source.count("\n", 0, match.start()) + 1, _DIVISOR_RULE, match[0]
+        yield source.count("\n", 0, match.start()) + 1, _DIVISOR_RULE, match[0], None
 
 
 def scan_source_hygiene(
     repo_root: Path, *, allow_legacy_files: Collection[str] | None = None, strict: bool = False,
 ) -> dict[str, Any]:
-    """Check compiler sources, reporting grandfathered paths separately."""
-    allowed = (frozenset() if strict else LEGACY_PRE_REFACTOR_ALLOWLIST
-               if allow_legacy_files is None else frozenset(allow_legacy_files) & LEGACY_PRE_REFACTOR_ALLOWLIST)
+    """Check compiler sources for hardware and workload-specific literals."""
+    allowed = FROZEN_WIRE_SCHEMA_LITERALS.keys() | FROZEN_VARIANT_TEMPLATE_PATHS
+    if strict:
+        allowed = set()
+    elif allow_legacy_files is not None:
+        allowed &= set(allow_legacy_files)
     repo_root = Path(repo_root)
     violations: list[dict[str, Any]] = []
     legacy_violations: list[dict[str, Any]] = []
@@ -175,7 +189,7 @@ def scan_source_hygiene(
             continue
         relative = path.relative_to(repo_root)
         scope = relative.relative_to(_SOURCE).parts[0]
-        if scope == "importer" or relative in _EXEMPT_COMPAT_SHIMS:
+        if scope == "importer":
             continue
         files_scanned += 1
         check_model = scope in _MODEL_SCOPES
@@ -183,14 +197,21 @@ def scan_source_hygiene(
             source = path.read_text(encoding="utf-8")
             hits = set(_python_hits(source, check_model, relative != _TOPOLOGY) if path.suffix == ".py"
                        else _template_hits(source, check_model))
-            hits.update((1, rule, match) for rule, match in _literal_hits(path.name, check_model))
+            hits.update((1, rule, match, None) for rule, match in _literal_hits(path.name, check_model))
         except (OSError, UnicodeError, SyntaxError) as error:
             violations.append({"rule": "gen/unreadable-source", "path": relative.as_posix(),
                                "line": getattr(error, "lineno", None), "match": str(error)})
             continue
-        output = legacy_violations if relative.as_posix() in allowed else violations
-        output.extend({"rule": rule, "path": relative.as_posix(), "line": line, "match": match}
-                      for line, rule, match in sorted(hits))
+        relative_name = relative.as_posix()
+        frozen_literals = FROZEN_WIRE_SCHEMA_LITERALS.get(relative_name, ())
+        for line, rule, match, literal in sorted(hits, key=lambda hit: hit[:3]):
+            frozen_variant = (
+                relative_name in FROZEN_VARIANT_TEMPLATE_PATHS
+                and rule == _ROUND_RULE and match.lower() in _FROZEN_VARIANT_IDS
+            )
+            inherited = relative_name in allowed and (literal in frozen_literals or frozen_variant)
+            output = legacy_violations if inherited else violations
+            output.append({"rule": rule, "path": relative_name, "line": line, "match": match})
     return {"ok": not violations, "violations": violations, "legacy_violations": legacy_violations,
             "files_scanned": files_scanned}
 
@@ -212,13 +233,17 @@ def _projection_module(shape):
 
 def verify_heterogeneous_topology_compilation() -> dict[str, Any]:
     """Compile the same synthetic projection and its perturbed shape on each ISA."""
-    from copy import copy
-
     from flagmega import CompileOptions, Compiler, verify_module
     from flagmega.errors import FlagMegaError, IRVerificationError
     from flagmega.targets import (
-        ASCEND_910B_20AIC, ASCEND_910C_24AIC, Ascend910Target,
-        H800_SXM_132SM, RTX_5060TI_36SM, RTX_5090_170SM, NvidiaSm90Target, NvidiaSm120Target,
+        ASCEND_910B_20AIC,
+        ASCEND_910C_24AIC,
+        H800_SXM_132SM,
+        RTX_5060TI_36SM,
+        RTX_5090_170SM,
+        Ascend910Target,
+        NvidiaSm90Target,
+        NvidiaSm120Target,
     )
 
     targets = (
@@ -240,10 +265,9 @@ def verify_heterogeneous_topology_compilation() -> dict[str, Any]:
     cases = []
     for target, _, _ in targets:
         for shape in ((1, 256, 512), (1, 384, 768)):
-            compiler = Compiler(CompileOptions(target=target.name, codegen_backend="triton"))
-            if target.machine.topology != compiler.target.machine.topology:
-                compiler.target = copy(target)
-                compiler.target.codegen_backend = "triton"
+            compiler = Compiler(CompileOptions(
+                target=target.name, topology=target.machine.topology.profile_id, codegen_backend="triton",
+            ))
             case: dict[str, Any] = {
                 "target": target.name, "topology": target.machine.topology.profile_id, "shape": list(shape),
             }

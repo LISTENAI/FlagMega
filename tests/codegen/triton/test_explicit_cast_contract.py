@@ -1,13 +1,13 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 from flagmega import ir as fm
-from flagmega.codegen.triton.abi.vectorization import vectorization_contract
+from flagmega.abi.package.vectorization import vectorization_contract
 
 
 def test_explicit_vector_cast_does_not_need_agent_selection_metadata():
     value = fm.Node("value", "builtin.var", (), fm.tensor_type(fm.vector_type("bfloat16", (8, )), (4, )),
                     attrs={"name": "value"})
-    from flagmega.rules.neutral._utility import make_node
+    from flagmega.rules.neutral.helpers.utility import make_node
     cast = make_node("ftt.vectorized_cast", "cast", (value, ),
                      {"new_type": fm.vector_type("float32", (4, )), "vectorize_axes": (0, )}, {})
     contract = vectorization_contract(cast)

@@ -1,11 +1,13 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """A loop Yield restores its shared iter-argument ABI before the backedge."""
+from tests.compiler_host import compiler_for_target
+
 import pytest
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.ir.ops.core import construction_scope
-from flagmega.ir.region import is_region
+from flagmega.ir.core.region import is_region
 
 
 def mixed_loop(stop=3, kind='ordinary', second_stop=None):
@@ -71,7 +73,7 @@ def test_reused_body_has_one_yield_adapter_and_preserves_both_loops():
 def test_loop_yield_path_remains_subject_to_target_boundary_policy():
     from flagmega.errors import IRVerificationError
     from flagmega.targets import NvidiaSm90Target
-    from flagmega.passes.auto_distributed.realization import (
+    from flagmega.passes.distributed.materialize.realization import (
         DistributedReshardRealization,
         DistributedReshardUsageKind,
     )
@@ -94,7 +96,6 @@ def test_loop_yield_path_remains_subject_to_target_boundary_policy():
 
             return Policy()
 
-    compiler = Compiler()
-    compiler.target = Target()
+    compiler = compiler_for_target(Target())
     with pytest.raises(IRVerificationError, match='INFEASIBLE'):
         compiler.compile(mixed_loop(), stop_after='auto-distributed')

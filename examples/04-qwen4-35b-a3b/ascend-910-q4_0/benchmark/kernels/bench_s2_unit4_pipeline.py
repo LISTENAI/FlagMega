@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Profile a verified Ascend projection and routed-bank NPUGraph against Stage 1."""
 
 import argparse
@@ -22,7 +24,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from flagmega import ir
-from flagmega.ir.ops.math._quantized import native_linear
+from flagmega.ir.formats.quantized import native_linear
 
 TARGET = "ascend-910"
 TOPOLOGY = "ascend-910c-24aic"

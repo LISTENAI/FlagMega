@@ -62,7 +62,7 @@ def test_for_rejects_nonpositive_step():
 
 def test_for_compiler_preserves_loop_to_execution_ir(tmp_path):
     from flagmega.compiler import Compiler
-    from flagmega.ir.tir.visitor import TIRVisitor
+    from flagmega.ir.tir.serde_verify.visitor import TIRVisitor
 
     result = Compiler().compile(loop_module()).module
     loops = []

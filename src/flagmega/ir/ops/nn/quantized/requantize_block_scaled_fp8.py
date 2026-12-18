@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Closed checkpoint transformation for power-of-two block-scaled FP8."""
 
-from math import isfinite, prod
+from math import isfinite
 from struct import pack, unpack
 
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.ir import DistributedType, DType, TupleType, tensor_type
+from flagmega.ir.core.model import DistributedType, DType, TupleType, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -16,7 +16,7 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("nn.requantize_block_scaled_fp8", namespace="nn", functional_name="requantize_block_scaled_fp8",
@@ -111,45 +111,6 @@ class RequantizeBlockScaledFP8(OpDefinition):
                 raise IRVerificationError("RequantizeBlockScaledFP8 requires closed constant inputs; "
                                           "runtime quantization is not supported.", node_id=node.id)
             pending.extend(source.inputs)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        torch = context.torch
-        weight, old_scale = (parameter.read(arguments) for parameter in cls.input_parameters)
-        bn, bk = int(node.attrs["block_n"]), int(node.attrs["block_k"])
-        n, k = weight.shape[-2:]
-        ng, kg = (n + bn - 1) // bn, (k + bk - 1) // bk
-        new_weight = torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
-        new_scale = torch.empty(old_scale.shape, dtype=old_scale.dtype, device=old_scale.device)
-        if weight.numel() == 0:
-            return new_weight, new_scale
-        batches = prod(weight.shape[:-2])
-        source = weight.reshape(batches, n, k)
-        scales = old_scale.reshape(batches, ng, kg)
-        codes_out = new_weight.reshape(batches, n, k)
-        scales_out = new_scale.reshape(batches, ng, kg)
-        # Bound wide intermediates to approximately one million scalars even
-        # for an expert bank. Output codes/scales are the only full-size data.
-        block_rows = max(1, (1 << 20) // (bn * kg * bk))
-        for batch in range(batches):
-            for first in range(0, ng, block_rows):
-                last = min(first + block_rows, ng)
-                begin, end = first * bn, min(last * bn, n)
-                expanded = scales[batch, first:last].repeat_interleave(bn, 0).repeat_interleave(bk, 1)
-                wide = source[batch, begin:end].float() * expanded[:end - begin, :k]
-                wide = torch.nn.functional.pad(wide, (0, kg * bk - k, 0, (last - first) * bn - (end - begin)))
-                blocks = wide.reshape(last - first, bn, kg, bk)
-                amax = blocks.abs().amax(dim=(1, 3), keepdim=True).clamp_min(node.attrs["minimum_amax"])
-                if node.attrs.get("scale_division", "rn") == "reciprocal_multiply":
-                    linear_scale = amax * amax.new_tensor(1. / 448.)
-                else:
-                    # A device tensor divisor preserves true FP32 division.
-                    linear_scale = amax / amax.new_tensor(448.)
-                target_scale = torch.pow(2., torch.ceil(torch.log2(linear_scale)))
-                quantized = (blocks / target_scale).to(torch.float8_e4m3fn)
-                codes_out[batch, begin:end].copy_(quantized.reshape((last - first) * bn, kg * bk)[:end - begin, :k])
-                scales_out[batch, first:last].copy_(target_scale.reshape(last - first, kg))
-        return new_weight, new_scale
 
     @classmethod
     def cost(cls, node):

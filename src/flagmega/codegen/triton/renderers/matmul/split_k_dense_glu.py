@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Physical global-buffer and descriptor bindings for the normal GU island."""
 from math import prod
+
 from flagmega.codegen.triton.layout.cooperative_access import require_chip_shared
 from flagmega.errors import CodegenError
 

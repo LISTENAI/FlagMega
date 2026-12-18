@@ -6,15 +6,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 import shutil
 import tempfile
+from pathlib import Path
 
 from flagmega.artifacts import rdata
 from flagmega.artifacts.manifest import resolve_artifact_path, write_json_atomic
 from flagmega.artifacts.source_layout import SOURCE_LAYOUT_SCHEMA, validate_source_layout
 from flagmega.artifacts.source_verification import (
-    file_identity, remember_snapshot_digest, verified_source_digest,
+    file_identity,
+    remember_snapshot_digest,
+    verified_source_digest,
 )
 from flagmega.errors import ArtifactError
 
@@ -52,33 +54,10 @@ def rebind_rdata_cache_entry(module, checkpoint, cache_dir, historical_key_data)
             != {k:v for k,v in new_checkpoint.items() if k != "sources"}):
         raise ArtifactError("Readonly cache tensor metadata changed.")
     validate_source_layout(original, index, module, segment=None, verify_bytes=False)
-    old_sources = {s["source"]:s for s in old_checkpoint.get("sources", [])}
-    new_sources = {s["source"]:s for s in new_checkpoint.get("sources", [])}
-    if not old_sources or old_sources.keys() != new_sources.keys():
-        raise ArtifactError("Readonly cache backing shard set changed.")
-    key_to_source = {t["key"]:t["source"] for t in new_checkpoint.get("tensors", [])}
-    expected = {}
-    for program in index["programs"]:
-        for operand in program["operands"]:
-            name = key_to_source.get(operand["key"])
-            snapshot = index["sources"][operand["source"]]
-            proof = (snapshot["sha256"], snapshot["nbytes"])
-            if name is None or (name in expected and expected[name] != proof):
-                raise ArtifactError("Source snapshot does not bind unambiguous checkpoint content.")
-            expected[name] = proof
-    getter = getattr(checkpoint, "verified_source_digest", None)
-    if not callable(getter) or expected.keys() != new_sources.keys():
-        raise ArtifactError("Every cache input needs an unchanged source digest proof.")
-    source_identities = {}
-    for name, source in new_sources.items():
-        path = Path(source["path"])
-        before = file_identity(path)
-        digest, size = expected[name]
-        if (source["size"] != size or old_sources[name]["size"] != size
-                or getter(path) != digest or file_identity(path) != before):
-            raise ArtifactError(f"Missing or changed verified checkpoint proof for {name}.")
-        source_identities[path] = before
-    paths = [original/"rdata.bin", original/"rdata.index.json"]
+    expected, new_sources, source_identities, getter = _verify_admission_source_digests(
+        old_checkpoint, new_checkpoint, index, checkpoint
+    )
+    paths = [original / "rdata.bin", original / "rdata.index.json"]
     paths.extend(resolve_artifact_path(original, s["path"]) for s in index["sources"])
     identities = {p:file_identity(p) for p in paths}
     if any(p.stat().st_mode & 0o222 for p in paths):
@@ -126,13 +105,43 @@ def rebind_rdata_cache_entry(module, checkpoint, cache_dir, historical_key_data)
             cache_assets_cloned_by_normal_publisher=True, recipes_materialized=False))
         try:
             staging.rename(destination)
-        except FileExistsError:
+        except FileExistsError as error:
             if rdata._load_rdata_cache_entry(destination, new_key) != index:
-                raise ArtifactError("Concurrent cache admission published an invalid entry.")
+                raise ArtifactError("Concurrent cache admission published an invalid entry.") from error
         return new_key
     finally:
         if staging.exists():
             shutil.rmtree(staging)
+
+
+def _verify_admission_source_digests(old_checkpoint, new_checkpoint, index, checkpoint):
+    old_sources = {s["source"]:s for s in old_checkpoint.get("sources", [])}
+    new_sources = {s["source"]:s for s in new_checkpoint.get("sources", [])}
+    if not old_sources or old_sources.keys() != new_sources.keys():
+        raise ArtifactError("Readonly cache backing shard set changed.")
+    key_to_source = {t["key"]:t["source"] for t in new_checkpoint.get("tensors", [])}
+    expected = {}
+    for program in index["programs"]:
+        for operand in program["operands"]:
+            name = key_to_source.get(operand["key"])
+            snapshot = index["sources"][operand["source"]]
+            proof = (snapshot["sha256"], snapshot["nbytes"])
+            if name is None or (name in expected and expected[name] != proof):
+                raise ArtifactError("Source snapshot does not bind unambiguous checkpoint content.")
+            expected[name] = proof
+    getter = getattr(checkpoint, "verified_source_digest", None)
+    if not callable(getter) or expected.keys() != new_sources.keys():
+        raise ArtifactError("Every cache input needs an unchanged source digest proof.")
+    source_identities = {}
+    for name, source in new_sources.items():
+        path = Path(source["path"])
+        before = file_identity(path)
+        digest, size = expected[name]
+        if (source["size"] != size or old_sources[name]["size"] != size
+                or getter(path) != digest or file_identity(path) != before):
+            raise ArtifactError(f"Missing or changed verified checkpoint proof for {name}.")
+        source_identities[path] = before
+    return expected, new_sources, source_identities, getter
 
 
 __all__ = ["rebind_rdata_cache_entry"]

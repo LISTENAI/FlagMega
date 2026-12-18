@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Math.Mul definition and its local behaviors."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import IRType, Node
+from flagmega.ir.core.model import IRType, Node
 from flagmega.ir.ops.core import (
     OpCost,
     input_parameter,
@@ -14,7 +14,7 @@ from flagmega.ir.ops.core import (
     tensor_nbytes,
 )
 from flagmega.ir.ops.pointwise import SameTypePointwiseOp
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("math.mul", namespace="math", functional_name="mul", display_name="Math.Mul")
@@ -31,10 +31,6 @@ class Mul(SameTypePointwiseOp):
         if cls.rhs.type_of(inputs) != lhs:
             raise IRSchemaError("F.math.mul requires identical tensor types.")
         return lhs
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return cls.lhs.read(arguments) * cls.rhs.read(arguments)
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

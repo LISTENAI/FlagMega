@@ -7,7 +7,7 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 from tests.devices import require_nvidia_sm90
 
 

@@ -7,7 +7,7 @@ import pytest
 import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.target_independent import decompose_complex_ops
+from flagmega.passes.core.target_independent import decompose_complex_ops
 
 
 def module(dtype, result_dtype, *, shared=False, round_before_scale=False):

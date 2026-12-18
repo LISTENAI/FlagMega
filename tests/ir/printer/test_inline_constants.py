@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.printer import il_source, script_source
+from flagmega.ir.serde.printer import il_source, script_source
 from flagmega.passes import freeze_constant_islands
 from .helpers import arithmetic_module
 

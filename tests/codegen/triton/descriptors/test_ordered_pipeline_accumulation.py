@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TMA slot turnover preserves a complete ordered MMA accumulator."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -54,8 +56,7 @@ def test_ordered_pipeline_preserves_mma_bits_across_slots(tmp_path, identity, bl
     runtimes = []
     try:
         for index, implementation in enumerate(("tir.dense_matmul.packed_k_major_mma", identity)):
-            compiler = Compiler()
-            compiler.target = NvidiaSm90Target(triton_implementation_model=model)
+            compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=model))
             module = _packed_descriptor_pipeline_module(
                 implementation, compiler=compiler, k=k, n=n, reduction_order="mma_k16",
                 output_policy=fm.SBP.split_contiguous((1, ), 16) if "table" in identity else None)

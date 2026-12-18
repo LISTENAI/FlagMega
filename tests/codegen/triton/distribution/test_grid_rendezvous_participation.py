@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exclusive data ownership must not remove grid-barrier participants."""
 
+from tests.compiler_host import compiler_for_target
+
 import os
 import subprocess
 import sys
@@ -53,7 +55,7 @@ def _run_cache_pipeline(directory, schedule):
     from flagmega.compiler import Compiler
     from flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
     torch.set_num_threads(4)
     mesh = fm.Placement((8, 16), "yx", "bb")
@@ -127,7 +129,7 @@ def _run_cache_pipeline(directory, schedule):
                 replace(value, parameters={**value.parameters, "decode_schedule": schedule, "compute_num_warps": 8}
                         ) if value.id == "tir.dsa_paged_attention.decode" else value for value in base.implementations),
         )
-        compiler.target = NvidiaSm90Target(triton_implementation_model=catalog)
+        compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=catalog), compiler.options)
     compiled = compiler.compile(source).module
     artifact = write_artifact(compiled, directory / "artifact", target="nvidia-sm90", emit_executable=True)
     runtime = load(artifact, device="cuda:0")

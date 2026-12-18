@@ -1,0 +1,9 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.mlp_down import q8_prepare_mlp_down as _sm120_q8_prepare
+{% for call in render_calls %}
+{% if call.family == "q8_1_prepare" and call.variant == "sm120_q8_prepare_v1" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _sm120_q8_prepare({{ call.pointers | join(', ') }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ value }}{% endfor %})
+{% endif %}
+{% endfor %}

@@ -4,12 +4,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import runpy
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 from flagmega.errors import CheckpointError, IRVerificationError
 from flagmega.ir import IRModule, SelectionRecord
@@ -97,10 +98,8 @@ def emit_plan(plan: SelectionPlan, path: str | os.PathLike[str]) -> Path:
             os.fsync(stream.fileno())
         os.replace(temporary_name, destination)
     except BaseException:
-        try:
+        with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
         raise
     return destination
 

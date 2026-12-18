@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.targets.pyftt import (
+from flagmega.targets.ftt.pyftt import (
     PagedAttentionWork,
     paged_attention_split_plan,
 )

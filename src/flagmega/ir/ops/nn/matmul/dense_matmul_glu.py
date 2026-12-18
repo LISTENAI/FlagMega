@@ -2,17 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dense BF16 gate/up projections with SiLU GLU."""
 
+from collections.abc import Mapping, Sequence
 from math import isfinite
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
-from flagmega.ir.model import DistributedType, IRType, Node, SBP, tensor_type
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
-from flagmega.ir.types import DType
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.ir.core.model import SBP, DistributedType, IRType, Node, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
 from flagmega.ir.ops.math.matmul import normalize_reduction_order, validate_reduction_order
+from flagmega.ir.ops.math.matmul_cost import projection_cost_factors
+from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition(
@@ -70,24 +77,12 @@ class DenseMatMulGlu(OpDefinition):
             return DistributedType(output, (SBP.broadcast(), SBP.broadcast()), placement)
         gate_split = split_policy(gate_type, 0)
         up_split = split_policy(up_type, 0)
-        if all_broadcast(value_type) and gate_split is not None and gate_split == up_split:
-            if gate_type.axis_policies[1] == SBP.broadcast() and up_type.axis_policies[1] == SBP.broadcast():
-                return DistributedType(output, (SBP.broadcast(), gate_split), placement)
+        if (
+            (all_broadcast(value_type) and gate_split is not None and (gate_split == up_split))
+            and (gate_type.axis_policies[1] == SBP.broadcast() and up_type.axis_policies[1] == SBP.broadcast())
+        ):
+            return DistributedType(output, (SBP.broadcast(), gate_split), placement)
         raise IRSchemaError("Distributed DenseMatMulGlu requires replicated input and identical gate/up N splits.")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        gate = context.torch.nn.functional.linear(value, cls.gate_weight.read(arguments))
-        up = context.torch.nn.functional.linear(value, cls.up_weight.read(arguments))
-        if node.attrs.get("gate_clamp_max") is not None:
-            gate = context.torch.clamp(gate, max=node.attrs["gate_clamp_max"])
-        if node.attrs.get("up_clamp") is not None:
-            limit = node.attrs["up_clamp"]
-            up = context.torch.clamp(up, min=-limit, max=limit)
-        if not node.attrs.get("round_activation", True):
-            return (context.torch.nn.functional.silu(gate.float()) * up.float()).to(value.dtype)
-        return context.torch.nn.functional.silu(gate) * up
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):
@@ -98,7 +93,9 @@ class DenseMatMulGlu(OpDefinition):
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:
-        return OpCost(flops=None, bytes_read=None, bytes_written=tensor_nbytes(node.type), notes=("two-dense-matmuls+glu",))
+        return OpCost(
+            flops=None, bytes_read=None, bytes_written=tensor_nbytes(node.type), notes=("two-dense-matmuls+glu",)
+        )
 
 
 __all__ = ["DenseMatMulGlu"]

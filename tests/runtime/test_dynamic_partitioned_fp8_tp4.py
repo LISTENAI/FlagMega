@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent FP8 CTAs publish original BF16 parts to a fixed TP4 sum."""
 
+from tests.compiler_host import compiler_for_target
+
 import json
 import os
 from dataclasses import replace
@@ -16,7 +18,7 @@ from tests.devices import is_nvidia_sm90
 
 
 def compile_projection_handoff(local_k, *, kind='ordinary'):
-    from flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+    from flagmega.passes.distributed.pass_driver import AutoDistributedPass
 
     class Graph(fm.Module):
 
@@ -45,7 +47,7 @@ def compile_projection_handoff(local_k, *, kind='ordinary'):
                     **i.parameters, 'tile_n': 16, 'compute_num_warps': 4, 'k_blocks_per_mma': 4, 'k_group_row_order':
                     'n_major', 'activation_layout': 'warp', 'accumulator_layout': 'vector'
                 }) if i.id == 'tir.partitioned_block_scaled_linear.local' else i for i in model.implementations))
-    compiler.target = target
+    compiler = compiler_for_target(target, compiler.options)
     proposal = compiler.compile(
         Graph(dialect='high_level', stage='imported', entry='main').build(), stop_after='propose-distribution').module
     search = AutoDistributedPass._build_graph(proposal, target)
@@ -103,7 +105,7 @@ def test_GPU_dynamic_FP8_part_to_fixed_collective_graph(tmp_path, local_k, kind,
     import torch.distributed as dist
     from flagmega.artifacts import write_artifact
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 
     device, k, n = device_group, local_k * 4, 4096
     module = compile_projection_handoff(local_k, kind=kind)

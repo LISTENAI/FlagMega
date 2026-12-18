@@ -2,43 +2,53 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generated artifact runtime namespace."""
 
-from flagmega.runtime.prepared import PreparedKernel, ResourceContract, prepare_jit_kernel
-from flagmega.runtime.shared_readonly import SharedReadonlyPool
-from flagmega.runtime.loader import load
-from flagmega.runtime.speculative import SpeculativeStep, longest_greedy_prefix, speculative_step
-from flagmega.runtime.lifecycle import RuntimeModule, RuntimeState
-from flagmega.ir.ops.nn.recurrent._kda_state import KdaState, KdaStateConfig, create_kda_state
-from flagmega.ir.ops.nn.attention._dsa_indexer_state import DsaIndexerState, DsaIndexerStateConfig, create_dsa_indexer_state
-from flagmega.runtime.module import (
-    GeneratedAddModule,
-    GeneratedElementwiseModule,
+from flagmega.runtime.core.lifecycle import RuntimeModule, RuntimeState
+from flagmega.runtime.core.loader import load
+from flagmega.runtime.core.module import (
     CompositeModelState,
+    GatedDeltaNetState,
     GeneratedTirCallGraphModule,
     GeneratedTirCompositeModelModule,
     GeneratedTirGatedDeltaNetModule,
     GeneratedTirPagedAttentionLayerModule,
     GeneratedTirPagedAttentionModelModule,
     GeneratedTirSingleTensorModule,
-    GatedDeltaNetState,
     create_tir_runtime,
 )
-from flagmega.runtime.registry import RuntimePackageRegistry, RuntimePackageSpec, package_registry
-from flagmega.runtime.workspace_diagnostics import (
+from flagmega.runtime.core.prepared import PreparedKernel, ResourceContract, prepare_jit_kernel
+from flagmega.runtime.core.registry import RuntimePackageRegistry, RuntimePackageSpec, package_registry
+from flagmega.runtime.entries.tensor_descriptor import TensorDescriptorCache
+from flagmega.runtime.memory.shared_readonly import SharedReadonlyPool
+from flagmega.runtime.profiling.workspace_diagnostics import (
     WorkspaceViewSpec,
     materialize_memory_pool_views,
     materialize_workspace_views,
     memory_pool_view_specs,
     workspace_view_specs,
 )
-from flagmega.runtime.tensor_descriptor import TensorDescriptorCache
+from flagmega.runtime.programs.call_graph_runtime import BaseCallGraphRuntime
+from flagmega.runtime.programs.speculative import SpeculativeStep, longest_greedy_prefix, speculative_step
+from flagmega.runtime.states import (
+    DsaIndexerState,
+    DsaIndexerStateConfig,
+    KdaState,
+    KdaStateConfig,
+    PagedAttentionState,
+    PagedAttentionStateConfig,
+    create_dsa_indexer_state,
+    create_kda_state,
+    create_paged_attention_state,
+)
 
 __all__ = [
     "SpeculativeStep",
     "longest_greedy_prefix",
     "speculative_step",
-    "GeneratedAddModule",
-    "GeneratedElementwiseModule",
     "CompositeModelState",
+    "BaseCallGraphRuntime",
+    "PagedAttentionState",
+    "PagedAttentionStateConfig",
+    "create_paged_attention_state",
     "GeneratedTirCallGraphModule",
     "GeneratedTirCompositeModelModule",
     "GeneratedTirGatedDeltaNetModule",

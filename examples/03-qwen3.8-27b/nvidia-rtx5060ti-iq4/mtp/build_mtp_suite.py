@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Build the built-in NextN draft and fixed-width SM120 verification artifacts."""
 
 import argparse
@@ -14,10 +16,10 @@ from pathlib import Path
 
 from flagmega.artifacts.rdata import _aliases_rdata_owner
 from flagmega.artifacts.readonly_layout import relocate_readonly
-from flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets
+from flagmega.evaluator.backends.numpy_backend import iter_numpy_materialized_constant_assets
 from flagmega.importer import GGUFCheckpoint
-from flagmega.importer.qwen3_5_dense import Qwen35DenseImporter
-from flagmega.importer.qwen3_5_mtp import Qwen35MTPImporter
+from flagmega.importer.models.qwen3_5.dense import Qwen35DenseImporter
+from flagmega.importer.models.qwen3_5.mtp import Qwen35MTPImporter
 from flagmega.ir import emit_module, load_module, verify_buffer_plan
 
 MTP_DIR = Path(__file__).resolve().parent

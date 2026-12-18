@@ -86,7 +86,7 @@ def test_cli_attaches_integrity_report_before_writing_artifact(monkeypatch):
         raise RuntimeError("artifact writer reached")
 
     monkeypatch.setattr(cli, "load_module", lambda _: module)
-    monkeypatch.setattr(cli.Compiler, "compile", lambda *args, **kwargs: SimpleNamespace(module=module))
+    monkeypatch.setattr(cli.Compiler, "compile", lambda *args, **kwargs: SimpleNamespace(module=module, diagnostics=SimpleNamespace(dumper=None)))
     monkeypatch.setattr(cli, "checkpoint_from_path", lambda _: checkpoint)
     monkeypatch.setattr(DirectoryCheckpoint, "attach_integrity_report", lambda _, path: attached.append(path))
     monkeypatch.setattr(cli, "write_artifact", write_artifact)

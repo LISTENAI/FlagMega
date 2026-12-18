@@ -9,7 +9,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.graph.matmul import interleaved_projection
+from flagmega.passes.graph.matmul import form_interleaved_projection as interleaved_projection
 
 
 def projection_graph(k=256, heads=2, width=16):

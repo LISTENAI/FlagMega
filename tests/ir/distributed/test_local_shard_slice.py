@@ -13,7 +13,7 @@ from itertools import product
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.local_shard import local_shard_descriptor
+from flagmega.ir.types.local_shard import local_shard_descriptor
 
 
 def _elements(axis):

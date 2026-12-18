@@ -10,7 +10,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.codegen.triton.layout.fusion import fusion_rules
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.rewriter import DataflowPass
+from flagmega.passes.core.rewriter import DataflowPass
 
 
 def _graph(mode, exported=False):

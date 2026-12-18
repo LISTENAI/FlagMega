@@ -13,8 +13,8 @@ from tests.importer.qwen3_5_moe.helpers import checkpoint
 def test_prefill_normalization_has_no_intermediate_bf16_store():
     torch = pytest.importorskip("torch")
     from flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
-    from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
-    from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
+    from flagmega.runtime.states.gdn import create_gdn_state
+    from flagmega.runtime.states.paged_attention import create_paged_attention_state
 
     source = checkpoint(with_values=True)
     importer = Qwen35MoeImporter(source, execution_phase="prefill", num_tokens=3)
@@ -38,7 +38,7 @@ def test_prefill_normalization_has_no_intermediate_bf16_store():
 @pytest.mark.parametrize("phase,tokens", [("decode", 1), ("prefill", 3)])
 def test_native_projection_stores_survive_private_widening(phase, tokens):
     from flagmega.rules import DataflowRewriter
-    from flagmega.rules.neutral.fold_matmul_cast import fold_matmul_cast_rule
+    from flagmega.rules.neutral.algebraic.fold_matmul_cast import fold_matmul_cast_rule
 
     importer = Qwen35MoeImporter(checkpoint(), execution_phase=phase, num_tokens=tokens)
     module = apply_numerical_profile(importer.import_module(), VLLM_AE10_INDUCTOR_LEVEL3)

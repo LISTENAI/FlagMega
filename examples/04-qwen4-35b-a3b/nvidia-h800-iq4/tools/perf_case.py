@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Measure one kernel with the pinned llama.cpp performance harness."""
 
 import argparse
@@ -21,11 +22,7 @@ PER_RUN = re.compile(r"(?<!\S)(\S+)\s+(us|ms)/run\b")
 
 
 def default_cases_path(work_dir: Path = _WORK_DIR) -> Path:
-    local_cases = work_dir / ".local" / _PINNED_CASES
-    legacy_cases = work_dir / _PINNED_CASES
-    if not local_cases.is_file() and legacy_cases.is_file():
-        return legacy_cases
-    return local_cases
+    return work_dir / ".local" / _PINNED_CASES
 
 
 DEFAULT_CASES = default_cases_path()

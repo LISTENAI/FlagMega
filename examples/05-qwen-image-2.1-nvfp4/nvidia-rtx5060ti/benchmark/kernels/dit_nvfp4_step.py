@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Replay the six FlagMega-rendered NVFP4 projections over 32 resident layers."""
 
 import json
@@ -9,10 +10,10 @@ import subprocess
 import sys
 
 from flagmega import ir
-from flagmega.importer.checkpoint import checkpoint_from_path
-from flagmega.importer.nvfp4 import nvfp4_layout
-from flagmega.ir.ops.nn.quantized.nvfp4 import decode_operands
-from flagmega.ir.ops.tensors.nvfp4_packing import swap_nibbles, unswizzle_block_scale
+from flagmega.importer.core.checkpoint import checkpoint_from_path
+from flagmega.importer.formats.nvfp4 import nvfp4_layout
+from flagmega.dialects.quantized.nvfp4.ops.ops import decode_operands
+from flagmega.dialects.quantized.nvfp4.ops.packing import swap_nibbles, unswizzle_block_scale
 from nvfp4_sweep import check_amax, check_output, check_quant, loaded_resources
 from projection_artifact import INSTRUCTIONS, ProjectionArtifact, compile_artifact, flagmega
 

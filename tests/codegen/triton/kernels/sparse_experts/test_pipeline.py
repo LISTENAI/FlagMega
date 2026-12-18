@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -12,7 +14,7 @@ from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from flagmega.targets import NvidiaSm90Target
 
 from tests.codegen.triton.kernels.sparse_experts import helpers
-from tests.sparse_experts.helpers import operand_types
+from tests.codegen.triton.kernels.sparse_experts.helpers import operand_types
 from tests.devices import require_nvidia_sm90
 
 
@@ -54,8 +56,7 @@ def pipeline_target(*, block_k=None, stages=None):
 def test_pipeline_ragged_tiles_and_numerical_boundaries(definition, dtype, packed, monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
-    compiler = Compiler()
-    compiler.target = pipeline_target()
+    compiler = compiler_for_target(pipeline_target())
     monkeypatch.setattr(helpers, "Compiler", lambda: compiler)
     graph = helpers.stage_module(definition, dtype=dtype, packed=packed)
     actual, expected, runtime = helpers.execute_and_reference(graph, tmp_path, torch)
@@ -103,8 +104,7 @@ def distributed_stage(definition, dtype, partition):
 def test_pipeline_ragged_owners_and_explicit_partial(definition, partition, dtype, monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
-    compiler = Compiler()
-    compiler.target = pipeline_target()
+    compiler = compiler_for_target(pipeline_target())
     monkeypatch.setattr(helpers, "Compiler", lambda: compiler)
     actual, expected, runtime = helpers.execute_and_reference(distributed_stage(definition, dtype, partition), tmp_path,
                                                               torch)
@@ -119,8 +119,7 @@ def test_pipeline_ragged_owners_and_explicit_partial(definition, partition, dtyp
 def test_pipeline_large_shared_tile_uses_multiple_tma_boxes(definition, dtype, monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
-    compiler = Compiler()
-    compiler.target = pipeline_target(block_k=128, stages=2)
+    compiler = compiler_for_target(pipeline_target(block_k=128, stages=2))
     monkeypatch.setattr(helpers, "Compiler", lambda: compiler)
     actual, expected, _ = helpers.execute_and_reference(distributed_stage(definition, dtype, "route"), tmp_path, torch)
     torch.testing.assert_close(actual, expected, rtol=0.016 if dtype == "bfloat16" else 1e-5, atol=1e-5)
@@ -172,10 +171,9 @@ def test_pipeline_reads_router_ids_written_in_the_same_invocation(definition, vi
 
     graph = Graph(dialect="nn", stage="frozen_constants", entry="main",
                   metadata={"auto_distribution": {"placement": mesh.to_data()}}).build()
-    compiler = Compiler()
-    compiler.target = pipeline_target()
+    compiler = compiler_for_target(pipeline_target())
     compiled = compiler.compile(graph).module
-    from flagmega.ir.tir.visitor import TIRVisitor
+    from flagmega.ir.tir.serde_verify.visitor import TIRVisitor
 
     class CheckProducerReads(TIRVisitor):
 
@@ -227,8 +225,7 @@ def test_pipeline_imported_moe_with_independent_shared_width(tokens, shared_widt
     from tests.codegen.triton.kernels.sparse_experts.test_shared_groups import imported_moe
 
     graph, checkpoint = imported_moe(torch, tokens, shared_width)
-    compiler = Compiler()
-    compiler.target = pipeline_target()
+    compiler = compiler_for_target(pipeline_target())
     monkeypatch.setattr(helpers, "Compiler", lambda: compiler)
     output, expected, _ = helpers.execute_and_reference(graph, tmp_path, torch, checkpoint=checkpoint)
     torch.testing.assert_close(output, expected, rtol=0.016, atol=0.03125)

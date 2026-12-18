@@ -126,7 +126,7 @@ FTT_GLOBAL void {{ symbol }}(
 {% if distributed_entry and platform != "nvidia" %}
 {# Grid barriers need counters in global memory. The Triton backend gets them
    from Triton's compiler-owned global scratch, which the FlagMega runtime
-   allocates and zeroes per launch (see runtime/prepared.py). A C++ package
+   allocates and zeroes per launch (see runtime/core/prepared.py). A C++ package
    has no such allocator, so they live in a __device__ array: zero-initialized
    at module load, and `grid_barrier` only ever increments, so successive
    launches keep working without a reset. #}
@@ -153,7 +153,7 @@ FTT_GLOBAL void {{ symbol }}(
 // in order (external buffers, then memory pools), each entry a device address
 // the Python runtime obtained from `tensor.data_ptr()`.
 {% if platform == "nvidia" %}
-{% include "entrypoints/_nvidia_launch.cpp.jinja" %}
+{% include "entrypoints/platforms/nvidia/_launch.cpp.jinja" %}
 {% else %}
 extern "C" int flagmega_launch(void **arguments, void *stream) {
     if (arguments == nullptr) {

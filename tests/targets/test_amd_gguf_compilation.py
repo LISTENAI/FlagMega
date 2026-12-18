@@ -1,3 +1,5 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Exercise the portable GGUF capability contract without a GPU."""
 
 import ast
@@ -8,7 +10,7 @@ from flagmega import ir as fm
 from flagmega.codegen.triton import render_triton_package
 from flagmega.compiler import Compiler
 from flagmega.errors import IRVerificationError
-from flagmega.ir.block_formats import require_block_format_trait
+from flagmega.ir.formats.block_formats import require_block_format_trait
 from flagmega.options import CompileOptions
 
 

@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import pytest
 
-from flagmega.ir.execution_mesh import KernelProgramKind
+from flagmega.ir.schemas.execution_mesh import KernelProgramKind
 from flagmega.errors import IRSchemaError
-from flagmega.ir.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 
 
 def test_ordinary_grid_can_exceed_resident_capacity():

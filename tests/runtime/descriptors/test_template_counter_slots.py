@@ -6,16 +6,18 @@ passed after the device context and before descriptors."""
 from types import SimpleNamespace
 
 import pytest
-import flagmega.runtime.module as runtime_module
+import flagmega.runtime.core.module as runtime_module
 from flagmega.errors import ArtifactError
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.programs import call_graph_runtime
+from flagmega.runtime.backends.triton import runtime as triton_runtime
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
 from .helpers import single_spec
 from .test_call_graph_runtime_binding import _Prepared
 
 
 def _runtime(monkeypatch, slots, argument):
-    monkeypatch.setattr(runtime_module, 'verify_buffer_plan', lambda module: object())
+    monkeypatch.setattr(call_graph_runtime, 'verify_buffer_plan', lambda module: object())
     names = ('device_dptr', *((argument,) if argument else ()))
     codegen = {
         'runtime_binding': {'arguments': ({'name': 'source', 'buffer': 'input'},),
@@ -37,7 +39,7 @@ def _runtime(monkeypatch, slots, argument):
         captured.update(arguments=arguments, dynamic_indices=dynamic_indices)
         return _Prepared()
 
-    monkeypatch.setattr(runtime_module, 'prepare_jit_kernel', prepare)
+    monkeypatch.setattr(triton_runtime, 'prepare_jit_kernel', prepare)
     return result, captured
 
 

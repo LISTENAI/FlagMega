@@ -9,8 +9,9 @@ import pytest
 import torch
 
 from flagmega import ir as fm
-from flagmega.runtime import module as runtime_module
-from flagmega.runtime.cpp_module import create_cpp_tir_runtime
+from flagmega.runtime.programs import call_graph_runtime
+from flagmega.runtime.core import module as runtime_module
+from flagmega.runtime.backends.cpp.module import create_cpp_tir_runtime
 
 
 @pytest.fixture
@@ -26,7 +27,7 @@ def runtime_args(monkeypatch):
         outputs=(("output", ("output_buffer",)),),
     )
     plan = SimpleNamespace(function_map={"main": entry})
-    monkeypatch.setattr(runtime_module, "verify_buffer_plan", lambda _: plan)
+    monkeypatch.setattr(call_graph_runtime, "verify_buffer_plan", lambda _: plan)
     manifest = {
         "codegen": {
             "runtime_binding": {

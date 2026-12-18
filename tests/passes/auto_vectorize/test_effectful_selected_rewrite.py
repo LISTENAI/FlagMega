@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.attention._paged_attention_state import (
-    PagedAttentionStateConfig, )
-from flagmega.passes.auto_vectorize import AutoVectorizePass
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.passes.vectorize.auto_vectorize import AutoVectorizePass
 from flagmega.targets import NvidiaSm90Target
 
 

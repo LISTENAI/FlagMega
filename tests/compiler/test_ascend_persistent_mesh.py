@@ -10,7 +10,7 @@ import sys
 import pytest
 
 from flagmega import ir
-from flagmega.ir.tir.kernel_definition import replace_kernel_callables
+from flagmega.ir.tir.kernels.kernel_definition import replace_kernel_callables
 
 
 @pytest.fixture(scope="module")

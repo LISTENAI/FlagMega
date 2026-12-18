@@ -4,7 +4,7 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.tir import lower_transfer_pipeline_regions
+from flagmega.passes.tir.lowering.lower_transfer_pipeline_regions import lower_transfer_pipeline_regions
 
 from .helpers import module, pipeline_dispatch, prim_function
 
@@ -14,9 +14,9 @@ def test_retired_private_frames_require_complete_writes_before_the_first_read():
     from types import SimpleNamespace
     from flagmega.errors import IRVerificationError
     from flagmega.ir.bufferization import MemorySharingScope
-    from flagmega.ir.memory_effect import MemoryAccessMode, MemoryAccessScope, MemoryEffect
+    from flagmega.ir.core.memory_effect import MemoryAccessMode, MemoryAccessScope, MemoryEffect
     from flagmega.passes.tir.bufferize.synchronization import _Access
-    from flagmega.passes.tir.transfer_pipeline_regions import _verify_publication_accesses
+    from flagmega.passes.tir.lowering.lower_transfer_pipeline_regions import _verify_publication_accesses
 
     def access(mode, start=0, size=512, *, physical='private-frame', scope=MemorySharingScope.BLOCK):
         return _Access('read' if mode == MemoryAccessMode.READ else 'write', 'value', 'block_local_data', physical,

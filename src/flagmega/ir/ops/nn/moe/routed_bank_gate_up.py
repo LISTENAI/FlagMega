@@ -3,15 +3,21 @@
 """One-token SwiGLU over selected native expert rows."""
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, placement_of, tensor_of
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import DType, DistributedType, SBP, tensor_type
-from flagmega.ir.ops.core import OpCostFactors, OpDefinition, _local_cost_type, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.ops.math._block_scaled import ggml_q8_1_dequantize
-from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements, native_linear
-from flagmega.ir.ops.nn.moe._sparse_experts import role_axes
-from flagmega.ir.type_pattern import has_rank, is_tensor
-
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import SBP, DistributedType, DType, tensor_type
+from flagmega.ir.formats.quantized import BLOCK_BYTES, block_elements
+from flagmega.ir.ops.core import (
+    OpCostFactors,
+    OpDefinition,
+    _local_cost_type,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
+from flagmega.ir.ops.nn.moe.sparse_experts_common import role_axes
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, tensor_of
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "none"}
 
@@ -34,9 +40,15 @@ class RoutedBankGateUp(OpDefinition):
     def normalize_attrs(cls, attributes):
         attrs = super().normalize_attrs(attributes)
         mode = ACTIVATION_QUANTIZATION.get(attrs["weight_encoding"])
-        if (mode is None or attrs["activation_quantization"] != mode
-                or attrs["activation"] != "silu" or attrs["output_dtype"] != "float32"):
-            raise IRSchemaError("Routed gate/up requires a supported native encoding, its activation mode, SiLU and FP32 output.")
+        if (
+            mode is None
+            or attrs["activation_quantization"] != mode
+            or attrs["activation"] != "silu"
+            or attrs["output_dtype"] != "float32"
+        ):
+            raise IRSchemaError(
+                "Routed gate/up requires a supported native encoding, its activation mode, SiLU and FP32 output."
+            )
         return attrs
 
     @classmethod
@@ -88,16 +100,3 @@ class RoutedBankGateUp(OpDefinition):
             chip_global_memory_load_bytes=2 * routes * features * row_bytes + activation + indices,
             chip_global_memory_store_bytes=output,
         )
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value, ids, gate, up = arguments
-        torch = context.torch
-        if node.attrs["activation_quantization"] == "ggml_q8_1_fp32":
-            value = ggml_q8_1_dequantize(value, fp32=True)
-        encoding = node.attrs["weight_encoding"]
-        chosen = ids.reshape(-1).long()
-        rows = gate.shape[1]
-        gate, up = (native_linear(value, bank.index_select(0, chosen).flatten(0, 1), encoding).reshape(-1, rows)
-                    for bank in (gate, up))
-        return torch.nn.functional.silu(gate) * up

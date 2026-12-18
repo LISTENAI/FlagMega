@@ -5,7 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.codegen.triton.candidates.matmul.dense_matmul import _supports_local_rows
-from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 
 
 @pytest.mark.parametrize("rows", [0, 1, 3])

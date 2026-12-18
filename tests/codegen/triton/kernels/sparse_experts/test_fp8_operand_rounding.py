@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Block scales define FP32 matmul operands, including their rounding."""
 
+from tests.compiler_host import compiler_for_target
+
 import pytest
 import torch
 from flagmega import ir as fm
@@ -24,8 +26,7 @@ def test_block_scaled_down_rounds_weight_operand_before_product(tmp_path, monkey
 
         from tests.codegen.triton.kernels.sparse_experts import helpers
         from tests.codegen.triton.kernels.sparse_experts.test_pipeline import pipeline_target
-        compiler = Compiler()
-        compiler.target = pipeline_target(block_k=128)
+        compiler = compiler_for_target(pipeline_target(block_k=128))
         monkeypatch.setattr(helpers, "Compiler", lambda: compiler)
     reduction = 16 if packed else 128
     activation_shape = (1, 1, 1, reduction) if partitioned else (1, 1, reduction)
@@ -88,8 +89,7 @@ def test_block_scaled_gate_up_rounds_weight_before_swiglu(tmp_path, monkeypatch,
     from tests.codegen.triton.kernels.sparse_experts.test_pipeline import pipeline_target
     weight_dtype = "bfloat16" if pipeline else "float8_e4m3fn"
     if pipeline:
-        compiler = Compiler()
-        compiler.target = pipeline_target(block_k=128)
+        compiler = compiler_for_target(pipeline_target(block_k=128))
         monkeypatch.setattr(helpers, "Compiler", lambda: compiler)
     module = helpers.stage_module(SparseExpertsGateUp, packed=packed, tokens=1, hidden=128, intermediate=8,
                                   weight_dtype=weight_dtype, block_scaled=True, weight_block=128, gate_clamp_max=1.)

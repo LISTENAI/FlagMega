@@ -4,23 +4,30 @@
 
 from itertools import product
 
+from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
+from flagmega.codegen.triton.candidates.matmul.dense_matmul import _supports_reduction_order
 from flagmega.codegen.triton.renderers.moe.cooperative_geometry import cooperative_gate_geometry
 from flagmega.codegen.triton.renderers.moe.mma import supports_block_fp8_wgmma
 from flagmega.codegen.triton.renderers.moe.routed import encoding_for
 from flagmega.errors import CodegenError
-from flagmega.ir import DType, DistributedType, VectorType, local_tensor_type, local_shard_descriptor, logical_type
-from flagmega.ir.distributed_inference import tensor_of
+from flagmega.ir import DistributedType, DType, VectorType, local_shard_descriptor, local_tensor_type, logical_type
 from flagmega.ir.ops.core import get_definition
 from flagmega.ir.ops.nn.moe.routed_experts import ROUTED_STAGES
-
-from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
-from flagmega.codegen.triton.candidates.matmul.dense_matmul import _supports_reduction_order
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 class SparseExpertsCandidateProvider:
-    op_names = frozenset({"nn.sparse_experts_gate_up", "nn.sparse_experts_down",
-                          "nn.partitioned_sparse_experts_down",
-                          "nn.sparse_experts_dispatch", "nn.sparse_experts_weighted_sum", 'ftt.dispatched_experts_gate_up', 'ftt.sparse_experts_down_combine'}) | frozenset(ROUTED_STAGES)
+    op_names = frozenset(
+        {
+            "nn.sparse_experts_gate_up",
+            "nn.sparse_experts_down",
+            "nn.partitioned_sparse_experts_down",
+            "nn.sparse_experts_dispatch",
+            "nn.sparse_experts_weighted_sum",
+            "ftt.dispatched_experts_gate_up",
+            "ftt.sparse_experts_down_combine",
+        }
+    ) | frozenset(ROUTED_STAGES)
 
     def propose(self, node, context):
         if node.op in ROUTED_STAGES:
@@ -31,10 +38,13 @@ class SparseExpertsCandidateProvider:
                 raise CodegenError(f"{node.op} requires one SM120 native implementation for {encoding!r}.")
             candidate = context.configure_implementation(matches[0])
             return TritonCandidateProposal((candidate,), candidate.id)
-        family = {'ftt.dispatched_experts_gate_up': "sparse_experts_gate_up", 'ftt.sparse_experts_down_combine': "sparse_experts_down"}.get(node.op, node.op.removeprefix("nn."))
+        family = {
+            "ftt.dispatched_experts_gate_up": "sparse_experts_gate_up",
+            "ftt.sparse_experts_down_combine": "sparse_experts_down",
+        }.get(node.op, node.op.removeprefix("nn."))
         facts = {}
         if family == "partitioned_sparse_experts_down":
-            from flagmega.ir.ops.nn.moe._sparse_experts import element_type
+            from flagmega.ir.ops.nn.moe.sparse_experts_common import element_type
 
             parameters = get_definition(node.op).input_parameters
             weight = next(parameter for parameter in parameters if parameter.name == "down_weight")
@@ -74,8 +84,8 @@ class SparseExpertsCandidateProvider:
 def _supports_bf16(implementation, node, context):
     if not implementation.contract.get("requires_bf16", False):
         return True
-    from flagmega.ir.ops.nn.moe._sparse_experts import element_type
     from flagmega.ir import DType
+    from flagmega.ir.ops.nn.moe.sparse_experts_common import element_type
     definition = get_definition(node.op)
     parameters = tuple(p for p in definition.input_parameters
                        if p.name in {"q", "dispatched", "activations", "gate_weight", "up_weight", "down_weight"})
@@ -116,7 +126,10 @@ def _supports_weight_tiles(implementation, node, context):
         if isinstance(value, DistributedType):
             for owner in product(*(range(extent) for extent in value.placement.hierarchy)):
                 descriptor = local_shard_descriptor(value, owner)
-                if any(axis.affine_stride is None for axis in descriptor.axes) or descriptor.axes[-1].affine_stride != 1:
+                if (
+                    any(axis.affine_stride is None for axis in descriptor.axes)
+                    or descriptor.axes[-1].affine_stride != 1
+                ):
                     return False
                 # Expert and row strides are already aligned by the dense K extent.
                 if descriptor.axes[-1].map_local_to_global(0).fixed_value * weight.dtype.itemsize % alignment:

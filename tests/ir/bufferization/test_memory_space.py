@@ -27,11 +27,10 @@ def test_memory_space_separates_arena_ownership_from_physical_sharing():
 
     assert space.allocation_scope is MemoryAllocationScope.FUNCTION
     assert space.sharing_scope is MemorySharingScope.BLOCK
-    assert space.shared_scope == "function"
     assert MemorySpace.from_data(space.to_data()) == space
 
 
-def test_legacy_memory_space_decodes_ownership_and_conservative_visibility():
+def test_legacy_memory_space_requires_explicit_scopes():
     legacy = {
         "name": "workspace",
         "kind": "device",
@@ -41,16 +40,8 @@ def test_legacy_memory_space_decodes_ownership_and_conservative_visibility():
         "allocation_policy": "granularity_aligned",
         "shared_scope": "function",
     }
-    workspace = MemorySpace.from_data(legacy)
-    shared = MemorySpace.from_data({
-        **legacy,
-        "name": "shared",
-        "kind": "shared",
-    })
-
-    assert workspace.allocation_scope is MemoryAllocationScope.FUNCTION
-    assert workspace.sharing_scope is MemorySharingScope.CHIP
-    assert shared.sharing_scope is MemorySharingScope.BLOCK
+    with pytest.raises(IRSchemaError, match="allocation_scope and sharing_scope"):
+        MemorySpace.from_data(legacy)
 
 
 @pytest.mark.parametrize(

@@ -3,7 +3,8 @@
 
 import pytest
 
-from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
+from flagmega.runtime.states.gdn import create_gdn_state
 from flagmega.ir.ops.nn.recurrent.gdn_convolution import gated_delta_net_convolution
 from tests.codegen.triton.kernels.gdn_convolution.helpers import execute_convolution
 from tests.devices import is_nvidia_sm90

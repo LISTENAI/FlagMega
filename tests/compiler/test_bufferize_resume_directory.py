@@ -29,7 +29,7 @@ def reusable_graph():
 
 @pytest.mark.parametrize("initial,final", [("fast", "optimized"), ("optimized", "fast")])
 def test_change_level_resumes_complete_before_directory(tmp_path, monkeypatch, initial, final):
-    from flagmega.passes.auto_distributed import AutoDistributedPass
+    from flagmega.passes.distributed import AutoDistributedPass
     from flagmega.passes.tir.bufferize import FirstFitBufferAllocator, SATBufferAllocator
 
     dumps = tmp_path / "dumps"

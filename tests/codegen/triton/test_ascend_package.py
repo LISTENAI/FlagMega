@@ -46,9 +46,13 @@ def without_cann(name, *args, **kwargs):
     return original_import(name, *args, **kwargs)
 
 builtins.__import__ = without_cann
-from flagmega.codegen.triton.renderers.moe import ascend_q4_0_routed
-from flagmega.codegen.triton.renderers.quantized import ascend_shared_expert_planar, ascend_small_block_proj, ascend_vocab_gemv
-from flagmega.codegen.triton.renderers.residual import ascend_hc_prologue
+from flagmega.runtime.backends.triton.kernels.ascend.c220 import (
+    hc_prologue,
+    q4_0_routed,
+    shared_expert_planar,
+    small_block_proj,
+    vocab_gemv,
+)
 """], check=True)
 
 
@@ -202,8 +206,8 @@ def test_ascend_gdn_recurrence_matches_reference(tmp_path):
 
     from flagmega import ir
     from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-    from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
-    from tests.gdn.recurrent_helpers import recurrent_case
+    from flagmega.runtime.states.gdn import create_gdn_state
+    from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_case
 
     config, attrs, _, fixture = recurrent_case(tokens=1, dimension=64, qk_norm_mode="add", round_beta=False)
     config = replace(config, activation_dtype=ir.DType.FLOAT32)
@@ -237,7 +241,7 @@ def test_ascend_dsa_attention_matches_reference(tmp_path, head_dim, width, round
 
     from flagmega import ir
     from flagmega.evaluator import DictWeightResolver, TorchEvaluator, create_paged_attention_state
-    from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
+    from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 
     query_dtype = "bfloat16" if rounding == "online_bf16" else "float32"
     config = PagedAttentionStateConfig(1, 1, head_dim, block_size=32, num_blocks=2,
@@ -276,7 +280,7 @@ def test_ascend_qsa_ranking_matches_reference(tmp_path):
 
     from flagmega import ir
     from flagmega.evaluator import DictWeightResolver, TorchEvaluator, create_paged_attention_state
-    from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
+    from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 
     config = PagedAttentionStateConfig(1, 1, 32, block_size=32, num_blocks=2, cache_dtype=ir.DType.BFLOAT16)
 
@@ -353,7 +357,7 @@ def test_ascend_small_block_projection_masks_row_and_block_tails(tmp_path, encod
     import torch
 
     from flagmega import ir
-    from flagmega.ir.ops.math._quantized import BLOCK_BYTES, decode_native_rows
+    from flagmega.ir.formats.quantized import BLOCK_BYTES, decode_native_rows
     from tests.ir.ops.primitive_helpers import primitive_module
 
     n, k = 65, 96

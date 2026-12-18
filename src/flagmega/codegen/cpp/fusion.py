@@ -4,13 +4,12 @@
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import re
 
 from flagmega.codegen.cpp.expressions import register_cast, translate_register
 from flagmega.errors import CodegenError
-
 
 _TARGET = re.compile(r'^(?:pre_[a-z][a-z0-9_]*_[0-9]+|base_result|post_result_[0-9]+)$')
 

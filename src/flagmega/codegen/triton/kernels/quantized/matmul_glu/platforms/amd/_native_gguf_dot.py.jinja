@@ -1,4 +1,4 @@
-{% include "kernels/quantized/block_fp8/platforms/amd/_native_gguf.py.jinja" %}
+{% include "kernels/_shared/ggml/platforms/amd/_native_gguf.py.jinja" %}
 @triton.jit
 def _flagmega_iq4_xs_dot(source, weight, row_offsets, n_mask, K: tl.constexpr):
     return _flagmega_amd_native_rows(source, weight, row_offsets, n_mask, K, "IQ4_XS", {{ tn }})

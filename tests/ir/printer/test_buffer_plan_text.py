@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from flagmega.compiler import Compiler
 from flagmega import ir as fm
-from flagmega.ir.printer import script_source
+from flagmega.ir.serde.printer import script_source
 
 
 def _make_fp8_module():

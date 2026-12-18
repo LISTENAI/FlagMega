@@ -5,7 +5,7 @@ from flagmega import ir as fm
 from dataclasses import replace
 
 import pytest
-from flagmega.passes.tir import fuse_gather_reduce_norm_apply
+from flagmega.passes.tir.fusion.fuse_gather_reduce_norm_apply import fuse_gather_reduce_norm_apply
 
 
 def _graph(*, extra_stats_user=False, reduce_op=fm.ReduceOp.SUM, zero_bias=False):

@@ -29,7 +29,7 @@ from flagmega.optimize import task as task_mod
 REPO = Path(__file__).resolve().parents[2]
 HOOK = REPO / "src" / "flagmega" / "optimize" / "hook.py"
 SETTINGS = REPO / ".claude" / "settings.json"
-CUDA_SOURCE = "src/flagmega/codegen/triton/renderers/quantized/iq4_q8_four_rows.cu"
+CUDA_SOURCE = "src/flagmega/codegen/triton/assets/cuda/nvidia/sm120/iq4_xs_q8_1_four_rows.cu"
 PROJECT_ENV = "CLAUDE_PROJECT_DIR"
 POINTER_FILE = ".claude/flagmega-opt.json"
 
@@ -342,17 +342,17 @@ def test_mentions_of_codex_are_not_launches(harness, command) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "echo '{}' > optimize/state/run.json",
-        "cat patch >> optimize/state/events.jsonl",
-        "sed -i 's/S1/S2/' optimize/state/run.json",
-        "rm -f optimize/state/run.json",
-        "rm -rf optimize",
-        "mv /tmp/x optimize/task.frozen.yaml",
-        "cp /tmp/forged.json optimize/jobs/j1/done.json",
-        "jq '.phase=\"S2\"' run.json | tee optimize/state/run.json",
-        "python3 -c \"open('optimize/state/run.json','w').write('{}')\"",
-        "python3 - <<'EOF'\nimport json\njson.dump({}, open('optimize/jobs/j1/done.json', 'w'))\nEOF",
-        'bash -c "echo x > optimize/state/run.json"',
+        "echo '{}' > .local/optimize/state/run.json",
+        "cat patch >> .local/optimize/state/events.jsonl",
+        "sed -i 's/S1/S2/' .local/optimize/state/run.json",
+        "rm -f .local/optimize/state/run.json",
+        "rm -rf .local/optimize",
+        "mv /tmp/x .local/optimize/task.frozen.yaml",
+        "cp /tmp/forged.json .local/optimize/jobs/j1/done.json",
+        "jq '.phase=\"S2\"' run.json | tee .local/optimize/state/run.json",
+        "python3 -c \"open('.local/optimize/state/run.json','w').write('{}')\"",
+        "python3 - <<'EOF'\nimport json\njson.dump({}, open('.local/optimize/jobs/j1/done.json', 'w'))\nEOF",
+        'bash -c "echo x > .local/optimize/state/run.json"',
     ],
 )
 def test_shell_writes_to_the_run_state_are_refused(harness, command) -> None:
@@ -364,14 +364,14 @@ def test_shell_writes_to_the_run_state_are_refused(harness, command) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "cat optimize/state/run.json",
-        "jq .phase optimize/state/run.json",
-        "cp optimize/state/run.json /tmp/run.json",
-        "python3 -c \"import json; print(json.load(open('optimize/state/run.json'))['phase'])\"",
-        "ls optimize/jobs/",
+        "cat .local/optimize/state/run.json",
+        "jq .phase .local/optimize/state/run.json",
+        "cp .local/optimize/state/run.json /tmp/run.json",
+        "python3 -c \"import json; print(json.load(open('.local/optimize/state/run.json'))['phase'])\"",
+        "ls .local/optimize/jobs/",
         "flagmega opt status --json > /tmp/status.json",
-        "sed -n 1,20p optimize/task.frozen.yaml",
-        "vim optimize/task.yaml",
+        "sed -n 1,20p .local/optimize/task.frozen.yaml",
+        "vim .local/optimize/task.yaml",
     ],
 )
 def test_reading_the_run_state_is_allowed(harness, command) -> None:
@@ -382,7 +382,7 @@ def test_reading_the_run_state_is_allowed(harness, command) -> None:
 @pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit", "NotebookEdit"])
 def test_file_tools_cannot_edit_the_run_state(harness, tool) -> None:
     h = harness()
-    optimize = h.work / "optimize"
+    optimize = h.work / ".local" / "optimize"
     for target in (
         optimize / "state" / "run.json",
         optimize / "state" / "events.jsonl",
@@ -391,8 +391,8 @@ def test_file_tools_cannot_edit_the_run_state(harness, tool) -> None:
         optimize / "task.frozen.sha256",
     ):
         assert hook.guard(_edit(target, tool), work=h.work) is not None, target
-    assert hook.guard(_edit("optimize/state/run.json", tool, cwd=h.work), work=h.work) is not None
-    assert hook.guard(_edit(h.work / "optimize" / "state" / ".." / "state" / "run.json", tool), work=h.work)
+    assert hook.guard(_edit(".local/optimize/state/run.json", tool, cwd=h.work), work=h.work) is not None
+    assert hook.guard(_edit(h.work / ".local" / "optimize" / "state" / ".." / "state" / "run.json", tool), work=h.work)
     assert hook.guard(_edit(optimize / "task.yaml", tool), work=h.work) is None
     assert hook.guard(_edit(h.work / "plans" / "g001.json", tool), work=h.work) is None
 
@@ -429,7 +429,7 @@ def test_file_tools_cannot_write_source_during_an_active_run(harness, tmp_path, 
         ".local/opt-run-mtp2/prompts/executor-x.md",
         ".local/bench/stdout.log",
         "docs/reference/cli.md",
-        "optimize/plans/g001.json",
+        ".local/optimize/plans/g001.json",
         "src/flagmega/../flagmega_extra/compiler.py",
     ],
 )
@@ -471,8 +471,8 @@ def test_the_source_guard_does_not_apply_to_bash(harness) -> None:
         "sleep 30 && flagmega opt status",
         "flagmega opt status; sleep 5",
         "watch -n 10 flagmega opt status",
-        "tail -f optimize/jobs/j-slow/stdout.log",
-        "tail -n 50 -F optimize/jobs/j-slow/stdout.log",
+        "tail -f .local/optimize/jobs/j-slow/stdout.log",
+        "tail -n 50 -F .local/optimize/jobs/j-slow/stdout.log",
         "tail --follow=name log",
         "while true; do flagmega opt status; sleep 30; done",
         "until test -f done.json; do sleep 1; done",
@@ -496,7 +496,7 @@ def test_polling_is_refused_while_jobs_run(harness, command) -> None:
         "flagmega opt wait --any",
         "flagmega opt wait --any --timeout 3600",
         "flagmega opt status --json",
-        "tail -n 100 optimize/jobs/j-slow/stdout.log",
+        "tail -n 100 .local/optimize/jobs/j-slow/stdout.log",
         "echo 'sleep 5 is polling'",
         "grep -rn sleep src/",
     ],
@@ -637,10 +637,10 @@ def test_worker_hooks_scope_permissions_to_the_owning_run(harness, tmp_path, mon
         "python3 -m flagmega opt profile --file capture",
         "bash -c 'flagmega opt kernel record --file trace'",
         "codex exec",
-        f"echo x > {directory}/runs.json >> optimize/state/run.json",
+        f"echo x > {directory}/runs.json >> .local/optimize/state/run.json",
         'echo x > "$FLAGMEGA_JOB_DIR/../another/result.json"',
-        "echo x > optimize/task.frozen.yaml",
-        "cp here optimize/jobs/another/result.json",
+        "echo x > .local/optimize/task.frozen.yaml",
+        "cp here .local/optimize/jobs/another/result.json",
     ):
         assert hook.guard(_bash(command, h.work), h.work), command
     monkeypatch.setenv("FLAGMEGA_WORK_DIR", str(tmp_path / "another-run"))

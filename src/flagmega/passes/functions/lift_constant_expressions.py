@@ -15,9 +15,8 @@ from dataclasses import replace
 from flagmega.errors import IRVerificationError, StageError
 from flagmega.ir import DistributedType, IRModule, Node, PointerType, TensorType, TupleType, verify_module
 from flagmega.ir.ops.core import get_definition
-from flagmega.passes.constants import ConstnessAnalysis, require_constants_open
-
-from .graph import callee_first_functions, function_nodes
+from flagmega.passes.core.constants import ConstnessAnalysis, require_constants_open
+from flagmega.passes.functions.analysis.graph import callee_first_functions, function_nodes
 
 
 def _storage_value(value_type) -> bool:

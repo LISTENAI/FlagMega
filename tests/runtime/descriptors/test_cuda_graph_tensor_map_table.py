@@ -7,8 +7,9 @@ from weakref import ref
 
 import pytest
 
+from flagmega.runtime.programs import call_graph_runtime
 from flagmega.runtime import GeneratedTirCallGraphModule
-from flagmega.runtime import module as runtime_module
+from flagmega.runtime.core import module as runtime_module
 from tests.devices import is_nvidia_sm90
 
 from .helpers import table_spec
@@ -40,7 +41,7 @@ def test_cuda_graph_replays_external_tensor_map_bindings_on_sm90(monkeypatch):
         offsets = tl.arange(0, 64)
         tl.store(output + offsets, tl.load(output + offsets) + 1)
 
-    monkeypatch.setattr(runtime_module, "verify_buffer_plan", lambda _: object())
+    monkeypatch.setattr(call_graph_runtime, "verify_buffer_plan", lambda _: object())
     monkeypatch.delenv("FLAGMEGA_DISABLE_CUDA_GRAPH", raising=False)
     spec = table_spec(
         source="weight", dtype="float16", block_shape=(8, 8),

@@ -6,7 +6,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.passes import DataflowPass
-from flagmega.rules.ftt.vectorize.propagation.reshape import reshape_propagation_rules
+from flagmega.dialects.ftt.rules.vectorize.propagation.reshape import reshape_propagation_rules
 
 
 def _run(module):

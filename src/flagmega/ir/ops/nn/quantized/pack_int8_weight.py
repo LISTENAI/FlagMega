@@ -5,33 +5,7 @@
 from flagmega.errors import IRSchemaError, IRVerificationError
 from flagmega.ir import DType, TensorType, TupleType, tensor_type
 from flagmega.ir.ops.core import OpDefinition, attribute_parameter, get_definition, input_parameter, op_definition
-from flagmega.ir.type_pattern import is_tensor
-
-
-def quantize_int8_blocks(values, scale_dtype, rounding):
-    """Quantize FP32 blocks and return signed codes with their stored scales."""
-    import torch
-
-    amax = values.abs().amax(dim=-1, keepdim=True)
-    if rounding == "default":
-        scale = amax / 127.0
-        scale = torch.where(scale > 0, scale, 1.0)
-        codes = (values / scale).round().clamp(-127, 127)
-        return codes.to(torch.int8), scale.to(scale_dtype)
-
-    # Use FP32 division as in the converter, including at rounding ties.
-    scale = amax / values.new_full((), 127.0)
-    stored = scale.to(scale_dtype)
-    if rounding == "hc8":
-        scale = stored.float()
-    safe_scale = torch.where(scale > 0, scale, 1.0)
-    if rounding == "ggml_q8_0":
-        normalized = values * torch.reciprocal(safe_scale)
-        codes = normalized.sign() * (normalized.abs() + 0.5).floor()
-    else:
-        codes = (values / safe_scale).round().clamp(-127, 127)
-    codes = torch.where(scale > 0, codes, 0.0)
-    return codes.to(torch.int8), stored
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("nn.pack_int8_weight", namespace="nn", functional_name="pack_int8_weight",
@@ -85,33 +59,3 @@ class PackInt8Weight(OpDefinition):
         source = module.node_map[node.inputs[0]]
         if not get_definition(source.op).constant_source or source.inputs or not source.effect.is_pure:
             raise IRVerificationError("PackInt8Weight requires a constant weight source.", node_id=node.id)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        torch = context.torch
-        weight = cls.weight.read(arguments)
-        n, k = weight.shape
-        block = node.attrs["block_k"]
-        groups = -(-k // block)
-        codes = torch.empty((n, k), dtype=torch.uint8, device=weight.device)
-        scales = torch.empty((n, groups), dtype=getattr(torch, node.attrs.get("scale_dtype", "float32")),
-                             device=weight.device)
-        rows = max(1, (1 << 20) // (groups * block))
-        for first in range(0, n, rows):
-            last = min(n, first + rows)
-            source = weight[first:last].float()
-            if k % block:
-                source = torch.nn.functional.pad(source, (0, groups * block - k))
-            values = source.reshape(last - first, groups, block)
-            quantized, scale = quantize_int8_blocks(values, scales.dtype, node.attrs.get("rounding", "default"))
-            codes[first:last].copy_(quantized.view(torch.uint8).reshape(last - first, -1)[:, :k])
-            scales[first:last].copy_(scale.squeeze(-1))
-        if node.attrs.get("bit_planes"):
-            planes = []
-            for bits, shift in ((4, 4), (2, 2), (2, 0)):
-                group = 8 // bits
-                shifts = torch.arange(group, dtype=torch.uint8, device=weight.device) * bits
-                fields = (codes.reshape(n, k // group, group) >> shift) & ((1 << bits) - 1)
-                planes.append((fields << shifts).sum(-1, dtype=torch.int32).to(torch.uint8).flatten())
-            codes = torch.cat(planes).reshape(n, k)
-        return codes, scales

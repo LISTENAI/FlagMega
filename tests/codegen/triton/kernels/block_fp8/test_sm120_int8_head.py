@@ -8,7 +8,7 @@ import pytest
 @pytest.mark.parametrize("block_k", (128, 32))
 def test_three_plane_head_prunes_and_refines_tied_maximum(seeded, block_k):
     import torch
-    from flagmega.codegen.triton.microkernels.quantized.sm120_int8_head import (
+    from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.int8_head import (
         compact, max_blocks, project, screened_argmax, select_seeds,
     )
 

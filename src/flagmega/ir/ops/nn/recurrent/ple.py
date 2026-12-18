@@ -1,14 +1,22 @@
 # Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
 """PLE gating and stateful dilated depthwise convolution."""
 
 from math import isfinite
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, broadcast_ir_type, placement_of, tensor_of
-from flagmega.ir.model import DType, TupleType, tensor_type
-from flagmega.ir.ops.core import OpDefinition, attribute_parameter, input_parameter, op_definition, variadic_input_parameter
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.ir.core.model import DType, TupleType, tensor_type
+from flagmega.ir.ops.core import (
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    variadic_input_parameter,
+)
+from flagmega.ir.types.distributed_inference import all_broadcast, broadcast_ir_type, placement_of, tensor_of
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition("nn.ple_gate", namespace="nn", functional_name="ple_gate", display_name="NN.PLEGate")
@@ -23,13 +31,6 @@ class PleGate(OpDefinition):
         if placement_of(value) is not None and not all_broadcast(value):
             raise IRSchemaError("PLE gate requires replicated stream scores.")
         return value
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = arguments[0]
-        wide = value.float()
-        root = wide.sign() * wide.abs().clamp_min(1e-6).sqrt()
-        return root.to(value.dtype).sigmoid()
 
 
 
@@ -50,7 +51,9 @@ class PleShortConv(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs, attrs):
-        value_type, history_type, weight_type = (param.type_of(inputs) for param in (cls.value, cls.history, cls.weight))
+        value_type, history_type, weight_type = (
+            param.type_of(inputs) for param in (cls.value, cls.history, cls.weight)
+        )
         types = (value_type, history_type, weight_type, *cls.residuals.type_of(inputs))
         if placement_of(*types) is not None and not all(all_broadcast(item) for item in types):
             raise IRSchemaError("PLE convolution requires replicated inputs.")
@@ -68,18 +71,6 @@ class PleShortConv(OpDefinition):
         if any(residual.shape != value.shape for residual in residuals):
             raise IRSchemaError("PLE convolution residuals must match the stream value shape.")
         return TupleType((value_type, history_type))
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        torch = context.torch
-        value, history, weight, *residuals = arguments
-        window = torch.cat((history, value), dim=0)
-        tapped = window[::node.attrs["dilation"]].float().T
-        weighted = (tapped * weight[:, 0].float()).sum(dim=-1).to(value.dtype)
-        activated = torch.nn.functional.silu(weighted[None])
-        for residual in residuals:
-            activated = residual + activated
-        return activated, window[1:].contiguous()
 
 
 def _f32_shape(value):
@@ -134,14 +125,6 @@ class PleGroupedGate(OpDefinition):
         return _ple_result(types, (batch, groups))
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        key, query, key_scale, query_scale = arguments
-        key = key * (key.square().mean(dim=-1, keepdim=True) + node.attrs["key_epsilon"]).rsqrt()
-        query = query * (query.square().mean(dim=-1, keepdim=True) + node.attrs["query_epsilon"]).rsqrt()
-        dot = ((key * key_scale) * (query * query_scale)).sum(dim=-1) * node.attrs["dot_scale"]
-        return (dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).sigmoid()
-
-    @classmethod
     def materialize_numpy(cls, node, arguments, context):
         np = context.numpy
         key, query, key_scale, query_scale = arguments
@@ -175,13 +158,6 @@ class PleGatedNorm(OpDefinition):
             raise IRSchemaError("Grouped PLE norm gate, value and scale shapes are incompatible.")
         shape = (batch, groups * width)
         return _ple_result(types, shape, shape)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        gate, value, conv_scale = arguments
-        gated = gate.unsqueeze(-1) * value.unsqueeze(1)
-        norm = gated * (gated.square().mean(dim=-1, keepdim=True) + node.attrs["epsilon"]).rsqrt()
-        return gated.flatten(1), (norm * conv_scale).flatten(1)
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

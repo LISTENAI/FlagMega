@@ -13,7 +13,7 @@ from flagmega.compiler import Compiler
 from flagmega.codegen.triton import render_triton_package
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 from tests.codegen.triton.kernels.sparse_experts import helpers
 from tests.devices import is_nvidia_sm90
 

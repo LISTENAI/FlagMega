@@ -5,7 +5,7 @@
 import pytest
 
 from flagmega.ir import Placement, RefType, TupleType, tensor_type
-from flagmega.ir.distributed_inference import broadcast_ir_type
+from flagmega.ir.types.distributed_inference import broadcast_ir_type
 
 
 def _bank_ref():

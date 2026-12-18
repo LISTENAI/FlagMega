@@ -7,10 +7,10 @@ is resident at once, and an under-scheduled CTA can deadlock the barrier."""
 
 import pytest
 
-import flagmega.runtime.prepared as prepared_runtime
+import flagmega.runtime.core.prepared as prepared_runtime
 from flagmega.errors import RuntimeContractError
 from flagmega.runtime import ResourceContract
-from flagmega.runtime.module import _requires_grid_wide_sync
+from flagmega.runtime.core.module import _requires_grid_wide_sync
 
 
 class _IRModuleStub:

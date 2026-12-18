@@ -66,6 +66,12 @@ class _MeshTarget:
     def distributed_placements(self, module):
         return self._placements
 
+    def run_extension_stage(self, name, module):
+        from flagmega.dialects.ftt.passes.decompose_paged_attention import decompose_paged_attention
+
+        assert name == "decompose-paged-attention"
+        return decompose_paged_attention(module, self)
+
     def verify(self, module):
         return None
 
@@ -129,14 +135,14 @@ def test_plan_is_independent_of_the_runtime_context_length(context_length):
 
 
 def test_split_plan_refuses_to_plan_without_the_attention_work():
-    from flagmega.targets.pyftt import paged_attention_split_plan
+    from flagmega.targets.ftt.pyftt import paged_attention_split_plan
 
     with pytest.raises(TypeError, match="PagedAttentionWork"):
         paged_attention_split_plan(QWEN3_MESH, None)
 
 
 def test_module_work_carries_the_gqa_group_and_cache_geometry():
-    from flagmega.targets.pyftt import (
+    from flagmega.targets.ftt.pyftt import (
         PagedAttentionWork,
         paged_attention_work,
     )
@@ -154,7 +160,7 @@ def test_module_work_carries_the_gqa_group_and_cache_geometry():
 
 
 def test_split_plan_still_rejects_an_unusable_mesh():
-    from flagmega.targets.pyftt import (
+    from flagmega.targets.ftt.pyftt import (
         paged_attention_split_plan,
         paged_attention_work,
     )

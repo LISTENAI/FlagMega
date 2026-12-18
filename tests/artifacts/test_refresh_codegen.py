@@ -11,6 +11,7 @@ from jinja2 import ChoiceLoader, DictLoader
 from flagmega import ir as fm
 from flagmega.artifacts import load_artifact, write_artifact
 from flagmega.artifacts import module as artifact_module
+from flagmega.codegen.triton import backend as triton_backend
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
 from flagmega.compiler import Compiler
 from flagmega.errors import ArtifactError, CodegenError
@@ -77,7 +78,7 @@ def test_failed_refresh_keeps_the_previous_loadable_manifest(tmp_path, monkeypat
     def fail(*args, **kwargs):
         raise CodegenError("test rendering failure")
 
-    monkeypatch.setattr(artifact_module, "render_triton_package", fail)
+    monkeypatch.setattr(triton_backend, "render_triton_package", fail)
     with pytest.raises(CodegenError, match="test rendering failure"):
         artifact_module.refresh_artifact_codegen(root)
     assert (root / "artifact.json").read_bytes() == old_manifest
@@ -89,7 +90,7 @@ def test_refresh_rejects_modified_ir_before_rendering(tmp_path, monkeypatch):
     manifest = json.loads((root / "artifact.json").read_text())
     path = root / manifest["final_ir"]
     path.write_text(path.read_text() + "\n# changed IR\n")
-    monkeypatch.setattr(artifact_module, "render_triton_package", lambda *a, **k: pytest.fail("unchecked IR rendered"))
+    monkeypatch.setattr(triton_backend, "render_triton_package", lambda *a, **k: pytest.fail("unchecked IR rendered"))
     with pytest.raises(ArtifactError, match="ir.python"):
         artifact_module.refresh_artifact_codegen(root)
 
@@ -149,6 +150,31 @@ def test_kernel_refresh_rejects_an_edit_to_the_buffer_signature(tmp_path):
         artifact_module.refresh_artifact_codegen(root, kernel_rewrite=change_signature)
     assert (root / "artifact.json").read_bytes() == before
 
+
+def test_package_abi_is_required_and_verified(tmp_path):
+    from flagmega.abi.package.package_descriptor import ExecutionPackageDescriptor, describe_execution_package
+
+    root = artifact(tmp_path)
+    manifest, module = load_artifact(root)
+    section, = (section for section in manifest["sections"] if section["name"] == "abi.package")
+    assert section["kind"] == "abi.package/v1"
+    assert section["path"] == "package_abi.json"
+    sidecar = root / section["path"]
+    data = json.loads(sidecar.read_bytes())
+    assert ExecutionPackageDescriptor.from_data(data).to_data() == describe_execution_package(module).to_data()
+
+    payload = sidecar.read_bytes()
+    offset = payload.index(b"flagmega.execution-package-abi")
+    sidecar.write_bytes(payload[:offset] + b"F" + payload[offset + 1:])
+    with pytest.raises(ArtifactError, match="abi.package"):
+        load_artifact(root)
+
+    manifest.pop("package_abi")
+    manifest["sections"].remove(section)
+    (root / "artifact.json").write_text(json.dumps(manifest))
+    sidecar.unlink()
+    with pytest.raises(ArtifactError, match="package_abi"):
+        load_artifact(root)
 
 def test_refresh_rejects_an_ir_checkpoint_from_a_different_model_revision(tmp_path):
     root = artifact(tmp_path)

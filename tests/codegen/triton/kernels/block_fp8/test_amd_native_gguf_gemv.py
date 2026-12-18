@@ -114,7 +114,7 @@ def _amd_target():
 
 def _run(tmp_path, name, module, target, values, shape, dtype):
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
     runtime = load(_artifact(tmp_path, name, module, target), device="cuda:0")
     output = torch.full(shape, float("nan"), dtype=dtype, device="cuda")

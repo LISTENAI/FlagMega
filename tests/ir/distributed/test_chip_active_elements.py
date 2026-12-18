@@ -6,7 +6,7 @@ from math import prod
 
 import pytest
 from flagmega import ir as fm
-from flagmega.ir.local_shard import max_chip_active_elements
+from flagmega.ir.types.local_shard import max_chip_active_elements
 
 
 @pytest.mark.parametrize("levels", ("bbb", "cbb", "dbb", "bcb", "cdb"))

@@ -5,9 +5,11 @@
 from types import SimpleNamespace
 
 import pytest
-import flagmega.runtime.module as runtime_module
+import flagmega.runtime.core.module as runtime_module
 from flagmega.errors import ArtifactError
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.programs import call_graph_runtime
+from flagmega.runtime.backends.triton import runtime as triton_runtime
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
 from .helpers import single_spec
 from .test_call_graph_runtime_binding import _Prepared
@@ -23,7 +25,7 @@ class _WindowContext:
 
 
 def _runtime(monkeypatch, abi, *, lite=False, descriptor_name='weight_descriptor'):
-    monkeypatch.setattr(runtime_module, 'verify_buffer_plan', lambda module: object())
+    monkeypatch.setattr(call_graph_runtime, 'verify_buffer_plan', lambda module: object())
     names = ('device_mem_ptr', 'device_comm_ptr') if abi else ('device_dptr', )
     if abi == 'runtime-handles/v2':
         names = (*names, 'device_context_mode')
@@ -49,7 +51,7 @@ def _runtime(monkeypatch, abi, *, lite=False, descriptor_name='weight_descriptor
         captured.update(arguments=arguments, dynamic_indices=dynamic_indices)
         return prepared
 
-    monkeypatch.setattr(runtime_module, 'prepare_jit_kernel', prepare)
+    monkeypatch.setattr(triton_runtime, 'prepare_jit_kernel', prepare)
     return result, prepared, captured
 
 

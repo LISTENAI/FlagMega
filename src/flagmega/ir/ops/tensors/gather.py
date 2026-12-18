@@ -3,9 +3,7 @@
 """Runtime-index gathering along one axis (torch.gather semantics)."""
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.axis import normalize_axis
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import SBP, DistributedType, tensor_type
+from flagmega.ir.core.model import SBP, DistributedType, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -14,8 +12,10 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType
+from flagmega.ir.types.axis import normalize_axis
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("tensors.gather", namespace="tensors", functional_name="gather", display_name="Tensors.Gather")
@@ -69,15 +69,6 @@ class Gather(OpDefinition):
                 raise IRSchemaError("Gather requires broadcast value and indices; insert explicit Boxing.")
             return DistributedType(tensor_type(value.dtype, indices.shape), source.axis_policies, source.placement)
         return tensor_type(value.dtype, indices.shape)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        indices = cls.indices.read(arguments)
-        axis = int(node.attrs["axis"])
-        if indices.dtype in (context.torch_dtype(DType.INT32), ):
-            indices = indices.to(context.torch_dtype(DType.INT64))
-        return value.gather(axis, indices)
 
     @classmethod
     def cost(cls, node):

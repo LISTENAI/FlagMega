@@ -4,24 +4,10 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import (
-    all_broadcast,
-    placement_of,
-    split_policy,
-    tensor_of,
-)
-from flagmega.ir.distributed_type import SBPSplit, SplitStage, scale_split_units
-from flagmega.ir.model import (
-    DistributedType,
-    IRType,
-    Node,
-    SBP,
-    SBPPartial,
-    tensor_type,
-)
+from flagmega.ir.core.model import SBP, DistributedType, IRType, Node, SBPPartial, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -30,14 +16,18 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.tensors._k_major import (
-    parse_k_major_layout,
-    unpack_k_major_weight,
+from flagmega.ir.ops.math.matmul import (
+    SPLIT_K4_REDUCTION_ORDER,
+    normalize_output_data_type,
+    normalize_reduction_order,
+    validate_reduction_order,
 )
-from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.ir.ops.math.matmul_cost import projection_cost_factors
+from flagmega.ir.ops.tensors.k_major import parse_k_major_layout
 from flagmega.ir.types import DType
-from flagmega.ir.ops.math.matmul import SPLIT_K4_REDUCTION_ORDER, matmul_value, normalize_output_data_type, normalize_reduction_order, validate_reduction_order
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit, SplitStage, scale_split_units
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition(
@@ -103,7 +93,9 @@ class PackedDenseMatMul(OpDefinition):
         if lhs.shape[1].fixed_value != logical_k or lhs.dtype != weight.dtype:
             raise IRSchemaError(
                 "PackedDenseMatMul lhs dtype/K does not match the packed weight.")
-        output = tensor_type(DType(attrs.get("output_data_type") or lhs.dtype), (lhs.shape[0], logical_n), layout=lhs.layout)
+        output = tensor_type(
+            DType(attrs.get("output_data_type") or lhs.dtype), (lhs.shape[0], logical_n), layout=lhs.layout,
+        )
         placement = placement_of(lhs_type, weight_type)
         if placement is None:
             return output
@@ -184,18 +176,6 @@ class PackedDenseMatMul(OpDefinition):
         raise IRSchemaError(
             "Distributed PackedDenseMatMul requires replicated/output-split operands "
             "or aligned physical-K reduction splits.")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        lhs = cls.lhs.read(arguments)
-        packed = cls.weight.read(arguments)
-        weight = unpack_k_major_weight(
-            packed,
-            str(node.attrs["packed_layout"]),
-            node.attrs.get("logical_n"),
-        )
-        return matmul_value(lhs, weight.transpose(-2, -1), node.attrs.get("output_data_type"), context,
-                              reduction_order=node.attrs.get("reduction_order"))
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):

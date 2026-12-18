@@ -33,8 +33,8 @@ SCRIPT = Path(__file__).resolve()
 
 def build_graph(*, formed=False):
     from flagmega import ir
-    from flagmega.importer.qwen4_moe.decoder import hyper_inject, linear
-    from flagmega.ir.ops.math._quantized import BLOCK_BYTES
+    from flagmega.importer.models.qwen4_moe.decoder import hyper_inject, linear
+    from flagmega.ir.formats.quantized import BLOCK_BYTES
 
     class Moe(ir.Module):
         def forward(self):
@@ -231,7 +231,7 @@ def capture(artifact, args):
 
 def check(before, after):
     import torch
-    from flagmega.ir.ops.math._quantized import decode_native_rows
+    from flagmega.ir.formats.quantized import decode_native_rows
 
     weights, args = fixture()
     records = []
@@ -396,22 +396,22 @@ def main():
             "docs/reference/stages.md",
             "src/flagmega/codegen/triton/candidates/moe/staged_routing.py",
             "src/flagmega/codegen/triton/candidates/quantized/swiglu_block_scaled_matmul.py",
-            "src/flagmega/codegen/triton/renderers/residual/gated_residual_inject_renderer.py",
+            "src/flagmega/codegen/triton/renderers/residual/gated_residual_inject.py",
             "src/flagmega/codegen/triton/programs/kernel_programs.py",
             "src/flagmega/codegen/triton/kernels/residual/gated_residual_inject/platforms/ascend/c220/q4_0_planar.py.jinja",
             "src/flagmega/codegen/triton/kernels/moe/staged_routing/platforms/ascend/c220/vector_topk.py.jinja",
             "src/flagmega/codegen/triton/kernels/quantized/swiglu_block_scaled_matmul/platforms/ascend/c220/q4_0_planar.py.jinja",
-            "src/flagmega/codegen/triton/renderers/moe/routing_renderer.py",
-            "src/flagmega/codegen/triton/renderers/quantized/swiglu_block_scaled_matmul_renderer.py",
+            "src/flagmega/codegen/triton/renderers/moe/routing.py",
+            "src/flagmega/codegen/triton/renderers/quantized/block_fp8/swiglu.py",
             "src/flagmega/ir/functional.py",
             "src/flagmega/ir/ops/nn/residual/gated_residual_inject.py",
             "src/flagmega/ir/ops/nn/quantized/swiglu_block_scaled_matmul.py",
             "src/flagmega/passes/graph/residual/form_hyper_inject.py",
             "src/flagmega/passes/graph/residual/fuse_shared_expert_and_inject.py",
-            "src/flagmega/passes/tir/canonicalize_planar_q4_weights.py",
+            "src/flagmega/passes/tir/lowering/canonicalize_planar_q4_weights.py",
             "src/flagmega/stages.py",
             "src/flagmega/targets/ascend/machine.py",
-            "src/flagmega/targets/ascend_910.py",
+            "src/flagmega/targets/ascend/c220/target.py",
             "tests/compiler/test_ascend_moe_shared_inject.py",
             str(SCRIPT.relative_to(SCRIPT.parents[5])),
         ],

@@ -20,9 +20,9 @@ from dataclasses import replace
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir import IRModule, Node
-from flagmega.ir.parameter_bank import BankField, BankFieldProgram, ParameterBankSchema
-from flagmega.ir.region import is_region
-from flagmega.passes.functions.graph import function_nodes
+from flagmega.ir.core.graph_walk import function_nodes
+from flagmega.ir.core.region import is_region
+from flagmega.ir.schemas.parameter_bank import BankField, BankFieldProgram, ParameterBankSchema
 
 
 def absorb_bank_parameter_transforms(module: IRModule) -> IRModule:
@@ -121,6 +121,11 @@ def absorb_bank_parameter_transforms(module: IRModule) -> IRModule:
     bank_types = {value: schemas[bank].type for value, bank in bank_of_value.items() if bank in schemas}
     typed: list[Node] = []
     row_types: dict[str, ParameterBankSchema] = {}
+    _rewrite_bank_call_actuals(nodes, bank_types, typed, schemas, bank_of_value, row_types)
+    return replace(module, nodes=tuple(typed))
+
+
+def _rewrite_bank_call_actuals(nodes, bank_types, typed, schemas, bank_of_value, row_types):
     for node in nodes:
         if node.id in bank_types and node.op in {"builtin.var", "builtin.parameter_bank"}:
             typed.append(node if node.op == "builtin.parameter_bank"
@@ -136,7 +141,6 @@ def absorb_bank_parameter_transforms(module: IRModule) -> IRModule:
             typed.append(replace(node, type=schema.fields[int(node.attrs["index"])].type))
             continue
         typed.append(node)
-    return replace(module, nodes=tuple(typed))
 
 
 def _bank_by_value(module: IRModule, banks, region_names) -> dict[str, str]:

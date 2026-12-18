@@ -6,8 +6,8 @@ import torch
 
 from flagmega import ir
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.execution_mesh import ExecutionMesh, node_execution_mesh
-from flagmega.ir.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, node_execution_mesh
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.stages import _prepare_distribution
 from flagmega.targets import H800_SXM_132SM, NvidiaSm90Target
 from tests.passes.test_execution_domain_generalization import TOPOLOGIES, _projection

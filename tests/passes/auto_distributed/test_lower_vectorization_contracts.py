@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagmega.passes.distributed.policy import lower_vectorization_contracts
 
 
 def test_cloned_result_boundary_retains_its_exact_packed_compute_operands():

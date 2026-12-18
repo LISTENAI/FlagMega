@@ -6,14 +6,14 @@ import pytest
 import torch
 
 from flagmega import ir as fm
-from flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets
-from flagmega.evaluator.torch_backend import (
+from flagmega.evaluator.backends.numpy_backend import iter_numpy_materialized_constant_assets
+from flagmega.evaluator.backends.torch_backend import (
     CheckpointWeightResolver,
     iter_materialized_constant_assets,
     materialize_constant_assets,
 )
 from flagmega.importer import MemoryCheckpoint, TensorInfo
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 
 
 class CountedNodes(tuple):

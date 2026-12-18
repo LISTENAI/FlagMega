@@ -9,10 +9,10 @@ import pytest
 from flagmega import ir as fm
 from flagmega.errors import EvaluationError, IRSchemaError
 from flagmega.ir.ops.math.matmul import MatMul, matmul_value
-from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
-from flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
-from flagmega.ir.tir.serialization import tir_from_data, tir_to_data
-from flagmega.rules.ftt.vectorize.matmul import VectorizeMatMul
+from flagmega.dialects.ftt.ops.packed_matmul import PackedMatMul
+from flagmega.dialects.ftt.ops.matmul_norm_stats import MatMulNormStats
+from flagmega.ir.tir.serde_verify.serialization import tir_from_data, tir_to_data
+from flagmega.dialects.ftt.rules.vectorize.matmul import VectorizeMatMul
 
 ORDER = "split_k4_k32_mma_k16_pairtree"
 
@@ -163,7 +163,7 @@ def test_unimplemented_semantic_families_do_not_inherit_new_order(op, attrs):
 
 
 def test_expert_normalizer_does_not_silently_accept_split_order():
-    from flagmega.ir.ops.nn.moe._sparse_experts import normalize_projection_order
+    from flagmega.ir.ops.nn.moe.sparse_experts_common import normalize_projection_order
     with pytest.raises(IRSchemaError, match="reduction_order"):
         normalize_projection_order({"reduction_order": ORDER})
 
@@ -189,7 +189,7 @@ def _logical_weight_module():
 @pytest.mark.parametrize("vectorized", [False, True])
 def test_normal_packing_preserves_order_on_both_scalar_and_vectorized_routes(tmp_path, vectorized):
     from flagmega.compiler import Compiler
-    from flagmega.rules.ftt.packing import FttPackingPolicy
+    from flagmega.dialects.ftt.rules.promote_packing import FttPackingPolicy
     from flagmega.targets import NvidiaSm90Target
     module = _logical_weight_module()
     if vectorized:
@@ -208,10 +208,10 @@ def test_normal_packing_preserves_order_on_both_scalar_and_vectorized_routes(tmp
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_actual_distribution_provider_keeps_complete_k(packed):
-    from flagmega.passes.auto_distributed import DistributedCandidateContext
-    from flagmega.passes.auto_distributed.providers import MatMulCandidateProvider
-    from flagmega.passes.auto_distributed.packed_matmul_provider import PackedMatMulCandidateProvider
-    from flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+    from flagmega.passes.distributed import DistributedCandidateContext
+    from flagmega.passes.distributed.providers.registry import MatMulCandidateProvider
+    from flagmega.passes.distributed.providers.matmul import PackedMatMulCandidateProvider
+    from flagmega.targets.ftt.pyftt_split import PyFttDistributedSplitCandidateProvider
     args = operands(packed=packed)
     definition = PackedMatMul if packed else MatMul
     prepared = definition.prepare(args, {"reduction_order": ORDER, **({} if packed else {"transpose_b": True})})
@@ -231,7 +231,7 @@ def test_actual_distribution_provider_keeps_complete_k(packed):
 
 @pytest.mark.parametrize("export_projection", [False, True])
 def test_existing_norm_stats_fusion_preserves_order_and_shared_result_boundary(export_projection):
-    from flagmega.passes.graph.norm.norm_stats import lower_add_norm_stats
+    from flagmega.passes.graph.norm.form_norm_stats import lower_add_norm_stats
 
     class Module(fm.Module):
 

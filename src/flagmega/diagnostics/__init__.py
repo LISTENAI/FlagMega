@@ -3,12 +3,12 @@
 
 from flagmega.diagnostics.dump import (
     ArtifactRecord,
+    Dumper,
     DumpFlags,
-    FunctionDump,
     DumpManager,
     DumpRecord,
     DumpScope,
-    Dumper,
+    FunctionDump,
     ModuleDump,
     dump_flags_text,
     parse_dump_flags,

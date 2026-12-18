@@ -82,7 +82,7 @@ def test_intrinsic_collective_dependency_must_remain_synchronized():
 
 
 def test_a_required_collective_cut_does_not_add_an_unhelpful_reuse_preference():
-    from flagmega.passes.tir.bufferize.reuse_preferences import collect_reuse_preferences
+    from flagmega.passes.tir.bufferize.allocators.reuse_preferences import collect_reuse_preferences
 
     module, options = _case(intrinsic=True)
     baseline = BufferPlanner(module, options).run()
@@ -132,7 +132,7 @@ def _emitted_barriers(scopes):
 def test_memory_dominance_uses_emitted_rendezvous(monkeypatch, before_scopes, after_scopes, accepted):
     from flagmega.ir.bufferization import MemorySynchronizationPlan, SynchronizationEvent
     from flagmega.passes.tir.bufferize import synchronization
-    from flagmega.passes.tir.bufferize.reuse_preferences import dominates_memory_schedule
+    from flagmega.passes.tir.bufferize.allocators.reuse_preferences import dominates_memory_schedule
 
     module, options = _case()
     baseline = BufferPlanner(module, options).run()

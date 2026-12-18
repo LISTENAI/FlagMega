@@ -1,6 +1,6 @@
 # flagmega-kernel: hc_pre_norm/norm_down_gate platform=ascend
 {% import "entrypoints/_common.py.jinja" as entry with context %}
-from flagmega.codegen.triton.renderers.residual.ascend_hc_prologue import norm_down_gate as _flagmega_hc_norm_down_gate
+from flagmega.runtime.backends.triton.kernels.ascend.c220.hc_prologue import norm_down_gate as _flagmega_hc_norm_down_gate
 
 {% for call in render_calls if call.family == "hc_pre_norm" and call.variant == "norm_down_gate" %}
 {{ entry.kernel_decorator(call, prefer_inline=True) }}

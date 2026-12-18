@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 import torch
 from triton.testing import do_bench_cudagraph
 
-from flagmega.ir.ops.nn.quantized.pack_int8_weight import quantize_int8_blocks
+from flagmega.evaluator.providers.nn.quantized import quantize_int8_blocks
 
 
 TEMPLATE = (Path(__file__).resolve().parents[5] / "src/flagmega/codegen/triton/kernels/quantized/block_fp8"

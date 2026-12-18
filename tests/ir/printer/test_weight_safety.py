@@ -7,7 +7,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.ir.ops.core import get_definition
-from flagmega.ir.printer import il_source, script_source
+from flagmega.ir.serde.printer import il_source, script_source
 from flagmega.passes import freeze_constant_islands
 from .test_weights_section import weight_chain_module
 

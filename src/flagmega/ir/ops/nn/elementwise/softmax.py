@@ -3,12 +3,19 @@
 """Softmax on a materialized axis, accumulating in FP32."""
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType, SBP
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.axis import normalize_axis
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.core.model import SBP, DistributedType
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
 from flagmega.ir.types import DType
+from flagmega.ir.types.axis import normalize_axis
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("nn.softmax", namespace="nn", functional_name="softmax", display_name="NN.Softmax")
@@ -35,11 +42,6 @@ class Softmax(OpDefinition):
                                                     or source.axis_policies[axis] != SBP.broadcast()):
             raise IRSchemaError("Softmax requires a materialized broadcast reduction axis.")
         return source
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        return value.float().softmax(dim=node.attrs["axis"]).to(value.dtype)
 
     @classmethod
     def cost(cls, node):

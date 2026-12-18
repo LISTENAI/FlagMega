@@ -12,13 +12,15 @@ There is deliberately no source generator, IoC container or assembly scan.
 from __future__ import annotations
 
 import keyword
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import product
 from math import prod
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from threading import RLock
+from typing import TYPE_CHECKING, Any
 
 from flagmega.errors import (
     EvaluationError,
@@ -26,22 +28,24 @@ from flagmega.errors import (
     IRVerificationError,
     NumpyMaterializationUnsupported,
 )
-from flagmega.ir.memory_effect import (
-    MemoryEffect,
-    memory_effect as normalize_memory_effect,
-)
-from flagmega.ir.model import (
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.memory_effect import memory_effect as normalize_memory_effect
+from flagmega.ir.core.model import (
+    PURE,
     Effect,
     IRModule,
     IRType,
     Node,
-    PURE,
     TensorType,
     canonical_attributes,
     contains_distributed,
     logical_type,
 )
-from flagmega.ir.type_pattern import TypePattern, is_ir_type
+from flagmega.ir.types.type_pattern import TypePattern, is_ir_type
+
+if TYPE_CHECKING:
+    from flagmega.contracts.evaluator import EvaluateDispatcher
+
 
 
 def context_independent_verifier(function):
@@ -368,6 +372,58 @@ class PreparedCall:
 _ACTIVE_BUILDER: ContextVar[Any | None] = ContextVar("flagmega_active_ir_builder", default=None)
 _DEFINITIONS: dict[str, type[OpDefinition]] = {}
 _FUNCTIONALS: dict[tuple[str, str], type[OpDefinition]] = {}
+_EVALUATE_DISPATCHER: EvaluateDispatcher | None = None
+_EVALUATOR_LOADER: Callable[[], None] | None = None
+_EVALUATION_HELPERS: dict[str, Callable[..., Any]] = {}
+_REGISTRATION_LISTENERS: list[Callable[[type[OpDefinition]], None]] = []
+_DIALECT_OPS_BOOTSTRAPPERS: list[Callable[[], None]] = []
+_DIALECT_OPS_LOCK = RLock()
+_DIALECT_OPS_BOOTSTRAPPED = False
+_DIALECT_OPS_BOOTSTRAPPING = False
+
+
+def set_evaluate_dispatcher(dispatcher: EvaluateDispatcher) -> None:
+    global _EVALUATE_DISPATCHER
+    _EVALUATE_DISPATCHER = dispatcher
+
+
+def register_evaluator_loader(loader: Callable[[], None]) -> None:
+    global _EVALUATOR_LOADER
+    _EVALUATOR_LOADER = loader
+
+
+def get_evaluate_dispatcher() -> EvaluateDispatcher | None:
+    if _EVALUATE_DISPATCHER is None and _EVALUATOR_LOADER is not None:
+        _EVALUATOR_LOADER()
+    return _EVALUATE_DISPATCHER
+
+
+def register_evaluation_helper(name: str, helper: Callable[..., Any]) -> None:
+    _EVALUATION_HELPERS[name] = helper
+
+
+def get_evaluation_helper(name: str) -> Callable[..., Any]:
+    if name not in _EVALUATION_HELPERS:
+        ensure_dialect_ops()
+    if name not in _EVALUATION_HELPERS:
+        get_evaluate_dispatcher()
+    if name not in _EVALUATION_HELPERS:
+        raise EvaluationError(f"No reference implementation is registered for {name!r}.")
+    return _EVALUATION_HELPERS[name]
+
+
+def register_op_listener(listener: Callable[[type[OpDefinition]], None]) -> None:
+    if listener not in _REGISTRATION_LISTENERS:
+        _REGISTRATION_LISTENERS.append(listener)
+
+
+def register_dialect_ops_bootstrapper(loader: Callable[[], None]) -> None:
+    global _DIALECT_OPS_BOOTSTRAPPED
+    with _DIALECT_OPS_LOCK:
+        if loader not in _DIALECT_OPS_BOOTSTRAPPERS:
+            _DIALECT_OPS_BOOTSTRAPPERS.append(loader)
+            _DIALECT_OPS_BOOTSTRAPPED = False
+
 
 
 @contextmanager
@@ -413,12 +469,35 @@ class OpDefinition:
     # non-owning views reference. Constructing the view does not access data;
     # function outlining can place it at the caller's storage boundary.
     reference_view_input_parameters: tuple[ParameterInfo, ...] = ()
+    functional_signature = None
+    functional_optional_operand: str | None = None
+    pattern_type_parameter: str | None = None
+    pattern_effect_parameter = False
     deterministic = True
     # Ordinary tensor operations can be evaluated independently on an
     # all-broadcast placement. Representation-changing distributed operators
     # override this because their result intentionally leaves the distributed
     # type domain.
     supports_broadcast_lifting = True
+
+    @classmethod
+    def construct_functional(cls, *operands, **attributes) -> Node:
+        optional = cls.functional_optional_operand
+        if optional is not None and len(operands) == len(cls.input_parameters) and operands[-1] is None:
+            operands = operands[:-1]
+        return cls.construct(*operands, **attributes)
+
+    @classmethod
+    def pattern_condition(cls, attrs, condition):
+        return condition
+
+    @classmethod
+    def pattern_attributes(cls, attrs):
+        return attrs
+
+    @classmethod
+    def normalize_pattern_attr(cls, name: str, value: Any) -> Any:
+        return value
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):
@@ -484,16 +563,12 @@ class OpDefinition:
             direct_error = error
             result = None
 
-        from flagmega.ir.distributed_inference import (
-            broadcast_ir_type,
-            broadcast_placement_of,
-        )
+        from flagmega.ir.types.distributed_inference import broadcast_ir_type, broadcast_placement_of
 
-        placement = broadcast_placement_of(*(value.type for value in inputs)) if cls.supports_broadcast_lifting else None
-        if (
-            placement is not None
-            and (result is None or not contains_distributed(result))
-        ):
+        placement = (
+            broadcast_placement_of(*(value.type for value in inputs)) if cls.supports_broadcast_lifting else None
+        )
+        if placement is not None and (result is None or not contains_distributed(result)):
             logical_inputs = tuple(
                 Node(
                     id=value.id,
@@ -506,7 +581,7 @@ class OpDefinition:
                 )
                 for value in inputs
             )
-            from flagmega.ir.op_fusion import semantic_inputs
+            from flagmega.ir.fusion.op_fusion import semantic_inputs
             cls.verify_parameter_types(semantic_inputs(cls, logical_inputs, attrs))
             logical_result = cls.infer_type(logical_inputs, attrs)
             return broadcast_ir_type(logical_result, placement)
@@ -536,6 +611,12 @@ class OpDefinition:
                 if take < 0:
                     take = 0
                 candidates, remaining = remaining[:take], remaining[take:]
+                if parameter.name == cls.functional_optional_operand and parameter.name in values:
+                    if candidates:
+                        raise IRSchemaError(f"Input {parameter.name!r} was provided twice.")
+                    optional = values.pop(parameter.name)
+                    if optional is not None:
+                        candidates.append(optional)
                 if any(not isinstance(value, Node) for value in candidates):
                     raise IRSchemaError(f"F.{cls.namespace}.{cls.functional_name} variadic inputs must be IR nodes.")
                 for candidate in candidates:
@@ -641,7 +722,7 @@ class OpDefinition:
             if distributed_semantic:
                 actual_error: Exception | None = None
                 try:
-                    from flagmega.ir.op_fusion import semantic_inputs
+                    from flagmega.ir.fusion.op_fusion import semantic_inputs
                     cls.verify_parameter_types(semantic_inputs(cls, inputs, attrs))
                     distributed_type = cls.infer_call_type(inputs, attrs)
                     distributed_effect = cls.infer_effect(inputs, attrs)
@@ -659,7 +740,9 @@ class OpDefinition:
                     if actual_error is not None:
                         detail = str(actual_error)
                     raise IRSchemaError(
-                        f"{node.op} distributed candidate {node.metadata['distributed_candidate']!r} is illegal: {detail}.")
+                        f"{node.op} distributed candidate {node.metadata['distributed_candidate']!r} is illegal: "
+                        f"{detail}."
+                    )
             if distributed_semantic:
                 logical_inputs = tuple(
                     Node(
@@ -673,12 +756,12 @@ class OpDefinition:
                     )
                     for value in inputs
                 )
-                from flagmega.ir.op_fusion import semantic_inputs
+                from flagmega.ir.fusion.op_fusion import semantic_inputs
                 cls.verify_parameter_types(semantic_inputs(cls, logical_inputs, attrs))
                 inferred_type = cls.infer_type(logical_inputs, attrs)
                 inferred_effect = cls.infer_effect(logical_inputs, attrs)
             elif not distributed_inferred:
-                from flagmega.ir.op_fusion import semantic_inputs
+                from flagmega.ir.fusion.op_fusion import semantic_inputs
                 cls.verify_parameter_types(semantic_inputs(cls, inputs, attrs))
                 inferred_type = cls.infer_type(inputs, attrs)
                 inferred_effect = cls.infer_effect(inputs, attrs)
@@ -724,7 +807,10 @@ class OpDefinition:
 
     @classmethod
     def evaluate(cls, node: Node, arguments: Sequence[Any], context: Any) -> Any:
-        raise EvaluationError(f"Torch evaluator does not support op {node.op!r}.", node_id=node.id)
+        dispatcher = get_evaluate_dispatcher()
+        if dispatcher is not None and dispatcher.supports_op(cls.op_name):
+            return dispatcher.evaluate_op(cls.op_name, node, arguments, context)
+        raise EvaluationError(f"Torch evaluator does not support op {cls.op_name!r}.", node_id=node.id)
 
     @classmethod
     def visit(cls, node: Node, visitor: object) -> object:
@@ -881,51 +967,13 @@ def op_definition(
             )
             if parameter.kind == ParameterKind.INPUT and not parameter.variadic:
                 input_index += 1
-        inplace_input_parameters = tuple(
-            definition.__dict__.get("inplace_input_parameters", ())
-        )
-        if any(
-            parameter not in input_parameters or parameter.variadic
-            for parameter in inplace_input_parameters
-        ):
-            raise TypeError(
-                f"Op {op_name!r} inplace_input_parameters must contain its own "
-                "non-variadic input ParameterInfo fields."
-            )
-        inplace_output_parameters = tuple(
-            definition.__dict__.get("inplace_output_parameters", ())
-        )
-        if any(
-            parameter is not None
-            and (parameter not in input_parameters or parameter.variadic)
-            for parameter in inplace_output_parameters
-        ):
-            raise TypeError(
-                f"Op {op_name!r} inplace_output_parameters must contain None or "
-                "its own non-variadic input ParameterInfo fields."
-            )
-        byte_preserving_input_parameters = tuple(
-            definition.__dict__.get("byte_preserving_input_parameters", ())
-        )
-        reference_view_input_parameters = tuple(
-            definition.__dict__.get("reference_view_input_parameters", ())
-        )
-        if (len(set(reference_view_input_parameters)) != len(reference_view_input_parameters) or any(
-                parameter not in input_parameters or parameter.variadic or parameter.memory_effect != MemoryEffect.NONE
-                for parameter in reference_view_input_parameters)):
-            raise TypeError(f"Op {op_name!r} reference_view_input_parameters must contain unique own "
-                            "non-variadic input ParameterInfo fields without data access.")
-        result_memory_effects = tuple(definition.result_memory_effects)
-        if any(not isinstance(effect, MemoryEffect) for effect in result_memory_effects):
-            raise TypeError(f"Op {op_name!r} result_memory_effects must be typed MemoryEffects.")
-        if len(byte_preserving_input_parameters) > 1 or any(
-            parameter not in input_parameters or parameter.variadic
-            for parameter in byte_preserving_input_parameters
-        ):
-            raise TypeError(
-                f"Op {op_name!r} byte_preserving_input_parameters must contain "
-                "at most one of its own non-variadic input ParameterInfo fields."
-            )
+        (
+            inplace_input_parameters,
+            inplace_output_parameters,
+            byte_preserving_input_parameters,
+            reference_view_input_parameters,
+            result_memory_effects,
+        ) = _verify_parameter_storage_contracts(definition, input_parameters, op_name)
         definition.op_name = op_name
         definition.namespace = namespace
         definition.functional_name = functional_name
@@ -938,7 +986,7 @@ def op_definition(
         definition.result_memory_effects = result_memory_effects
         definition.byte_preserving_input_parameters = byte_preserving_input_parameters
         definition.reference_view_input_parameters = reference_view_input_parameters
-        from flagmega.ir.op_fusion import install_op_fusion
+        from flagmega.ir.fusion.op_fusion import install_op_fusion
         install_op_fusion(definition)
         _DEFINITIONS[op_name] = definition
         if namespace is not None and functional_name is not None:
@@ -946,25 +994,84 @@ def op_definition(
             if key in _FUNCTIONALS:
                 raise ValueError(f"Functional constructor F.{namespace}.{functional_name} is already registered.")
             _FUNCTIONALS[key] = definition
+        for listener in tuple(_REGISTRATION_LISTENERS):
+            listener(definition)
         return definition
 
     return decorate
 
+
+def _verify_parameter_storage_contracts(definition, input_parameters, op_name):
+    inplace_input_parameters = tuple(
+        definition.__dict__.get("inplace_input_parameters", ())
+    )
+    if any(
+        parameter not in input_parameters or parameter.variadic
+        for parameter in inplace_input_parameters
+    ):
+        raise TypeError(
+            f"Op {op_name!r} inplace_input_parameters must contain its own "
+            "non-variadic input ParameterInfo fields."
+        )
+    inplace_output_parameters = tuple(
+        definition.__dict__.get("inplace_output_parameters", ())
+    )
+    if any(
+        parameter is not None
+        and (parameter not in input_parameters or parameter.variadic)
+        for parameter in inplace_output_parameters
+    ):
+        raise TypeError(
+            f"Op {op_name!r} inplace_output_parameters must contain None or "
+            "its own non-variadic input ParameterInfo fields."
+        )
+    byte_preserving_input_parameters = tuple(
+        definition.__dict__.get("byte_preserving_input_parameters", ())
+    )
+    reference_view_input_parameters = tuple(
+        definition.__dict__.get("reference_view_input_parameters", ())
+    )
+    if (len(set(reference_view_input_parameters)) != len(reference_view_input_parameters) or any(
+            parameter not in input_parameters or parameter.variadic or parameter.memory_effect != MemoryEffect.NONE
+            for parameter in reference_view_input_parameters)):
+        raise TypeError(f"Op {op_name!r} reference_view_input_parameters must contain unique own "
+                        "non-variadic input ParameterInfo fields without data access.")
+    result_memory_effects = tuple(definition.result_memory_effects)
+    if any(not isinstance(effect, MemoryEffect) for effect in result_memory_effects):
+        raise TypeError(f"Op {op_name!r} result_memory_effects must be typed MemoryEffects.")
+    if len(byte_preserving_input_parameters) > 1 or any(
+        parameter not in input_parameters or parameter.variadic
+        for parameter in byte_preserving_input_parameters
+    ):
+        raise TypeError(
+            f"Op {op_name!r} byte_preserving_input_parameters must contain "
+            "at most one of its own non-variadic input ParameterInfo fields."
+        )
+    return (
+        inplace_input_parameters,
+        inplace_output_parameters,
+        byte_preserving_input_parameters,
+        reference_view_input_parameters,
+        result_memory_effects,
+    )
+
+
 def get_definition(op_name: str) -> type[OpDefinition]:
-    _ensure_registered()
+    ensure_dialect_ops()
     try:
         return _DEFINITIONS[op_name]
     except KeyError as error:
         raise KeyError(f"No FlagMega op definition is registered for {op_name!r}.") from error
 
 
-def definitions() -> tuple[type[OpDefinition], ...]:
-    _ensure_registered()
+def definitions(*, load_dialects: bool = True) -> tuple[type[OpDefinition], ...]:
+    if load_dialects:
+        ensure_dialect_ops()
     return tuple(_DEFINITIONS.values())
 
 
 def functional_definition(namespace: str, name: str) -> type[OpDefinition]:
-    _ensure_registered()
+    ensure_dialect_ops()
     try:
         return _FUNCTIONALS[(namespace, name)]
     except KeyError as error:
@@ -998,8 +1105,8 @@ def tensor_nbytes(value: TensorType) -> int | None:
 
 
 def _local_cost_type(value: IRType) -> IRType:
-    from flagmega.ir.distributed_type import local_tensor_type
-    from flagmega.ir.model import DistributedType, TupleType
+    from flagmega.ir.core.model import DistributedType, TupleType
+    from flagmega.ir.types.distributed_type import local_tensor_type
 
     if isinstance(value, DistributedType):
         return local_tensor_type(value)
@@ -1008,10 +1115,21 @@ def _local_cost_type(value: IRType) -> IRType:
     return value
 
 
-def _ensure_registered() -> None:
+def ensure_dialect_ops() -> None:
     from flagmega.ir.ops import ensure_registered
 
     ensure_registered()
+    global _DIALECT_OPS_BOOTSTRAPPED, _DIALECT_OPS_BOOTSTRAPPING
+    with _DIALECT_OPS_LOCK:
+        if _DIALECT_OPS_BOOTSTRAPPED or _DIALECT_OPS_BOOTSTRAPPING or not _DIALECT_OPS_BOOTSTRAPPERS:
+            return
+        _DIALECT_OPS_BOOTSTRAPPING = True
+        try:
+            for loader in tuple(_DIALECT_OPS_BOOTSTRAPPERS):
+                loader()
+            _DIALECT_OPS_BOOTSTRAPPED = True
+        finally:
+            _DIALECT_OPS_BOOTSTRAPPING = False
 
 
 __all__ = [

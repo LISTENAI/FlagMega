@@ -5,9 +5,9 @@
 from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
-from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
+from flagmega.runtime.states.gdn import create_gdn_state
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
 
 def execute_recurrent(tmp_path, torch, config, attrs, types, values, *, local_z=True, local_result=True, placement=None,

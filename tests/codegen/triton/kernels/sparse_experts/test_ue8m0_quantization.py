@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Actual routed-expert quantization, packed lanes and scale groups on SM90."""
 
+from tests.compiler_host import compiler_for_target
+
 import importlib.util
 from dataclasses import replace
 
@@ -10,7 +12,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
 from flagmega.compiler import Compiler
-from flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
+from flagmega.ir.formats.ue8m0 import ue8m0_quantize
 from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 
@@ -141,8 +143,7 @@ def test_quantization_group_can_span_multiple_compute_tiles(tmp_path, monkeypatc
         from tests.codegen.triton.kernels.sparse_experts import helpers
         from tests.codegen.triton.kernels.sparse_experts.test_pipeline import pipeline_target
 
-        compiler = Compiler()
-        compiler.target = pipeline_target()
+        compiler = compiler_for_target(pipeline_target())
         monkeypatch.setattr(helpers, "Compiler", lambda: compiler)
     module = stage_module(definition, dtype="bfloat16",
                           weight_dtype="bfloat16" if implementation == "pipeline" else "float8_e4m3fn",

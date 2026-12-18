@@ -179,7 +179,7 @@ def test_frozen_python_ir_is_editable_and_recomputes_recipe_fingerprint(tmp_path
 
 
 def test_thaw_retains_metadata_edits_that_python_equality_considers_equal():
-    from flagmega.passes.constants import thaw_constant_islands
+    from flagmega.passes.core.constants import thaw_constant_islands
 
     original = _shared_island_module()
     original = replace(

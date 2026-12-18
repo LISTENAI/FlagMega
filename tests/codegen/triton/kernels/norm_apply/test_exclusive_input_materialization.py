@@ -14,16 +14,11 @@ from tests.devices import has_nvidia_sm90_devices
 def exclusive_norm_module(lanes):
     from flagmega import ir as fm
     from flagmega.compiler import Compiler
-    from flagmega.passes.auto_distributed import (
-        DistributedReshardRealization as Realization, )
-    from flagmega.passes.auto_distributed import (
-        DistributedReshardRealizationContext as Context, )
-    from flagmega.passes.auto_distributed import (
-        DistributedReshardSourceKind as Source, )
-    from flagmega.passes.auto_distributed import (
-        DistributedReshardUsageKind as Usage, )
-    from flagmega.passes.auto_distributed import (
-        PyFttDistributedReshardRealizationPolicy, )
+    from flagmega.passes.distributed import DistributedReshardRealization as Realization
+    from flagmega.passes.distributed import DistributedReshardRealizationContext as Context
+    from flagmega.passes.distributed import DistributedReshardSourceKind as Source
+    from flagmega.passes.distributed import DistributedReshardUsageKind as Usage
+    from flagmega.passes.distributed import PyFttDistributedReshardRealizationPolicy
 
     mesh = fm.Placement((2, 2, 2), "cyx", "cbb")
     x_type = fm.tensor_type("bfloat16", (1, 128))

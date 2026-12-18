@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Synchronous generation with exact token-prefix cache reuse."""
 
-from dataclasses import dataclass
 import time
+from dataclasses import dataclass
 
 from .metrics import GenerationMetrics
 
@@ -32,7 +32,11 @@ class TextGenerationEngine:
         self.backend = backend
         self.eos_token_ids = frozenset(eos_token_ids)
         self.capacity = backend.capacity if context_size is None else context_size
-        if isinstance(self.capacity, bool) or not isinstance(self.capacity, int) or not 0 < self.capacity <= backend.capacity:
+        if (
+            isinstance(self.capacity, bool)
+            or not isinstance(self.capacity, int)
+            or not 0 < self.capacity <= backend.capacity
+        ):
             raise ValueError("Context size must fit the artifact cache capacity")
         if any(isinstance(t, bool) or not isinstance(t, int) or not 0 <= t < backend.vocab_size
                for t in self.eos_token_ids):
@@ -68,7 +72,8 @@ class TextGenerationEngine:
         self._generating = True
         try:
             common = 0
-            for actual, requested in zip(self._consumed, prompt):
+            overlap = min(len(self._consumed), len(prompt))
+            for actual, requested in zip(self._consumed[:overlap], prompt[:overlap], strict=True):
                 if actual != requested:
                     break
                 common += 1
@@ -91,6 +96,7 @@ class TextGenerationEngine:
             prefill_ms = (time.perf_counter() - prefill_started) * 1000
             generated, intervals = [], []
             reason = "length"
+            previous = started
             for index in range(max_new_tokens):
                 if index:
                     self.backend.append(generated[-1])

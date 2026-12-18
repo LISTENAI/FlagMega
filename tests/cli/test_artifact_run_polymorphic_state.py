@@ -1,3 +1,5 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 import json
 from types import SimpleNamespace
 
@@ -5,8 +7,8 @@ import pytest
 import torch
 
 from flagmega import cli
-from flagmega.runtime.host_staging import GeneratedHostStagedDecodeModule
-from flagmega.runtime.module import (
+from flagmega.runtime.memory.host_staging import GeneratedHostStagedDecodeModule
+from flagmega.runtime.core.module import (
     GeneratedTirCompositeModelModule,
     GeneratedTirGatedDeltaNetModule,
     GeneratedTirPagedAttentionLayerModule,

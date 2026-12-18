@@ -19,8 +19,9 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 from flagmega.optimize import clock
 from flagmega.optimize.errors import ResourceError

@@ -13,7 +13,7 @@ import importlib.util
 from pathlib import Path
 
 from flagmega import ir as fm
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 from flagmega.artifacts import pack_rdata, verify_rdata, write_artifact
 from flagmega.artifacts.materialized_source import RecipeGraph, physical, prove_output_reuse, verify_materialized_source
 from flagmega.errors import ArtifactError, IRVerificationError, IRSchemaError
@@ -170,3 +170,63 @@ def test_review_lineage_single_field_mutations_reject_without_module(example, tm
     changed['sha256'] = content_digest(changed)
     with pytest.raises(ArtifactError):
         validate_materialized_source_table(changed, None)
+
+
+def _write_with_recorded_contract(example, artifact, recorded, monkeypatch):
+    from flagmega.artifacts import materialized_source
+
+    checkpoint, old, current, _, lineage_pin, prior_manifest_pin = example
+    current_contract = materialized_source.numerical_contract
+    with monkeypatch.context() as writer:
+        writer.setattr(materialized_source, "numerical_contract",
+                       lambda root=None: recorded if root is None else current_contract(root))
+        source = verify_materialized_source(
+            old, checkpoint, lineage_pin=lineage_pin, prior_manifest_pin=prior_manifest_pin,
+        )
+        write_artifact(current, artifact, target="nvidia-sm120", checkpoint=checkpoint, readonly_source=source)
+
+
+def _verify_cli(artifact, *, error=None):
+    result = subprocess.run(
+        [sys.executable, "-m", "flagmega", "artifact", "verify", str(artifact), "--json"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == (50 if error else 0), result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["schema"] == "flagmega.cli/v1"
+    assert report["ok"] is (error is None)
+    if error:
+        assert report["error"]["code"] == "artifact_error"
+        assert error in report["error"]["message"]
+
+
+@pytest.mark.requires_reflink
+@pytest.mark.parametrize("field", [None, "files", "writer_functions"])
+def test_legacy_v1_numerical_contract_is_rejected_even_with_original_hashes(example, tmp_path, monkeypatch, field):
+    from tests.architecture.test_architecture_boundaries import _PRE_RELOCATION_NUMERICAL_CONTRACT
+
+    recorded = copy.deepcopy(_PRE_RELOCATION_NUMERICAL_CONTRACT)
+    if field is not None:
+        name, sha256 = next(iter(recorded[field].items()))
+        recorded[field][name] = ("0" if sha256[0] != "0" else "1") + sha256[1:]
+    artifact = tmp_path / "tampered-contract"
+    _write_with_recorded_contract(example, artifact, recorded, monkeypatch)
+    _verify_cli(artifact, error="numerical implementation contract changed")
+
+
+@pytest.mark.requires_reflink
+def test_legacy_v1_numerical_contract_rejects_uint8_recipe(tmp_path, monkeypatch):
+    from tests.architecture.test_architecture_boundaries import _PRE_RELOCATION_NUMERICAL_CONTRACT
+
+    example = _fixture.create_example(tmp_path, dtype="uint8")
+    checkpoint, _, current, source, _, _ = example
+    assert {node.op for node in source.graph.nodes.values() if fm.logical_type(node.type).dtype == fm.DType.UINT8} >= {
+        "builtin.weight", "builtin.splat_const",
+    }
+    artifact = tmp_path / "uint8-v2"
+    write_artifact(current, artifact, target="nvidia-sm120", checkpoint=checkpoint, readonly_source=source)
+    _verify_cli(artifact)
+
+    legacy_artifact = tmp_path / "uint8-v1"
+    _write_with_recorded_contract(example, legacy_artifact, _PRE_RELOCATION_NUMERICAL_CONTRACT, monkeypatch)
+    _verify_cli(legacy_artifact, error="numerical implementation contract changed")

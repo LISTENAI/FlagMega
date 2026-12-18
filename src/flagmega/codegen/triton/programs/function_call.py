@@ -6,13 +6,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from flagmega.abi.memory.pool_abi import emit_pool_scope_base
+from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
 from flagmega.codegen.triton.layout.physical_access import (
     emit_scalar_immediate,
     emit_storage_pointer,
-)
-from flagmega.codegen.triton.abi.pool_abi import emit_pool_scope_base
-from flagmega.codegen.triton.abi.runtime_binding import (
-    describe_function_runtime_binding,
 )
 from flagmega.codegen.triton.templates import COUNTER_SLOT_ARGUMENT
 from flagmega.errors import CodegenError

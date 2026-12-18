@@ -8,7 +8,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
-from flagmega.evaluator.dump import EvaluatorDumpWriter
+from flagmega.evaluator.core.dump import EvaluatorDumpWriter
 
 
 def test_mapping_and_nested_field_paths_do_not_overwrite_payloads(tmp_path):

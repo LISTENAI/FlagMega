@@ -5,7 +5,7 @@
 from math import prod
 
 from flagmega.codegen.triton.families.static_tensor import FAMILIES, NVFP4_FAMILIES, _result_shapes, conv_tile
-from flagmega.ir.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 class StaticTensorCandidateProvider:
@@ -13,8 +13,7 @@ class StaticTensorCandidateProvider:
 
     def propose(self, node, context):
         from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
-
-        from flagmega.codegen.triton.families.sm120_projection import candidate_parameters
+        from flagmega.codegen.triton.families.platforms.nvidia.sm120.projection import candidate_parameters
 
         family = node.op.removeprefix("nn.")
         out = _result_shapes(node.type)[0]

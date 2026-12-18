@@ -9,8 +9,8 @@ import torch
 from safetensors.numpy import save_file
 from flagmega import ir as fm
 from flagmega.artifacts import pack_rdata, verify_rdata
-from flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets
-from flagmega.evaluator.torch_backend import CheckpointWeightResolver, iter_materialized_constant_assets
+from flagmega.evaluator.backends.numpy_backend import iter_numpy_materialized_constant_assets
+from flagmega.evaluator.backends.torch_backend import CheckpointWeightResolver, iter_materialized_constant_assets
 from flagmega.importer import DirectoryCheckpoint, MemoryCheckpoint, TensorInfo
 from flagmega.passes.tir.bufferize.planner import BufferizationOptions
 from flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
@@ -67,7 +67,7 @@ def test_streaming_requested_numeric_output_never_loads_unrequested_weight(backe
 
 
 def test_unrequested_numeric_branch_does_not_force_numpy_to_torch(monkeypatch):
-    import flagmega.evaluator.torch_backend as semantic
+    import flagmega.evaluator.backends.torch_backend as semantic
     module = mixed_recipe_module()
     values = {"small": torch.tensor([-2., -1., 0., 1.]), "large": torch.arange(32.).reshape(4, 8)}
     checkpoint = MemoryCheckpoint(

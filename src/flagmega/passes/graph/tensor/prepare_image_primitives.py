@@ -6,10 +6,10 @@ from collections import Counter
 from dataclasses import replace
 
 from flagmega.ir import verify_module
-from flagmega.ir.execution_mesh import effective_execution_mesh
-from flagmega.ir.op_fusion import has_ops
-from flagmega.passes.constants import ConstnessAnalysis
-from flagmega.rules.neutral._utility import make_node
+from flagmega.ir.fusion.op_fusion import has_ops
+from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
+from flagmega.passes.core.constants import ConstnessAnalysis
+from flagmega.rules.neutral.helpers.utility import make_node
 
 
 def prepare_image_primitives(module):
@@ -53,11 +53,19 @@ def prepare_image_primitives(module):
         elif (node.op == "math.silu" and node.attrs.get("math_mode", "fast") == "fast"
               and not has_ops(node.attrs)):
             norm, = inputs
-            if norm.op == "nn.row_normalize" and norm.attrs["mode"] == "l2_scaled" and not norm.attrs.get("apply_silu"):
-                if _can_fuse(module, norm, node, uses, protected):
-                    node = make_node(norm.op, node.id, tuple(nodes[value] for value in norm.inputs),
-                                     {**norm.attrs, "apply_silu": True}, node.metadata)
-                    removed.add(norm.id)
+            if (
+                norm.op == "nn.row_normalize"
+                and norm.attrs["mode"] == "l2_scaled"
+                and (not norm.attrs.get("apply_silu"))
+            ) and (_can_fuse(module, norm, node, uses, protected)):
+                node = make_node(
+                    norm.op,
+                    node.id,
+                    tuple(nodes[value] for value in norm.inputs),
+                    {**norm.attrs, "apply_silu": True},
+                    node.metadata,
+                )
+                removed.add(norm.id)
         elif node.op == "math.add" and len(inputs) == 2 and not has_ops(node.attrs):
             for conv, residual in (inputs, inputs[::-1]):
                 if (conv.op == "nn.causal_conv_frame" and len(conv.inputs) == 3

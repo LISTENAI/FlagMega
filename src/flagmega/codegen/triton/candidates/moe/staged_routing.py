@@ -1,11 +1,11 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-from flagmega.errors import CodegenError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.execution_mesh import ExecutionMeshKind, effective_execution_mesh
-from flagmega.ir.launch_recipe import TaskLaunchRecipe
 from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
+from flagmega.errors import CodegenError
+from flagmega.ir.schemas.execution_mesh import ExecutionMeshKind, effective_execution_mesh
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 class StagedRoutingCandidateProvider:

@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from benchmark import OUTPUT_TOKENS, PROMPTS, generate, read_prompts, warm_up
 from flagmega.errors import FlagMegaError, ReviewRequired
-from flagmega.importer.qwen4_moe.importer import NUMERICAL_ACCEPTANCE
+from flagmega.importer.models.qwen4_moe.importer import NUMERICAL_ACCEPTANCE
 
 EXAMPLE = Path(__file__).resolve().parents[1]
 BASELINE = EXAMPLE / NUMERICAL_ACCEPTANCE["baseline_artifact"]

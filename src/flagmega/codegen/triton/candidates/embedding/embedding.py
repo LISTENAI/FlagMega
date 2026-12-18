@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
+
+from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal, _default_proposal
 from flagmega.ir import Node
-from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
-from flagmega.codegen.triton.candidates.core import _default_proposal
 
 
 class EmbeddingCandidateProvider:

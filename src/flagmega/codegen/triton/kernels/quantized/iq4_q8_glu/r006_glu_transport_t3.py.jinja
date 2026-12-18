@@ -1,14 +1,14 @@
 {% set named = call_dummy | default(false) %}
 {# Generated from the accepted numerical AST by the r006 transport lowering. #}
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_kernels import E
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.common import E
 {% if render_calls | selectattr('packet_mode','defined') | selectattr('packet_mode', 'equalto', 'cached_tables') | list %}
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_kernels import packets_cached_tables as packets
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.common import packets_cached_tables as packets
 {% else %}
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_kernels import packets
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.common import packets
 {% endif %}
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_persistent_reduce import persistent_typed_reduce as typed_reduce
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.persistent_reduce import persistent_typed_reduce as typed_reduce
 {% if render_calls | selectattr('barrier_batch_g', 'defined') | list %}
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_batch_reduce import batch_partial_store,batch_typed_reduce
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.batch_reduce import batch_partial_store,batch_typed_reduce
 {% endif %}
 import triton.experimental.tle.language.gpu as gpu
 {% set _XQ='_XQ' %}{% set _GATE='_GATE' %}{% set _UP='_UP' %}{% set _Y='_Y' %}{% set _DQ='_DQ' %}{% set _DOWN='_DOWN' %}{% set _Z='_Z' %}
@@ -21,7 +21,7 @@ import triton.experimental.tle.language.gpu as gpu
 {% if call.cross_layers | default(0) %}{% set _GATE=call.symbol+'__bank(_prefetch_progress, _layer, 0, tl.uint8)' %}{% endif %}
 {% if not call.q8_rows_per_cta is defined %}{% set _unused = call.update(q8_rows_per_cta=0) %}{% endif %}
 {% if call.continuous_stream | default(false) %}
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_kernels import q8_quantize_lanes
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.common import q8_quantize_lanes
 {% if not call.q8_aligned | default(false) %}
 _grid = tl.constexpr(tle.device_mesh({'block': [('block_x', {{ call.grid[0] }})]}))
 {% endif %}

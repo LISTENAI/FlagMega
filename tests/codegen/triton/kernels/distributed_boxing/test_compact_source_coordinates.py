@@ -9,7 +9,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.codegen.triton.kernel_call_renderers import _compact_source_coordinates
-from flagmega.ir.local_shard import local_shard_descriptor
+from flagmega.ir.types.local_shard import local_shard_descriptor
 
 
 @pytest.mark.parametrize("policy", [

@@ -4,8 +4,8 @@
 
 import pytest
 
-from flagmega.runtime.nvidia_launch import compilation_options
-from flagmega.runtime.prepared import ResourceContract
+from flagmega.runtime.hal.nvidia.launch import compilation_options
+from flagmega.runtime.core.prepared import ResourceContract
 
 
 @pytest.mark.parametrize("warps,blocks", [(4, 1), (8, 1), (4, 2), (4, 4)])

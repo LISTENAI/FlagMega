@@ -9,8 +9,8 @@ from flagmega.artifacts import write_artifact
 from flagmega.codegen.triton import render_triton_package
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.execution_mesh import ExecutionMesh, node_execution_mesh
-from flagmega.passes.auto_distributed.independent_task_domain import apply_independent_task_domains
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, node_execution_mesh
+from flagmega.passes.distributed.search.independent_task_domain import apply_independent_task_domains
 from flagmega.passes.graph.residual.fuse_shared_expert_and_inject import fuse_shared_expert_and_inject
 from flagmega.selection import apply_plan, override_plan
 from flagmega.stages import _prepare_distribution
@@ -118,7 +118,7 @@ def test_fusion_matches_evaluator_exactly(scaled, matmul, expanded_silu):
 @pytest.mark.parametrize("encoding", ["IQ4_XS", "Q5_K"])
 def test_short_projection_needs_ordinary_producer_and_consumer(encoding):
     from dataclasses import replace
-    from flagmega.ir.execution_mesh import with_execution_mesh
+    from flagmega.ir.schemas.execution_mesh import with_execution_mesh
 
     target = NvidiaSm90Target()
     graph = _layer(encoding)

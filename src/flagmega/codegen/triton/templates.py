@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-import re
-from typing import Mapping
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError
 
@@ -15,14 +15,31 @@ from flagmega.codegen.categories import KERNEL_FAMILY_CATEGORIES
 from flagmega.errors import CodegenError
 from flagmega.ir import IRModule
 
-
 _SNAKE_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+_DIGIT_STEM_WORDS = {"2": "two"}
 
 
 def _require_codegen(condition: bool, message: str) -> None:
     if not condition:
         raise CodegenError(message)
 
+
+def _arch_template_stems(variant: str, platform: str | None, architecture: str | None) -> tuple[str, ...]:
+    """Return ordered template stems for the architecture directory."""
+    stems: list[str] = []
+    if architecture is not None:
+        if variant.startswith(f"{architecture}_"):
+            stripped = variant.removeprefix(f"{architecture}_")
+            if stripped and stripped[0].isdigit():
+                word = _DIGIT_STEM_WORDS.get(stripped[0], f"v{stripped[0]}")
+                stripped = f"{word}_{stripped[1:]}"
+            stems.append(stripped)
+        elif f"_{architecture}_" in variant:
+            stems.append(variant.replace(f"_{architecture}_", "_"))
+        if platform is not None and variant.startswith(f"{platform}_"):
+            stems.append(variant.removeprefix(f"{platform}_"))
+    stems.append(variant)
+    return tuple(dict.fromkeys(stems))
 
 
 @dataclass(frozen=True)
@@ -71,7 +88,7 @@ class TritonTemplateRegistry:
             keep_trailing_newline=True,
             autoescape=False,
         )
-        from .programs.pipeline_geometry import phase_alignment, PREFETCH_PROGRESS_SLOTS
+        from .programs.pipeline_geometry import PREFETCH_PROGRESS_SLOTS, phase_alignment
 
         self.environment.globals.update(require_codegen=_require_codegen, phase_alignment=phase_alignment,
                                         prefetch_slots=PREFETCH_PROGRESS_SLOTS)
@@ -108,13 +125,22 @@ class TritonTemplateRegistry:
         bases = [f"kernels/{category}/{spec.kernel}"] if category is not None else []
         if self._is_custom_root:
             bases.append(f"kernels/{spec.kernel}")
-        prefixes: list[str] = []
+        locations: list[tuple[str, tuple[str, ...]]] = []
         if spec.architecture is not None:
-            prefixes.append(f"platforms/{spec.platform}/{spec.architecture}/")
+            locations.append((
+                f"platforms/{spec.platform}/{spec.architecture}/",
+                _arch_template_stems(spec.variant, spec.platform, spec.architecture),
+            ))
         if spec.platform is not None:
-            prefixes.append(f"platforms/{spec.platform}/")
-        prefixes.append("")
-        return tuple(f"{base}/{prefix}{spec.variant}.py.jinja" for prefix in prefixes for base in bases)
+            platform_stems = tuple(dict.fromkeys((spec.variant.removeprefix(f"{spec.platform}_"), spec.variant)))
+            common = f"platforms/{spec.platform}/common/"
+            if any((self.root / base / common).is_dir() for base in bases):
+                locations.append((common, platform_stems))
+            locations.append((f"platforms/{spec.platform}/", platform_stems))
+        locations.append(("", (spec.variant,)))
+        return tuple(
+            f"{base}/{prefix}{stem}.py.jinja" for prefix, stems in locations for stem in stems for base in bases
+        )
 
     def resolve(self, spec: KernelTemplateSpec) -> str:
         candidates = self.candidates(spec)

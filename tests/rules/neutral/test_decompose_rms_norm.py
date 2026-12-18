@@ -6,7 +6,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.rewriter import DataflowPass
+from flagmega.passes.core.rewriter import DataflowPass
 from flagmega.rules.neutral import decompose_rms_norm_rule
 
 

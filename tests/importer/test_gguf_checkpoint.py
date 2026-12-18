@@ -11,7 +11,7 @@ import pytest
 from flagmega.artifacts.rdata import _write_rdata_range
 from flagmega.errors import ArtifactError, ImporterError
 from flagmega.importer import GGUFCheckpoint, TensorByteRange, checkpoint_from_path
-from flagmega.importer.qwen3_5 import Qwen35Layer0Importer
+from flagmega.importer.models.qwen3_5.common import Qwen35Layer0Importer
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.artifacts import pack_rdata
@@ -112,7 +112,7 @@ def test_plain_checkpoint_byte_range_still_requires_exact_allocation(tmp_path):
 
 def test_dense_gguf_imports_all_layers_with_exact_packed_storage(checkpoint, tmp_path):
     from math import prod
-    from flagmega.importer.model import import_model
+    from flagmega.importer.core.model import import_model
     from flagmega.ir import DType
 
     path = tmp_path / 'hybrid-iq4.gguf'
@@ -160,7 +160,7 @@ def test_dense_gguf_imports_all_layers_with_exact_packed_storage(checkpoint, tmp
     logits = next(n for n in imported.nodes if n.id == 'logits')
     assert logits.type.dtype == DType.FLOAT32
 
-    from flagmega.importer.qwen3_5_dense import Qwen35DenseImporter
+    from flagmega.importer.models.qwen3_5.dense import Qwen35DenseImporter
 
     traced = Qwen35DenseImporter(source, num_tokens=6, _expose_hidden=True, _expose_gdn_trace=True).import_module()
     outputs = next(f.outputs for f in traced.functions if f.name == "main")
@@ -172,7 +172,7 @@ def test_dense_gguf_imports_all_layers_with_exact_packed_storage(checkpoint, tmp
 
 
 def test_dense_gguf_imports_mixed_q4_0_q8_0_weights(checkpoint, tmp_path):
-    from flagmega.importer.model import import_model
+    from flagmega.importer.core.model import import_model
 
     path = tmp_path / "mixed-Q4_0.gguf"
     writer = gguf.GGUFWriter(path, arch="qwen35")
@@ -203,7 +203,7 @@ def test_dense_gguf_imports_mixed_q4_0_q8_0_weights(checkpoint, tmp_path):
 
 
 def test_mtp_kv_sync_imports_only_the_shifted_attention_path(tmp_path):
-    from flagmega.importer.qwen3_5_mtp import Qwen35MTPImporter
+    from flagmega.importer.models.qwen3_5.mtp import Qwen35MTPImporter
 
     path = tmp_path / "nextn.gguf"
     writer = gguf.GGUFWriter(path, arch="qwen35")

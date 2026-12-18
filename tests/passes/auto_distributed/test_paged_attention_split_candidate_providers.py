@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import DistributedCandidateContext
-from flagmega.rules.neutral._utility import make_node
-from flagmega.passes.auto_distributed.paged_attention_providers import (
+from flagmega.passes.distributed import DistributedCandidateContext
+from flagmega.rules.neutral.helpers.utility import make_node
+from flagmega.passes.distributed.providers.attention import (
     PagedAttentionCombineCandidateProvider,
     PagedAttentionPartialCandidateProvider,
 )
@@ -149,7 +149,7 @@ def test_combine_provider_rebuilds_output_type_and_exposes_released_axis_choices
 
 def test_gated_combine_candidates_bind_gate_and_output_owners_together():
     from tests.passes.tir.test_attention_gate_fusion import graph
-    from flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
+    from flagmega.passes.tir.fusion.fuse_attention_gate import fuse_attention_gate
     logical = fuse_attention_gate(graph())
     distributed = fuse_attention_gate(graph(distributed=True))
     root = logical.node_map["result"]

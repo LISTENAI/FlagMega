@@ -6,8 +6,8 @@ import pytest
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.importer import MemoryCheckpoint, TensorInfo
-from flagmega.importer.qwen3_5_moe.config import Qwen35MoeConfig
-from flagmega.importer.qwen3_5_moe.decoder import build_moe
+from flagmega.importer.models.qwen3_5.config import Qwen35MoeConfig
+from flagmega.importer.models.qwen3_5.decoder import build_moe
 from tests.importer.qwen3_5_moe.helpers import configuration
 from tests.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference
 

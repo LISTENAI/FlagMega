@@ -8,7 +8,7 @@ import pytest
 import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.target_independent import decompose_complex_ops
+from flagmega.passes.core.target_independent import decompose_complex_ops
 
 
 def graph(source_dtype, converted_dtype, *, use_mean=False, round_before_scale=False, output_dtype=None,
@@ -97,7 +97,7 @@ def test_private_matmul_widening_wins_before_consumer_input_fusion(shared_conver
 
 
 def test_shared_rounding_keeps_the_packed_projection_epilogue(tmp_path):
-    from flagmega.passes.tir.fuse_packed_accumulator_cast import fuse_packed_accumulator_casts
+    from flagmega.passes.tir.fusion.fuse_packed_accumulator_cast import fuse_packed_accumulator_casts
 
     class Graph(fm.Module):
 

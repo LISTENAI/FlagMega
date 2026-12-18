@@ -16,11 +16,11 @@ from flagmega.artifacts.readonly_layout import relocate_readonly
 from flagmega.artifacts.source_layout import component_layouts
 from flagmega.errors import ArtifactError
 from flagmega.importer import DirectoryCheckpoint
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 from flagmega.passes.tir.bufferize.planner import BufferizationOptions
 from flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
-from flagmega.runtime.shared_readonly import SharedReadonlyPool, readonly_fingerprints
-from flagmega.runtime.source_rdata import load_source_rdata
+from flagmega.runtime.memory.shared_readonly import SharedReadonlyPool, readonly_fingerprints
+from flagmega.runtime.memory.source_rdata import load_source_rdata
 
 
 def fixture(tmp_path, *, later_owner_delta=0, zero=False):

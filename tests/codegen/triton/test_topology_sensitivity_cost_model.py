@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The same legal candidates react to chip-wide resources."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -10,7 +12,7 @@ from flagmega.codegen.triton.cost_model import CostContext, Workload, score_impl
 from flagmega.codegen.triton.programs.kernel_programs import greedy_sample_phase_geometry
 from flagmega.compiler import Compiler
 from flagmega.targets import H800_SXM_132SM, H20_SXM_78SM, RTX_5060TI_36SM, NvidiaSm90Target
-from flagmega.targets.nvidia.ops.attention.dsa_paged_attention import dsa_gqa_split_kv_geometry
+from flagmega.codegen.triton.catalogs.attention.dsa_paged_attention import dsa_gqa_split_kv_geometry
 from tests.passes.test_execution_domain_generalization import _projection
 
 TOPOLOGIES = (RTX_5060TI_36SM, H20_SXM_78SM, H800_SXM_132SM)
@@ -18,8 +20,7 @@ TOPOLOGIES = (RTX_5060TI_36SM, H20_SXM_78SM, H800_SXM_132SM)
 
 @pytest.mark.parametrize("topology", TOPOLOGIES)
 def test_l2_residency_changes_large_projection_cost(topology):
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target(topology=topology)
+    compiler = compiler_for_target(NvidiaSm90Target(topology=topology))
     module = compiler.compile(_projection(4352, 2304), stop_after="propose-tir").module
     point = next(point for point in module.selection_points if point.id == "tir.projection")
     context = CostContext(module, compiler.target, module.node_map[point.owner], point.candidates)
@@ -37,8 +38,7 @@ def test_l2_residency_changes_large_projection_cost(topology):
 def test_topology_changes_tile_costs_and_attention_coverage():
     scores, argmax, attention = [], [], []
     for topology in TOPOLOGIES:
-        compiler = Compiler()
-        compiler.target = NvidiaSm90Target(topology=topology)
+        compiler = compiler_for_target(NvidiaSm90Target(topology=topology))
         module = compiler.compile(_projection(2048, 4096, metadata={"execution_mesh": (1,)}),
                                   stop_after="propose-tir").module
         point = next(point for point in module.selection_points if point.id == "tir.projection")

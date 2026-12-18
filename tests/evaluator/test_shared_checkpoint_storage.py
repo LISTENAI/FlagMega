@@ -4,9 +4,9 @@
 import numpy as np
 
 from flagmega import ir as fm
-from flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets, NumpyStorageReader
+from flagmega.evaluator.backends.numpy_backend import iter_numpy_materialized_constant_assets, NumpyStorageReader
 from flagmega.importer import MemoryCheckpoint, TensorByteRange, TensorInfo
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 
 
 def test_closed_recipes_share_one_readonly_mapping_per_checkpoint_file(tmp_path, monkeypatch):

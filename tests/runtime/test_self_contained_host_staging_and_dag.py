@@ -16,11 +16,12 @@ import pytest
 
 from flagmega.errors import RuntimeContractError
 from flagmega.optimize.generalization_gate import (
-    LEGACY_PRE_REFACTOR_ALLOWLIST,
+    FROZEN_VARIANT_TEMPLATE_PATHS,
+    FROZEN_WIRE_SCHEMA_LITERALS,
     scan_source_hygiene,
 )
-from flagmega.runtime.prepared import ResourceContract
-from flagmega.runtime.program_dag import ProgramDAG
+from flagmega.runtime.core.prepared import ResourceContract
+from flagmega.runtime.programs.program_dag import ProgramDAG
 
 
 def _artifact_cli(*args):
@@ -34,7 +35,7 @@ def _artifact_cli(*args):
 @pytest.fixture
 def host_staged_artifact(tmp_path):
     pytest.importorskip("gguf")
-    from tests.qwen4.gguf_fixture import build_split_checkpoint
+    from tests.integration.qwen4.gguf_fixture import build_split_checkpoint
 
     source = tmp_path / "source_ckpt"
     source.mkdir()
@@ -66,9 +67,9 @@ def test_generic_host_staging_packages_sharded_bfloat16_rows(tmp_path):
     safetensors = pytest.importorskip("safetensors.torch")
     from flagmega.artifacts.host_staging import pack_host_staging, verify_host_staging
     from flagmega.artifacts.manifest import section_map
-    from flagmega.importer.checkpoint import DirectoryCheckpoint
+    from flagmega.importer.core.checkpoint import DirectoryCheckpoint
     from flagmega.ir import tensor_type
-    from flagmega.runtime.host_staging import ArtifactHostLookupTable
+    from flagmega.runtime.memory.host_staging import ArtifactHostLookupTable
 
     source = tmp_path / "source_ckpt"
     source.mkdir()
@@ -229,10 +230,10 @@ def test_p2_source_hygiene_and_zero_runtime_importer_imports():
     repo = Path(__file__).resolve().parents[2]
     runtime = repo / "src/flagmega/runtime"
     regression_paths = {
-        "src/flagmega/ir/verify.py", "src/flagmega/runtime/module.py", "src/flagmega/runtime/qwen4.py",
-        "src/flagmega/runtime/host_staging.py", "src/flagmega/runtime/program_dag.py",
+        "src/flagmega/ir/core/verify.py", "src/flagmega/runtime/core/module.py", "src/flagmega/runtime/qwen4.py",
+        "src/flagmega/runtime/memory/host_staging.py", "src/flagmega/runtime/programs/program_dag.py",
     }
-    assert not regression_paths & LEGACY_PRE_REFACTOR_ALLOWLIST
+    assert not regression_paths & (FROZEN_WIRE_SCHEMA_LITERALS.keys() | FROZEN_VARIANT_TEMPLATE_PATHS)
     assert not (runtime / "qwen4.py").exists()
     assert not (repo / "src/flagmega/codegen/triton/kernels/recurrent/gdn_recurrent/r004_helpers_v3.py.jinja").exists()
     for path in runtime.rglob("*.py"):
@@ -244,11 +245,22 @@ def test_p2_source_hygiene_and_zero_runtime_importer_imports():
     assert result["ok"] and result["violations"] == []
     strict = scan_source_hygiene(repo, strict=True)
     assert not [item for item in strict["violations"] if item["path"] in regression_paths]
+
+
+def test_host_staged_decode_rejects_missing_descriptor():
+    from flagmega.errors import ArtifactError
+    from flagmega.runtime.memory.host_staging import HostStagedDecodeEntry
+    from flagmega.runtime.core.lifecycle import RuntimeState
+
+    runtime = SimpleNamespace(runtime_state=RuntimeState.CREATED, manifest={})
+    with pytest.raises(ArtifactError, match="requires a host staging descriptor"):
+        HostStagedDecodeEntry.load(runtime)
+
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
 def test_q8_batch_decode_matches_row_decode(dtype):
     import numpy as np
 
-    from flagmega.runtime.host_fp8 import dequantize_q8_0_row, dequantize_q8_0_rows
+    from flagmega.ir.formats.host_fp8 import dequantize_q8_0_row, dequantize_q8_0_rows
 
     rng = np.random.default_rng(59)
     payload = rng.integers(0, 256, (13, 4, 34), dtype=np.uint8)
@@ -262,8 +274,8 @@ def test_q8_batch_decode_matches_row_decode(dtype):
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
 def test_q8_staging_batches_unique_misses_and_predecodes_embeddings(tmp_path, monkeypatch, dtype):
-    from flagmega.runtime import host_staging
-    from flagmega.runtime.host_fp8 import dequantize_q8_0_row
+    from flagmega.runtime.memory import host_staging
+    from flagmega.ir.formats.host_fp8 import dequantize_q8_0_row
 
     rows = [b"\x00\x38" + bytes([row, 128 + row] * 16) for row in range(6)]
     weight = tmp_path / "weights"

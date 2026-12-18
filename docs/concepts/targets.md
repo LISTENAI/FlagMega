@@ -38,7 +38,7 @@ still an error, not an alias.
 | Policy | Decides |
 | --- | --- |
 | Capability | Register/shared-memory/vector limits and execution facts the lowerer must respect. |
-| Implementation model | Which kernel implementations exist and what they cost. |
+| Implementation catalog | Which implementations and cost models the selected backend can use on the target. |
 | Vectorization | The candidate lane geometries and the chosen one. |
 | Packing | How weights and activations are packed, including fused layouts. |
 | Distribution | SBP/placement proposals and the chosen distribution. |
@@ -48,7 +48,11 @@ still an error, not an alias.
 | Microkernels | Which microkernel candidates are proposed and selected. |
 | Codegen backend | Whether the artifact may be emitted as Triton or C++. |
 
-Because the target owns these, two targets can produce genuinely different artifacts from
+`TargetMachine` describes the hardware limits. `Target` supplies compiler policies and
+looks up catalogs by backend name. `CompileSession` resolves those policies with
+the selected backend and placement for one compilation.
+
+Because the target owns these policies, two targets can produce genuinely different artifacts from
 the same imported IR. That is expected; a cross-target numerical comparison must use the
 same numerical profile and compare within each target's own contract.
 
@@ -153,16 +157,22 @@ limits.
 
 ## Codegen backends
 
-The backend is a property of the artifact, not of the calling process:
+The `CodegenBackendRegistry` resolves the backend selected for the compile. The artifact
+records the backend and package kind.
 
 | Backend | Flag | Output | Notes |
 | --- | --- | --- | --- |
 | Triton (default) | `--codegen-backend triton` | `generated_kernels.py` plus embedded program sources | Uses TLE for synchronization and shared memory. |
 | C++ | `--codegen-backend cpp` | C++ source and a compiled shared library | Built against FTT, a C++20 header library; the library is a hashed section. |
 
-Both consume the **same package descriptor**: buffer plan, call ABI, event schedule, and
-index/predicate algebra. A package is entirely one backend; a kernel family without a C++
-template fails at compile time rather than silently falling back.
+Both consume the shared execution package descriptor. It records the buffer plan's
+binding ABI, call schedule, and launch contract. Each package selects one backend.
+A kernel family requires a template for that backend at compile time.
+
+At load time, `RuntimeHost` resolves adapters by package kind and target pattern.
+A `DeviceHal` validates the live device and supplies resource limits and compiler
+options for JIT preparation. The runtime uses the artifact's verified ABI and the
+HAL for that target.
 
 The C++ path is validated on BI-V150: the full 28-layer Qwen3-1.7B decode model produced
 token-identical output to the Triton path on 9-token and 47-token greedy generations. That is
@@ -177,7 +187,8 @@ A new target normally means:
    platform/architecture.
 3. Policy objects for distribution, vectorization, packing, selection, bufferization, and
    TIR.
-4. Registration in `targets/__init__.py`.
+4. A target factory registered with `CompilerHost`. For executable targets, add
+   the device HAL and package adapter registrations to `RuntimeHost` as needed.
 5. Tests under `tests/targets/`, including a CPU-constructible compile and a target-specific
    verification.
 

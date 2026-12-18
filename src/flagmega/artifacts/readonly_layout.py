@@ -3,10 +3,11 @@
 """Relocate readonly allocations while preserving typed views and bank rows."""
 
 from dataclasses import replace
+from itertools import pairwise
 
+from flagmega.artifacts.rdata import _aliases_rdata_owner
 from flagmega.errors import ArtifactError
 from flagmega.ir import dim, verify_buffer_plan, verify_module
-from flagmega.artifacts.rdata import _aliases_rdata_owner
 
 
 def relocate_readonly(module, offsets, *, nbytes):
@@ -30,7 +31,7 @@ def relocate_readonly(module, offsets, *, nbytes):
     physical = tuple(replace(p, start=dim(physical_offsets[p.id]))
                      if p.id in physical_offsets else p for p in plan.physical_buffers)
     occupied = sorted((p.offset, p.offset + p.nbytes) for p in physical if p.memory_space == "rdata")
-    if any(b > c for (_, b), (c, _) in zip(occupied, occupied[1:])):
+    if any(b > c for (_, b), (c, _) in pairwise(occupied)):
         raise ArtifactError("Readonly relocation has overlapping allocations.")
     by_id = {p.id: p for p in physical}
     buffers = tuple(replace(b, mem_span=replace(b.mem_span, buffer=by_id[b.physical_id])) for b in plan.buffers)

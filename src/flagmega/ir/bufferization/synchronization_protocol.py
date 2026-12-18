@@ -3,6 +3,7 @@
 """Target-declared expansion of synchronization into known leaf operations."""
 from collections.abc import Mapping
 from dataclasses import dataclass
+
 from flagmega.errors import IRVerificationError
 
 PROTOCOL_METADATA = "memory_synchronization_protocol"

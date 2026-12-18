@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from math import prod
 from flagmega import ir as fm
-from flagmega.ir.distributed_type import scale_split_units
+from flagmega.ir.types.distributed_type import scale_split_units
 
 
 def policies(mesh, heads=8, cyclic=False, staged=False):

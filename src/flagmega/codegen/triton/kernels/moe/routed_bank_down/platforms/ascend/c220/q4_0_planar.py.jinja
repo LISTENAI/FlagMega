@@ -1,6 +1,6 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
 # flagmega-kernel: routed_bank_down/q4_0_planar platform=ascend architecture=c220
-from flagmega.codegen.triton.renderers.moe.ascend_q4_0_routed import (
+from flagmega.runtime.backends.triton.kernels.ascend.c220.q4_0_routed import (
     q4_0_kmajor_down as _flagmega_q4_0_kmajor_down, q4_0_planar_down as _flagmega_q4_0_planar_down, q4_0_down_route_partials as _flagmega_q4_0_down_route_partials,
     q4_0_reduce_down_tiles as _flagmega_q4_0_reduce_down_tiles,
 )

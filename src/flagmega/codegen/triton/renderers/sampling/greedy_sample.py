@@ -2,12 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
+
 from collections.abc import Mapping
-from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_local_scalar_offset, emit_logical_coordinate
-from flagmega.codegen.triton.renderers.common import _buffer, _local_domain, _next_power_of_two, _pointer, _static_shape
-from flagmega.codegen.triton.renderers.distributed.boxing import _canonical_writer_active, _chip_local_owner_group, _mesh_coordinate
-from flagmega.errors import CodegenError
 from math import prod
+
+from flagmega.codegen.triton.layout.physical_access import (
+    emit_active_extent,
+    emit_local_scalar_offset,
+    emit_logical_coordinate,
+)
+from flagmega.codegen.triton.renderers.common import _buffer, _local_domain, _next_power_of_two, _pointer, _static_shape
+from flagmega.codegen.triton.renderers.distributed.boxing import (
+    _canonical_writer_active,
+    _chip_local_owner_group,
+    _mesh_coordinate,
+)
+from flagmega.errors import CodegenError
 
 
 def _greedy_sample_call(raw) -> dict[str, object]:

@@ -1,3 +1,5 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Compile every launch of a verified VAE executable with an offline SM120 target."""
 
 import argparse
@@ -9,8 +11,8 @@ import runpy
 import subprocess
 import sys
 
-from flagmega.runtime.nvidia_launch import compilation_options
-from flagmega.runtime.prepared import ResourceContract
+from flagmega.runtime.hal.nvidia.launch import compilation_options
+from flagmega.runtime.core.prepared import ResourceContract
 from offline_probe import compile_case, passes
 
 BF16_MMA = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"

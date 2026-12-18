@@ -5,16 +5,21 @@ from __future__ import annotations
 
 from math import prod
 
+from flagmega.abi.formats.q4_0.planar_layout import is_planar_q4_weight_candidate, planar_q4_0_weight_layout
+from flagmega.abi.platforms.ascend.geometry import ascend_planar_q4_parameters
+from flagmega.codegen.block_scaled_precision import block_scaled_precision_supports_target
+from flagmega.codegen.triton.candidates.core import (
+    TritonCandidateContext,
+    TritonCandidateProposal,
+    _default_proposal,
+    _proposal,
+)
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, DType, Node, TupleType, VectorType
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.passes.tir.canonicalize_planar_q4_weights import is_planar_q4_weight_candidate, planar_q4_0_weight_layout
-from flagmega.ir.ops.math._block_scaled import (
+from flagmega.ir.formats.block_scaled import (
     block_scaled_mma_supports_precision,
-    block_scaled_precision_supports_target,
 )
-from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
-from flagmega.codegen.triton.candidates.core import _proposal, _default_proposal
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 def _is_gguf_block_scaled(attrs):
@@ -74,10 +79,9 @@ class BlockFp8CandidateProvider:
         if getattr(context.target, "codegen_platform", None) == "ascend":
             wide_parameters = {"ascend_vector_cores": context.target.capability.vector_core_num}
             weight = context.module.node_map[node.inputs[1]]
-            if (encoding == "Q4_0" and width is not None and k is not None and 0 < k <= 8192
+            if (getattr(context.target.capability, "supports_planar_q4", False)
+                    and encoding == "Q4_0" and width is not None and k is not None and 0 < k <= 8192
                     and is_planar_q4_weight_candidate(context.module, weight.id)):
-                from flagmega.targets.ascend.machine import ascend_planar_q4_parameters
-
                 wide_parameters.update(ascend_planar_q4_parameters(width, k, wide_parameters["ascend_vector_cores"]))
         candidates = tuple(
             context.configure_implementation(
@@ -86,7 +90,9 @@ class BlockFp8CandidateProvider:
                     wide_parameters if implementation.parameters.get("wide_schedule") == "proj" else
                     {"planar_q4_0_layout": planar_layout} if implementation.parameters.get("planar_q4_0") else None
                 ),
-                facts={"explicit_only": True} if gguf and implementation.contract.get("weight_storage") == "fp8" else None,
+                facts={"explicit_only": True}
+                if gguf and implementation.contract.get("weight_storage") == "fp8"
+                else None,
             )
             for implementation in context.implementations("block_fp8")
             if _matches_block_scaled_storage(implementation, gguf, context.target, node.attrs)
@@ -100,7 +106,8 @@ class BlockFp8CandidateProvider:
                 value_dtype in (DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32)
                 and output.dtype == DType.FLOAT32
                 and k is not None and k >= 256 and k & (k - 1) == 0
-                and width is not None and width // implementation.parameters["tile_n"] >= context.target.capability.vector_core_num
+                and width is not None
+                and width // implementation.parameters["tile_n"] >= context.target.capability.vector_core_num
             ))
             and (not implementation.parameters.get("planar_q4_0")
                  or (node.op == "math.block_scaled_matmul" and encoding == "Q4_0"
@@ -167,7 +174,7 @@ def _supports_ascend_vocab_gemv(node, context):
 
 
 def _supports_iq4_xs_dp4a(node, context, parameters):
-    from flagmega.ir.execution_mesh import effective_execution_mesh
+    from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
 
     if (node.attrs.get("weight_encoding") != "IQ4_XS"
             or node.attrs.get("activation_quantization") != "ggml_q8_1_fp32"
@@ -202,7 +209,7 @@ def _supports_iq4_xs_dp4a(node, context, parameters):
 
 
 def _supports_q6_k_dp4a(node, context):
-    from flagmega.ir.execution_mesh import effective_execution_mesh
+    from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
 
     if (node.attrs.get("weight_encoding") != "Q6_K"
             or node.attrs.get("activation_quantization") != "ggml_q8_1"
@@ -223,8 +230,8 @@ def _supports_q6_k_dp4a(node, context):
 
 
 def _supports_prepared_q6_k(node, context):
-    from flagmega.ir.distributed_inference import all_broadcast
-    from flagmega.ir.model import DistributedType
+    from flagmega.ir.core.model import DistributedType
+    from flagmega.ir.types.distributed_inference import all_broadcast
 
     source = context.module.node_map[node.inputs[0]].type
     value = tensor_of(source)
@@ -237,7 +244,7 @@ def _supports_prepared_q6_k(node, context):
 
 
 def _supports_q5_k_dp4a(node, context, tile, *, allow_packed=False):
-    from flagmega.ir.execution_mesh import effective_execution_mesh
+    from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
 
     if (node.attrs.get("weight_encoding") != "Q5_K"
             or node.attrs.get("activation_quantization") != "ggml_q8_1_ds4"
@@ -284,7 +291,7 @@ def _supports_q5_k_dp4a_v4(node, context, parameters):
 
 
 def _supports_chip_projection_blocks(node, context):
-    from flagmega.codegen.triton.renderers.quantized.block_fp8_geometry import cooperative_block_geometry
+    from flagmega.codegen.triton.renderers.quantized.block_fp8.geometry import cooperative_block_geometry
 
     return cooperative_block_geometry(dict(zip(
         ("value", "weight", "weight_scale"),
@@ -304,7 +311,9 @@ class MatmulGluCandidateProvider:
         candidates = tuple(
             context.configure_implementation(
                 implementation,
-                facts={"explicit_only": True} if gguf and implementation.contract.get("weight_storage") == "fp8" else None,
+                facts={"explicit_only": True}
+                if gguf and implementation.contract.get("weight_storage") == "fp8"
+                else None,
             )
             for implementation in context.implementations("matmul_glu")
             if _matches_block_scaled_storage(implementation, gguf, context.target, node.attrs)
@@ -316,7 +325,7 @@ class MatmulGluCandidateProvider:
 
 
 def _supports_chip_glu_blocks(node, context):
-    from flagmega.codegen.triton.renderers.quantized.matmul_glu_geometry import cooperative_glu_geometry
+    from flagmega.codegen.triton.renderers.quantized.block_fp8.matmul_glu_geometry import cooperative_glu_geometry
     from flagmega.ir.ops.core import get_definition
 
     return cooperative_glu_geometry({

@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from flagmega.errors import EvaluationError
-from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements, decode_native_rows
+from flagmega.ir.formats.quantized import BLOCK_BYTES, block_elements, decode_native_rows
 
 
 def test_q4_0_decodes_contiguous_halves_in_each_block():

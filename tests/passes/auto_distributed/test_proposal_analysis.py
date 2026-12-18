@@ -5,8 +5,8 @@ from dataclasses import replace
 
 from flagmega.compiler import Compiler
 from flagmega.passes import FunctionalPass, PassManager
-from flagmega.passes.auto_distributed import AutoDistributedPass
-from flagmega.passes.auto_distributed.proposal_analysis import PROPOSAL_ANALYSIS
+from flagmega.passes.distributed import AutoDistributedPass
+from flagmega.passes.distributed.search.proposal_analysis import PROPOSAL_ANALYSIS
 from flagmega.targets import NvidiaSm90Target
 
 from .helpers import packed_matmul_module

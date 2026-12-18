@@ -4,15 +4,15 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import (
+from flagmega.passes.distributed import (
     DistributedReshardRealization,
     DistributedReshardRealizationContext,
     DistributedReshardSourceKind,
     DistributedReshardUsageKind,
     PyFttDistributedReshardRealizationPolicy,
 )
-from flagmega.passes.auto_distributed.reshard import reshard_step_cost
-from flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
+from flagmega.passes.distributed.materialize.reshard import reshard_step_cost
+from flagmega.passes.distributed.cost.reshard_cost import DistributedReshardCostModel
 
 
 def _types(axes):

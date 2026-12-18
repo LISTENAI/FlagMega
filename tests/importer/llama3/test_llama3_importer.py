@@ -8,8 +8,8 @@ import pytest
 import torch
 
 from flagmega.importer import importer_registry
-from flagmega.importer.checkpoint import MemoryCheckpoint, TensorInfo
-from flagmega.importer.llama3 import (
+from flagmega.importer.core.checkpoint import MemoryCheckpoint, TensorInfo
+from flagmega.importer.models.llama3.importer import (
     Llama3LayerConfig,
     Llama3LayerImporter,
     Llama3ModelImporter,

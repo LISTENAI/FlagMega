@@ -44,28 +44,7 @@ def validate_async_row_copy(abi, copy_tile: int, *, owned_pool_origin=None) -> N
     if (not shape or prod(shape[:-1]) != 1 or lanes <= 0
             or shape[-1] * lanes % copy_tile or strides[-1] != lanes):
         reject("a contiguous scalar row with complete copy tiles")
-    owned = abi.get("pooled", False)
-    alignment = int(abi.get("alignment_bytes", 0))
-    if owned_pool_origin is not None:
-        proof = owned_pool_origin
-        if (proof.get("schema") != "flagmega.closed-function-pool-origin/v1"
-                or proof.get("storage") not in {"rdata", "workspace"}
-                or not proof.get("calls")
-                or type(proof.get("alignment_bytes")) is not int
-                or proof["alignment_bytes"] <= 0
-                or proof["alignment_bytes"] & (proof["alignment_bytes"] - 1)
-                or "view_byte_offset" in abi):
-            reject("a complete closed-function pool-origin proof")
-        owned = True
-        alignment = gcd(proof["alignment_bytes"], int(abi.get("pool_byte_offset", 0)))
-    if not owned or alignment < 16:
-        reject("an owned pool with a proven 16-byte-aligned view")
-    if int(abi.get("pool_byte_offset", 0)) % 16 or int(abi.get("pool_scope_stride_bytes", 0)) % 16:
-        reject("16-byte-aligned pool offsets and scope strides")
-    if abi.get("storage_kind") == "compact_per_owner":
-        component_bytes = int(abi.get("component_stride_scalar_elements", 0)) * itemsize
-        if component_bytes <= 0 or component_bytes % 16:
-            reject("16-byte-aligned positive owner components")
+    _verify_async_pool_alignment(abi, owned_pool_origin, reject, itemsize)
 
     data = abi.get("distributed_type")
     value_type = type_from_data(data) if data is not None else None
@@ -96,6 +75,31 @@ def validate_async_row_copy(abi, copy_tile: int, *, owned_pool_origin=None) -> N
         offset = sum(origin.fixed_value * stride for origin, stride in zip(origins, strides, strict=True))
         if offset * itemsize % 16:
             reject("16-byte-aligned physical shard origins")
+
+
+def _verify_async_pool_alignment(abi, owned_pool_origin, reject, itemsize):
+    owned = abi.get("pooled", False)
+    alignment = int(abi.get("alignment_bytes", 0))
+    if owned_pool_origin is not None:
+        proof = owned_pool_origin
+        if (proof.get("schema") != "flagmega.closed-function-pool-origin/v1"
+                or proof.get("storage") not in {"rdata", "workspace"}
+                or not proof.get("calls")
+                or type(proof.get("alignment_bytes")) is not int
+                or proof["alignment_bytes"] <= 0
+                or proof["alignment_bytes"] & (proof["alignment_bytes"] - 1)
+                or "view_byte_offset" in abi):
+            reject("a complete closed-function pool-origin proof")
+        owned = True
+        alignment = gcd(proof["alignment_bytes"], int(abi.get("pool_byte_offset", 0)))
+    if not owned or alignment < 16:
+        reject("an owned pool with a proven 16-byte-aligned view")
+    if int(abi.get("pool_byte_offset", 0)) % 16 or int(abi.get("pool_scope_stride_bytes", 0)) % 16:
+        reject("16-byte-aligned pool offsets and scope strides")
+    if abi.get("storage_kind") == "compact_per_owner":
+        component_bytes = int(abi.get("component_stride_scalar_elements", 0)) * itemsize
+        if component_bytes <= 0 or component_bytes % 16:
+            reject("16-byte-aligned positive owner components")
 
 
 __all__ = ["has_full_static_rows", "validate_async_row_copy"]

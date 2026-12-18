@@ -52,7 +52,7 @@ def test_large_alignment_holes_still_require_search(monkeypatch):
 
 
 def test_claimed_clique_certificates_match_exhaustive_mixed_alignment_placements():
-    from flagmega.passes.tir.bufferize.sat_allocator import _aligned_live_peak_lower_bound, _clique_bound_witness
+    from flagmega.passes.tir.bufferize.allocators.sat import _aligned_live_peak_lower_bound, _clique_bound_witness
 
     space = MemorySpace("workspace", "device", 4, 32, AllocationStrategy.REUSE)
     checked = 0

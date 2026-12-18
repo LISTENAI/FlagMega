@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import PyFttDistributedReshardRealizationPolicy
+from flagmega.passes.distributed import PyFttDistributedReshardRealizationPolicy
 from flagmega.passes.functions import propagate_post_auto_distributed_function_boundary_layouts
 
 
@@ -99,7 +99,7 @@ def test_numeric_bit_reinterpretation_is_not_owner_demand_propagation():
 
 
 def test_snapshot_survives_when_policy_would_choose_an_alias():
-    from flagmega.passes.auto_distributed.realization import (
+    from flagmega.passes.distributed.materialize.realization import (
         DistributedReshardRealization,
         DistributedReshardRealizationContext,
         DistributedReshardSourceKind,

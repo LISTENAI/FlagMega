@@ -39,30 +39,7 @@ def lift_parameter_constant_transforms(module: IRModule) -> IRModule:
     for function in module.functions:
         parameter_set = set(function.parameters)
         transforms: list[_Transform] = []
-        for root in module.nodes:
-            packed_from = root.metadata.get("packed_from")
-            if isinstance(packed_from, str):
-                sources = (packed_from,)
-            elif isinstance(packed_from, tuple) and packed_from:
-                sources = tuple(str(value) for value in packed_from)
-            else:
-                continue
-            if not set(sources).issubset(parameter_set):
-                continue
-            closure = _transform_closure(root, set(sources), node_map, module.stage)
-            parameter = Node(
-                id=f"{root.id}.parameter",
-                op="builtin.var",
-                inputs=(),
-                type=root.type,
-                attrs={"name": _parameter_name(function.name, root)},
-                metadata={
-                    "function_parameter": function.name,
-                    "lifted_parameter_transform": root.id,
-                    "packed_layout": root.metadata.get("packed_layout"),
-                },
-            )
-            transforms.append(_Transform(root, sources, closure, parameter))
+        _find_closed_parameter_transforms(module, parameter_set, node_map, function, transforms)
         if transforms:
             transforms.sort(
                 key=lambda value: min(function.parameters.index(source) for source in value.sources)
@@ -92,6 +69,95 @@ def lift_parameter_constant_transforms(module: IRModule) -> IRModule:
     replacement_inputs: dict[str, str] = {}
     inserted_parameters: dict[int, list[Node]] = {}
     functions: list[Function] = []
+    _rebuild_lifted_function_parameters(
+        module,
+        transforms_by_function,
+        functions,
+        retained_by_function,
+        removed,
+        replacement_inputs,
+        inserted_parameters,
+        node_indices,
+    )
+
+    calls_by_id: dict[str, tuple[Function, tuple[_Transform, ...]]] = {}
+    function_map = {function.name: function for function in module.functions}
+    for node in module.nodes:
+        if node.op != "builtin.call":
+            continue
+        callee_name = str(node.attrs["callee"])
+        transforms = transforms_by_function.get(callee_name)
+        if transforms:
+            calls_by_id[node.id] = (function_map[callee_name], transforms)
+
+    result_nodes: list[Node] = []
+    _rewrite_lifted_call_sites(
+        module,
+        result_nodes,
+        inserted_parameters,
+        removed,
+        calls_by_id,
+        node_map,
+        retained_by_function,
+        replacement_inputs,
+    )
+
+    # Selection points are contracts over concrete node ids. A vectorized
+    # root can be consumed by this pass as part of an offline transform
+    # closure, in which case keeping its point would leave a dangling owner
+    # after the ABI rewrite. The choice has already been materialized by the
+    # transform, so retire only points owned by removed nodes.
+    selection_points = tuple(
+        point for point in module.selection_points
+        if point.owner is None or point.owner not in removed
+    )
+    point_ids = {point.id for point in selection_points}
+    return replace(
+        module,
+        nodes=tuple(result_nodes),
+        functions=tuple(functions),
+        selection_points=selection_points,
+        selections=tuple(record for record in module.selections if record.point_id in point_ids),
+    )
+
+
+def _find_closed_parameter_transforms(module, parameter_set, node_map, function, transforms):
+    for root in module.nodes:
+        packed_from = root.metadata.get("packed_from")
+        if isinstance(packed_from, str):
+            sources = (packed_from,)
+        elif isinstance(packed_from, tuple) and packed_from:
+            sources = tuple(str(value) for value in packed_from)
+        else:
+            continue
+        if not set(sources).issubset(parameter_set):
+            continue
+        closure = _transform_closure(root, set(sources), node_map, module.stage)
+        parameter = Node(
+            id=f"{root.id}.parameter",
+            op="builtin.var",
+            inputs=(),
+            type=root.type,
+            attrs={"name": _parameter_name(function.name, root)},
+            metadata={
+                "function_parameter": function.name,
+                "lifted_parameter_transform": root.id,
+                "packed_layout": root.metadata.get("packed_layout"),
+            },
+        )
+        transforms.append(_Transform(root, sources, closure, parameter))
+
+
+def _rebuild_lifted_function_parameters(
+    module,
+    transforms_by_function,
+    functions,
+    retained_by_function,
+    removed,
+    replacement_inputs,
+    inserted_parameters,
+    node_indices,
+):
     for function in module.functions:
         transforms = transforms_by_function.get(function.name, ())
         if not transforms:
@@ -125,17 +191,10 @@ def lift_parameter_constant_transforms(module: IRModule) -> IRModule:
         for transform in transforms:
             inserted_parameters.setdefault(node_indices[transform.root.id], []).append(transform.parameter)
 
-    calls_by_id: dict[str, tuple[Function, tuple[_Transform, ...]]] = {}
-    function_map = {function.name: function for function in module.functions}
-    for node in module.nodes:
-        if node.op != "builtin.call":
-            continue
-        callee_name = str(node.attrs["callee"])
-        transforms = transforms_by_function.get(callee_name)
-        if transforms:
-            calls_by_id[node.id] = (function_map[callee_name], transforms)
 
-    result_nodes: list[Node] = []
+def _rewrite_lifted_call_sites(
+    module, result_nodes, inserted_parameters, removed, calls_by_id, node_map, retained_by_function, replacement_inputs
+):
     for index, node in enumerate(module.nodes):
         result_nodes.extend(inserted_parameters.get(index, ()))
         if node.id not in removed:
@@ -143,7 +202,7 @@ def lift_parameter_constant_transforms(module: IRModule) -> IRModule:
                 function, transforms = calls_by_id[node.id]
                 clone_roots: dict[str, Node] = {}
                 clone_indices: dict[str, int] = {}
-                actual_by_parameter = dict(zip(function.parameters, node.inputs))
+                actual_by_parameter = dict(zip(function.parameters, node.inputs, strict=True))
                 for transform in transforms:
                     clone_roots[transform.root.id] = _clone_transform(
                         node,
@@ -156,7 +215,7 @@ def lift_parameter_constant_transforms(module: IRModule) -> IRModule:
                 sources = {source for transform in transforms for source in transform.sources}
                 retained = retained_by_function[function.name]
                 inputs: list[str] = []
-                for parameter_id, actual_id in zip(function.parameters, node.inputs):
+                for parameter_id, actual_id in zip(function.parameters, node.inputs, strict=True):
                     if parameter_id not in sources or parameter_id in retained:
                         inputs.append(actual_id)
                     inputs.extend(clone_roots[transform.root.id].id for transform in transforms
@@ -174,24 +233,6 @@ def lift_parameter_constant_transforms(module: IRModule) -> IRModule:
             else:
                 inputs = tuple(replacement_inputs.get(value, value) for value in node.inputs)
                 result_nodes.append(replace(node, inputs=inputs))
-
-    # Selection points are contracts over concrete node ids. A vectorized
-    # root can be consumed by this pass as part of an offline transform
-    # closure, in which case keeping its point would leave a dangling owner
-    # after the ABI rewrite. The choice has already been materialized by the
-    # transform, so retire only points owned by removed nodes.
-    selection_points = tuple(
-        point for point in module.selection_points
-        if point.owner is None or point.owner not in removed
-    )
-    point_ids = {point.id for point in selection_points}
-    return replace(
-        module,
-        nodes=tuple(result_nodes),
-        functions=tuple(functions),
-        selection_points=selection_points,
-        selections=tuple(record for record in module.selections if record.point_id in point_ids),
-    )
 
 
 def _transform_closure(

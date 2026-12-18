@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exact arithmetic checks loop unrolling across stage and output-tile tails."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 import pytest
 
@@ -13,7 +15,7 @@ from flagmega.importer import MemoryCheckpoint, TensorInfo
 from flagmega.ir import DType, emit_module, load_module
 from flagmega.runtime import load
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 from tests.devices import is_nvidia_sm90
 
 
@@ -33,8 +35,7 @@ def test_partial_unroll_exact_dyadic_projection_after_resume(tmp_path, suffix, k
         model, implementations=tuple(
             replace(value, parameters={**value.parameters, "reduction_unroll": unroll}) if value.id ==
             implementation_id else value for value in model.implementations))
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target(triton_implementation_model=model)
+    compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=model))
     module = _packed_descriptor_pipeline_module(implementation_id, k=k, n=n, compiler=compiler)
     path = tmp_path / "kernel.py"
     emit_module(module, path)

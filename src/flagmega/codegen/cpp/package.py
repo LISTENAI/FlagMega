@@ -51,6 +51,7 @@ def render_cpp_package_artifact(
     cpp_operator_profile: str | None = None,
     dumper: Dumper | None = None,
     config: CppCodegenConfig | None = None,
+    capability_snapshot: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     validate_cpp_max_registers(cpp_max_registers, target=target)
     if cpp_operator_profile is not None:
@@ -59,6 +60,7 @@ def render_cpp_package_artifact(
     destination = Path(output_dir)
     package = render_cpp_source_package(
         module, destination, dumper=dumper, cpp_operator_profile=cpp_operator_profile, config=config,
+        capability_snapshot=capability_snapshot,
     )
     provenance: dict[str, object] = {}
     library = build_cpp_package(

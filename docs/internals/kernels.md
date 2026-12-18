@@ -135,10 +135,20 @@ owned by the value.
   are separate, and every timing claim carries its hardware and boundary.
 
 Triton templates live under `src/flagmega/codegen/triton/kernels/<category>/<family>/`
-and C++ templates under `src/flagmega/codegen/cpp/templates/kernels/<category>/<family>/`.
-Both backends keep cross-family template partials in `kernels/_shared/`.
-Triton uses the same categories for `renderers/<category>/`, `candidates/<category>/`,
-and `microkernels/<category>/`.
+(with target-specific variants under `platforms/<vendor>/<arch>/`), and C++ templates live
+under `src/flagmega/codegen/cpp/templates/kernels/<category>/<family>/`.
+Both backends keep cross-family template partials in `kernels/_shared/` (for example
+`kernels/_shared/ggml/`). Triton uses the same categories for `renderers/<category>/`
+(with quantized formats grouped under `renderers/quantized/<format>/`),
+`candidates/<category>/`, and `microkernels/<category>/`. Native CUDA helper sources live
+outside Python packages under `src/flagmega/codegen/triton/assets/cuda/<vendor>/<arch>/`,
+and L5 runtime `@triton.jit` kernels live under
+`src/flagmega/runtime/backends/triton/kernels/{portable,ascend/c220,nvidia/{common,sm90,sm120}}/`.
+
+Filenames follow the 5-axis taxonomy in
+[Architecture and design philosophy](../concepts/architecture.md): directories carry role
+and platform, so modules omit redundant `_renderer`/`_implementations` suffixes and chip
+prefixes inside `<vendor>/<arch>/`.
 
 The canonical categories in `flagmega.codegen.categories` are `attention`, `recurrent`,
 `matmul`, `quantized`, `moe`, `norm`, `residual`, `elementwise`, `tensor`, `embedding`,

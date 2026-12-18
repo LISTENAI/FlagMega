@@ -12,8 +12,7 @@ from flagmega.evaluator import (
     create_paged_attention_state,
 )
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.ftt.decompose_paged_attention import (
-    decompose_paged_attention_rule, )
+from flagmega.dialects.ftt.rules.decompose_paged_attention import decompose_paged_attention_rule
 
 
 class _Graph(fm.Module):

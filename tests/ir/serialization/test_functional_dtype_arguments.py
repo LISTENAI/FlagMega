@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.python_ir import _python_value_expr
+from flagmega.ir.serde.python_ir import _python_value_expr
 
 
 @pytest.mark.parametrize("dtype", [

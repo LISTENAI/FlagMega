@@ -2,7 +2,7 @@
 {% set ascend = platform | default("") == "ascend" %}
 {% set small_block_encodings = ("Q4_0", "Q8_0") if ascend else ("Q4_0",) %}
 {% if render_calls | selectattr("family", "equalto", "embedding") | selectattr("weight_encoding", "in", small_block_encodings) | list %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import decode_small_block_tile as _flagmega_decode_small_block_tile
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import decode_small_block_tile as _flagmega_decode_small_block_tile
 {% endif %}
 {% for call in render_calls %}
 {% if call.family == "embedding" and call.variant == "decode" %}

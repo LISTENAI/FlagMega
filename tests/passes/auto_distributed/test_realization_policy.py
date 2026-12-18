@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import (
+from flagmega.passes.distributed import (
     CanonicalStorageReshardRealizationPolicy,
     DistributedReshardRealization,
     DistributedReshardRealizationContext,
@@ -197,9 +197,7 @@ def test_legacy_policy_name_remains_a_pyftt_compatibility_alias():
 
 
 def test_same_chip_parameter_views_only_on_rdna():
-    from flagmega.passes.auto_distributed.realization import (
-        SameChipParameterViewReshardRealizationPolicy,
-    )
+    from flagmega.passes.distributed.materialize.realization import SameChipParameterViewReshardRealizationPolicy
     from flagmega.targets import get_target
 
     tensor = fm.tensor_type("bfloat16", [1, 640])

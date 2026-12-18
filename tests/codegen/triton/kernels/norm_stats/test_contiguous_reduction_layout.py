@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The selected per-thread grouping is independent of pointer alignment."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -99,8 +101,7 @@ def test_contiguous_eight_reduction_preserves_order_for_misaligned_inputs(tmp_pa
                 },
             ) if item.family == "norm_stats" else item for item in base.implementations),
     )
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target(triton_implementation_model=catalog)
+    compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=catalog))
     module = compiler.compile(_module(width, packed)).module
     restored = fm.load_module(fm.emit_module(module, tmp_path / "selected.py"))
     assert restored.semantic_hash == module.semantic_hash

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """DSA logical layer ids and sparse selections must match the state contract."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -10,7 +12,8 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.attention._dsa_indexer_state import DsaIndexerState, DsaIndexerStateConfig
+from flagmega.runtime.states.dsa_indexer import DsaIndexerState
+from flagmega.ir.schemas.states.dsa_indexer import DsaIndexerStateConfig
 from flagmega.runtime import load
 from flagmega.targets import NvidiaSm90Target
 from tests.devices import requires_nvidia_sm90
@@ -63,7 +66,7 @@ def indexer_module(config, layer, *, state_layer_ids=None, placement=None, reusa
 def prepare(module, directory, inputs, state, output, *, target=None):
     compiler = Compiler()
     if target is not None:
-        compiler.target = target
+        compiler = compiler_for_target(target, compiler.options)
     compiled = compiler.compile(module).module
     artifact = write_artifact(compiled, directory, target="nvidia-sm90", emit_executable=True)
     runtime = load(artifact, device="cuda:0")

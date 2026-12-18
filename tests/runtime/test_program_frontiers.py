@@ -9,9 +9,9 @@ import random
 import pytest
 
 from flagmega.errors import RuntimeContractError
-from flagmega.ir.program_order import program_ancestors, program_stream_indices
-from flagmega.runtime.prepared import ResourceContract
-from flagmega.runtime.program_dag import verify_joint_resources
+from flagmega.ir.schemas.program_order import program_ancestors, program_stream_indices
+from flagmega.runtime.core.prepared import ResourceContract
+from flagmega.runtime.programs.program_dag import verify_joint_resources
 
 
 def prefix_fork():
@@ -158,7 +158,7 @@ def test_repeated_prefix_fork_join_reuses_two_streams_without_unrolling_a_body()
 
 
 def test_weighted_frontier_matches_exhaustive_subset_oracle():
-    from flagmega.runtime.program_resources import maximum_antichain_weight
+    from flagmega.runtime.programs.program_resources import maximum_antichain_weight
 
     generator = random.Random(81614)
     for count in range(9):

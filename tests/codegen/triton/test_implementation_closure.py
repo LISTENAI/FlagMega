@@ -6,7 +6,7 @@ from flagmega.codegen.triton.templates import (
     KernelTemplateSpec,
     TritonTemplateRegistry,
 )
-from flagmega.targets.portable_triton_implementations import (
+from flagmega.codegen.triton.catalogs.core import (
     portable_triton_implementation_model, )
 
 
@@ -24,7 +24,7 @@ def test_every_catalog_implementation_has_a_renderer_and_resolvable_template():
 
 def test_nvidia_models_keep_portable_gdn_registrations_and_drop_standalone_phases():
     from flagmega.targets.nvidia.machine import NvidiaSm89Machine, NvidiaSm90Machine
-    from flagmega.targets.nvidia_sm120 import NvidiaSm120Machine
+    from flagmega.targets.nvidia.sm120.target import NvidiaSm120Machine
 
     portable = portable_triton_implementation_model()
     gdn = {item.id for item in portable.implementations if item.family in {"gdn_convolution", "gdn_recurrent"}}

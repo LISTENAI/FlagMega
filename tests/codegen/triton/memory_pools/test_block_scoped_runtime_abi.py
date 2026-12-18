@@ -5,12 +5,9 @@ from dataclasses import replace
 
 from flagmega import ir as fm
 from flagmega.codegen.triton.layout.physical_access import emit_storage_pointer
-from flagmega.codegen.triton.abi.runtime_binding import (
-    describe_function_runtime_binding, )
-from flagmega.passes.tir import (
-    bind_prim_function_buffers,
-    materialize_kernel_prim_functions,
-)
+from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
+from flagmega.passes.tir import materialize_kernel_prim_functions
+from flagmega.passes.tir.lowering.bind_prim_function_buffers import bind_prim_function_buffers
 
 
 def _attrs(candidate: str) -> dict[str, object]:

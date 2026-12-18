@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from tests.compiler_host import compiler_for_target
+
 import pytest
 
 from flagmega import ir as fm
@@ -8,9 +10,9 @@ from flagmega.codegen.triton import render_triton_package
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
 from flagmega.codegen.triton.tir_package import _mesh_context
 from flagmega.compiler import CompileOptions, Compiler
-from flagmega.ir.execution_mesh import ExecutionMesh
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh
 from flagmega.targets import H800_SXM_132SM, RTX_5060TI_36SM, RTX_5090_170SM
-from flagmega.targets.nvidia_sm90 import NvidiaSm90Target
+from flagmega.targets.nvidia.sm90.target import NvidiaSm90Target
 
 
 @pytest.mark.parametrize("hierarchy", [(2, 4), (2, 2, 2)])
@@ -76,7 +78,7 @@ def compile_single_owner_argmax(shape, dtype="float32", topology=H800_SXM_132SM,
     graph = Graph(dialect="high_level", stage="imported", entry="main").build()
     compiler = Compiler(CompileOptions(target="nvidia-sm90"))
     target = NvidiaSm90Target(topology=topology)
-    compiler.target = target.with_placement(placement) if placement is not None else target
+    compiler = compiler_for_target((target.with_placement(placement) if placement is not None else target), compiler.options)
     return compiler.compile(graph).module
 
 

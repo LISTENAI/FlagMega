@@ -3,13 +3,13 @@
 """Render normalized kernel intervals using the FlagMega swimlane style (stdlib only)."""
 
 import argparse
-from collections import defaultdict
-from html import escape
 import json
 import math
-from pathlib import Path
 import sys
 import textwrap
+from collections import defaultdict
+from html import escape
+from pathlib import Path
 
 COLORS = {
     "index": "#f0e442",
@@ -219,7 +219,8 @@ def render(data, width=1500):
     require(integer(width) and 900 <= width <= 4000, "width must be 900..4000 pixels")
     window = data["window_ns"]
     plot_width = width - LEFT - RIGHT
-    x = lambda ns: LEFT + (ns - window[0]) * plot_width / (window[1] - window[0])
+    def x(ns):
+        return LEFT + (ns - window[0]) * plot_width / (window[1] - window[0])
     elements = []
 
     def add(tag, attrs=None, body=None):
@@ -263,7 +264,8 @@ def render(data, width=1500):
         text(px + 27, py, evidence)
     y += 50
     y = wrapped(
-        "Blank time is unclassified. Thin vertical marks are points. Stacked bars show overlapping intervals, not extra warps.",
+        "Blank time is unclassified. Thin vertical marks are points. Stacked bars show overlapping intervals, not "
+        "extra warps.",
         y)
     step = tick_step(window[1] - window[0])
     ticks = []
@@ -271,6 +273,50 @@ def render(data, width=1500):
     while current <= window[1]:
         ticks.append(current)
         current += step
+    y = _render_swimlane_panels(data, y, window, ticks, width, plot_width, x, add, text, wrapped)
+
+    metadata = {
+        "schema_version": 1, "synthetic": data["synthetic"], "window_ns": window, "panels":
+        [{k: p[k]
+          for k in ("label", "invocation", "scope", "timebase")}
+         for p in data["panels"]]
+    }
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{y + 20}"'
+        f' viewBox="0 0 {width} {y + 20}" role="img">\n'
+        f'<title>{escape(data["title"])}</title>\n'
+        '<desc>FlagMega kernel swimlane. Color denotes stage; stroke/pattern denotes evidence. '
+        'Blank time is unclassified.</desc>\n'
+        f'<metadata>{escape(json.dumps(metadata, ensure_ascii=False, sort_keys=True))}</metadata>\n'
+        '<defs>\n'
+        '<marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">'
+        '<path d="M0,0 L6,3 L0,6" fill="none" stroke="#475569"/></marker>\n'
+        '<pattern id="sampled-pattern" width="6" height="6" patternUnits="userSpaceOnUse">'
+        '<path d="M0,6 L6,0" stroke="#334155" stroke-opacity=".4"/></pattern>\n'
+        '<pattern id="unknown-pattern" width="8" height="8" patternUnits="userSpaceOnUse">'
+        '<path d="M0,0 L8,8 M0,8 L8,0" stroke="#64748b" stroke-opacity=".4"/></pattern>\n'
+        '</defs>\n'
+        '<style>\n'
+        'text { font-family: Arial, "DejaVu Sans", sans-serif; fill: #1f2937; }\n'
+        '.title { font-size: 20px; font-weight: 700; } .panel-title { font-size: 17px; font-weight: 700; }\n'
+        '.small, .lane { font-size: 12px; } .lane { font-weight: 700; }\n'
+        '.scope, .tick, .phase, .bar-label { font-size: 10px; } .scope, .tick { fill: #64748b; }\n'
+        '.notice, .bubble { font-size: 12px; fill: #9a3412; } '
+        '.group-title { font-size: 11px; font-weight: 700; fill: #475569; }\n'
+        '.bubble-number { font-size: 9px; fill: #9a3412; }\n'
+        '.grid { stroke: #e5e7eb; stroke-width: 1; } .lane-line { stroke: #d1d5db; stroke-width: 1; }\n'
+        '.event { stroke-width: 1; } .observed_activity { fill-opacity: .9; }\n'
+        '.inflight_envelope { fill-opacity: .08; stroke: #475569; stroke-dasharray: 5 3; }\n'
+        '.sampled { fill-opacity: .45; stroke: #475569; }\n'
+        '.inferred { fill-opacity: .35; stroke: #64748b; stroke-dasharray: 2 3; }\n'
+        '.unknown { fill-opacity: .15; stroke: #64748b; stroke-dasharray: 2 2; }\n'
+        '.dependency { fill: none; stroke: #475569; stroke-width: 1; stroke-dasharray: 3 3; }\n'
+        '</style>\n'
+        '<rect width="100%" height="100%" fill="#fff"/>\n'
+    ) + "\n".join(elements) + "\n</svg>\n"
+
+
+def _render_swimlane_panels(data, y, window, ticks, width, plot_width, x, add, text, wrapped):
     for panel in data["panels"]:
         y += 25
         text(MARGIN, y, panel["label"], "panel-title")
@@ -289,7 +335,7 @@ def render(data, width=1500):
                 y += 25
             packed, count = tracks(lane["intervals"], window)
             lane_layout.append((lane, y, packed, count))
-            for event, start, end, track in packed:
+            for event, _start, end, track in packed:
                 positions[event["id"]] = (x(end), y + track * ROW + BAR / 2)
             y += max(38, count * ROW + 10)
         plot_top, plot_bottom = lane_layout[0][1], y
@@ -308,56 +354,8 @@ def render(data, width=1500):
             add("line", {"x1": x(tick), "x2": x(tick), "y1": plot_top, "y2": plot_bottom, "class": "grid"})
             text(x(tick), plot_bottom + 14, us(tick), "tick", text_anchor="middle")
         text(width - RIGHT, plot_bottom + 32, "relative time (μs)", text_anchor="end")
-        for lane, ly, packed, count in lane_layout:
-            label = textwrap.shorten(lane["label"], 31, placeholder="…")
-            text(MARGIN, ly + 13, label, "lane")
-            scope = textwrap.shorten(lane["scope"], 34, placeholder="…")
-            add("text", {"x": MARGIN, "y": ly + 28, "class": "scope"},
-                f'<title>{escape(lane["label"] + ": " + lane["scope"])}</title>{escape(scope)}')
-            add("line", {"x1": LEFT, "x2": width - RIGHT, "y1": ly + BAR, "y2": ly + BAR, "class": "lane-line"})
-            if not packed:
-                status = lane["status"] if lane[
-                    "status"] != "captured" else "no intervals in this window; activity unclassified"
-                text(LEFT + 6, ly + 12, status, "scope")
-            for event, start, end, track in packed:
-                ey = ly + track * ROW
-                evidence = event["evidence"]
-                body = "<title>" + escape(json.dumps(event, ensure_ascii=False, sort_keys=True)) + "</title>"
-                common = {
-                    "class": f"event {evidence}", "data-id": event["id"], "data-evidence": evidence, "data-start-ns":
-                    event["start_ns"], "data-end-ns": event["end_ns"], "data-lane": lane["id"], "data-invocation":
-                    panel["invocation"]
-                }
-                if event["start_ns"] == event["end_ns"]:
-                    add(
-                        "line", {
-                            **common, "x1": x(start), "x2": x(start), "y1": ey - 2, "y2": ey + BAR + 2, "stroke":
-                            COLORS[event["kind"]]
-                        }, body)
-                    continue
-                if end <= start:
-                    continue
-                bw = x(end) - x(start)
-                attrs = {
-                    **common, "x": f"{x(start):.3f}", "y": ey, "width": f"{bw:.3f}", "height": BAR, "rx": 2, "fill":
-                    COLORS[event["kind"]]
-                }
-                add("rect", attrs, body)
-                if evidence in {"sampled", "unknown"}:
-                    add(
-                        "rect", {
-                            "x": attrs["x"], "y": ey, "width": attrs["width"], "height": BAR, "fill":
-                            f"url(#{evidence}-pattern)"
-                        })
-                caption = event["label"]
-                if event.get("tile") is not None:
-                    caption = f'{event["tile"]} {caption}'
-                if bw >= 65:
-                    limit = max(8, int((bw - 8) / 6))
-                    color = "#fff" if evidence == "observed_activity" and event["kind"] == "tensor" else "#1f2937"
-                    text(
-                        x(start) + 4, ey + 12, textwrap.shorten(caption, limit, placeholder="…"), "bar-label",
-                        fill=color)
+        _render_swimlane_tracks(panel, lane_layout, width, plot_width, x, add, text)
+
         for dependency in panel.get("dependencies", []):
             if dependency["from"] not in positions or dependency["to"] not in positions:
                 continue
@@ -388,38 +386,60 @@ def render(data, width=1500):
             y = wrapped(f'{bubble["reason"]} Evidence: {bubble["evidence"]}', y, px=MARGIN + 12)
             y += 5
         add("line", {"x1": MARGIN, "x2": width - RIGHT, "y1": y, "y2": y, "class": "lane-line"})
-    metadata = {
-        "schema_version": 1, "synthetic": data["synthetic"], "window_ns": window, "panels":
-        [{k: p[k]
-          for k in ("label", "invocation", "scope", "timebase")}
-         for p in data["panels"]]
-    }
-    return f'''<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{y + 20}" viewBox="0 0 {width} {y + 20}" role="img">
-<title>{escape(data["title"])}</title>
-<desc>FlagMega kernel swimlane. Color denotes stage; stroke/pattern denotes evidence. Blank time is unclassified.</desc>
-<metadata>{escape(json.dumps(metadata, ensure_ascii=False, sort_keys=True))}</metadata>
-<defs>
-<marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6" fill="none" stroke="#475569"/></marker>
-<pattern id="sampled-pattern" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M0,6 L6,0" stroke="#334155" stroke-opacity=".4"/></pattern>
-<pattern id="unknown-pattern" width="8" height="8" patternUnits="userSpaceOnUse"><path d="M0,0 L8,8 M0,8 L8,0" stroke="#64748b" stroke-opacity=".4"/></pattern>
-</defs>
-<style>
-text {{ font-family: Arial, "DejaVu Sans", sans-serif; fill: #1f2937; }}
-.title {{ font-size: 20px; font-weight: 700; }} .panel-title {{ font-size: 17px; font-weight: 700; }}
-.small, .lane {{ font-size: 12px; }} .lane {{ font-weight: 700; }}
-.scope, .tick, .phase, .bar-label {{ font-size: 10px; }} .scope, .tick {{ fill: #64748b; }}
-.notice, .bubble {{ font-size: 12px; fill: #9a3412; }} .group-title {{ font-size: 11px; font-weight: 700; fill: #475569; }}
-.bubble-number {{ font-size: 9px; fill: #9a3412; }}
-.grid {{ stroke: #e5e7eb; stroke-width: 1; }} .lane-line {{ stroke: #d1d5db; stroke-width: 1; }}
-.event {{ stroke-width: 1; }} .observed_activity {{ fill-opacity: .9; }}
-.inflight_envelope {{ fill-opacity: .08; stroke: #475569; stroke-dasharray: 5 3; }}
-.sampled {{ fill-opacity: .45; stroke: #475569; }}
-.inferred {{ fill-opacity: .35; stroke: #64748b; stroke-dasharray: 2 3; }}
-.unknown {{ fill-opacity: .15; stroke: #64748b; stroke-dasharray: 2 2; }}
-.dependency {{ fill: none; stroke: #475569; stroke-width: 1; stroke-dasharray: 3 3; }}
-</style>
-<rect width="100%" height="100%" fill="#fff"/>
-''' + "\n".join(elements) + "\n</svg>\n"
+    return y
+
+
+def _render_swimlane_tracks(panel, lane_layout, width, plot_width, x, add, text):
+    for lane, ly, packed, _count in lane_layout:
+        label = textwrap.shorten(lane["label"], 31, placeholder="…")
+        text(MARGIN, ly + 13, label, "lane")
+        scope = textwrap.shorten(lane["scope"], 34, placeholder="…")
+        add("text", {"x": MARGIN, "y": ly + 28, "class": "scope"},
+            f'<title>{escape(lane["label"] + ": " + lane["scope"])}</title>{escape(scope)}')
+        add("line", {"x1": LEFT, "x2": width - RIGHT, "y1": ly + BAR, "y2": ly + BAR, "class": "lane-line"})
+        if not packed:
+            status = lane["status"] if lane[
+                "status"] != "captured" else "no intervals in this window; activity unclassified"
+            text(LEFT + 6, ly + 12, status, "scope")
+        for event, start, end, track in packed:
+            ey = ly + track * ROW
+            evidence = event["evidence"]
+            body = "<title>" + escape(json.dumps(event, ensure_ascii=False, sort_keys=True)) + "</title>"
+            common = {
+                "class": f"event {evidence}", "data-id": event["id"], "data-evidence": evidence, "data-start-ns":
+                event["start_ns"], "data-end-ns": event["end_ns"], "data-lane": lane["id"], "data-invocation":
+                panel["invocation"]
+            }
+            if event["start_ns"] == event["end_ns"]:
+                add(
+                    "line", {
+                        **common, "x1": x(start), "x2": x(start), "y1": ey - 2, "y2": ey + BAR + 2, "stroke":
+                        COLORS[event["kind"]]
+                    }, body)
+                continue
+            if end <= start:
+                continue
+            bw = x(end) - x(start)
+            attrs = {
+                **common, "x": f"{x(start):.3f}", "y": ey, "width": f"{bw:.3f}", "height": BAR, "rx": 2, "fill":
+                COLORS[event["kind"]]
+            }
+            add("rect", attrs, body)
+            if evidence in {"sampled", "unknown"}:
+                add(
+                    "rect", {
+                        "x": attrs["x"], "y": ey, "width": attrs["width"], "height": BAR, "fill":
+                        f"url(#{evidence}-pattern)"
+                    })
+            caption = event["label"]
+            if event.get("tile") is not None:
+                caption = f'{event["tile"]} {caption}'
+            if bw >= 65:
+                limit = max(8, int((bw - 8) / 6))
+                color = "#fff" if evidence == "observed_activity" and event["kind"] == "tensor" else "#1f2937"
+                text(
+                    x(start) + 4, ey + 12, textwrap.shorten(caption, limit, placeholder="…"), "bar-label",
+                    fill=color)
 
 
 def main():

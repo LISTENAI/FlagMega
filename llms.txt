@@ -21,10 +21,20 @@ Pinned FlagTree revision: see `ci/flagtree-ref.txt`
 
 ## Concepts
 
+- [Architecture](https://github.com/flagos-ai/FlagMega/blob/main/docs/concepts/architecture.md): L0–L6 layer DAG, zero-legacy boundary contracts, 5-axis directory taxonomy, and 16-rule `flagmega lint` gates.
 - [Pipeline](https://github.com/flagos-ai/FlagMega/blob/main/docs/concepts/pipeline.md): stages, boundaries, stop/resume, decisions versus edits.
 - [IR](https://github.com/flagos-ai/FlagMega/blob/main/docs/concepts/ir.md): typed Python IR, dialects, fusions, hashes, text dumps.
 - [Targets](https://github.com/flagos-ai/FlagMega/blob/main/docs/concepts/targets.md): target matrix, policies, placement, selection points, codegen backends.
 - [Numerical contracts](https://github.com/flagos-ai/FlagMega/blob/main/docs/concepts/numerical-contracts.md): import profiles, rounding boundaries, relaxed transforms.
+
+## Design Review and Code Atlas
+
+- [Documentation site](https://flagos-ai.github.io/FlagMega/): canonical English site.
+- [Design Review Hub](https://flagos-ai.github.io/FlagMega/design/): architecture boundaries, subsystem reviews, and measured figures.
+- [Design source](https://github.com/flagos-ai/FlagMega/tree/main/docs/design): hand-written review pages.
+- [Code Atlas](https://flagos-ai.github.io/FlagMega/atlas/): source-generated dependency graphs, type diagrams, and per-module symbol inventories.
+- [Review Radar](https://flagos-ai.github.io/FlagMega/atlas/radar/): source coupling, size, complexity, and directory width.
+- [`flagmega query`](https://flagos-ai.github.io/FlagMega/reference/cli/#query): read-only JSON lookups for operators, targets, stages, extension points, source symbols, and placement.
 
 ## Guides
 
@@ -45,10 +55,11 @@ Pinned FlagTree revision: see `ci/flagtree-ref.txt`
 ## Reference
 
 - [CLI](https://github.com/flagos-ai/FlagMega/blob/main/docs/reference/cli.md): every command, option, JSON envelope, exit code.
-- [Stages](https://github.com/flagos-ai/FlagMega/blob/main/docs/reference/stages.md): all 46 stages with input/output states.
+- [Stages](https://github.com/flagos-ai/FlagMega/blob/main/docs/reference/stages.md): shared and target-extension stages with input/output states.
 - [Artifact format](https://github.com/flagos-ai/FlagMega/blob/main/docs/reference/artifact-format.md): manifest fields and section kinds.
 - [Environment](https://github.com/flagos-ai/FlagMega/blob/main/docs/reference/environment.md): stable environment variables.
 - [Compiler contracts](https://github.com/flagos-ai/FlagMega/blob/main/docs/internals/compiler-contracts.md): long-form engineering reference.
+- [Kernel families](https://github.com/flagos-ai/FlagMega/blob/main/docs/internals/kernels.md): optional Triton/C++ kernel variants, category import levels, and 5-axis layout.
 
 ## Examples
 

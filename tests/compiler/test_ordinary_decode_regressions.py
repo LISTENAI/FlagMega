@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ordinary decode packing, runtime launches, and the SM90 TMA crossover."""
 
+from tests.compiler_host import compiler_for_target
+
 import json
 import subprocess
 import sys
@@ -160,7 +162,7 @@ def _reusable_decode(dtype, *, weight_backing):
 def test_reusable_decode_charges_hopper_for_losing_bf16_tma(target_type, dtype, weight_backing, one_block, ordinary):
     compiler = Compiler()
     target = target_type()
-    compiler.target = target.with_placement(ir.Placement((1,), "x", "b")) if one_block else target
+    compiler = compiler_for_target((target.with_placement(ir.Placement((1,), "x", "b")) if one_block else target), compiler.options)
     source = _reusable_decode(dtype, weight_backing=weight_backing)
     module = compiler.compile(source, stop_after="propose-vectorization").module
     ir.verify_module(module)
@@ -175,7 +177,7 @@ def test_reusable_decode_charges_hopper_for_losing_bf16_tma(target_type, dtype, 
 def test_sm90_paged_attention_keeps_explicit_domain(tmp_path, domain, resume):
     from dataclasses import replace
 
-    from flagmega.ir.execution_mesh import node_execution_mesh
+    from flagmega.ir.schemas.execution_mesh import node_execution_mesh
     from tests.compiler.test_unseen_bf16_fp16_generalization import _decode
 
     source = _decode(ir.DType.BFLOAT16, 896)

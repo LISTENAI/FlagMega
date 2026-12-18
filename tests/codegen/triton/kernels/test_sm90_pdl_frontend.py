@@ -7,20 +7,22 @@ from types import SimpleNamespace
 import pytest
 
 from flagmega import ir
+from flagmega.contracts.target import ModuleProfile
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from flagmega.codegen.triton.renderers.attention.sm90_pdl_frontend import RmsQkvProjCandidateProvider
+from flagmega.codegen.triton.renderers.attention.platforms.nvidia.sm90.pdl_frontend import RmsQkvProjCandidateProvider
 from flagmega.codegen.triton.programs.kernel_programs import target_kernel_programs
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.ir.decode_contract import supports_sm90_pdl_ordinary_decode
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
-from flagmega.ir.ops.nn.attention.sm90_pdl_frontend import RmsQkvProj, RopeKvCacheGqaDecode
-from flagmega.passes.graph.attention.form_sm90_pdl_frontend import form_sm90_pdl_frontend
+from flagmega.targets.nvidia.sm90.pdl_policy import supports_sm90_pdl_ordinary_decode
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.runtime.states.paged_attention import create_paged_attention_state
+from flagmega.dialects.hardware.nvidia.sm90.ops.pdl_frontend import RmsQkvProj, RopeKvCacheGqaDecode
+from flagmega.targets.nvidia.sm90.passes.form_pdl_frontend import form_sm90_pdl_frontend
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.neutral.decompose_rms_norm import decompose_rms_norm_rule
-from flagmega.runtime.nvidia_launch import compilation_options
-from flagmega.runtime.prepared import ResourceContract
+from flagmega.rules.neutral.fusion.decompose_rms_norm import decompose_rms_norm_rule
+from flagmega.runtime.hal.nvidia.launch import compilation_options
+from flagmega.runtime.core.prepared import ResourceContract
 from flagmega.targets.nvidia.capability import Sm89Capability, Sm90Capability
-from flagmega.targets.nvidia_sm90 import NvidiaSm90Target
+from flagmega.targets.nvidia.sm90.target import NvidiaSm90Target
 
 
 def test_pdl_capability_round_trip():
@@ -151,7 +153,7 @@ def test_pdl_opt_in_keeps_topology():
     target = NvidiaSm90Target()
     assert supports_sm90_pdl_ordinary_decode(module, target)
     assert supports_sm90_pdl_ordinary_decode(fused, target)
-    assert target.for_module(fused).options.placements[0].hierarchy == (8, 16)
+    assert target.for_profile(ModuleProfile.from_module(fused)).options.placements[0].hierarchy == (8, 16)
     assert not supports_sm90_pdl_ordinary_decode(fused, NvidiaSm90Target(Sm90Capability(supports_pdl=False)))
     assert not supports_sm90_pdl_ordinary_decode(fused, target.with_placement(target.options.placements[0]))
     assert not supports_sm90_pdl_ordinary_decode(replace(fused, metadata={**fused.metadata, "layer": 0}), target)
@@ -172,7 +174,7 @@ def test_rms_projection_candidate_preserves_target_sm_count(sm_count):
 def test_pdl_attention_arrival_counter_workspace():
     module, _ = _frontend()
     module = form_sm90_pdl_frontend(module)
-    target = NvidiaSm90Target().for_module(module)
+    target = NvidiaSm90Target().for_profile(ModuleProfile.from_module(module))
     node = module.node_map["result.gqa"]
     candidate = ir.Candidate("test.attention", {"family": "rope_kv_cache_gqa_decode", "variant": "sm90_pdl"})
     other = ir.Candidate("test.other", {"family": "rope_kv_cache_gqa_decode", "variant": "portable"})
@@ -189,7 +191,7 @@ def test_pdl_attention_arrival_counter_workspace():
 def test_pdl_attention_split_workspaces(split_kv):
     module, _ = _frontend()
     module = form_sm90_pdl_frontend(module)
-    target = NvidiaSm90Target().for_module(module)
+    target = NvidiaSm90Target().for_profile(ModuleProfile.from_module(module))
     node = module.node_map["result.gqa"]
     _, heads, width = ir.logical_type(module.node_map[node.inputs[0]].type).shape
     candidate = ir.Candidate("test.attention", {
@@ -270,7 +272,7 @@ def test_paired_qkv_prefetches_two_vector_tiles_before_wait(load_policy, load_in
         epsilon=1e-5, round_before_scale=True,
         parameters=dict(tile_n=4, block_k=512, prefetch_k=2, load_policy=load_policy, release_early=False),
     )
-    source = TritonTemplateRegistry().render("kernels/attention/rms_qkv_proj/sm90_pdl.py.jinja",
+    source = TritonTemplateRegistry().render("kernels/attention/rms_qkv_proj/platforms/nvidia/sm90/pdl.py.jinja",
                                              dict(render_calls=[call], launch_pdl=True, num_warps=2))
     before_wait, after_wait = source.split("griddepcontrol.wait;")
     assert "BlockEncoding([1, 8], [1, 32], [2, 1], [1, 0])" in before_wait
@@ -296,7 +298,7 @@ def test_paired_qkv_distributes_four_warps_across_rows_and_columns():
         epsilon=1e-5, round_before_scale=True,
         parameters=dict(tile_n=4, block_k=512, load_policy="no_alloc_l2_256b"),
     )
-    source = TritonTemplateRegistry().render("kernels/attention/rms_qkv_proj/sm90_pdl.py.jinja",
+    source = TritonTemplateRegistry().render("kernels/attention/rms_qkv_proj/platforms/nvidia/sm90/pdl.py.jinja",
                                              dict(render_calls=[call], launch_pdl=True, num_warps=4))
     before_wait, after_wait = source.split("griddepcontrol.wait;")
     assert "BlockEncoding([1, 8], [1, 32], [2, 2], [1, 0])" in before_wait
@@ -321,7 +323,7 @@ def test_gqa_decouples_history_tiles_with_one_dimensional_state(q_heads_per_cta,
         block_n=32, prefetch_n=256, scale=0.125, pre_rotated=pre_rotated, advance=False,
         parameters=dict(num_stages=1, issue_v_with_k=True),
     )
-    source = TritonTemplateRegistry().render("kernels/attention/rope_kv_cache_gqa_decode/sm90_pdl.py.jinja",
+    source = TritonTemplateRegistry().render("kernels/attention/rope_kv_cache_gqa_decode/platforms/nvidia/sm90/pdl.py.jinja",
                                              dict(render_calls=[call], launch_pdl=True, num_warps=8))
     body = source.split("def gqa(", 1)[1]
     assert "BLOCK_N: tl.constexpr = 32" in body
@@ -339,7 +341,7 @@ def _render_pdl_family(family, warps, **call):
     from flagmega.codegen.triton.templates import TritonTemplateRegistry
 
     source = TritonTemplateRegistry().render(
-        f"kernels/attention/{family}/sm90_pdl.py.jinja",
+        f"kernels/attention/{family}/platforms/nvidia/sm90/pdl.py.jinja",
         dict(render_calls=[dict(call, family=family)], launch_pdl=True, num_warps=warps),
     )
     return textwrap.dedent(source)
@@ -419,7 +421,7 @@ def test_gqa_renderer_rejects_invalid_chunk_parameters(monkeypatch, parameters):
 
 
 def _render_gqa_call(monkeypatch, parameters):
-    from flagmega.codegen.triton.renderers.attention import sm90_pdl_frontend
+    from flagmega.codegen.triton.renderers.attention.platforms.nvidia.sm90 import pdl_frontend as sm90_pdl_frontend
 
     monkeypatch.setattr(sm90_pdl_frontend, "_parameter", lambda *_: {})
     monkeypatch.setattr(sm90_pdl_frontend, "_buffer", lambda *args: args[-1])
@@ -734,7 +736,7 @@ def test_program_0_embedding_store_policy(launch_pdl):
 
 @pytest.mark.parametrize("sm_count", (37, 78))
 def test_rope_gqa_candidate_preserves_target_sm_count(sm_count):
-    from flagmega.codegen.triton.renderers.attention.sm90_pdl_frontend import RopeKvCacheGqaDecodeCandidateProvider
+    from flagmega.codegen.triton.renderers.attention.platforms.nvidia.sm90.pdl_frontend import RopeKvCacheGqaDecodeCandidateProvider
 
     module, _ = _frontend()
     module = form_sm90_pdl_frontend(module)
@@ -762,7 +764,7 @@ def test_small_cache_fallback_preserves_unsliced_attention(monkeypatch):
 def test_pdl_attention_fused_oproj_workspaces(fuse, has_output):
     module, _ = _frontend()
     module = form_sm90_pdl_frontend(module)
-    target = NvidiaSm90Target().for_module(module)
+    target = NvidiaSm90Target().for_profile(ModuleProfile.from_module(module))
     node = module.node_map["result.gqa"]
     if has_output:
         module = SimpleNamespace(nodes=(*module.nodes, SimpleNamespace(op="nn.matmul_residual")))
@@ -1232,7 +1234,7 @@ def test_sm90_pdl_attention_decode_defaults():
 
 @pytest.mark.parametrize("strict", (False, True))
 def test_single_round_qkv_respects_fp_contract(monkeypatch, strict):
-    from flagmega.codegen.triton.renderers.attention import sm90_pdl_frontend as frontend
+    from flagmega.codegen.triton.renderers.attention.platforms.nvidia.sm90 import pdl_frontend as frontend
 
     module, _ = _frontend()
     module = form_sm90_pdl_frontend(module)

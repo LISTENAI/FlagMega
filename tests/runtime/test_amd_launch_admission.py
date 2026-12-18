@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from flagmega.errors import RuntimeContractError
-from flagmega.runtime import amd_launch
-from flagmega.runtime.amd_launch import RDNA_LDS_BYTES_PER_WGP, rdna_resident_launch
+from flagmega.runtime.hal.amd import launch as amd_launch
+from flagmega.runtime.hal.amd.launch import RDNA_LDS_BYTES_PER_WGP, rdna_resident_launch
 
 torch = pytest.importorskip("torch")
 
@@ -100,8 +100,8 @@ def test_hip_occupancy_query_is_the_default():
 
 def _prepared(compiled, grid, admission):
     """A prepared instance as PreparedKernel.__init__ leaves it, without a device."""
-    from flagmega.runtime import prepared as prepared_module
-    from flagmega.runtime.prepared import PreparedKernel, ResourceContract
+    from flagmega.runtime.core import prepared as prepared_module
+    from flagmega.runtime.core.prepared import PreparedKernel, ResourceContract
 
     prepared = object.__new__(PreparedKernel)
     prepared.contract = ResourceContract(compute_num_warps=4, resident_blocks_per_sm=2)
@@ -139,7 +139,7 @@ def test_each_prepared_instance_launches_in_its_own_admitted_mode(rdna, monkeypa
     compiled = _compiled(26688)
     compiled.run, compiled.packed_metadata = Launcher(), None
     compiled.launch_metadata = lambda *arguments: None
-    from flagmega.runtime import prepared as prepared_module
+    from flagmega.runtime.core import prepared as prepared_module
 
     monkeypatch.setattr(amd_launch, "_hip_occupancy", _hip(5))
     monkeypatch.setattr(prepared_module, "_rdna_launch_admission", lambda kernel, grid, device: rdna_resident_launch(
@@ -181,7 +181,7 @@ def test_each_prepared_instance_launches_in_its_own_admitted_mode(rdna, monkeypa
 
 
 def test_admission_does_not_change_the_shared_launcher(rdna, monkeypatch):
-    from flagmega.runtime import prepared as prepared_module
+    from flagmega.runtime.core import prepared as prepared_module
 
     rdna(48, "gfx1100")
     monkeypatch.setenv("FLAGMEGA_RDNA_RESIDENT_LAUNCH", "1")

@@ -18,7 +18,7 @@ from torch.nn import functional as F
 
 from flagmega import ir, runtime
 from flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
-from flagmega.importer.llama3 import _parse_config, llama3_inverse_frequencies
+from flagmega.importer.models.llama3.importer import _parse_config, llama3_inverse_frequencies
 
 BENCHMARK = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCHMARK))

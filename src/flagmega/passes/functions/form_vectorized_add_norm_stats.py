@@ -4,9 +4,12 @@
 from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir import Node, PURE, verify_module
-from flagmega.ir.op_fusion import has_ops
-from flagmega.ir.ops.ftt.vectorized_add_norm_stats import VectorizedAddNormStats, LOCAL16_ORDER
+from flagmega.ir import PURE, Node, verify_module
+from flagmega.ir.fusion.op_fusion import has_ops
+from flagmega.ir.ops.core import get_definition
+
+VectorizedAddNormStats = get_definition("ftt.vectorized_add_norm_stats")
+LOCAL16_ORDER = get_definition("ftt.vectorized_add_norm_stats").local16_order
 
 
 def form_vectorized_add_norm_stats(module, *, pairs):

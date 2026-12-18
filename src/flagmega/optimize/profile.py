@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,11 +31,11 @@ from shutil import rmtree
 from statistics import median
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any
 
 from flagmega.optimize.errors import StateError
 from flagmega.optimize.task import atomic_write_text
-from flagmega.runtime._device_backend import device_namespace, torch_stream
+from flagmega.runtime.core.device_backend import device_namespace, torch_stream
 
 PROFILE_SCHEMA = "flagmega.profile/v1"
 PROFILE_FILENAME = "profile.json"
@@ -365,7 +366,7 @@ def verify_graph_trace(
     for the evidence the graph plan reasons about.
     """
 
-    from flagmega.runtime.graph_trace import normalize_trace
+    from flagmega.runtime.profiling.graph_trace import normalize_trace
 
     path = Path(str(pin["path"]))
     _require(path.is_absolute(), "profile.graph.path must be absolute")
@@ -434,7 +435,7 @@ def _runs(value: Any, name: str, steps: int) -> dict[str, Any]:
 def _step_with_compiled_kernels(runner: Any) -> dict[str, Any]:
     """Observe prepared specializations during one untimed step."""
 
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.core.prepared import PreparedKernel
 
     kernels: dict[str, Any] = {}
     original = PreparedKernel.launch
@@ -621,25 +622,15 @@ def capture(
 
         output_directory.mkdir(parents=True, exist_ok=True)
         rows = _profiler_rows(profiler)
-        if _rows_underattributed(rows, profiled_runs, steps):
-            # Native profilers may miss kernels inside device graph replays.
-            if not isinstance(profiler, _EventProfiler):
-                control_runs, profiled_runs, profiler = _profile_windows(
-                    backend, runner, backend.profiler(), steps, eager=True,
-                )
-                rows = _profiler_rows(profiler)
-            event_profiler = getattr(backend, "event_profiler", None)
-            if event_profiler is not None and _rows_underattributed(rows, profiled_runs, steps):
-                control_runs, profiled_runs, profiler = _profile_windows(
-                    backend, runner, event_profiler(), steps, eager=True,
-                )
-                rows = _profiler_rows(profiler)
+        rows, control_runs, profiled_runs, profiler = _recover_operator_profile_rows(
+            rows, steps, backend, runner, control_runs, profiled_runs, profiler,
+        )
         if trace:
             backend.export_trace(profiler, output_directory / TRACE_FILENAME)
         if graph:
             # One untimed step on a fresh state: the same work the measured
             # windows run, timed at every program boundary instead of summed.
-            from flagmega.runtime import graph_trace as graph_trace_mod
+            from flagmega.runtime.profiling import graph_trace as graph_trace_mod
 
             graph_trace = graph_trace_mod
             recorder = graph_trace_mod.GraphTrace(backend.graph_clock())
@@ -685,16 +676,7 @@ def capture(
     )
     device_info = backend.device_info()
     created_at = now or _now()
-    graph_document: dict[str, Any] | None = None
-    if recorder is not None:
-        try:
-            graph_document = recorder.document(
-                artifact={"path": str(artifact_directory), "sha256": digest},
-                device=device_info,
-                created_at=created_at,
-            )
-        except graph_trace.GraphTraceError as error:
-            raise StateError(f"graph trace: {error}") from error
+    graph_document = _capture_graph_document(recorder, artifact_directory, digest, device_info, created_at, graph_trace)
     payload: dict[str, Any] = {
         "schema": PROFILE_SCHEMA,
         "created_at": created_at,
@@ -742,6 +724,36 @@ def capture(
         json.dumps(document, indent=2, sort_keys=True) + "\n",
     )
     return document
+
+
+def _recover_operator_profile_rows(rows, steps, backend, runner, control_runs, profiled_runs, profiler):
+    if _rows_underattributed(rows, profiled_runs, steps):
+        # Native profilers may miss kernels inside device graph replays.
+        if not isinstance(profiler, _EventProfiler):
+            control_runs, profiled_runs, profiler = _profile_windows(
+                backend, runner, backend.profiler(), steps, eager=True,
+            )
+            rows = _profiler_rows(profiler)
+        event_profiler = getattr(backend, "event_profiler", None)
+        if event_profiler is not None and _rows_underattributed(rows, profiled_runs, steps):
+            control_runs, profiled_runs, profiler = _profile_windows(
+                backend, runner, event_profiler(), steps, eager=True,
+            )
+            rows = _profiler_rows(profiler)
+    return rows, control_runs, profiled_runs, profiler
+
+
+def _capture_graph_document(recorder, artifact_directory, digest, device_info, created_at, graph_trace):
+    if recorder is not None:
+        try:
+            return recorder.document(
+                artifact={"path": str(artifact_directory), "sha256": digest},
+                device=device_info,
+                created_at=created_at,
+            )
+        except graph_trace.GraphTraceError as error:
+            raise StateError(f"graph trace: {error}") from error
+    return None
 
 
 @contextmanager
@@ -845,7 +857,7 @@ class _TorchBackend:
                 "dispatch the capture with --gpu"
             )
 
-    def runner(self, artifact: Path, inputs: tuple[str, ...], device: str) -> "_ArtifactRunner":
+    def runner(self, artifact: Path, inputs: tuple[str, ...], device: str) -> _ArtifactRunner:
         return _ArtifactRunner(self.torch, artifact, inputs, device)
 
     def profiler(self) -> Any:
@@ -918,11 +930,11 @@ class _TorchBackend:
         else:
             profiler.export_chrome_trace(str(path))
 
-    def event_profiler(self) -> "_EventProfiler":
+    def event_profiler(self) -> _EventProfiler:
         return _EventProfiler(self.torch, self.device)
 
     def graph_clock(self) -> Any:
-        from flagmega.runtime import graph_trace
+        from flagmega.runtime.profiling import graph_trace
 
         return graph_trace.TorchEventClock(self.torch, self.device)
 
@@ -945,7 +957,7 @@ class _NpuProfiler:
         self._trace = b"{}"
         self._directory: TemporaryDirectory | None = None
 
-    def __enter__(self) -> "_NpuProfiler":
+    def __enter__(self) -> _NpuProfiler:
         self._directory = TemporaryDirectory()
         key = "ASCEND_WORK_PATH"
         previous = os.environ.get(key)
@@ -1004,8 +1016,8 @@ class _EventProfiler:
         self.records: list[tuple[str, Any, Any, float]] = []
         self._original: Any = None
 
-    def __enter__(self) -> "_EventProfiler":
-        from flagmega.runtime.prepared import PreparedKernel
+    def __enter__(self) -> _EventProfiler:
+        from flagmega.runtime.core.prepared import PreparedKernel
 
         self._original = PreparedKernel.launch
         profiler = self
@@ -1025,7 +1037,7 @@ class _EventProfiler:
         return self
 
     def __exit__(self, *exc: Any) -> bool:
-        from flagmega.runtime.prepared import PreparedKernel
+        from flagmega.runtime.core.prepared import PreparedKernel
 
         if self._original is not None:
             PreparedKernel.launch = self._original
@@ -1245,7 +1257,7 @@ class _ArtifactRunner:
         keys = [_slot_key(slot, index) for index, slot in enumerate(slots)]
         known = set(keys)
         aliases: dict[str, str] = {}
-        for slot, key in zip(slots, keys):
+        for slot, key in zip(slots, keys, strict=True):
             name = str(slot.get("name", "") or "")
             if name and name not in known:
                 aliases.setdefault(name, key)

@@ -73,7 +73,7 @@ def test_private_reduction_then_narrow_consumer_publishes_only_current_values(tm
     from flagmega.artifacts import write_artifact
     from flagmega.compiler import Compiler
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 
     mesh = fm.Placement((8, 16), "yx", "bb")
     tensor = fm.tensor_type("float32", (128, 1, 4096))

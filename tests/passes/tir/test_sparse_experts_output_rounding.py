@@ -11,7 +11,7 @@ from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsWeightedSum
-from flagmega.passes.tir.lower_sparse_experts import lower_sparse_experts
+from flagmega.passes.tir.lowering.lower_sparse_experts import lower_sparse_experts
 
 
 def graph(lanes, distributed, *, partial=False, round_weighted=False):
@@ -122,8 +122,8 @@ def test_device_complete_route_sum_rounds_once_and_preserves_guards(tmp_path, la
     from flagmega.artifacts import write_artifact
     from flagmega.compiler import Compiler
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
-    from flagmega.rules.neutral._utility import make_node
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.rules.neutral.helpers.utility import make_node
 
     module = graph(lanes, True, round_weighted=round_weighted)
     result = module.node_map["combined"]

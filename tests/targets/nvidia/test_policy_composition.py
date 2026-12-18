@@ -5,17 +5,17 @@ from flagmega.codegen.triton.lowering import TritonTirLoweringPolicy
 from flagmega.codegen.triton.selection import TritonTirSelectionPolicy
 from flagmega.codegen.triton.microkernels import (
     TritonMicroKernelSelectionPolicy, )
-from flagmega.passes.auto_distributed.policy import FttDistributionPolicy
+from flagmega.passes.distributed.policy import FttDistributionPolicy
 from flagmega.passes.tir.bufferize import FttBufferizationPolicy
-from flagmega.rules.ftt.packing import FttPackingPolicy
-from flagmega.rules.ftt.vectorize.policy import FttVectorizationPolicy
+from flagmega.dialects.ftt.rules.promote_packing import FttPackingPolicy
+from flagmega.dialects.ftt.rules.vectorize.policy import FttVectorizationPolicy
 from flagmega.targets import (
     FttTarget,
     NvidiaSm90Machine,
     NvidiaSm90Target,
     PyFttTarget,
 )
-from flagmega.targets.selection import CapabilitySelectionPolicy
+from flagmega.targets.core.selection import CapabilitySelectionPolicy
 
 
 def test_pyftt_backend_is_a_policy_facade_over_a_machine():

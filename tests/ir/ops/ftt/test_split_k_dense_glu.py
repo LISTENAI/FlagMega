@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.ftt.split_k_dense_glu import SplitKDenseGluProjection as Projection, SplitKDenseGluEpilogue as Epilogue
+from flagmega.dialects.ftt.ops.split_k_dense_glu import SplitKDenseGluProjection as Projection, SplitKDenseGluEpilogue as Epilogue
 
 
 def value(name, dtype, shape):

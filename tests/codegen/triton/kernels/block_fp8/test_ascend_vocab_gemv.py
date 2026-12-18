@@ -8,7 +8,7 @@ import pytest
 
 from flagmega import ir
 from flagmega.cli import main
-from flagmega.ir.ops.math._quantized import BLOCK_BYTES
+from flagmega.ir.formats.quantized import BLOCK_BYTES
 from flagmega.targets import ASCEND_910B_20AIC, ASCEND_910C_24AIC, Ascend910Target
 
 
@@ -64,7 +64,7 @@ def test_ascend_vocab_gemv_tail(tmp_path, capsys, encoding, k):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is required")
-    from flagmega.ir.ops.math._quantized import decode_native_rows
+    from flagmega.ir.formats.quantized import decode_native_rows
     from flagmega.runtime import load
 
     n = 65537

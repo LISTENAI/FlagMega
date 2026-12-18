@@ -6,11 +6,10 @@ from collections import defaultdict
 from dataclasses import replace
 
 from flagmega.ir import DType, IRModule, TensorLayout, TensorType, verify_module
-from flagmega.ir.execution_mesh import node_execution_mesh
-from flagmega.passes.functions.graph import function_nodes
+from flagmega.ir.core.graph_walk import function_nodes
+from flagmega.ir.schemas.execution_mesh import node_execution_mesh
 from flagmega.passes.functions.lift_constant_expressions import _constant_values
-from flagmega.rules.neutral._utility import make_node
-
+from flagmega.rules.neutral.helpers.utility import make_node
 
 _VIEWS = frozenset({
     "builtin.tuple", "builtin.get_item", "tensors.reshape", "tensors.bitcast",
@@ -69,14 +68,7 @@ def pack_sibling_projections(module: IRModule) -> IRModule:
     nodes = module.node_map
     groups = defaultdict(list)
     seen = set()
-    for function in module.functions:
-        for node in function_nodes(module, function):
-            if node.id in seen:
-                continue
-            seen.add(node.id)
-            key = _projection_key(node, nodes, constants, escapes)
-            if key is not None:
-                groups[function.name, key].append(node)
+    _get_projection_function_owners(module, seen, nodes, constants, escapes, groups)
     families = defaultdict(set)
     for (owner, key), group in groups.items():
         if len(group) >= 2:
@@ -135,3 +127,14 @@ def pack_sibling_projections(module: IRModule) -> IRModule:
     for node in module.nodes:
         emit(replacements.get(node.id, node))
     return verify_module(replace(module, nodes=tuple(result)))
+
+
+def _get_projection_function_owners(module, seen, nodes, constants, escapes, groups):
+    for function in module.functions:
+        for node in function_nodes(module, function):
+            if node.id in seen:
+                continue
+            seen.add(node.id)
+            key = _projection_key(node, nodes, constants, escapes)
+            if key is not None:
+                groups[function.name, key].append(node)

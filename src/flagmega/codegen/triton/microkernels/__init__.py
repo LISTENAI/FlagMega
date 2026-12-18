@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Target-neutral semantic-TIR to target-microkernel selection."""
 
+from .attention.attention_primitives import AttentionPrimitiveMicroKernelProvider
+from .attention.paged_attention_split import PagedAttentionSplitMicroKernelProvider
+from .attention.qkv_rope_with_cache import QKVRoPEWithCacheMicroKernelProvider
 from .core import (
     TIRMicroKernelContext,
     TIRMicroKernelProposal,
@@ -9,9 +12,6 @@ from .core import (
     TIRMicroKernelProviderRegistry,
 )
 from .matmul.packed_qkv import PackedQKVMicroKernelProvider
-from .attention.attention_primitives import AttentionPrimitiveMicroKernelProvider
-from .attention.paged_attention_split import PagedAttentionSplitMicroKernelProvider
-from .attention.qkv_rope_with_cache import QKVRoPEWithCacheMicroKernelProvider
 from .norm.gather_reduce_norm_apply import GatherReduceNormApplyMicroKernelProvider
 from .selection import TritonMicroKernelSelectionPolicy
 

@@ -7,7 +7,7 @@ import importlib.util
 import pytest
 
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
-from flagmega.ir.ops.math._block_scaled import block_scaled_linear
+from flagmega.ir.formats.block_scaled import block_scaled_linear
 from tests.codegen.triton.ttgir_checks import assert_no_layout_changes
 from tests.data.iq4 import packed_rows
 from tests.devices import requires_nvidia_sm90

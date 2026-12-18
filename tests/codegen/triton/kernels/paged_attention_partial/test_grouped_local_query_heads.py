@@ -35,7 +35,7 @@ from flagmega.codegen.triton.tir_package import _mesh_context
 from flagmega.compiler import Compiler
 from flagmega.errors import CodegenError
 from flagmega.evaluator import PagedAttentionStateConfig
-from flagmega.ir.python_ir import emit_module
+from flagmega.ir.serde.python_ir import emit_module
 from flagmega.options import CompileOptions
 from flagmega.stages import get_stage
 

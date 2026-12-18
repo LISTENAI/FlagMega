@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from flagmega.errors import RuntimeContractError
-from flagmega.runtime import module
+from flagmega.runtime.core import module
 
 
 def scratch_runtime(monkeypatch):
@@ -20,7 +20,9 @@ def scratch_runtime(monkeypatch):
     runtime._phase_binding = False
     runtime._function_offset_specs = ()
     runtime._mark_loaded = lambda device: None
-    monkeypatch.setattr(module, "_validate_artifact_device", lambda *args: None)
+    runtime.hal = SimpleNamespace(prepare_process_environment=lambda *args: None,
+                                  minimum_workspace_bytes=lambda codegen: 0,
+                                  validate_device=lambda *args: None)
     return runtime
 
 

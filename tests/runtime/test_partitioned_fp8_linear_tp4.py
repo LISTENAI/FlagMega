@@ -14,7 +14,7 @@ from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.options import CompileOptions
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 
 from tests.codegen.triton.kernels.block_fp8.test_block_fp8_cooperative_wgmma import projection_target
 from tests.ir.ops.nn.test_partitioned_block_scaled_linear import Graph as Reference

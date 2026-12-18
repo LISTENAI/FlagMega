@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.ir.printer import il_source
+from flagmega.ir.serde.printer import il_source
 
 
 def _sharded_view_module(tensor_type: fm.TensorType, distributed_type: fm.DistributedType):

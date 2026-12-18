@@ -5,8 +5,7 @@
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType, DType, NoneType, VectorType, tensor_type
+from flagmega.ir.core.model import DistributedType, DType, NoneType, VectorType, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -15,10 +14,12 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn.attention._mla_head_distribution import (
-    mla_head_distribution_choices, validate_mla_head_distribution,
+from flagmega.ir.ops.nn.attention.mla_head_distribution import (
+    mla_head_distribution_choices,
+    validate_mla_head_distribution,
 )
-from flagmega.ir.type_pattern import is_none, is_tensor
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_none, is_tensor
 
 
 @op_definition("nn.mla_projection", namespace="nn", functional_name="mla_projection", display_name="NN.MLAProjection")
@@ -108,26 +109,6 @@ class MlaProjection(OpDefinition):
     @classmethod
     def distributed_input_type_tuples(cls, choices, attrs):
         yield from mla_head_distribution_choices(choices, attrs)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        torch = context.torch
-        source_type = tensor_of(context.types[cls.value.read(node.inputs)])
-        x = cls.value.read(arguments).reshape(source_type.shape[0].fixed_value, source_type.shape[1].fixed_value, -1)
-        weight = cls.weight.read(arguments)
-        scale = cls.scale.read(arguments)
-        if scale is not None:
-            expanded = scale.repeat_interleave(node.attrs["weight_block_n"], 0).repeat_interleave(
-                node.attrs["weight_block_k"], 1
-            )
-            weight = (weight.float() * expanded[: weight.shape[0], : weight.shape[1]]).bfloat16()
-        heads = x.shape[1]
-        qk, value_dim = node.attrs["qk_head_dim"], node.attrs["value_head_dim"]
-        weight = weight.reshape(heads, qk + value_dim, -1)
-        selected = weight[:, :qk] if node.attrs["direction"] == "absorb_query" else weight[:, qk:].transpose(1, 2)
-        result = torch.bmm(x.transpose(0, 1).float(), selected.float()).bfloat16().transpose(0, 1).contiguous()
-        lanes = node.attrs["output_lanes"]
-        return result.reshape(*result.shape[:-1], result.shape[-1] // prod(lanes), *lanes) if lanes else result
 
     @classmethod
     def cost(cls, node):

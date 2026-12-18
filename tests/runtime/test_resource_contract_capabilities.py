@@ -1,7 +1,9 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 import pytest
 
 from flagmega.errors import ArtifactError
-from flagmega.runtime.module import ResourceContract, _resource_contract
+from flagmega.runtime.core.module import ResourceContract, _resource_contract
 
 
 @pytest.mark.parametrize(("target", "capacity"), [

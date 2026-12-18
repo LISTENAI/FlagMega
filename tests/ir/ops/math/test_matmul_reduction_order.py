@@ -7,8 +7,8 @@ import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.ir.ops.math.matmul import MatMul
-from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
-from flagmega.rules.ftt.vectorize.matmul import VectorizeMatMul
+from flagmega.dialects.ftt.ops.packed_matmul import PackedMatMul
+from flagmega.dialects.ftt.rules.vectorize.matmul import VectorizeMatMul
 
 
 def operands():

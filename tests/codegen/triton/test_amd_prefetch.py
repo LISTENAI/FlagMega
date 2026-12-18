@@ -6,7 +6,7 @@ import copy
 
 import pytest
 
-from flagmega.codegen.triton.layout.amd_prefetch import (
+from flagmega.codegen.triton.layout.platforms.amd.prefetch import (
     add_next_invocation_qkv_prefetch,
     add_split_k_weight_tile_prefetch,
 )
@@ -106,7 +106,7 @@ def test_rendered_prefetch_compiles_and_runs_on_gfx12(tmp_path):
     definition, calls = _layer()
     assert add_next_invocation_qkv_prefetch([definition], calls, platform="amd", architecture="gfx1201")
     event = next(e for e in definition["schedule"]["consumer_events"] if e.get("kind") == "prefetch")
-    template = TritonTemplateRegistry().environment.get_template("entrypoints/_amd_prefetch.py.jinja")
+    template = TritonTemplateRegistry().environment.get_template("entrypoints/platforms/amd/_prefetch.py.jinja")
     source = ("import triton\nimport triton.language as tl\n" + template.render() + "\n@triton.jit\n" +
               "def run(_flagmega_function_offsets, _flagmega_call_offsets, _flagmega_call_pool_rdata, out):\n" +
               "    shard_index = tl.program_id(0).to(tl.int64)\n" + str(template.module.prefetch_event(event)) + "\n" +
@@ -229,7 +229,7 @@ def test_rendered_split_k_prefetch_runs_the_full_mesh_on_gfx12(tmp_path):
 
     registry = TritonTemplateRegistry()
     spec = KernelTemplateSpec("dense_matmul", "split_k_n_packed_k_major_gemv", "amd", "gfx1201")
-    helper = registry.environment.get_template("entrypoints/_amd_prefetch.py.jinja").render()
+    helper = registry.environment.get_template("entrypoints/platforms/amd/_prefetch.py.jinja").render()
     # Launch the 8x16 mesh as a 2-D grid so every owner runs its own addressing.
     mesh_ids = (
         ("    shard_coord0 = tl.full((), 0, tl.int64)\n", "    shard_coord0 = tl.program_id(1).to(tl.int64)\n"),

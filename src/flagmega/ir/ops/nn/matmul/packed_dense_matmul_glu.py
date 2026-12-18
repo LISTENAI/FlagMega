@@ -4,18 +4,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from math import isfinite
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import (
-    all_broadcast,
-    placement_of,
-    split_policy,
-    tensor_of,
-)
-from flagmega.ir.model import DistributedType, IRType, Node, SBP, TensorType, tensor_type
-from flagmega.ir.distributed_type import scale_split_units
+from flagmega.ir.core.model import SBP, DistributedType, IRType, Node, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -24,15 +17,13 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.tensors._k_major import (
-    parse_k_major_layout,
-    unpack_k_major_weight,
-    unpack_k_major_n8_k16_weight,
-)
-from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
-from flagmega.ir.types import DType
-from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.ops.math.matmul import normalize_reduction_order, validate_reduction_order
+from flagmega.ir.ops.math.matmul_cost import projection_cost_factors
+from flagmega.ir.ops.tensors.k_major import parse_k_major_layout, unpack_k_major_n8_k16_weight
+from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
+from flagmega.ir.types.distributed_type import scale_split_units
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition(
@@ -128,23 +119,6 @@ class PackedDenseMatMulGlu(OpDefinition):
                     output, (SBP.broadcast(), logical_split), placement)
         raise IRSchemaError(
             "Distributed PackedDenseMatMulGlu requires replicated input and identical physical N splits.")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        layout = str(node.attrs["packed_layout"])
-        gate_weight = unpack_k_major_weight(cls.gate_weight.read(arguments), layout)
-        up_weight = unpack_k_major_weight(cls.up_weight.read(arguments), layout)
-        gate = context.torch.nn.functional.linear(value, gate_weight)
-        up = context.torch.nn.functional.linear(value, up_weight)
-        if node.attrs.get("gate_clamp_max") is not None:
-            gate = context.torch.clamp(gate, max=node.attrs["gate_clamp_max"])
-        if node.attrs.get("up_clamp") is not None:
-            limit = node.attrs["up_clamp"]
-            up = context.torch.clamp(up, min=-limit, max=limit)
-        if not node.attrs.get("round_activation", True):
-            return (context.torch.nn.functional.silu(gate.float()) * up.float()).to(value.dtype)
-        return context.torch.nn.functional.silu(gate) * up
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):

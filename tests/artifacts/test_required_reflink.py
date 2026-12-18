@@ -10,6 +10,7 @@ import threading
 import pytest
 
 from flagmega.artifacts import pack_rdata, write_artifact, verify_rdata, rdata
+from flagmega.io import file_integrity
 from tests.artifacts.test_source_backed_rdata import _fixture as source_fixture
 from tests.artifacts.test_segment_content_digests import _cached_fixture as chip_fixture
 
@@ -33,8 +34,8 @@ def failed_ioctl(monkeypatch, code, *, operation=None):
     monkeypatch.setattr(rdata.fcntl, "ioctl", ioctl)
     # EXDEV may still succeed via a verified same-inode bind mount. Exercise
     # the terminal EXDEV path without depending on host mount configuration.
-    monkeypatch.setattr(rdata, "_overlay_clone_source", lambda *a, **k: None)
-    monkeypatch.setattr(rdata, "_bind_clone_destination", lambda *a, **k: None)
+    monkeypatch.setattr(file_integrity, "_overlay_clone_source", lambda *a, **k: None)
+    monkeypatch.setattr(file_integrity, "_bind_clone_destination", lambda *a, **k: None)
     return calls
 
 
@@ -72,7 +73,7 @@ def test_strict_range_assembly_never_copies_and_releases_extents(tmp_path, monke
             with rdata._StripedImage(stream, 8192, require_reflink=True) as image:
                 image.part_nbytes = 4096
                 image.write_at(4090, memoryview(b"cross-boundary"))
-                monkeypatch.setattr(rdata, "_write_all", no_copy)
+                monkeypatch.setattr(file_integrity.os, "pwrite", no_copy)
                 image.assemble()
         assert failure.value.errno == code
     assert not list(tmp_path.glob(".rdata-extents-*"))
@@ -159,8 +160,8 @@ def test_cache_hit_still_requires_reflink_for_each_payload(tmp_path, monkeypatch
         return original(fd, operation, arg, *args)
 
     monkeypatch.setattr(rdata.fcntl, "ioctl", ioctl)
-    monkeypatch.setattr(rdata, "_overlay_clone_source", lambda *a, **k: None)
-    monkeypatch.setattr(rdata, "_bind_clone_destination", lambda *a, **k: None)
+    monkeypatch.setattr(file_integrity, "_overlay_clone_source", lambda *a, **k: None)
+    monkeypatch.setattr(file_integrity, "_bind_clone_destination", lambda *a, **k: None)
     monkeypatch.setattr(rdata.shutil, "copyfile", no_copy)
     monkeypatch.setattr(rdata, "_pack_rdata_uncached", lambda *a, **k: pytest.fail("cache hit repacked"))
     output = tmp_path / "artifact"

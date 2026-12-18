@@ -7,7 +7,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.memory_effect import expand_memory_effect
+from flagmega.ir.core.memory_effect import expand_memory_effect
 
 
 def test_nested_reference_effects_round_trip_and_follow_field_order():

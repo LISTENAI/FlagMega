@@ -9,7 +9,7 @@ from flagmega import pattern_match as pm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
-from tests.sparse_experts.helpers import build_module, operand_types, values_for
+from tests.codegen.triton.kernels.sparse_experts.helpers import build_module, operand_types, values_for
 
 
 @pytest.mark.parametrize("definition", [SparseExpertsGateUp, SparseExpertsDown])

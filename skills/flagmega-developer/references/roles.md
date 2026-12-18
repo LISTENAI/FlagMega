@@ -6,6 +6,11 @@ unchanged, with only the bracketed fields filled in. An expert never reports a
 performance number; only a job that ran on the task device produces one, and
 only `flagmega opt measure` records it.
 
+Plan, implement, and review changes against the
+[L0–L6 placement rules](workflow.md#source-placement-and-verification).
+Executors and verifiers use `flagmega lint --json` in the edited worktree
+and carry the lint result in the handoff.
+
 ## Orchestrator (you)
 
 - Read `flagmega opt brief` every turn; the last line is the next action.

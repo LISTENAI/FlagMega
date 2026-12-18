@@ -6,11 +6,7 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import (
-    DistributedCandidateProviderRegistry,
-    build_search_graph,
-    solve_search_graph,
-)
+from flagmega.passes.distributed import DistributedCandidateProviderRegistry, build_search_graph, solve_search_graph
 from flagmega.targets import NvidiaSm90Target
 
 

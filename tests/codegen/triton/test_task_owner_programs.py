@@ -110,7 +110,7 @@ def test_rejects_callee_tasks_without_a_program(compiled):
 def test_device_tasks_preserve_packed_output_and_guards(tmp_path, compiled):
     import torch
     from math import prod
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Run
 
     if not is_nvidia_sm90():
         pytest.skip("requires SM90")

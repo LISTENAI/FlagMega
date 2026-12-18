@@ -8,10 +8,8 @@ import pytest
 
 from flagmega import ir
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.attention._paged_attention_state import (
-    PagedAttentionStateConfig,
-    create_paged_attention_state,
-)
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.runtime.states.paged_attention import create_paged_attention_state
 from tests.compiler.test_ordinary_decode_regressions import _cli
 
 
@@ -112,7 +110,7 @@ def test_editing_attention_rounding_after_vectorization_uses_partial_combine(tmp
 
 @pytest.mark.parametrize("scope", ("node", "module"))
 def test_decode_matmul_preserves_persistent_program_without_explicit_mesh(tmp_path, scope):
-    from flagmega.ir.execution_mesh import node_execution_mesh
+    from flagmega.ir.schemas.execution_mesh import node_execution_mesh
 
     source, _ = _attention(ir.DType.BFLOAT16)
     projection = source.node_map["projection"]

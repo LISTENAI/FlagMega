@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import pytest
 
 from flagmega.errors import RuntimeContractError
-from flagmega.runtime.prepared import ResourceContract
-from flagmega.runtime.program_dag import ProgramDAG
+from flagmega.runtime.core.prepared import ResourceContract
+from flagmega.runtime.programs.program_dag import ProgramDAG
 
 
 class CarveoutSetter:

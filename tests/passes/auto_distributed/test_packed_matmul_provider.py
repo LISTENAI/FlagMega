@@ -8,10 +8,10 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.ir.ops.distributed.boxing import chip_local_bytes
-from flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
-from flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
-from flagmega.passes.auto_distributed.policy import FttDistributionPolicy
-from flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagmega.dialects.ftt.ops.packed_matmul import PackedMatMul
+from flagmega.passes.distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
+from flagmega.passes.distributed.policy import FttDistributionPolicy
+from flagmega.targets.ftt.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 
 def _context(*, fused_reduce=False, addend=False, rows=16):
@@ -123,7 +123,7 @@ def test_exclusive_lhs_never_publishes_split_or_broadcast_results_without_boxing
 
 
 def test_rhs_alignment_does_not_erase_exclusive_ownership():
-    from flagmega.passes.auto_distributed.packed_matmul_provider import align_rhs_reduction_policy
+    from flagmega.passes.distributed.providers.matmul import align_rhs_reduction_policy
     context = _context()
     lhs = fm.DistributedType(context.module.node_map["lhs"].type, (fm.SBP.broadcast(), fm.SBP.broadcast()),
                              context.placement)

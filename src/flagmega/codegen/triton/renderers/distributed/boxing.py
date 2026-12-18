@@ -8,6 +8,8 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from math import prod
+
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
     emit_global_scalar_offset,
@@ -34,12 +36,11 @@ from flagmega.ir import (
     is_local_shard_subview,
     type_from_data,
 )
-from math import prod
 
 
 def _boxing_call(raw) -> dict[str, object]:
     from flagmega.codegen.triton.layout.fusion import decode_fusion_attrs, emit_body, raw_semantics
-    from flagmega.ir.op_fusion import has_ops
+    from flagmega.ir.fusion.op_fusion import has_ops
 
     sources = _flattened_buffers(raw, "inputs")
     results = _flattened_buffers(raw, "outputs")
@@ -137,59 +138,9 @@ def _boxing_leaf(source, result, transition: str, raw, *, target_type=None) -> d
     source_space = str(source_abi["coordinate_space"])
     result_space = str(result_abi["coordinate_space"])
     crossing = _boxing_leaf_crossing_chip_axes(source_abi, result_abi, target_type=target_type)
-    if crossing:
-        # A source-domain scatter only visits this chip's own elements. Each
-        # private destination instance needs the complete destination region,
-        # so peer reads must invert the source map from destination coordinates.
-        mode = "canonical_copy" if result_space == "canonical_global" else "gather"
-        iteration_abi = result_abi
-        logical_abi = result_abi
-    elif result_space == "canonical_global" and (
-        source_space in {"local", "parent_shard_local"}
-        or (transition == "tensor_store" and result_abi.get("memory_sharing_scope") == "chip")
-    ):
-        # Publication into shared canonical storage visits the source's
-        # semantic shard. A private allocation may have canonical addresses
-        # without holding current values outside that shard; iterating the
-        # destination would publish stale values from other CTAs' regions.
-        mode = "scatter"
-        iteration_abi = source_abi
-        logical_abi = source_abi
-    elif source_space == "canonical_global" and result_space == "local":
-        mode = "gather"
-        iteration_abi = result_abi
-        logical_abi = result_abi
-    elif source_space == "canonical_global" and result_space == "canonical_global":
-        mode = "canonical_copy"
-        iteration_abi = result_abi
-        logical_abi = result_abi
-    elif _boxing_is_local_narrowing(source_abi, result_abi, target_type=target_type):
-        mode = "local_gather"
-        iteration_abi = result_abi
-        logical_abi = result_abi
-    elif (source_abi.get("storage_kind") in {"compact_per_owner", "compact_per_chip"}
-          and source_abi.get("memory_sharing_scope") == "chip"
-          and result_space == "local"):
-        from flagmega.codegen.triton.layout.cooperative_access import require_chip_shared
-        require_chip_shared(source, "value", owner="Boxing chip gather")
-        mode = "chip_gather"
-        iteration_abi = result_abi
-        logical_abi = result_abi
-    else:
-        source_mapping = tuple(source_abi["logical_coordinate_expressions"])
-        result_mapping = tuple(result_abi["logical_coordinate_expressions"])
-        if (
-            source_mapping != result_mapping
-            or tuple(source_abi["local_capacity_shape"])
-            != tuple(result_abi["local_capacity_shape"])
-        ):
-            raise CodegenError(
-                "Compact-to-compact Boxing with different owner maps requires "
-                "an explicit routed transfer lowering."
-            )
-        mode = "local_copy"
-        iteration_abi = source_abi
-        logical_abi = source_abi
+    mode, iteration_abi, logical_abi = _boxing_iteration_domain(
+        crossing, result_space, result_abi, source_space, transition, source_abi, target_type, source
+    )
     local_shape = _static_shape(iteration_abi, "local_capacity_shape")
     scalar_capacity = prod(local_shape, start=1) * source_lanes
     physical_flat = (
@@ -269,6 +220,65 @@ def _boxing_leaf(source, result, transition: str, raw, *, target_type=None) -> d
             raw["parameters"]["tile"], scalar_capacity, name="Boxing tile"
         ),
     }
+
+
+def _boxing_iteration_domain(
+    crossing, result_space, result_abi, source_space, transition, source_abi, target_type, source
+):
+    if crossing:
+        # A source-domain scatter only visits this chip's own elements. Each
+        # private destination instance needs the complete destination region,
+        # so peer reads must invert the source map from destination coordinates.
+        mode = "canonical_copy" if result_space == "canonical_global" else "gather"
+        iteration_abi = result_abi
+        logical_abi = result_abi
+    elif result_space == "canonical_global" and (
+        source_space in {"local", "parent_shard_local"}
+        or (transition == "tensor_store" and result_abi.get("memory_sharing_scope") == "chip")
+    ):
+        # Publication into shared canonical storage visits the source's
+        # semantic shard. A private allocation may have canonical addresses
+        # without holding current values outside that shard; iterating the
+        # destination would publish stale values from other CTAs' regions.
+        mode = "scatter"
+        iteration_abi = source_abi
+        logical_abi = source_abi
+    elif source_space == "canonical_global" and result_space == "local":
+        mode = "gather"
+        iteration_abi = result_abi
+        logical_abi = result_abi
+    elif source_space == "canonical_global" and result_space == "canonical_global":
+        mode = "canonical_copy"
+        iteration_abi = result_abi
+        logical_abi = result_abi
+    elif _boxing_is_local_narrowing(source_abi, result_abi, target_type=target_type):
+        mode = "local_gather"
+        iteration_abi = result_abi
+        logical_abi = result_abi
+    elif (source_abi.get("storage_kind") in {"compact_per_owner", "compact_per_chip"}
+          and source_abi.get("memory_sharing_scope") == "chip"
+          and result_space == "local"):
+        from flagmega.codegen.triton.layout.cooperative_access import require_chip_shared
+        require_chip_shared(source, "value", owner="Boxing chip gather")
+        mode = "chip_gather"
+        iteration_abi = result_abi
+        logical_abi = result_abi
+    else:
+        source_mapping = tuple(source_abi["logical_coordinate_expressions"])
+        result_mapping = tuple(result_abi["logical_coordinate_expressions"])
+        if (
+            source_mapping != result_mapping
+            or tuple(source_abi["local_capacity_shape"])
+            != tuple(result_abi["local_capacity_shape"])
+        ):
+            raise CodegenError(
+                "Compact-to-compact Boxing with different owner maps requires "
+                "an explicit routed transfer lowering."
+            )
+        mode = "local_copy"
+        iteration_abi = source_abi
+        logical_abi = source_abi
+    return mode, iteration_abi, logical_abi
 
 
 def _boxing_is_local_narrowing(source_abi, result_abi, *, target_type=None):

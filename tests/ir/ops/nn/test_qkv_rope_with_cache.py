@@ -5,8 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.attention._paged_attention_state import (
-    PagedAttentionStateConfig, )
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 from flagmega.ir.ops.tensors.pack import Pack
 
 

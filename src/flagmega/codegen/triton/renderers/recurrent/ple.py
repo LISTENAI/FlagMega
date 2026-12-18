@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
+
+from math import prod
+
 from flagmega.codegen.triton.renderers.common import _buffer, _next_power_of_two, _pointer, _static_shape, _triton_dtype
 from flagmega.codegen.triton.renderers.distributed.boxing import _tensor_output_writer_active
 from flagmega.errors import CodegenError
-from math import prod
 
 
 def _ple_short_conv_call(raw) -> dict[str, object]:

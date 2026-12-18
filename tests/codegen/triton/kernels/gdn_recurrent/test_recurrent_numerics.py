@@ -4,7 +4,7 @@
 import pytest
 
 from tests.codegen.triton.kernels.gdn_recurrent.helpers import execute_recurrent
-from tests.gdn.recurrent_helpers import recurrent_case, recurrent_reference
+from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_case, recurrent_reference
 from tests.devices import is_nvidia_sm90
 
 

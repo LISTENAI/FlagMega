@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """A selected RMS sum preserves tile FMA and lane-local addition order."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -60,7 +62,7 @@ def _compile(module, algorithm="fma_1024", warps=8, *, placement=fm.Placement((1
     )
     compiler = Compiler()
     target = NvidiaSm90Target(triton_implementation_model=catalog)
-    compiler.target = target.with_placement(placement) if placement is not None else target
+    compiler = compiler_for_target((target.with_placement(placement) if placement is not None else target), compiler.options)
     return compiler.compile(module).module
 
 

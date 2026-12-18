@@ -8,11 +8,11 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.passes.auto_vectorize import AutoVectorizePass
-from flagmega.passes.auto_vectorize import _default_candidate
-from flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagmega.passes.vectorize.auto_vectorize import AutoVectorizePass
+from flagmega.passes.vectorize.auto_vectorize import _default_candidate
+from flagmega.passes.distributed.policy import lower_vectorization_contracts
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.rules.ftt.vectorize import VectorizeCandidate
+from flagmega.dialects.ftt.rules.vectorize import VectorizeCandidate
 from flagmega.selection import apply_plan, override_plan
 from flagmega.targets import NvidiaSm90Target
 

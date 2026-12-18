@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from typing import ClassVar
-from flagmega.errors import CodegenError
+
 from flagmega.codegen.triton.candidates.core import _NamedFamilyCandidateProvider
+from flagmega.errors import CodegenError
 
 
 class KdaCandidateProvider(_NamedFamilyCandidateProvider):

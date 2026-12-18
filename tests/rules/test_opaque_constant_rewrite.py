@@ -7,8 +7,8 @@ import pytest
 
 from flagmega import ir as fm, pattern_match as pm
 from flagmega.errors import IRVerificationError, StageError
-from flagmega.passes.constants import FreezeConstantIslandsPass
-from flagmega.passes.rewriter import DataflowPass
+from flagmega.passes.core.constants import FreezeConstantIslandsPass
+from flagmega.passes.core.rewriter import DataflowPass
 from flagmega.rules import RewriteResult, RewriteRule
 
 

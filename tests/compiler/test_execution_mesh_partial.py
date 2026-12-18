@@ -10,8 +10,8 @@ from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.codegen.triton.tir_package import describe_tir_package
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.ir.tir.buffer import Buffer
-from flagmega.passes.functions.graph import function_nodes
+from flagmega.ir.tir.nodes.buffer import Buffer
+from flagmega.passes.functions.analysis.graph import function_nodes
 from flagmega.passes.tir.bufferize.planner import BufferizationOptions
 
 
@@ -73,7 +73,7 @@ def test_normal_partial_mesh_handoff_preserves_one_chip_backing(tmp_path, dtype,
 
 
 def test_each_consumer_owner_reads_its_coordinate_in_the_same_chip_component():
-    from flagmega.codegen.triton.abi.distributed_abi import distributed_buffer_abi
+    from flagmega.abi.package.distributed_abi import distributed_buffer_abi
     module = Compiler().compile(partial_mesh_graph()).module
     view = fm.verify_buffer_plan(module).buffer_map['repartitioned']
     for chip in range(4):

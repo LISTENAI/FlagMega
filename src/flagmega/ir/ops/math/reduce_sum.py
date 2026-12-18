@@ -5,14 +5,21 @@
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType, SBP, tensor_type
-from flagmega.ir.distributed_type import SBPSplit, scale_split_units
-from flagmega.ir.dim_expr import try_div_exactly
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.axis import normalize_axis
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.core.model import SBP, DistributedType, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.axis import normalize_axis
+from flagmega.ir.types.dim_expr import try_div_exactly
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit, scale_split_units
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("math.reduce_sum", namespace="math", functional_name="reduce_sum", display_name="Math.ReduceSum")
@@ -90,27 +97,6 @@ class ReduceSum(OpDefinition):
                 raise IRSchemaError("ReduceSum output split must align with output_lanes.")
             policies = (*policies[:-1], final_policy)
         return DistributedType(output, policies, source.placement, SBP.partial(partial_axes) if partial_axes else None)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        source = tensor_of(context.types[cls.value.read(node.inputs)])
-        packed = isinstance(source.dtype, VectorType)
-        axes = tuple(normalize_axis(axis, source.rank) for axis in node.attrs["axes"])
-        output = (value.float().sum(dim=axes, keepdim=node.attrs["keep_dims"]).to(value.dtype)
-                  if node.attrs["axes"] else value)
-        lanes = tuple(node.attrs.get("output_lanes", ()))
-        if not lanes:
-            return output
-        if not packed:
-            return output.reshape(*output.shape[:-1], output.shape[-1] // prod(lanes), *lanes)
-        groups = prod(lanes[:len(lanes) - len(source.dtype.lanes)])
-        if lanes == source.dtype.lanes:
-            return output
-        rank = output.ndim - len(source.dtype.lanes)
-        if rank == 0:
-            return output.reshape(*lanes)
-        return output.reshape(*output.shape[:rank - 1], output.shape[rank - 1] // groups, *lanes)
 
     @classmethod
     def cost(cls, node):

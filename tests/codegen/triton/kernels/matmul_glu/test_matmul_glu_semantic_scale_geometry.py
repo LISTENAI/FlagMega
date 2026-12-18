@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+from flagmega.abi.package.call_abi import describe_local_buffer_abi
 from flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
 
 
@@ -74,7 +74,7 @@ def test_matmul_glu_scale_geometry_comes_from_semantic_weight_format():
 
 
 def test_matmul_glu_catalog_does_not_own_weight_format_geometry():
-    from flagmega.targets.portable_triton_implementations import (
+    from flagmega.codegen.triton.catalogs.core import (
         portable_triton_implementation_model, )
 
     model = portable_triton_implementation_model()

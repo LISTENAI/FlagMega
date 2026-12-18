@@ -12,10 +12,11 @@ from flagmega import ir as fm
 from flagmega import pattern_match as pm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.runtime.states.paged_attention import create_paged_attention_state
 from flagmega.ir.ops.tensors.pack import pack_physical
-from flagmega.passes.rewriter import DataflowPass
-from flagmega.rules.neutral.form_paged_attention_kv_cache_pair import form_paged_attention_kv_cache_pair_rule
+from flagmega.passes.core.rewriter import DataflowPass
+from flagmega.rules.neutral.fusion.form_paged_attention_kv_cache_pair import form_paged_attention_kv_cache_pair_rule
 
 LAYOUTS = tuple(permutations(('seq', 'head', 'dim')))
 
@@ -200,8 +201,8 @@ def test_pair_rejects_incomplete_or_mismatched_slots(mode):
 
 
 def test_distribution_offers_block_shards_and_materialized_chip_publication():
-    from flagmega.passes.auto_distributed import DistributedCandidateContext
-    from flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
+    from flagmega.passes.distributed import DistributedCandidateContext
+    from flagmega.passes.distributed.providers.core import TypeInferenceCandidateProvider
     config = PagedAttentionStateConfig(3, 4, 32)
     module = PairModule(config, lanes=(8, )).build()
     node = module.node_map['update']

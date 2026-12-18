@@ -8,10 +8,10 @@ from dataclasses import replace
 from heapq import heapify, heappop, heappush
 
 from flagmega.ir import DType, TensorLayout, TensorType, verify_module
-from flagmega.ir.execution_mesh import effective_execution_mesh
-from flagmega.ir.op_fusion import has_ops
+from flagmega.ir.fusion.op_fusion import has_ops
 from flagmega.ir.ops.tensors.slice import Slice
-from flagmega.rules.neutral._utility import make_node
+from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
+from flagmega.rules.neutral.helpers.utility import make_node
 
 
 def _matches(node, op):
@@ -174,29 +174,7 @@ def fuse_static_tensor_blocks(module):
             nodes[output.id] = fused
             possibly_dead.update(node.id for node in dead)
 
-    def form_pair(family, first, second, inputs, dead, attrs):
-        replaced = {first.id, second.id}
-        if (len(replaced) != 2 or replaced & selection_owners
-                or first.metadata.get("execution_mesh") != second.metadata.get("execution_mesh")
-                or _depends_on(inputs, replaced, nodes)):
-            return
-        anchor = min((first.id, second.id), key=positions.__getitem__)
-        # Moving a producer past an effect is unnecessary for these patterns.
-        next_effect = bisect_left(effects, positions[anchor])
-        if next_effect < len(effects) and effects[next_effect] < max(positions[node.id] for node in inputs):
-            return
-
-        fused_id = anchor + "_fused"
-        while fused_id in nodes:
-            fused_id += "_"
-        fused = make_node("nn." + family, fused_id, inputs, attrs, nodes[anchor].metadata)
-        if fused.type.fields != (first.type, second.type):
-            return
-        nodes[fused_id] = fused
-        inserted[anchor] = fused
-        for index, output in enumerate((first, second)):
-            nodes[output.id] = make_node("builtin.get_item", output.id, (fused,), {"index": index}, output.metadata)
-        possibly_dead.update(node.id for node in dead)
+    form_pair = _static_tensor_pair_builder(selection_owners, nodes, positions, effects, inserted, possibly_dead)
 
     for original in module.nodes:
         node = nodes[original.id]
@@ -222,6 +200,48 @@ def fuse_static_tensor_blocks(module):
             if nodes[node.id] is node:
                 form("row_norm_scale", node, (residual, scale), dead_norm, attrs)
 
+    _fuse_static_unary_pairs(module, nodes, uses, form, form_pair)
+
+    if not possibly_dead:
+        return module
+    ordered = []
+    for node in module.nodes:
+        if node.id in inserted:
+            ordered.append(inserted[node.id])
+        ordered.append(nodes[node.id])
+    return verify_module(
+        replace(module, nodes=_ordered_live_nodes(ordered, possibly_dead, [*exports, *selection_owners]))
+    )
+
+
+def _static_tensor_pair_builder(selection_owners, nodes, positions, effects, inserted, possibly_dead):
+    def form_pair(family, first, second, inputs, dead, attrs):
+        replaced = {first.id, second.id}
+        if (len(replaced) != 2 or replaced & selection_owners
+                or first.metadata.get("execution_mesh") != second.metadata.get("execution_mesh")
+                or _depends_on(inputs, replaced, nodes)):
+            return
+        anchor = min((first.id, second.id), key=positions.__getitem__)
+        # Moving a producer past an effect is unnecessary for these patterns.
+        next_effect = bisect_left(effects, positions[anchor])
+        if next_effect < len(effects) and effects[next_effect] < max(positions[node.id] for node in inputs):
+            return
+
+        fused_id = anchor + "_fused"
+        while fused_id in nodes:
+            fused_id += "_"
+        fused = make_node("nn." + family, fused_id, inputs, attrs, nodes[anchor].metadata)
+        if fused.type.fields != (first.type, second.type):
+            return
+        nodes[fused_id] = fused
+        inserted[anchor] = fused
+        for index, output in enumerate((first, second)):
+            nodes[output.id] = make_node("builtin.get_item", output.id, (fused,), {"index": index}, output.metadata)
+        possibly_dead.update(node.id for node in dead)
+    return form_pair
+
+
+def _fuse_static_unary_pairs(module, nodes, uses, form, form_pair):
     for original in module.nodes:
         node = nodes[original.id]
         gated = _gated_add(node, nodes, uses)
@@ -242,12 +262,3 @@ def fuse_static_tensor_blocks(module):
         attrs = {name: q_norm.attrs[name] for name in ("epsilon", "round_before_weight", "weight_offset")}
         form_pair("qk_rms_norm_rope", query, key, (q, k, wq, wk, nodes[query.inputs[1]]), (q_norm, k_norm),
                   {**attrs, **query.attrs})
-
-    if not possibly_dead:
-        return module
-    ordered = []
-    for node in module.nodes:
-        if node.id in inserted:
-            ordered.append(inserted[node.id])
-        ordered.append(nodes[node.id])
-    return verify_module(replace(module, nodes=_ordered_live_nodes(ordered, possibly_dead, [*exports, *selection_owners])))

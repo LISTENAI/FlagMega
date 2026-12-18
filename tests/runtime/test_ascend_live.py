@@ -27,7 +27,7 @@ def test_ascend_triton_graph():
         offsets = tl.program_id(0) * block + tl.arange(0, block)
         tl.store(y + offsets, tl.load(x + offsets) + 1)
 
-    from flagmega.runtime.graph_trace import TorchEventClock
+    from flagmega.runtime.profiling.graph_trace import TorchEventClock
 
     device = "npu:0"
     x = torch.arange(1024, device=device, dtype=torch.float32)
@@ -61,7 +61,7 @@ def test_ascend_event_clock_resolution():
     import torch
     import torch_npu  # noqa: F401
 
-    from flagmega.runtime.graph_trace import TorchEventClock
+    from flagmega.runtime.profiling.graph_trace import TorchEventClock
 
     device = "npu:0"
     clock = TorchEventClock(torch, device)
@@ -84,9 +84,9 @@ def ascend_workload():
     import triton
     import triton.language as tl
 
-    from flagmega.runtime.module import _resource_contract, _validate_artifact_device
-    from flagmega.runtime.nvidia_launch import compilation_options
-    from flagmega.runtime.prepared import prepare_jit_kernel
+    from flagmega.runtime.core.module import _resource_contract, _validate_artifact_device
+    from flagmega.runtime.hal.nvidia.launch import compilation_options
+    from flagmega.runtime.core.prepared import prepare_jit_kernel
 
     @triton.jit
     def add_rows(x, row, y, block: tl.constexpr):
@@ -122,7 +122,7 @@ def test_ascend_host_staging_graph(ascend_workload, monkeypatch):
     from collections import OrderedDict
     from types import SimpleNamespace
 
-    from flagmega.runtime.host_staging import GeneratedHostStagedDecodeModule
+    from flagmega.runtime.memory.host_staging import GeneratedHostStagedDecodeModule
 
     torch, device, x, row, temp, y, add, double = ascend_workload
     runtime = object.__new__(GeneratedHostStagedDecodeModule)
@@ -187,7 +187,7 @@ def test_ascend_profile_and_kernel_trace(ascend_workload, tmp_path, monkeypatch)
     from types import SimpleNamespace
 
     from flagmega.optimize import kernel_trace, profile
-    from flagmega.runtime import graph_trace
+    from flagmega.runtime.profiling import graph_trace
 
     torch, device, x, row, temp, y, add, double = ascend_workload
 

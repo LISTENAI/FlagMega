@@ -4,15 +4,12 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.abi.call_abi import describe_function_call_abi
+from flagmega.abi.package.call_abi import describe_function_call_abi
 from flagmega.codegen.triton.programs.function_call import emit_function_call_arguments
-from flagmega.codegen.triton.abi.runtime_binding import (
-    describe_function_runtime_binding, )
-from flagmega.passes.tir import (
-    bind_prim_function_buffers,
-    materialize_execution_functions,
-    materialize_kernel_prim_functions,
-)
+from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
+from flagmega.passes.tir import materialize_kernel_prim_functions
+from flagmega.passes.tir.lowering.bind_prim_function_buffers import bind_prim_function_buffers
+from flagmega.passes.tir.lowering.materialize_execution_functions import materialize_execution_functions
 from flagmega.passes.tir.bufferize import BufferizationOptions
 
 

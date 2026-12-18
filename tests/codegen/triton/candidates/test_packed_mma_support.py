@@ -5,8 +5,8 @@
 import pytest
 from flagmega import ir as fm
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
-from flagmega.targets.nvidia_sm120 import NvidiaSm120Target
+from flagmega.targets.iluvatar.bi_v150.target import IluvatarBiV150Target
+from flagmega.targets.nvidia.sm120.target import NvidiaSm120Target
 
 
 @pytest.mark.parametrize("source,output", [("bfloat16", "bfloat16"), ("bfloat16", "float32"), ("float32", "bfloat16")])

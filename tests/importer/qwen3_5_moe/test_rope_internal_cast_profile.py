@@ -8,10 +8,10 @@ from flagmega import ir as fm
 from flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator, create_paged_attention_state
 from flagmega.importer import Qwen35MoeImporter, apply_numerical_profile
 from flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
-from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
+from flagmega.runtime.states.gdn import create_gdn_state
 from flagmega.passes import DataflowPass
 from flagmega.rules import RewriteResult, RewriteRule
-from flagmega.rules.neutral._utility import make_node
+from flagmega.rules.neutral.helpers.utility import make_node
 from tests.importer.qwen3_5_moe.helpers import checkpoint
 
 

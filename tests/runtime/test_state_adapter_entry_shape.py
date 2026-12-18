@@ -4,10 +4,11 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.attention._dsa_indexer_state import DsaIndexerStateConfig
-from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
-from flagmega.runtime import module as runtime_module
+from flagmega.ir.schemas.states.dsa_indexer import DsaIndexerStateConfig
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.runtime.entries import entry_adapters
+from flagmega.runtime.core import module as runtime_module
 
 
 @pytest.mark.parametrize("input_type,extra_tensor", (
@@ -33,10 +34,10 @@ def test_state_fields_alone_do_not_select_single_token_convenience_adapter(monke
     builder.function("main", parameters, (value, state))
     module = fm.verify_module(builder.build(entry="main"))
     marker = object()
-    monkeypatch.setattr(runtime_module, "GeneratedTirCallGraphModule", lambda *args: marker)
+    monkeypatch.setattr(entry_adapters, "TritonCallGraphRuntime", lambda *args: marker)
     for name in ("GeneratedTirGatedDeltaNetModule", "GeneratedTirPagedAttentionModelModule",
                  "GeneratedTirPagedAttentionLayerModule"):
-        monkeypatch.setattr(runtime_module, name,
+        monkeypatch.setattr(entry_adapters, name,
                             lambda *args: pytest.fail("The single-token adapter does not implement this entry ABI."))
     assert runtime_module.create_tir_runtime(None, None, module, None) is marker
 
@@ -66,7 +67,7 @@ def test_composite_adapter_selection_returns_type_before_construction(monkeypatc
         def __init__(self, *args):
             constructed.append(args)
 
-    monkeypatch.setattr(runtime_module, "GeneratedTirCompositeModelModule", Adapter)
+    monkeypatch.setattr(entry_adapters, "GeneratedTirCompositeModelModule", Adapter)
     # Both Triton and C++ factories need the class before they construct it.
     assert runtime_module.tir_runtime_type(module) is Adapter
     assert not constructed
@@ -91,5 +92,5 @@ def test_single_token_logical_entry_keeps_convenience_adapter(monkeypatch, distr
     builder.function("main", (value, state), (value, state))
     module = fm.verify_module(builder.build(entry="main"))
     marker = object()
-    monkeypatch.setattr(runtime_module, adapter, lambda *args: marker)
+    monkeypatch.setattr(entry_adapters, adapter, lambda *args: marker)
     assert runtime_module.create_tir_runtime(None, None, module, None) is marker

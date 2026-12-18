@@ -9,13 +9,12 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
 from flagmega.evaluator import DictWeightResolver, materialize_constant_assets
-from flagmega.passes.constants import freeze_constant_islands
-from flagmega.passes.tir.packed_qkv_weights import (
+from flagmega.passes.core.constants import freeze_constant_islands
+from flagmega.passes.tir.lowering.canonicalize_packed_qkv_weights import (
     CanonicalizePackedQKVWeightsPass,
     canonicalize_packed_qkv_weights,
 )
-from flagmega.passes.tir.prim_function_buffers import (
-    bind_prim_function_buffers, )
+from flagmega.passes.tir.lowering.bind_prim_function_buffers import bind_prim_function_buffers
 
 
 def _packed_type(k: int, n: int):
@@ -86,7 +85,12 @@ def _selected_module(*, independent_q_use=False, repeat_decode_call=False):
     output_names = ("result_0", "result_1", "result_2")
     dispatch = fm.KernelDispatch(
         semantic_op="ftt.packed_qkv_parallel_linear",
-        candidate="tir.packed_qkv.reference",
+        semantic_candidate="tir.packed_qkv.reference",
+        microkernel=fm.TIRMicroKernelSelection(
+            "tir.packed_qkv.reference",
+            "ftt.packed_qkv_parallel_linear",
+            "tir.packed_qkv.reference",
+        ),
         arguments=argument_names,
         outputs=output_names,
         semantic_attrs={

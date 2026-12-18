@@ -6,15 +6,21 @@ SM120 protocols use GPU timestamps from the diagnostic build.
 All clock/resources/NUM evidence comes from the separately built diagnostic.
 """
 from __future__ import annotations
+
 import copy
 import hashlib
 import json
 from pathlib import Path
 
-MODE = 'cta-globaltimer-v1'
-MODE_V2 = 'cta-globaltimer-v2'
-MODE_V3 = 'cta-globaltimer-v3'
-MODES = (MODE, MODE_V2, MODE_V3)
+from flagmega.abi.diagnostics.trace_schema import MODE, MODE_V2
+from flagmega.abi.diagnostics.trace_schema import MODE_V3 as MODE_V3
+from flagmega.abi.diagnostics.trace_schema import MODES as MODES
+from flagmega.abi.diagnostics.trace_schema import (
+    validate_cpp_operator_profile_option as _compat_validate_cpp_operator_profile_option,
+)
+
+validate_option = _compat_validate_cpp_operator_profile_option
+
 GRID = 96
 RECORD_BYTES = 32
 EVENTS = 1978
@@ -22,11 +28,6 @@ EVENTS = 1978
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
-def validate_option(mode, *, target, codegen_backend='cpp', emit_executable=True):
-    if mode is None:
-        return
-    if mode not in MODES or target != 'nvidia-sm120' or codegen_backend != 'cpp' or not emit_executable:
-        raise ValueError('CPP operator profiling requires a supported mode matching its target and executable C++ output.')
 
 def _uniform(event):
     if event.get('participation_active', 'True') not in ('True', True):
@@ -57,7 +58,9 @@ def _events(events):
 
 def _model_binding_census(render_calls):
     """Bind each model field to its normal typed descriptor and ABI."""
-    rows=[]; calls=set(); seen=set()
+    rows=[]
+    calls=set()
+    seen=set()
     for call in render_calls:
         name=call.get('call')
         if not isinstance(name,str) or not name or name in calls:
@@ -65,18 +68,29 @@ def _model_binding_census(render_calls):
         calls.add(name)
         for role in ('inputs','outputs','workspaces'):
             for argument in call.get(role,()):
-                formal=argument.get('formal'); buffers=argument.get('buffers')
+                formal=argument.get('formal')
+                buffers=argument.get('buffers')
                 if not isinstance(formal,str) or not formal or not isinstance(buffers,list):
                     raise ValueError('Profile model census requires typed argument buffers.')
                 for binding in buffers:
-                    abi=binding.get('abi'); actual=binding.get('actual'); field=binding.get('formal')
-                    if (not isinstance(actual,str) or not actual or not isinstance(field,str) or not field
-                            or not isinstance(abi,dict) or abi.get('schema')!='flagmega.local-buffer-abi/v2'
-                            or abi.get('buffer')!=actual
-                            or binding.get('runtime_value_kind') not in (('scalar','immediate') if abi.get('storage')=='scalar' else ('pointer',))
-                            or not isinstance(binding.get('runtime_argument'),str) or not binding['runtime_argument']):
-                        raise ValueError('Profile model census requires an actual normal local-buffer ABI binding.')
-                    key=(name,role,formal,field,actual)
+                    abi = binding.get("abi")
+                    actual = binding.get("actual")
+                    field = binding.get("formal")
+                    if (
+                        not isinstance(actual, str)
+                        or not actual
+                        or not isinstance(field, str)
+                        or not field
+                        or not isinstance(abi, dict)
+                        or abi.get("schema") != "flagmega.local-buffer-abi/v2"
+                        or abi.get("buffer") != actual
+                        or binding.get("runtime_value_kind")
+                        not in (("scalar", "immediate") if abi.get("storage") == "scalar" else ("pointer",))
+                        or not isinstance(binding.get("runtime_argument"), str)
+                        or not binding["runtime_argument"]
+                    ):
+                        raise ValueError("Profile model census requires an actual normal local-buffer ABI binding.")
+                    key = (name, role, formal, field, actual)
                     if key in seen:
                         raise ValueError('Duplicate profile model field binding.')
                     seen.add(key)
@@ -104,93 +118,182 @@ def configure_descriptor(original, mode):
     functions=result.get('device_functions',[])
     if len(functions)!=2:
         raise ValueError('Profiling v1 requires two nonrecursive consumer containers.')
-    aliases={}; schedules={}; sites=[]; sync_sites=[]
+    aliases={}
+    schedules={}
+    sites=[]
+    sync_sites=[]
     for f in functions:
-        schedule=f['schedule']
-        if schedule.get('producer_events') or schedule.get('auxiliary_events'):
-            raise ValueError('Warp-specialized profiling not supported.')
-        e=_events(schedule['consumer_events'])
-        if any(x['kind']=='function_call' for x in e):
-            raise ValueError('Recursive/nested dynamic profiling not supported.')
-        families={x.get('family') for x in e}
-        alias='linear' if 'gdn_recurrent' in families else 'attention' if 'paged_attention_partial' in families else None
+        schedule = f["schedule"]
+        if schedule.get("producer_events") or schedule.get("auxiliary_events"):
+            raise ValueError("Warp-specialized profiling not supported.")
+        e = _events(schedule["consumer_events"])
+        if any(x["kind"] == "function_call" for x in e):
+            raise ValueError("Recursive/nested dynamic profiling not supported.")
+        families = {x.get("family") for x in e}
+        alias = (
+            "linear" if "gdn_recurrent" in families else "attention" if "paged_attention_partial" in families else None
+        )
         if alias is None or alias in aliases.values():
-            raise ValueError('Consumer schedule has no unambiguous reviewed namespace.')
-        aliases[f['function']]=alias;schedules[f['function']]=e
-        f['schedule']['consumer_events']=e
-    main=_events(result['entry_events']);result['entry_events']=main
-    contexts=[('main',result.get('symbol','flagmega_main'),main,1)]+[
-        (aliases[f['function']],f['symbol'],schedules[f['function']],48 if aliases[f['function']]=='linear' else 16) for f in functions]
-    for alias,enclosing,events,multiplicity in contexts:
-        op=sync=0
-        for position,event in enumerate(events):
-            event['profile_offset']=position
-            if event['kind']=='function_call':
-                continue
-            if event['kind']=='barrier':
-                event['profile_site_id']=f'sync:{alias}:{sync}';sync+=1
-                sync_sites.append({'site_id':event['profile_site_id'],'scope':event['scope'],
-                                   'expected_invocations_per_token':multiplicity})
-            else:
-                event['profile_site_id']=f'{alias}:{op}';op+=1
-                sites.append({'site_id':event['profile_site_id'],'call':event['call'],
-                    'enclosing_function':enclosing,'family':event['family'],'variant':event['variant'],
-                    'execution_kind':event['execution_kind'],'primary_leaf':True,
-                    'expected_invocations_per_token':multiplicity,
-                    'contains_internal_waits':event['family'] in {'gdn_recurrent','greedy_sample','update_paged_attention_kv_cache'},
-                    'work_activity':'not_measured; CTA executes wrapper even if no active ordinary writer/work'})
-    invocation=[];sync_manifest=[];event_index=0;layer_index=0;kind_indices={'linear':0,'attention':0}
+            raise ValueError("Consumer schedule has no unambiguous reviewed namespace.")
+        aliases[f["function"]] = alias
+        schedules[f["function"]] = e
+        f["schedule"]["consumer_events"] = e
+    main = _events(result["entry_events"])
+    result["entry_events"] = main
+    contexts = [("main", result.get("symbol", "flagmega_main"), main, 1)] + [
+        (
+            aliases[f["function"]],
+            f["symbol"],
+            schedules[f["function"]],
+            48 if aliases[f["function"]] == "linear" else 16,
+        )
+        for f in functions
+    ]
+    _instrument_v1_operator_sites(contexts, sync_sites, sites)
+    invocation, sync_manifest, event_index, kind_indices = _plan_v1_profile_invocations(main, schedules, aliases)
+    binding_census = _model_binding_census(result.get("render_calls", ()))
+    model_fields = len(binding_census)
+    model_calls = {c["call"] for c in result.get("render_calls", ())}
+    if (
+        len(sites) != 44
+        or len(invocation) != 1062
+        or len(sync_manifest) != 916
+        or event_index != EVENTS
+        or kind_indices != {"linear": 48, "attention": 16}
+        or len(model_calls) != 44
+        or model_calls != {site["call"] for site in sites}
+    ):
+        raise ValueError(
+            "Normal typed schedule/ABI differs from reviewed profiling v1 census; rebuild/review protocol."
+        )
+    metadata = {
+        "schema": "flagmega.cpp-operator-profile/v1",
+        "profile_mode": MODE,
+        "launch_abi": "flagmega_launch_profile/v1",
+        "accepted_timing_eligible": False,
+        "model_ABI_binding_count": model_fields,
+        "model_ABI_binding_manifest": binding_census,
+        "model_ABI_binding_manifest_sha256": digest(binding_census),
+        "event_count": event_index,
+        "grid_total": GRID,
+        "extra_trace_shape_u64": [EVENTS, GRID, 4],
+        "scalar_strides": [GRID * 4, 4, 1],
+        "record_bytes": RECORD_BYTES,
+        "trace_alignment_bytes": 8,
+        "trace_nbytes": EVENTS * GRID * RECORD_BYTES,
+        "extra_CTA_barriers_per_CTA_per_token": 2 * len(invocation),
+        "runtime_mode": "diagnostic_eager",
+        "clock_source": "%globaltimer",
+        "counter_bits": 64,
+        "ns_per_tick": None,
+        "site_inventory": sites,
+        "invocation_manifest": invocation,
+        "sync_manifest": sync_manifest,
+        "site_inventory_sha256": digest(sites),
+        "invocation_manifest_sha256": digest(invocation),
+        "sync_manifest_sha256": digest(sync_manifest),
+        "resources": None,
+        "resource_admission_receipt": None,
+        "NUM_crosscheck_receipt": None,
+        "overhead_comparison_receipt": None,
+        "event_launch_abi": "flagmega_launch_profile_events/v1",
+        "clock_launch_abi": "flagmega_profile_clock_calibrate/v1",
+        "clock_output_shape_u64": [4],
+        "clock_output_nbytes": 32,
+        "clock_loop_ladder": [1 << k for k in range(12, 27)],
+        "trace_fields": ["start_tick", "end_tick", "epoch", "tag"],
+        "trace_owners": "one CTA thread0/event, no atomics",
+        "trace_effect": "diagnostic auxiliary write-only memory; not a model pool or BufferPlan alias",
+    }
+    root = Path(__file__).parent
+    paths = [
+        root / "operator_profile.py",
+        root / "templates/entrypoints/call_graph_profile.cpp.jinja",
+        root / "templates/entrypoints/platforms/nvidia/_profile_launch.cpp.jinja",
+        root / "templates/entrypoints/platforms/nvidia/_profile_clock.cpp.jinja",
+        root / "ftt/include/ftt/arch/nvidia/primitive_ops.h",
+    ]
+    metadata["implementation_sources"] = {
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths
+    }
+    metadata["implementation_sha256"] = digest(metadata["implementation_sources"])
+    result["operator_profile"] = metadata
+    result["entry_template"] = "entrypoints/call_graph_profile.cpp.jinja"
+    return result
+
+
+def _plan_v1_profile_invocations(main, schedules, aliases):
+    invocation = []
+    sync_manifest = []
+    event_index = 0
+    layer_index = 0
+    kind_indices = {"linear": 0, "attention": 0}
+
     def append(event, path, layer=None, kind_index=None):
         nonlocal event_index
-        sync=event['kind']=='barrier'
-        row={'kind':'schedule_barrier' if sync else 'operator','site_id':event['profile_site_id'],
-             'event_index':event_index,'expected_tag':str(event_index),'CTA_slot_formula':'event_index*96+cta_index',
-             'layer_index':layer,'layer_kind_index':kind_index,'parent_scope_id':'entry' if layer is None else f'layer:{layer}',
-             'call_path':path+'/'+event['profile_site_id']}
-        if sync:row['scope']=event['scope']
-        (sync_manifest if sync else invocation).append(row);event_index+=1
+        sync = event["kind"] == "barrier"
+        row = {
+            "kind": "schedule_barrier" if sync else "operator",
+            "site_id": event["profile_site_id"],
+            "event_index": event_index,
+            "expected_tag": str(event_index),
+            "CTA_slot_formula": "event_index*96+cta_index",
+            "layer_index": layer,
+            "layer_kind_index": kind_index,
+            "parent_scope_id": "entry" if layer is None else f"layer:{layer}",
+            "call_path": path + "/" + event["profile_site_id"],
+        }
+        if sync:
+            row['scope']=event['scope']
+        (sync_manifest if sync else invocation).append(row)
+        event_index+=1
     for event in main:
         if event['kind']=='function_call':
             callee=event['callee']
-            if callee not in schedules:raise ValueError('Unbound profile container.')
-            alias=aliases[callee];event['profile_base']=event_index
-            for child in schedules[callee]:append(child,'main/'+event['call'],layer_index,kind_indices[alias])
-            kind_indices[alias]+=1;layer_index+=1
+            if callee not in schedules:
+                raise ValueError('Unbound profile container.')
+            alias=aliases[callee]
+            event['profile_base']=event_index
+            for child in schedules[callee]:
+                append(child,'main/'+event['call'],layer_index,kind_indices[alias])
+            kind_indices[alias]+=1
+            layer_index+=1
         else:
-            event['profile_offset']=event_index
-            append(event,'main')
-    binding_census=_model_binding_census(result.get('render_calls',()))
-    model_fields=len(binding_census)
-    model_calls={c['call'] for c in result.get('render_calls',())}
-    if (len(sites)!=44 or len(invocation)!=1062 or len(sync_manifest)!=916 or event_index!=EVENTS
-            or kind_indices!={'linear':48,'attention':16} or len(model_calls)!=44
-            or model_calls!={site['call'] for site in sites}):
-        raise ValueError('Normal typed schedule/ABI differs from reviewed profiling v1 census; rebuild/review protocol.')
-    metadata={'schema':'flagmega.cpp-operator-profile/v1','profile_mode':MODE,
-        'launch_abi':'flagmega_launch_profile/v1','accepted_timing_eligible':False,
-        'model_ABI_binding_count':model_fields,
-        'model_ABI_binding_manifest':binding_census,'model_ABI_binding_manifest_sha256':digest(binding_census),
-        'event_count':event_index,'grid_total':GRID,
-        'extra_trace_shape_u64':[EVENTS,GRID,4],'scalar_strides':[GRID*4,4,1],
-        'record_bytes':RECORD_BYTES,'trace_alignment_bytes':8,'trace_nbytes':EVENTS*GRID*RECORD_BYTES,
-        'extra_CTA_barriers_per_CTA_per_token':2*len(invocation),'runtime_mode':'diagnostic_eager',
-        'clock_source':'%globaltimer','counter_bits':64,'ns_per_tick':None,
-        'site_inventory':sites,'invocation_manifest':invocation,'sync_manifest':sync_manifest,
-        'site_inventory_sha256':digest(sites),'invocation_manifest_sha256':digest(invocation),
-        'sync_manifest_sha256':digest(sync_manifest),'resources':None,'resource_admission_receipt':None,
-        'NUM_crosscheck_receipt':None,'overhead_comparison_receipt':None,
-        'event_launch_abi':'flagmega_launch_profile_events/v1','clock_launch_abi':'flagmega_profile_clock_calibrate/v1',
-        'clock_output_shape_u64':[4],'clock_output_nbytes':32,'clock_loop_ladder':[1<<k for k in range(12,27)],
-        'trace_fields':['start_tick','end_tick','epoch','tag'],'trace_owners':'one CTA thread0/event, no atomics',
-        'trace_effect':'diagnostic auxiliary write-only memory; not a model pool or BufferPlan alias'}
-    root=Path(__file__).parent
-    paths=[root/'operator_profile.py',root/'templates/entrypoints/call_graph_profile.cpp.jinja',
-           root/'templates/entrypoints/_nvidia_profile_launch.cpp.jinja',root/'templates/entrypoints/_nvidia_profile_clock.cpp.jinja',root/'ftt/include/ftt/arch/nvidia/primitive_ops.h']
-    metadata['implementation_sources']={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
-    metadata['implementation_sha256']=digest(metadata['implementation_sources'])
-    result['operator_profile']=metadata
-    result['entry_template']='entrypoints/call_graph_profile.cpp.jinja'
-    return result
+            event["profile_offset"] = event_index
+            append(event, "main")
+    return invocation, sync_manifest, event_index, kind_indices
+
+
+def _instrument_v1_operator_sites(contexts, sync_sites, sites):
+    for alias, enclosing, events, multiplicity in contexts:
+        op = sync = 0
+        for position, event in enumerate(events):
+            event["profile_offset"] = position
+            if event["kind"] == "function_call":
+                continue
+            if event['kind']=='barrier':
+                event['profile_site_id']=f'sync:{alias}:{sync}'
+                sync+=1
+                sync_sites.append({'site_id':event['profile_site_id'],'scope':event['scope'],
+                                   'expected_invocations_per_token':multiplicity})
+            else:
+                event["profile_site_id"] = f"{alias}:{op}"
+                op += 1
+                sites.append(
+                    {
+                        "site_id": event["profile_site_id"],
+                        "call": event["call"],
+                        "enclosing_function": enclosing,
+                        "family": event["family"],
+                        "variant": event["variant"],
+                        "execution_kind": event["execution_kind"],
+                        "primary_leaf": True,
+                        "expected_invocations_per_token": multiplicity,
+                        "contains_internal_waits": event["family"]
+                        in {"gdn_recurrent", "greedy_sample", "update_paged_attention_kv_cache"},
+                        "work_activity": "not_measured; CTA executes wrapper even if no active ordinary writer/work",
+                    }
+                )
 
 
 def _configure_v2(original):
@@ -221,21 +324,7 @@ def _configure_v2(original):
         raise ValueError('Invalid reusable consumer function list.')
     schedules = {}
     function_symbols = set()
-    for function in functions:
-        name, symbol = function.get('function'), function.get('symbol')
-        if (not isinstance(name, str) or not name or name in schedules
-                or not isinstance(symbol, str) or not symbol or symbol in function_symbols):
-            raise ValueError('Profiling requires unique named consumer definitions and symbols.')
-        schedule = function.get('schedule')
-        if (not isinstance(schedule, dict) or schedule.get('producer_events')
-                or schedule.get('auxiliary_events') or schedule.get('warp_specialize')):
-            raise ValueError('Warp-specialized or missing consumer schedule is unsupported.')
-        events = _events(schedule.get('consumer_events', ()))
-        if not events or any(event['kind'] == 'function_call' for event in events):
-            raise ValueError('Empty/recursive/nested consumer profiling is unsupported.')
-        schedules[name] = events
-        function_symbols.add(symbol)
-        schedule['consumer_events'] = events
+    _normalize_profile_functions(functions, schedules, function_symbols)
     main = _events(result.get('entry_events', ()))
     if not main:
         raise ValueError('Profiling requires an executable entry schedule.')
@@ -262,33 +351,72 @@ def _configure_v2(original):
                      schedules[function['function']], multiplicities[function['function']])
                     for function in functions)
     covered_calls = set()
-    for namespace, enclosing, events, count in contexts:
-        op_index = sync_index = 0
-        for position, event in enumerate(events):
-            event['profile_offset'] = position
-            if event['kind'] == 'function_call':
-                continue
-            if event['kind'] == 'barrier':
-                event['profile_site_id'] = f'sync:{namespace}:{sync_index}'
-                sync_index += 1
-                sync_sites.append({'site_id': event['profile_site_id'], 'scope': event['scope'],
-                                   'expected_invocations_per_token': count})
-                continue
-            call = calls.get(event.get('call'))
-            if call is None or any(event.get(key) != call.get(key)
-                                   for key in ('symbol', 'family', 'variant', 'execution_kind')):
-                raise ValueError('Profile leaf event differs from its normal typed call descriptor.')
-            covered_calls.add(event['call'])
-            event['profile_site_id'] = f'{namespace}:{op_index}'
-            op_index += 1
-            sites.append({'site_id': event['profile_site_id'], 'call': event['call'],
-                          'enclosing_function': enclosing, 'family': event['family'],
-                          'variant': event['variant'], 'execution_kind': event['execution_kind'],
-                          'primary_leaf': True, 'expected_invocations_per_token': count,
-                          'contains_internal_waits': 'included_if_present; inspect selected implementation',
-                          'work_activity': 'not_measured; CTA wrapper may have no active ordinary writer/work'})
-    if not sites or covered_calls != set(calls):
-        raise ValueError('Profile leaf census must cover all normal typed calls.')
+    _instrument_v2_operator_sites(contexts, sync_sites, calls, covered_calls, sites)
+    invocations, sync_manifest, event_index = _plan_v2_profile_invocations(schedules, grid, main)
+    trace_nbytes = event_index * grid[0] * RECORD_BYTES
+    if not invocations or trace_nbytes > (1 << 63) - 1:
+        raise ValueError('Empty or overflowing diagnostic trace allocation.')
+    metadata = {
+        "schema": "flagmega.cpp-operator-profile/v2",
+        "profile_mode": MODE_V2,
+        "launch_abi": "flagmega_launch_profile/v1",
+        "accepted_timing_eligible": False,
+        "model_ABI_binding_count": len(binding_census),
+        "model_ABI_binding_manifest": binding_census,
+        "model_ABI_binding_manifest_sha256": digest(binding_census),
+        "event_count": event_index,
+        "grid_total": grid[0],
+        "launch_grid": list(grid),
+        "block_threads": threads,
+        "warp_size": 32,
+        "extra_trace_shape_u64": [event_index, grid[0], 4],
+        "scalar_strides": [grid[0] * 4, 4, 1],
+        "record_bytes": RECORD_BYTES,
+        "trace_alignment_bytes": 8,
+        "trace_nbytes": trace_nbytes,
+        "extra_CTA_barriers_per_CTA_per_token": 2 * len(invocations),
+        "runtime_mode": "diagnostic_eager",
+        "clock_source": "%globaltimer",
+        "counter_bits": 64,
+        "ns_per_tick": None,
+        "site_inventory": sites,
+        "sync_site_inventory": sync_sites,
+        "invocation_manifest": invocations,
+        "sync_manifest": sync_manifest,
+        "site_inventory_sha256": digest(sites),
+        "sync_site_inventory_sha256": digest(sync_sites),
+        "invocation_manifest_sha256": digest(invocations),
+        "sync_manifest_sha256": digest(sync_manifest),
+        "resources": None,
+        "resource_admission_receipt": None,
+        "NUM_crosscheck_receipt": None,
+        "overhead_comparison_receipt": None,
+        "event_launch_abi": "flagmega_launch_profile_events/v1",
+        "clock_launch_abi": "flagmega_profile_clock_calibrate/v1",
+        "clock_output_shape_u64": [4],
+        "clock_output_nbytes": 32,
+        "clock_loop_ladder": [1 << k for k in range(12, 27)],
+        "trace_fields": ["start_tick", "end_tick", "epoch", "tag"],
+        "trace_owners": "one CTA thread0/event, no atomics",
+        "trace_effect": "diagnostic auxiliary write-only memory; not a model pool or BufferPlan alias",
+        "schedule_contract": "uniform flat entry, optional one-level reusable consumers, no dynamic control or "
+        "producer roles",
+        "container_multiplicities": multiplicities,
+    }
+    root = Path(__file__).parent
+    paths = [root / 'operator_profile.py', root / 'templates/entrypoints/call_graph_profile.cpp.jinja',
+             root / 'templates/entrypoints/platforms/nvidia/_profile_launch.cpp.jinja',
+             root / 'templates/entrypoints/platforms/nvidia/_profile_clock.cpp.jinja',
+             root / 'ftt/include/ftt/arch/nvidia/primitive_ops.h']
+    metadata['implementation_sources'] = {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+    metadata['implementation_sha256'] = digest(metadata['implementation_sources'])
+    result['operator_profile'] = metadata
+    result['entry_template'] = 'entrypoints/call_graph_profile.cpp.jinja'
+    return result
+
+
+def _plan_v2_profile_invocations(schedules, grid, main):
     invocations, sync_manifest = [], []
     event_index = container_index = 0
     container_occurrences = {name: 0 for name in schedules}
@@ -320,47 +448,52 @@ def _configure_v2(original):
         else:
             event['profile_offset'] = event_index
             append(event, 'entry', 'entry')
-    trace_nbytes = event_index * grid[0] * RECORD_BYTES
-    if not invocations or trace_nbytes > (1 << 63) - 1:
-        raise ValueError('Empty or overflowing diagnostic trace allocation.')
-    metadata = {
-        'schema': 'flagmega.cpp-operator-profile/v2', 'profile_mode': MODE_V2,
-        'launch_abi': 'flagmega_launch_profile/v1', 'accepted_timing_eligible': False,
-        'model_ABI_binding_count': len(binding_census),
-        'model_ABI_binding_manifest': binding_census,
-        'model_ABI_binding_manifest_sha256': digest(binding_census),
-        'event_count': event_index, 'grid_total': grid[0], 'launch_grid': list(grid),
-        'block_threads': threads, 'warp_size': 32,
-        'extra_trace_shape_u64': [event_index, grid[0], 4],
-        'scalar_strides': [grid[0] * 4, 4, 1], 'record_bytes': RECORD_BYTES,
-        'trace_alignment_bytes': 8, 'trace_nbytes': trace_nbytes,
-        'extra_CTA_barriers_per_CTA_per_token': 2 * len(invocations),
-        'runtime_mode': 'diagnostic_eager', 'clock_source': '%globaltimer',
-        'counter_bits': 64, 'ns_per_tick': None,
-        'site_inventory': sites, 'sync_site_inventory': sync_sites,
-        'invocation_manifest': invocations, 'sync_manifest': sync_manifest,
-        'site_inventory_sha256': digest(sites), 'sync_site_inventory_sha256': digest(sync_sites),
-        'invocation_manifest_sha256': digest(invocations), 'sync_manifest_sha256': digest(sync_manifest),
-        'resources': None, 'resource_admission_receipt': None, 'NUM_crosscheck_receipt': None,
-        'overhead_comparison_receipt': None,
-        'event_launch_abi': 'flagmega_launch_profile_events/v1',
-        'clock_launch_abi': 'flagmega_profile_clock_calibrate/v1',
-        'clock_output_shape_u64': [4], 'clock_output_nbytes': 32,
-        'clock_loop_ladder': [1 << k for k in range(12, 27)],
-        'trace_fields': ['start_tick', 'end_tick', 'epoch', 'tag'],
-        'trace_owners': 'one CTA thread0/event, no atomics',
-        'trace_effect': 'diagnostic auxiliary write-only memory; not a model pool or BufferPlan alias',
-        'schedule_contract': 'uniform flat entry, optional one-level reusable consumers, no dynamic control or producer roles',
-        'container_multiplicities': multiplicities,
-    }
-    root = Path(__file__).parent
-    paths = [root / 'operator_profile.py', root / 'templates/entrypoints/call_graph_profile.cpp.jinja',
-             root / 'templates/entrypoints/_nvidia_profile_launch.cpp.jinja',
-             root / 'templates/entrypoints/_nvidia_profile_clock.cpp.jinja',
-             root / 'ftt/include/ftt/arch/nvidia/primitive_ops.h']
-    metadata['implementation_sources'] = {
-        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
-    metadata['implementation_sha256'] = digest(metadata['implementation_sources'])
-    result['operator_profile'] = metadata
-    result['entry_template'] = 'entrypoints/call_graph_profile.cpp.jinja'
-    return result
+    return invocations, sync_manifest, event_index
+
+
+def _normalize_profile_functions(functions, schedules, function_symbols):
+    for function in functions:
+        name, symbol = function.get('function'), function.get('symbol')
+        if (not isinstance(name, str) or not name or name in schedules
+                or not isinstance(symbol, str) or not symbol or symbol in function_symbols):
+            raise ValueError('Profiling requires unique named consumer definitions and symbols.')
+        schedule = function.get('schedule')
+        if (not isinstance(schedule, dict) or schedule.get('producer_events')
+                or schedule.get('auxiliary_events') or schedule.get('warp_specialize')):
+            raise ValueError('Warp-specialized or missing consumer schedule is unsupported.')
+        events = _events(schedule.get('consumer_events', ()))
+        if not events or any(event['kind'] == 'function_call' for event in events):
+            raise ValueError('Empty/recursive/nested consumer profiling is unsupported.')
+        schedules[name] = events
+        function_symbols.add(symbol)
+        schedule['consumer_events'] = events
+
+
+def _instrument_v2_operator_sites(contexts, sync_sites, calls, covered_calls, sites):
+    for namespace, enclosing, events, count in contexts:
+        op_index = sync_index = 0
+        for position, event in enumerate(events):
+            event['profile_offset'] = position
+            if event['kind'] == 'function_call':
+                continue
+            if event['kind'] == 'barrier':
+                event['profile_site_id'] = f'sync:{namespace}:{sync_index}'
+                sync_index += 1
+                sync_sites.append({'site_id': event['profile_site_id'], 'scope': event['scope'],
+                                   'expected_invocations_per_token': count})
+                continue
+            call = calls.get(event.get('call'))
+            if call is None or any(event.get(key) != call.get(key)
+                                   for key in ('symbol', 'family', 'variant', 'execution_kind')):
+                raise ValueError('Profile leaf event differs from its normal typed call descriptor.')
+            covered_calls.add(event['call'])
+            event['profile_site_id'] = f'{namespace}:{op_index}'
+            op_index += 1
+            sites.append({'site_id': event['profile_site_id'], 'call': event['call'],
+                          'enclosing_function': enclosing, 'family': event['family'],
+                          'variant': event['variant'], 'execution_kind': event['execution_kind'],
+                          'primary_leaf': True, 'expected_invocations_per_token': count,
+                          'contains_internal_waits': 'included_if_present; inspect selected implementation',
+                          'work_activity': 'not_measured; CTA wrapper may have no active ordinary writer/work'})
+    if not sites or covered_calls != set(calls):
+        raise ValueError('Profile leaf census must cover all normal typed calls.')

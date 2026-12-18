@@ -5,7 +5,7 @@ import pytest
 import torch
 from flagmega import ir as fm
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Run
 from tests.ir.ops.nn._mla_head_fixtures import policies
 from tests.codegen.triton.kernels.test_mla_head_codegen import compile_projection
 from tests.devices import is_nvidia_sm90

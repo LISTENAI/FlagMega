@@ -15,8 +15,8 @@ from itertools import product
 import pytest
 
 from flagmega.ir.bufferization import MemorySharingScope
-from flagmega.ir.distributed_storage import DistributedBufferStorageKind
-from flagmega.ir.memory_effect import MemoryAccessMode, MemoryEffect
+from flagmega.ir.types.distributed_storage import DistributedBufferStorageKind
+from flagmega.ir.core.memory_effect import MemoryAccessMode, MemoryEffect
 from flagmega.passes.tir.bufferize.synchronization import (
     _Access,
     _conflicts,

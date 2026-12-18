@@ -3,8 +3,8 @@
 """FlagMega scalar and vector data types."""
 
 from flagmega.ir.types.data_type import (
-    DType,
     DataType,
+    DType,
     MaskVectorStyle,
     MaskVectorType,
     PointerType,

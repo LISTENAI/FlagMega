@@ -2,18 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
+
+from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal, _proposal
 from flagmega.ir import Node
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
-from flagmega.codegen.triton.candidates.core import _proposal
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 class GreedySampleCandidateProvider:
     op_names = frozenset({"nn.greedy_sample"})
 
     def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
-        from flagmega.codegen.triton.renderers.sampling import greedy_sample_sm120
-        from flagmega.ir.execution_mesh import effective_execution_mesh
+        from flagmega.codegen.triton.renderers.sampling.platforms.nvidia.sm120 import (
+            greedy_sample as greedy_sample_sm120,
+        )
+        from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
 
         mesh = effective_execution_mesh(context.module, node)
         local = mesh is not None and mesh.fixed_size == 1 and mesh.mapping == "row_major"
@@ -25,7 +27,9 @@ class GreedySampleCandidateProvider:
         logits = tensor_of(context.module.node_map[node.inputs[0]].type)
         candidates = []
         for implementation in implementations:
-            if implementation.variant == greedy_sample_sm120.VARIANT and not greedy_sample_sm120.applicable(node, context):
+            if implementation.variant == greedy_sample_sm120.VARIANT and not greedy_sample_sm120.applicable(
+                node, context
+            ):
                 continue
             parameters = {"tie_break": "lowest_index"}
             if implementation.contract.get("ascend_two_phase"):

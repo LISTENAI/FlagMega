@@ -13,11 +13,11 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from flagmega.errors import IRVerificationError
-from flagmega.ir import Function, IRModule, Node, PURE, TupleType, verify_module
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.nn.norm._norm import normalize_axis
+from flagmega.ir import PURE, Function, IRModule, Node, TupleType, verify_module
+from flagmega.ir.core.graph_walk import function_nodes
+from flagmega.ir.ops.nn.norm.norm_common import normalize_axis
 from flagmega.ir.ops.nn.norm.norm_stats import NormStats
-from flagmega.passes.functions.graph import function_nodes
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 @dataclass(frozen=True)
@@ -256,8 +256,20 @@ def _create_plan(
         groups.setdefault(key, []).append(node)
     if len(groups) != 1:
         return None
-    (input_index, axis, use_mean, reduction_group_size, reduction_order, reduction_block_size,
-     reduction_block_traversal, reduction_tree_group_size, reduction_group_seed_index), stats_nodes = next(iter(groups.items()))
+    (
+        (
+            input_index,
+            axis,
+            use_mean,
+            reduction_group_size,
+            reduction_order,
+            reduction_block_size,
+            reduction_block_traversal,
+            reduction_tree_group_size,
+            reduction_group_seed_index,
+        ),
+        stats_nodes,
+    ) = next(iter(groups.items()))
     stats_type = stats_nodes[0].type
     if any(node.type != stats_type for node in stats_nodes):
         return None

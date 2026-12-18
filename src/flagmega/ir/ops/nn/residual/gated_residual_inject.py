@@ -2,20 +2,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Gate a shared contribution and inject the merged residual into streams."""
 
-from dataclasses import replace
 from math import isfinite
 
-from flagmega.ir.ops.core import OpCostFactors, _local_cost_type, tensor_elements, tensor_nbytes
 from flagmega.errors import IRSchemaError, NumpyMaterializationUnsupported
-from flagmega.ir.distributed_inference import all_broadcast, placement_of, tensor_of
 from flagmega.ir.ops.core import (
-    OpDefinition, attribute_parameter, input_parameter, op_definition, variadic_input_parameter,
+    OpCostFactors,
+    OpDefinition,
+    _local_cost_type,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_elements,
+    tensor_nbytes,
+    variadic_input_parameter,
 )
 from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
-from flagmega.ir.ops.math.matmul import matmul_value
 from flagmega.ir.ops.nn.quantized.swiglu_block_scaled_matmul import PROJECTION_MODES, project_q4_0_numpy
-from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, tensor_of
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 def _down_attrs(mode):
@@ -116,27 +121,6 @@ class GatedResidualInject(OpDefinition):
             chip_global_memory_store_bytes=written,
         )
 
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        streams, activation, weight, shared, routed, injection, *extra = arguments
-        weight = weight.float()
-        if mode := node.attrs.get("down_activation_quantization"):
-            projection = replace(node, attrs=_down_attrs(mode))
-            shared = BlockScaledMatMul.evaluate(projection, (shared, *extra), context)
-        elif extra:
-            routed = _reduce_routes(routed, extra[0])
-        if node.attrs["gate_reduction"] == "matmul":
-            logit = matmul_value(activation, weight.transpose(-2, -1), None, context)
-        else:
-            logit = (activation * weight).sum(dim=-1, keepdim=True)
-        count = streams.shape[1] // shared.shape[1]
-        start = node.attrs["inject_offset"]
-        gate = injection[:, start:start + count]
-        if node.attrs["apply_inject_scale"]:
-            gate = (gate * node.attrs["inject_pre_scale"]).sigmoid() * node.attrs["inject_post_scale"]
-        merged = routed + shared * logit.sigmoid()
-        result = streams + (merged[:, None, :] * gate[:, :, None]).reshape(streams.shape)
-        return result.bfloat16().float() if node.attrs.get("round_output_bf16") else result
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

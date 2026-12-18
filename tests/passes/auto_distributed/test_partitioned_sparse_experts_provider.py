@@ -7,8 +7,8 @@ from dataclasses import replace
 import pytest
 from flagmega import ir as fm
 from flagmega.ir.ops.nn.moe.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
-from flagmega.passes.auto_distributed import DistributedCandidateContext
-from flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagmega.passes.distributed import DistributedCandidateContext
+from flagmega.targets.ftt.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 from tests.ir.ops.nn.test_partitioned_sparse_experts_down import PartitionedProjection
 from tests.passes.auto_distributed.test_sparse_experts_providers import candidates_for

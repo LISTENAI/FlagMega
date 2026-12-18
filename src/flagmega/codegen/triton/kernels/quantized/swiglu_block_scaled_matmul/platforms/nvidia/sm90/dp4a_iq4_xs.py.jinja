@@ -1,6 +1,6 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
 # flagmega-kernel: swiglu_block_scaled_matmul/dp4a_iq4_xs platform=nvidia architecture=sm90
-from flagmega.codegen.triton.renderers.quantized.swiglu_block_scaled_matmul import iq4_swiglu_rows
+from flagmega.runtime.backends.triton.kernels.portable.swiglu_block_scaled import iq4_swiglu_rows
 
 {% for call in render_calls if call.family == "swiglu_block_scaled_matmul" %}
 @triton.jit

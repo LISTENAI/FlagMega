@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, Mapping
+from typing import Any
 
-from flagmega.ir.dim_expr import Dimension, DimensionLike, dim
 from flagmega.errors import IRSchemaError
+from flagmega.ir.types.dim_expr import Dimension, DimensionLike, dim
 
 
 @dataclass(frozen=True)

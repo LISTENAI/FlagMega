@@ -12,7 +12,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.math._block_scaled import dynamic_block_quant_dequant
+from flagmega.ir.formats.block_scaled import dynamic_block_quant_dequant
 from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
 from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
@@ -46,7 +46,7 @@ def bf16_domain():
 
 
 def test_complete_bf16_domain_matches_independently_recorded_native_codes_and_scales():
-    from flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
+    from flagmega.ir.formats.ue8m0 import ue8m0_quantize
 
     values = bf16_domain()
     codes, scale = ue8m0_quantize(values)
@@ -107,7 +107,7 @@ def test_original_attributes_do_not_gain_a_default_quantization_mode(definition)
 
 @pytest.mark.parametrize("egraph", (False, True))
 def test_composite_decomposition_preserves_the_quantizer(tmp_path, egraph):
-    from flagmega.passes.rewriter import DataflowPass, EGraphRulesPass
+    from flagmega.passes.core.rewriter import DataflowPass, EGraphRulesPass
     from flagmega.rules.neutral import decompose_sparse_experts_rule
 
     module = stage_module(SparseExperts, dtype="bfloat16", weight_dtype="float8_e4m3fn", block_scaled=True,

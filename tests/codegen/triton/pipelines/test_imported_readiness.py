@@ -7,7 +7,7 @@ from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.selection import override_plan
 from flagmega.codegen.triton import describe_tir_package, render_tir_package
-from flagmega.passes.tir.route_pipeline_readiness import route_pipeline_source_readiness
+from flagmega.passes.tir.lowering.route_pipeline_readiness import route_pipeline_source_readiness
 from flagmega.errors import IRVerificationError, IRSchemaError
 
 

@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
-from flagmega.ir.distributed_inference import tensor_of
+
 from flagmega.codegen.triton.candidates.core import _default_proposal, _proposal
-from flagmega.codegen.triton.renderers.residual.hyper_inject_renderer import ascend_hyper_inject_tiles
+from flagmega.codegen.triton.renderers.residual.hyper_inject import ascend_hyper_inject_tiles
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 class HcPreCandidateProvider:
@@ -15,8 +16,8 @@ class HcPreCandidateProvider:
     op_names = frozenset({"nn.hc_pre_norm", "nn.hc_pre_down_gate", "nn.hc_pre_collapse", *_cofused})
 
     def propose(self, node, context):
-        from flagmega.ir.execution_mesh import ExecutionMesh, effective_execution_mesh
-        from flagmega.ir.launch_recipe import TaskLaunchRecipe
+        from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
+        from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 
         if node.op in self._cofused:
             family, variant = self._cofused[node.op]
@@ -64,7 +65,7 @@ class HyperInjectCandidateProvider:
     op_names = frozenset({"nn.hyper_inject"})
 
     def propose(self, node, context):
-        from flagmega.ir.execution_mesh import effective_execution_mesh
+        from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
 
         mesh = effective_execution_mesh(context.module, node)
         operands = tuple(context.module.node_map[name].type for name in node.inputs)

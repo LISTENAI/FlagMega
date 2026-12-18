@@ -13,7 +13,7 @@
 //
 // The Triton backend gets its counters from Triton's compiler-owned global
 // scratch, which the FlagMega runtime allocates and zeroes per launch (see
-// runtime/prepared.py). A C++ package has no such allocator, so they live here:
+// runtime/core/prepared.py). A C++ package has no such allocator, so they live here:
 // zero-initialized at module load, and `grid_barrier` only ever increments, so
 // successive launches keep working without a reset.
 //

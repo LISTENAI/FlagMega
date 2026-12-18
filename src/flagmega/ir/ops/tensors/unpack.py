@@ -5,12 +5,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import SBPSplit, scale_split_units
-from flagmega.ir.model import DistributedType, IRType, Node, TensorType, tensor_type
+from flagmega.ir.core.model import DistributedType, IRType, Node, TensorType, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -20,8 +18,11 @@ from flagmega.ir.ops.core import (
     tensor_nbytes,
 )
 from flagmega.ir.ops.tensors.pack import normalize_axes
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit, scale_split_units
+from flagmega.ir.types.tensor_geometry import unpack_physical as unpack_physical
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("tensors.unpack", namespace="tensors", functional_name="unpack", display_name="Tensors.Unpack")
@@ -72,7 +73,7 @@ class Unpack(OpDefinition):
             raise IRSchemaError("F.tensors.unpack cannot consume more axes than the VectorType has lanes.")
         consumed = value_type.dtype.lanes[:len(axes)]
         shape = list(value_type.shape)
-        for axis, lane in zip(axes, consumed):
+        for axis, lane in zip(axes, consumed, strict=True):
             shape[axis] = shape[axis] * lane
         remaining = value_type.dtype.lanes[len(axes):]
         dtype = value_type.dtype.elem_type if not remaining else VectorType(value_type.dtype.elem_type, remaining)
@@ -81,7 +82,7 @@ class Unpack(OpDefinition):
             return unpacked
         policies = list(source_type.axis_policies)
         products: dict[int, int] = {}
-        for axis, lane in zip(axes, consumed):
+        for axis, lane in zip(axes, consumed, strict=True):
             products[axis] = products.get(axis, 1) * lane
         for axis, lane_product in products.items():
             policy = policies[axis]
@@ -102,14 +103,6 @@ class Unpack(OpDefinition):
         )
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        input_type = tensor_of(context.types[cls.value.read(node.inputs)])
-        assert isinstance(input_type.dtype, VectorType)
-        axes = _unpack_axes(node.attrs, input_type)
-        return unpack_physical(value, input_type.rank, input_type.dtype.lanes, axes)
-
-    @classmethod
     def materialize_numpy(cls, node, arguments, context):
         value = cls.value.read(arguments)
         input_type = tensor_of(context.types[cls.value.read(node.inputs)])
@@ -119,7 +112,7 @@ class Unpack(OpDefinition):
         consumed = input_type.dtype.lanes[:len(normalized)]
         remaining_count = len(input_type.dtype.lanes) - len(consumed)
         by_axis = defaultdict(list)
-        for lane_index, (axis, lane) in enumerate(zip(normalized, consumed)):
+        for lane_index, (axis, lane) in enumerate(zip(normalized, consumed, strict=True)):
             by_axis[axis].append((lane_index, lane))
         interleaved = []
         for axis in range(input_type.rank):
@@ -146,32 +139,6 @@ class Unpack(OpDefinition):
     def cost(cls, node: Node) -> OpCost:
         size = tensor_nbytes(node.type) if isinstance(node.type, TensorType) else None
         return OpCost(bytes_read=size, bytes_written=size, notes=("vector-unpack",))
-
-
-def unpack_physical(value, outer_rank: int, lanes: tuple[int, ...], axes: tuple[int, ...]):
-    """Reference physical reshape for a leading subset of vector lanes."""
-
-    normalized = normalize_axes(axes, outer_rank)
-    consumed = lanes[:len(normalized)]
-    remaining_count = len(lanes) - len(consumed)
-    by_axis: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for lane_index, (axis, lane) in enumerate(zip(normalized, consumed)):
-        by_axis[axis].append((lane_index, lane))
-
-    interleaved: list[int] = []
-    for axis in range(outer_rank):
-        interleaved.append(axis)
-        interleaved.extend(outer_rank + lane_index for lane_index, _ in by_axis.get(axis, ()))
-    interleaved.extend(range(outer_rank + len(consumed), outer_rank + len(consumed) + remaining_count))
-    split = value.permute(*interleaved).contiguous()
-    result_shape: list[int] = []
-    for axis in range(outer_rank):
-        product = 1
-        for _, lane in by_axis.get(axis, ()):
-            product *= lane
-        result_shape.append(int(value.shape[axis]) * product)
-    result_shape.extend(int(lane) for lane in lanes[len(consumed):])
-    return split.reshape(tuple(result_shape))
 
 
 def _unpack_axes(attrs: Mapping[str, object], value_type: TensorType) -> tuple[int, ...]:

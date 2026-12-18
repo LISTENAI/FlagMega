@@ -11,28 +11,12 @@ must first be mapped into canonical-global storage.
 from __future__ import annotations
 
 import ast
+import operator
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import operator
 
+from flagmega.abi.package.dim_format import _TRITON_SCALAR_TYPES, emit_triton_scalar_type
 from flagmega.errors import CodegenError
-
-_TRITON_SCALAR_TYPES = {
-    "bool": "tl.int1",
-    "int8": "tl.int8",
-    "uint8": "tl.uint8",
-    "int16": "tl.int16",
-    "uint16": "tl.uint16",
-    "int32": "tl.int32",
-    "uint32": "tl.uint32",
-    "int64": "tl.int64",
-    "uint64": "tl.uint64",
-    "float16": "tl.float16",
-    "bfloat16": "tl.bfloat16",
-    "float32": "tl.float32",
-    "float64": "tl.float64",
-    "float8_e4m3fn": "tl.float8e4nv",
-}
 
 _INTEGER_OPERATORS = {
     ast.Add: operator.add,
@@ -274,17 +258,6 @@ def _emit_offset(terms: list[str], bounds: Mapping[str, int] | None) -> str:
     if bounds is not None:
         return simplify_affine_index(raw, bounded_vars=bounds, _truncating=True)
     return raw
-
-
-def emit_triton_scalar_type(dtype: str) -> str:
-    """Return Triton's spelling for one serialized scalar dtype."""
-
-    try:
-        return _TRITON_SCALAR_TYPES[str(dtype)]
-    except KeyError as error:
-        raise CodegenError(
-            f"Triton has no scalar spelling for dtype {dtype!r}."
-        ) from error
 
 
 def emit_buffer_pointer(

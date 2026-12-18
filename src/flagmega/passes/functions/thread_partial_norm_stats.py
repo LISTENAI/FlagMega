@@ -10,9 +10,9 @@ from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir import DistributedType, SBPBroadCast, TupleType, verify_module
+from flagmega.ir.fusion.op_fusion import has_ops
 from flagmega.ir.ops.core import get_definition
 from flagmega.ir.ops.nn.norm.norm_stats import NormStats
-from flagmega.ir.op_fusion import has_ops
 
 
 def thread_partial_norm_stats_across_function_boundaries(
@@ -57,6 +57,48 @@ def thread_partial_norm_stats_across_function_boundaries(
     for node in module.nodes:
         for index, value in enumerate(node.inputs):
             users[value].append((node, index))
+    _verify_partial_statistics_calls(calls, users, module)
+
+    local_stats = _local_norm_stats_resolver(old_type, node_map)
+
+    changed, partial_type = _rewrite_partial_statistics_channel(
+        local_stats,
+        node_map,
+        output_id,
+        parameter_id,
+        call_ids,
+        stats_output_index,
+        old_type,
+        calls,
+        stats_parameter_index,
+        users,
+        module,
+    )
+
+    _rewrite_partial_statistics_consumers(
+        changed,
+        partial_type,
+        module,
+        function_name,
+        function,
+        output_id,
+        users,
+        old_type,
+        node_map,
+        call_ids,
+        stats_parameter_index,
+    )
+
+    points = tuple(p for p in module.selection_points if p.owner not in changed)
+    point_ids = {p.id for p in points}
+    result = replace(module,
+        nodes=tuple(changed.get(n.id, n) for n in module.nodes),
+        selection_points=points,
+        selections=tuple(s for s in module.selections if s.point_id in point_ids))
+    return verify_module(result)
+
+
+def _verify_partial_statistics_calls(calls, users, module):
     for call in calls:
         if has_ops(call.attrs):
             raise IRSchemaError("Fused call arithmetic cannot change its statistics channel.")
@@ -65,6 +107,8 @@ def thread_partial_norm_stats_across_function_boundaries(
         if any(call.id in f.outputs for f in module.functions):
             raise IRSchemaError("An exported call tuple cannot change its statistics field.")
 
+
+def _local_norm_stats_resolver(old_type, node_map):
     def local_stats(node):
         if node.op != "nn.norm_stats" or node.type != old_type:
             raise IRSchemaError("Statistics source must be an explicit broadcast NormStats.")
@@ -93,7 +137,22 @@ def thread_partial_norm_stats_across_function_boundaries(
                 break
             source = previous
         raise IRSchemaError("NormStats has no same-tensor owner-local source before its broadcast view.")
+    return local_stats
 
+
+def _rewrite_partial_statistics_channel(
+    local_stats,
+    node_map,
+    output_id,
+    parameter_id,
+    call_ids,
+    stats_output_index,
+    old_type,
+    calls,
+    stats_parameter_index,
+    users,
+    module,
+):
     _, partial_type, _ = local_stats(node_map[output_id])
     changed = {parameter_id: replace(node_map[parameter_id], type=partial_type)}
     active = set()
@@ -143,7 +202,22 @@ def thread_partial_norm_stats_across_function_boundaries(
             break
         for value in extra:
             trace(value)
+    return changed, partial_type
 
+
+def _rewrite_partial_statistics_consumers(
+    changed,
+    partial_type,
+    module,
+    function_name,
+    function,
+    output_id,
+    users,
+    old_type,
+    node_map,
+    call_ids,
+    stats_parameter_index,
+):
     channel_ids = {name for name, node in changed.items() if node.type == partial_type}
     for value in channel_ids:
         if any(value in f.outputs for f in module.functions if f.name != function_name):
@@ -159,22 +233,22 @@ def thread_partial_norm_stats_across_function_boundaries(
                 prepared = get_definition("ftt.gather_reduce_norm_apply").prepare(arguments, attrs)
                 if prepared.result_type != user.type:
                     raise IRSchemaError("Partial-statistics apply changed the normalization result type.")
-                changed[user.id] = replace(user, op="ftt.gather_reduce_norm_apply",
-                    inputs=tuple(n.id for n in arguments), attrs=prepared.attrs, effect=prepared.effect)
-            elif user.id in call_ids and index == stats_parameter_index:
-                pass
-            elif user.op == "tensors.reshape" and user.id in channel_ids:
+                changed[user.id] = replace(
+                    user,
+                    op="ftt.gather_reduce_norm_apply",
+                    inputs=tuple(n.id for n in arguments),
+                    attrs=prepared.attrs,
+                    effect=prepared.effect,
+                )
+            elif (
+                user.id in call_ids
+                and index == stats_parameter_index
+                or user.op == "tensors.reshape"
+                and user.id in channel_ids
+            ):
                 pass
             else:
                 raise IRSchemaError("Statistics has a shared consumer outside the selected channel.")
-
-    points = tuple(p for p in module.selection_points if p.owner not in changed)
-    point_ids = {p.id for p in points}
-    result = replace(module,
-        nodes=tuple(changed.get(n.id, n) for n in module.nodes),
-        selection_points=points,
-        selections=tuple(s for s in module.selections if s.point_id in point_ids))
-    return verify_module(result)
 
 
 __all__ = ["thread_partial_norm_stats_across_function_boundaries"]

@@ -2,11 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """A single-token KDA step with an explicit request phase."""
 
-from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType
+from flagmega.ir.core.model import DistributedType
 from flagmega.ir.ops.core import (
     OpDefinition,
     attribute_parameter,
@@ -14,8 +12,9 @@ from flagmega.ir.ops.core import (
     op_definition,
 )
 from flagmega.ir.ops.nn.recurrent.kda_gated_recurrent_core import KdaGatedRecurrentCore
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 def _phase_matches(phase, query):
@@ -98,12 +97,6 @@ class KdaGatedStep(OpDefinition):
     @classmethod
     def infer_effect(cls, inputs, attrs):
         return KdaGatedRecurrentCore.infer_effect(inputs[:8], attrs)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        prefill = bool(cls.prefill.read(arguments).item())
-        static = replace(node, attrs={**node.attrs, "arithmetic": "chunk_bf16" if prefill else "recurrent"})
-        return KdaGatedRecurrentCore.evaluate(static, arguments[:8], context)
 
     @classmethod
     def cost(cls, node):

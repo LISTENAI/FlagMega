@@ -2,15 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Add a gate-scaled sublayer result to each hyper-connection stream."""
 
-from flagmega.errors import IRSchemaError, NumpyMaterializationUnsupported
-from flagmega.ir.distributed_inference import all_broadcast, placement_of, tensor_of
-from flagmega.ir.model import DistributedType
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.model import DistributedType
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, tensor_of
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition("nn.hyper_inject", namespace="nn", functional_name="hyper_inject", display_name="NN.HyperInject")
+
+
 class HyperInject(OpDefinition):
     """Add value[t, h] * injection[t, q] to streams[t, q * H + h]."""
 
@@ -44,24 +53,20 @@ class HyperInject(OpDefinition):
         placement = placement_of(stream_type, value_type, injection_type)
         if placement is None:
             return streams
-        if (not all(isinstance(t, DistributedType) for t in (stream_type, value_type, injection_type))
-                or stream_type.partial is not None or not all_broadcast(value_type) or not all_broadcast(injection_type)):
+        if (
+            not all(isinstance(t, DistributedType) for t in (stream_type, value_type, injection_type))
+            or stream_type.partial is not None
+            or not all_broadcast(value_type)
+            or not all_broadcast(injection_type)
+        ):
             raise IRSchemaError("HyperInject requires replicated value and gate operands with complete streams.")
         return stream_type
 
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        streams, value, injection = arguments
-        tokens, gates = injection.shape
-        contribution = value.reshape(tokens, 1, -1) * injection.reshape(tokens, gates, 1)
-        result = streams + contribution.reshape(streams.shape)
-        if node.attrs.get("round_output_bf16"):
-            if not hasattr(context, "torch"):
-                raise NumpyMaterializationUnsupported("BF16 residual rounding uses the PyTorch evaluator.")
-            result = result.bfloat16().float()
-        return result
 
-    materialize_numpy = evaluate
+
+    @classmethod
+    def materialize_numpy(cls, node, arguments, context):
+        return cls.evaluate(node, arguments, context)
 
     @classmethod
     def cost(cls, node):

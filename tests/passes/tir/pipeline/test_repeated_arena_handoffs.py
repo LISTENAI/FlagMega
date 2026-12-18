@@ -3,16 +3,12 @@
 """A repeated body cannot drain a pipe, so its arena reuse needs handoffs."""
 
 from flagmega import ir as fm
-from flagmega.passes.tir.transfer_pipeline_regions import (
-    _shared_synchronization, )
+from flagmega.passes.tir.lowering.lower_transfer_pipeline_regions import _shared_synchronization
 
 
 def _owners():
     """Two stages whose shared-arena ranges overlap, in program order."""
-    from flagmega.passes.tir.transfer_pipeline_regions import (
-        _ByteRange,
-        _Owner,
-    )
+    from flagmega.passes.tir.lowering.lower_transfer_pipeline_regions import _ByteRange, _Owner
 
     arena = ("shared", "worker")
     first = fm.KernelInvoke("first", "matmul")

@@ -2,25 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """FlagMega pass management namespace."""
 
-from flagmega.passes.auto_vectorize import AutoVectorizePass
-from flagmega.passes.auto_distributed import AutoDistributedPass
-from flagmega.passes.graph.matmul.packed_qkv_combine import (
-    fold_materialized_packed_qkv_parallel_linear_combine,
-    lower_packed_qkv_parallel_linear_combine,
-)
-from flagmega.passes.analysis import AnalysisCacheKey, AnalysisManager, AnalysisProvider
-from flagmega.passes.context import RunPassContext, current_pass_context
-from flagmega.passes.function_pass import (
-    FunctionPass,
-    FunctionTraversalOrder,
-    FunctionalFunctionPass,
-)
-from flagmega.passes.prim_function_pass import (
-    FunctionalPrimFunctionPass,
-    PrimFuncPass,
-    PrimFunctionPass,
-)
-from flagmega.passes.constants import (
+from flagmega.passes.core.analysis import AnalysisCacheKey, AnalysisManager, AnalysisProvider
+from flagmega.passes.core.constants import (
     ConstantCSEPass,
     ConstnessAnalysis,
     ConstnessResult,
@@ -29,8 +12,10 @@ from flagmega.passes.constants import (
     freeze_constant_islands,
     require_constants_open,
 )
-from flagmega.passes.manager import FunctionalPass, ModulePass, PassExecution, PassManager, PassResult
-from flagmega.passes.pipeline import (
+from flagmega.passes.core.context import RunPassContext, current_pass_context
+from flagmega.passes.core.function_pass import FunctionalFunctionPass, FunctionPass, FunctionTraversalOrder
+from flagmega.passes.core.manager import FunctionalPass, ModulePass, PassExecution, PassManager, PassResult
+from flagmega.passes.core.pipeline import (
     PIPELINE_GROUPS,
     PipelineGroup,
     PipelinePass,
@@ -38,14 +23,9 @@ from flagmega.passes.pipeline import (
     TargetPipelineExtension,
     expand_pipeline_passes,
 )
-from flagmega.passes.rewriter import (
-    DataflowPass,
-    EGraphConstructPass,
-    EGraphExtractPass,
-    EGraphRulesPass,
-)
-from flagmega.passes.graph.recurrent.gated_delta_net import decompose_gated_delta_net
-from flagmega.passes.shape_bucket import (
+from flagmega.passes.core.prim_function_pass import FunctionalPrimFunctionPass, PrimFuncPass, PrimFunctionPass
+from flagmega.passes.core.rewriter import DataflowPass, EGraphConstructPass, EGraphExtractPass, EGraphRulesPass
+from flagmega.passes.core.shape_bucket import (
     bind_shape_buckets,
     compute_segment_list,
     parse_shape_bucket,
@@ -53,6 +33,13 @@ from flagmega.passes.shape_bucket import (
     shape_bucket_declaration,
     shape_bucket_segments,
 )
+from flagmega.passes.distributed import AutoDistributedPass
+from flagmega.passes.graph.matmul.combine_packed_qkv import (
+    fold_materialized_packed_qkv_parallel_linear_combine,
+    lower_packed_qkv_parallel_linear_combine,
+)
+from flagmega.passes.graph.recurrent.form_gated_delta_net import decompose_gated_delta_net
+from flagmega.passes.vectorize.auto_vectorize import AutoVectorizePass
 
 __all__ = [
     "AutoVectorizePass",

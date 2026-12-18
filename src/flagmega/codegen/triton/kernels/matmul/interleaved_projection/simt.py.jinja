@@ -2,15 +2,15 @@
 # Each original native row is projected once and writes its producer-owned field.
 {% set ascend = platform | default("") == "ascend" %}
 {% if render_calls | default(()) | selectattr("family", "equalto", "interleaved_projection") | selectattr("weight_encoding", "in", ("Q4_0", "Q8_0")) | list %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import small_block_dot as _flagmega_small_block_dot
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import small_block_dot as _flagmega_small_block_dot
 {% endif %}
 {% if platform | default("") == "ascend" %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import ascend_q8_1_dequantize as _flagmega_interleaved_q8_1_dequantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import ascend_q8_1_dequantize as _flagmega_interleaved_q8_1_dequantize
 {% else %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_dequantize as _flagmega_interleaved_q8_1_dequantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import q8_1_dequantize as _flagmega_interleaved_q8_1_dequantize
 {% endif %}
 {% if render_calls | default(()) | selectattr("family", "equalto", "interleaved_projection") | selectattr("iq4_xs_dp4a", "defined") | list %}
-from flagmega.codegen.triton.renderers.quantized.iq4_xs_dp4a import iq4_xs_dp4a_rows as _flagmega_iq4_xs_dp4a_rows
+from flagmega.runtime.backends.triton.kernels.nvidia.common.iq4_xs_dp4a import iq4_xs_dp4a_rows as _flagmega_iq4_xs_dp4a_rows
 {% endif %}
 
 @triton.jit

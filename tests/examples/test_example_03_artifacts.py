@@ -23,8 +23,8 @@ from typing import Any
 import pytest
 
 import flagmega as fm
-from flagmega._module_relocations import RELOCATED_MODULE_ALIASES
-from flagmega.ir.printer import text_source
+from flagmega.contracts.target import ModuleProfile
+from flagmega.ir.serde.printer import text_source
 
 REPO = Path(__file__).resolve().parents[2]
 EXAMPLE = REPO / "examples" / "03-qwen3.8-27b" / "nvidia-rtx5060ti-iq4"
@@ -412,8 +412,8 @@ def test_generated_execution_and_offset_tables_are_coherent(
 
 
 def test_sm120_mtp_projection_uses_ordinary_warp_row_variant() -> None:
-    from flagmega.codegen.triton.renderers.quantized.iq4_q8_sm120 import variant
-    from flagmega.codegen.triton.renderers.quantized.iq4_q8_warp_row_renderer import MULTIROW_VARIANT, VARIANT
+    from flagmega.codegen.triton.candidates.quantized.platforms.nvidia.sm120.iq4_xs_q8_1 import variant
+    from flagmega.codegen.triton.renderers.quantized.iq4_xs_q8_1.warp_row import MULTIROW_VARIANT, VARIANT
 
     for rows, expected in ((1, VARIANT), (6, MULTIROW_VARIANT)):
         assert variant("iq4_q8_projection", 10240, 5120, "bfloat16", rows=rows) == expected
@@ -423,7 +423,7 @@ def test_sm120_mtp_projection_uses_ordinary_warp_row_variant() -> None:
 
 @pytest.mark.parametrize("rows", range(1, 7))
 def test_sm120_mtp_vocab_projection_selects_the_lm_head(rows):
-    from flagmega.codegen.triton.renderers.quantized.iq4_q8_sm120 import variant
+    from flagmega.codegen.triton.candidates.quantized.platforms.nvidia.sm120.iq4_xs_q8_1 import variant
 
     expected = "lm_head_warp_row_v1" if rows == 1 else "lm_head_warp_row_m_v1"
     assert variant("iq4_q8_projection", 5120, 248320, "float32", rows=rows) == expected
@@ -434,7 +434,7 @@ def test_sm120_mtp_vocab_projection_selects_the_lm_head(rows):
 def test_sm120_draft_norm_candidates_are_scoped_to_ordinary_decode(ordinary):
     from flagmega.codegen.triton.candidates.core import TritonCandidateContext
     from flagmega.ir import IRBuilder, Placement, tensor_type
-    from flagmega.targets.nvidia_sm120 import NvidiaSm120Target
+    from flagmega.targets.nvidia.sm120.target import NvidiaSm120Target
 
     builder = IRBuilder(dialect="high_level", stage="imported", metadata=dict(
         scope="mtp-draft", mode="mtp-1" if ordinary else "prefill",
@@ -448,7 +448,7 @@ def test_sm120_draft_norm_candidates_are_scoped_to_ordinary_decode(ordinary):
     norm = builder.call("nn.norm_apply", (value, stats, scale, bias), value.type, id="mtp_enorm", attrs=attrs)
     builder.function("main", [value, scale, bias], [norm])
     module = builder.build(entry="main")
-    target = NvidiaSm120Target().with_placement(Placement((1,), "x", "b")).for_module(module)
+    target = NvidiaSm120Target().with_placement(Placement((1,), "x", "b")).for_profile(ModuleProfile.from_module(module))
     context = TritonCandidateContext(module, target, {}, {}, {}, frozenset(), False,
                                      target.machine.triton_implementation_model(), codegen_backend="triton")
     for node, implementation in ((stats, "tir.norm_stats.sm120_fast"), (norm, "tir.norm_apply.sm120_fast")):
@@ -506,12 +506,12 @@ def test_published_mtp_readonly_spans_share_one_layout() -> None:
     assert plans["draft_kv_t6"] <= plans["draft_mtp1"]
 
 
-def test_publication_preserves_measured_g003_digest(published_bundle) -> None:
+def test_publication_matches_canonical_verify_t6_digest(published_bundle) -> None:
     from flagmega.optimize import artifacts as artifacts_mod
 
-    measured_digest = "3f45bc30fc7134e0159ad4657df908fda0b66652359c6f904eebda052a951bc9"
+    verify_t6_digest = "c9e41ba927ba72eeeceaf8bb8988d5ba470f80a4a237c50629f6d4ed4639b725"
     assert artifacts_mod.verify_published(
-        published_bundle, expected_best_sha256=measured_digest, allow_superseded=True,
+        published_bundle, expected_best_sha256=verify_t6_digest, allow_superseded=False,
     ) == []
 
 
@@ -524,19 +524,20 @@ def test_published_artifact_paths_are_outside_tmp() -> None:
 def test_published_kernel_helper_imports_resolve_to_canonical_objects(published_bundle, subdir) -> None:
     path = published_bundle / subdir / "generated" / "generated_kernels.py"
     tree = ast.parse(path.read_bytes(), filename=str(path))
-    imports = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.level == 0
-        and node.module and (node.module == "flagmega" or node.module.startswith("flagmega."))
-    ]
-    assert any(node.module in RELOCATED_MODULE_ALIASES for node in imports)
-    for node in imports:
-        published = import_module(node.module)
-        canonical = import_module(RELOCATED_MODULE_ALIASES.get(node.module, node.module))
-        for symbol in node.names:
-            assert getattr(published, symbol.name) is getattr(canonical, symbol.name), (
-                path, node.lineno, node.module, symbol.name,
-            )
+    imports = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.extend((alias.name, (), node.lineno) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            imports.append((node.module, tuple(alias.name for alias in node.names), node.lineno))
+    imports = [(module, symbols, line) for module, symbols, line in imports
+               if module == "flagmega" or module.startswith("flagmega.")]
+    assert imports
+    for module, symbols, line in imports:
+        assert module.startswith("flagmega.runtime.backends.triton.kernels."), (path, line, module)
+        canonical = import_module(module)
+        for symbol in symbols:
+            assert getattr(canonical, symbol) is not None, (path, line, module, symbol)
 
 
 def test_published_artifacts_manifest_and_mtp_suite_checkpoints(published_bundle) -> None:
@@ -647,27 +648,24 @@ def test_gdn_prefix_commit_provenance_paths_resolve(kernel_benchmarks) -> None:
                     if relative.is_relative_to("src/flagmega") else REPO / relative)
         assert path == expected
         assert path.is_file(), path
-    assert protected == package / "codegen/triton/renderers/quantized/iq4_q8_kernels.py"
+    assert protected == package / "runtime/backends/triton/kernels/nvidia/sm120/iq4_xs_q8_1/common.py"
     assert protected.is_file()
 
 
-@pytest.mark.parametrize(("package_dir", "relative_import"), [
-    ("", ".iq4_q8_glu_wpr"),
-    ("renderers/recurrent", "..quantized.iq4_q8_glu_wpr"),
-])
-def test_gdn_g002_snapshot_resolves_relative_import(kernel_benchmarks, tmp_path, package_dir, relative_import) -> None:
-    from flagmega.codegen.triton.renderers.quantized.iq4_q8_glu_wpr import _packets
+def test_gdn_g002_snapshot_resolves_relative_import(kernel_benchmarks, tmp_path) -> None:
+    from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.glu_wpr import _packets
 
     module = import_module("bench_gdn_prefix_commit_and_draft_proj_m6")
-    rel_path = Path("src/flagmega/codegen/triton") / package_dir / "gdn_sm120_kernels.py"
-    (tmp_path / rel_path.name).write_text(f"from {relative_import} import _packets\n", encoding="utf-8")
+    rel_path = Path("src/flagmega/runtime/backends/triton/kernels/nvidia/sm120/gdn_q8.py")
+    assert (REPO / rel_path).is_file()
+    (tmp_path / rel_path.name).write_text("from .iq4_xs_q8_1.glu_wpr import _packets\n", encoding="utf-8")
     snapshot = module.snapshot_module(tmp_path, rel_path)
-    assert snapshot.__package__ == ".".join(rel_path.relative_to("src").parent.parts)
+    assert snapshot.__package__ == "flagmega.runtime.backends.triton.kernels.nvidia.sm120"
     assert snapshot._packets is _packets
 
 
 def test_lm_head_mtp_sampler_template_resolves(kernel_benchmarks, tmp_path) -> None:
-    module = import_module("bench_iq4_q8_lm_head_mtp_m6")
+    module = import_module("bench_iq4_xs_q8_1_lm_head_mtp_m6")
     sampler = module.greedy_jit(tmp_path, rows=6)
     assert Path(sampler.__file__).is_file()
     assert sampler.partials and sampler.finalize

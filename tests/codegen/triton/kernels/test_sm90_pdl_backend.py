@@ -9,10 +9,11 @@ import runpy
 import pytest
 
 from flagmega import ir
-from flagmega.ir.python_ir import load_module
+from flagmega.contracts.target import ModuleProfile
+from flagmega.ir.serde.python_ir import load_module
 from flagmega.optimize.generalization_gate import scan_source_hygiene
-from flagmega.passes.graph.matmul.form_sm90_pdl_backend import form_sm90_pdl_backend
-from flagmega.targets.nvidia.ops.matmul.sm90_pdl_gemv import (
+from flagmega.targets.nvidia.sm90.passes.form_pdl_backend import form_sm90_pdl_backend
+from flagmega.codegen.triton.catalogs.matmul.platforms.nvidia.sm90.pdl_gemv import (
     DEFAULT_GEOMETRIES, Geometry, rms_lm_head_argmax_grid, rms_lm_head_argmax_workspaces,
     sm90_pdl_gemv_implementations, sm90_pdl_gemv_workspaces,
 )
@@ -47,7 +48,7 @@ def model(*, expose_projection=False):
 def test_fusion_preserves_public_outputs(expose_projection, decomposed, tmp_path):
     module = model(expose_projection=expose_projection)
     if decomposed:
-        from flagmega.passes.target_independent import decompose_complex_ops
+        from flagmega.passes.core.target_independent import decompose_complex_ops
 
         module = decompose_complex_ops(module)
         assert any(node.op == "nn.norm_apply" for node in module.nodes)
@@ -71,12 +72,12 @@ def test_trusted_imported_checkpoint(decomposed):
         pytest.skip("Local trusted decode checkpoint is absent")
     source = load_module(checkpoint)
     if decomposed:
-        from flagmega.passes.auto_distributed.independent_task_domain import prepare_ordinary_decode
-        from flagmega.passes.target_independent import decompose_complex_ops
-        from flagmega.targets.nvidia_sm90 import NvidiaSm90Target
+        from flagmega.passes.distributed.search.independent_task_domain import prepare_ordinary_decode
+        from flagmega.passes.core.target_independent import decompose_complex_ops
+        from flagmega.targets.nvidia.sm90.target import NvidiaSm90Target
 
         source = decompose_complex_ops(source)
-        fused = prepare_ordinary_decode(source, NvidiaSm90Target().for_module(source))
+        fused = prepare_ordinary_decode(source, NvidiaSm90Target().for_profile(ModuleProfile.from_module(source)))
         assert fused.metadata["sm90_pdl_ordinary_decode"] is True
         assert {"nn.rms_qkv_proj", "nn.rope_kv_cache_gqa_decode"} <= {node.op for node in fused.nodes}
     else:
@@ -130,7 +131,7 @@ def test_residual_prefetch_requires_proof_and_target_opt_in(monkeypatch, proof, 
     from types import SimpleNamespace
 
     from flagmega.codegen.triton.candidates.core import TritonCandidateContext
-    from flagmega.targets.nvidia.ops.matmul.sm90_pdl_gemv import (
+    from flagmega.codegen.triton.catalogs.matmul.platforms.nvidia.sm90.pdl_gemv import (
         DEFAULT_GEOMETRIES, Sm90PdlGemvCandidateProvider, sm90_pdl_gemv_implementations,
     )
 
@@ -185,7 +186,7 @@ def test_grid_and_workspaces_use_target_topology(sm_count):
 def test_default_glu_launch_covers_each_output_tile(sm_count):
     from types import SimpleNamespace
 
-    from flagmega.targets.nvidia.ops.matmul.sm90_pdl_gemv import (
+    from flagmega.codegen.triton.catalogs.matmul.platforms.nvidia.sm90.pdl_gemv import (
         plan_sm90_pdl_gemv_task_launch, sm90_pdl_gemv_implementations,
     )
 
@@ -217,7 +218,7 @@ def test_benchmark_sharded_geometry_overrides():
 
 @pytest.mark.parametrize("release_early", (False, True))
 def test_backend_rejects_invalid_release_mode(release_early):
-    from flagmega.codegen.triton.renderers.matmul.sm90_pdl_gemv import sm90_pdl_gemv_call
+    from flagmega.codegen.triton.renderers.matmul.platforms.nvidia.sm90.pdl_gemv import sm90_pdl_gemv_call
     from flagmega.errors import CodegenError
 
     raw = {"variant": "matmul_residual", "parameters": {"release_mode": "invalid", "release_early": release_early}}
@@ -231,7 +232,7 @@ def test_backend_rejects_invalid_release_mode(release_early):
 ))
 def test_backend_renders_four_k_tiles_before_pdl_wait(variant, fourth_weight):
     pytest.importorskip("triton")
-    from flagmega.codegen.triton.renderers.matmul.sm90_pdl_gemv import render_kernel
+    from flagmega.codegen.triton.renderers.matmul.platforms.nvidia.sm90.pdl_gemv import render_kernel
 
     source = render_kernel(variant, persistent=True).src
     before, after = source.split(f"{variant}_gdc_wait()", 1)
@@ -245,7 +246,7 @@ def test_backend_renders_four_k_tiles_before_pdl_wait(variant, fourth_weight):
 ))
 def test_post_fma_renders_release_in_projection_epilogue(variant, persistent):
     pytest.importorskip("triton")
-    from flagmega.codegen.triton.renderers.matmul.sm90_pdl_gemv import render_kernel
+    from flagmega.codegen.triton.renderers.matmul.platforms.nvidia.sm90.pdl_gemv import render_kernel
 
     source = render_kernel(variant, persistent=persistent, release_mode="post_fma").src
     releases = list(re.finditer(rf"{variant}_gdc_launch_dependents\(\)", source))
@@ -322,7 +323,7 @@ def test_rms_glu_prefetch_and_normalization_sm90(warp_norm, persistent):
 
 def test_grouped_glu_prefetches_next_group_before_store():
     pytest.importorskip("triton")
-    from flagmega.codegen.triton.renderers.matmul.sm90_pdl_gemv import render_kernel
+    from flagmega.codegen.triton.renderers.matmul.platforms.nvidia.sm90.pdl_gemv import render_kernel
 
     source = render_kernel("rms_dense_matmul_glu", release_mode="post_fma").src
     group = source.split("for group in tl.range(TN // ROW_TILE):", 1)[1]
@@ -843,7 +844,7 @@ def test_inline_head_merge_replays_with_ties_and_counter_reset(
 
 
 def test_backend_rejects_invalid_final_release_mode():
-    from flagmega.codegen.triton.renderers.matmul.sm90_pdl_gemv import sm90_pdl_gemv_call
+    from flagmega.codegen.triton.renderers.matmul.platforms.nvidia.sm90.pdl_gemv import sm90_pdl_gemv_call
     from flagmega.errors import CodegenError
 
     assert Geometry(2, 1024).final_release_mode is None
@@ -904,8 +905,8 @@ def test_backend_rounding_opt_in_respects_fp_contract(monkeypatch, strict):
     from types import SimpleNamespace
 
     from flagmega.codegen.triton.candidates.core import TritonCandidateContext
-    from flagmega.targets.nvidia.ops.matmul.sm90_pdl_gemv import Sm90PdlGemvCandidateProvider
-    from flagmega.targets.nvidia_sm90 import NvidiaSm90Target
+    from flagmega.codegen.triton.catalogs.matmul.platforms.nvidia.sm90.pdl_gemv import Sm90PdlGemvCandidateProvider
+    from flagmega.targets.nvidia.sm90.target import NvidiaSm90Target
 
     for key in ("rms_dense_matmul_glu", "rms_lm_head_argmax"):
         geometry = replace(DEFAULT_GEOMETRIES[key], single_round_norm=True, round_activation=False)
@@ -913,7 +914,7 @@ def test_backend_rounding_opt_in_respects_fp_contract(monkeypatch, strict):
     module = form_sm90_pdl_backend(model(), force=True)
     if strict:
         module = replace(module, metadata={**module.metadata, "floating_point_contract": "strict"})
-    target = NvidiaSm90Target().for_module(module)
+    target = NvidiaSm90Target().for_profile(ModuleProfile.from_module(module))
     implementations = SimpleNamespace(find=lambda *args, **kwargs: sm90_pdl_gemv_implementations())
     context = TritonCandidateContext(module, target, {}, {}, {}, frozenset(), False, implementations)
     for variant in ("rms_dense_matmul_glu", "rms_lm_head_argmax"):
@@ -928,7 +929,7 @@ def test_backend_rounding_opt_in_respects_fp_contract(monkeypatch, strict):
 
 def test_full_slot_head_queue_and_k5_source():
     pytest.importorskip("triton")
-    from flagmega.codegen.triton.renderers.matmul.sm90_pdl_gemv import render_kernel
+    from flagmega.codegen.triton.renderers.matmul.platforms.nvidia.sm90.pdl_gemv import render_kernel
 
     tiles = 128256 // 8
     tasks = rms_lm_head_argmax_grid(128256, 8, 132, 6)
@@ -958,7 +959,7 @@ def test_residual_projection_selects_short_vs_long_across_model_scales(k, n, exp
     from types import SimpleNamespace
 
     from flagmega.codegen.triton.candidates.core import TritonCandidateContext
-    from flagmega.targets.nvidia.ops.matmul.sm90_pdl_gemv import Sm90PdlGemvCandidateProvider
+    from flagmega.codegen.triton.catalogs.matmul.platforms.nvidia.sm90.pdl_gemv import Sm90PdlGemvCandidateProvider
 
     class Projection(ir.Module):
         def forward(self):

@@ -6,7 +6,7 @@ import pytest
 
 from flagmega.errors import CodegenError, IRSchemaError
 from flagmega.ir import emit_module, load_module
-from flagmega.ir.ops.nn.attention._dsa_indexer_state import DsaIndexerStateConfig
+from flagmega.ir.schemas.states.dsa_indexer import DsaIndexerStateConfig
 from flagmega.ir.ops.nn.attention.dsa_indexer import DsaIndexer
 from tests.codegen.triton.kernels.dsa_indexer.test_decode_runtime import indexer_module
 

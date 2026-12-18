@@ -8,7 +8,7 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.runtime import load
-from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 from tests.devices import is_nvidia_sm90
 
 

@@ -6,14 +6,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from flagmega.ir.model import IRType, Node, TupleType
+from flagmega.ir.core.model import IRType, Node, TupleType
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
     op_definition,
     variadic_input_parameter,
 )
-from flagmega.ir.type_pattern import is_ir_type
+from flagmega.ir.types.type_pattern import is_ir_type
 
 
 @op_definition(
@@ -30,10 +30,6 @@ class TupleValue(OpDefinition):
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
         return TupleType(tuple(value.type for value in inputs))
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return tuple(arguments)
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

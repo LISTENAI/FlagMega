@@ -5,11 +5,8 @@ description: Run a FlagMega optimization as a code-enforced workflow — measure
 
 # FlagMega optimization
 
-The workflow lives in the `flagmega opt` state machine, not in this file. The
-machine refuses illegal steps, binds every candidate to a verified artifact
-digest, and moves `best` only on a gain outside the noise band. Your job is to
-drive it and to dispatch the work; when this document and the CLI disagree,
-the CLI is right.
+The `flagmega opt` state machine binds each candidate to a verified artifact
+and moves `best` on a gain outside the noise band. Drive it through the CLI.
 
 ## Your role
 
@@ -27,10 +24,9 @@ them again before recording.
 | Executors (one per plan or kernel) | `codex exec` `gpt-6.2-sol`, effort `high` (`xhigh` only for open-ended root-cause debugging) | Code, measurements, `result.json` |
 | Collector | `codex exec` | `flagmega opt figures collect` output only |
 
-Prompt files for each role are in [`assets/prompts/`](assets/prompts/); dispatch
-them unchanged, filling only the bracketed fields. An expert writes a plan and
-a rationale — never a performance number. Only a dispatched job that ran on the
-task device produces numbers, and only `flagmega opt measure` records them.
+Fill the bracketed fields in the [role prompts](assets/prompts/) before dispatch.
+Experts write plans and rationale. Jobs measure on the task device, and
+`flagmega opt measure` records the numbers.
 
 ## Every turn
 
@@ -52,6 +48,11 @@ trace`. Run targeted tests during kernel iteration. Run the full non-GPU CPU
 `src/flagmega/`. Jobs limited to `examples/` and intermediate kernel attempts
 use targeted tests.
 
+Follow the [L0–L6 placement rules](references/workflow.md#source-placement-and-verification).
+Orchestrators and executors use `flagmega query` with `--json` before grepping (where, op, target, deps, symbols).
+Refresh operator stubs with `python scripts/generate_op_stubs.py --write` when definitions change.
+Run `flagmega lint --json` in the edited worktree before a full-model build and final handoff.
+
 ## Before the first number
 
 Fill the task contract. `flagmega opt init` writes a draft with `ASK` where the
@@ -70,7 +71,6 @@ put E2E/SOTA/numerics harnesses and `prompts.json` / `reference_tokens.json` in
 (never dump `bench_*.py`, `benchmark*.py`, or `numerics*.py` flat in `DIR/`).
 Commit curated scripts, reports, and SVGs. Git ignores generated
 `artifacts/**/*.py` and `figures/**/*.json` for local publication and verification.
-Migrate legacy `DIR/optimize/` runs when idle.
 
 `examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/` is a full worked run on one
 RTX 5060 Ti. Start your work dir from it when the task is similar.

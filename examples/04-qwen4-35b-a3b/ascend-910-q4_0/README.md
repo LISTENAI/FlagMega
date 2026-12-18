@@ -47,7 +47,7 @@ On a single 64 GB Ascend 910C with the Ascend FlagTree build and
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  python -m tests.qwen4.performance_gate --target ascend-910 \
+  python -m tests.integration.qwen4.performance_gate --target ascend-910 \
   --candidate-revision "$FLAGTREE_REVISION" \
   --candidate-flagmega "$(git rev-parse HEAD)"
 ```
@@ -56,5 +56,5 @@ The gate generates the full 40-layer Q4_0 GGUF and Q8_0 PLE sidecar with seed
 2026. It verifies the artifact and checks 228 greedy decode steps before timing.
 Each of five runs times 100 steps after 128 warmup steps, including PLE staging
 and device synchronization. A median slowdown above 10% relative to the
-[Ascend 910C CI baseline](../../../tests/qwen4/performance_baseline_ascend_910c.json)
+[Ascend 910C CI baseline](../../../tests/integration/qwen4/performance_baseline_ascend_910c.json)
 fails the gate.

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent programs retain their JIT identity after an unrelated edit."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 import ast
 import json
@@ -12,9 +14,10 @@ from tests.codegen.triton.test_kernel_programs import graph
 from flagmega.artifacts import load_artifact, write_artifact
 from flagmega.artifacts import module as artifact_module
 from flagmega.compiler import Compiler
+from flagmega.codegen.triton import backend as triton_backend
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 from flagmega.selection import apply_plan, override_plan
 from flagmega.targets import NvidiaSm90Target
 from flagmega.errors import ArtifactError
@@ -45,8 +48,7 @@ def compile_pair(first_variant):
                     )
                 })
 
-    compiler = Compiler()
-    compiler.target = Target()
+    compiler = compiler_for_target(Target())
     return compiler.compile(graph(packed=True)).module
 
 
@@ -257,7 +259,7 @@ def test_program_files_retain_artifact_integrity_checks(tmp_path, cause):
 
 
 def test_legacy_single_source_artifact_loads_and_refreshes(tmp_path, monkeypatch):
-    render = artifact_module.render_triton_package
+    render = triton_backend.render_triton_package
 
     def legacy(*args, **kwargs):
         package = render(*args, **kwargs)
@@ -267,7 +269,7 @@ def test_legacy_single_source_artifact_loads_and_refreshes(tmp_path, monkeypatch
             if name not in {"program_source_layout", "program_sources", "program_entry_aliases"}
         }
 
-    monkeypatch.setattr(artifact_module, "render_triton_package", legacy)
+    monkeypatch.setattr(triton_backend, "render_triton_package", legacy)
     artifact = write_artifact(compile_pair("tir.dense_matmul.packed_k_major_mma"), tmp_path / "artifact",
                               target="nvidia-sm90", emit_executable=True)
     before, module = load_artifact(artifact)
@@ -276,7 +278,7 @@ def test_legacy_single_source_artifact_loads_and_refreshes(tmp_path, monkeypatch
     assert all(kernel.fn.__code__.co_filename == str(artifact / before["codegen"]["source"])
                for kernel in original.kernels)
     ir_stat = (artifact / before["final_ir"]).stat()
-    monkeypatch.setattr(artifact_module, "render_triton_package", render)
+    monkeypatch.setattr(triton_backend, "render_triton_package", render)
     artifact_module.refresh_artifact_codegen(artifact)
     after, refreshed = load_artifact(artifact)
     runtime = load(artifact)

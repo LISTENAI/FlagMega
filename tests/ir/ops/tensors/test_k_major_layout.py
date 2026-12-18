@@ -3,11 +3,7 @@
 
 import torch
 
-from flagmega.ir.ops.tensors._k_major import (
-    k_major_layout_name,
-    parse_k_major_layout,
-    unpack_k_major_weight,
-)
+from flagmega.ir.ops.tensors.k_major import k_major_layout_name, parse_k_major_layout, unpack_k_major_weight
 
 
 def test_k_major_layout_identity_round_trips_target_supplied_lanes():

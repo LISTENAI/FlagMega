@@ -6,8 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 
 from flagmega.ir import DType, IRModule, TensorType, verify_module
-from flagmega.rules.neutral._utility import make_node
-
+from flagmega.rules.neutral.helpers.utility import make_node
 
 _FLOATS = {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}
 

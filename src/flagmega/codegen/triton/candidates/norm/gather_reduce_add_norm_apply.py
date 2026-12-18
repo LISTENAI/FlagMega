@@ -7,11 +7,10 @@ from __future__ import annotations
 from dataclasses import replace
 from math import prod
 
-from flagmega.ir import DistributedType, ReduceOp, TupleType
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.ftt.add_norm_stats import can_materialize_sum_partial
-
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
+from flagmega.dialects.ftt.ops.add_norm_stats import can_materialize_sum_partial
+from flagmega.ir import DistributedType, ReduceOp, TupleType
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 class GatherReduceAddNormApplyCandidateProvider:
@@ -40,7 +39,8 @@ class GatherReduceAddNormApplyCandidateProvider:
             or not can_materialize_sum_partial(source_type, value_type)
             or not isinstance(value_type, DistributedType)
             or not isinstance(norm_output_type, DistributedType)
-            or replace(norm_output_type, tensor=replace(norm_output_type.tensor, dtype=value_type.tensor.dtype)) != value_type
+            or replace(norm_output_type, tensor=replace(norm_output_type.tensor, dtype=value_type.tensor.dtype))
+            != value_type
         ):
             return None
         value = tensor_of(value_type)

@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from typing import IO, Callable, Mapping
+from typing import IO
 
 from flagmega.diagnostics import DumpFlags, DumpScope
 from flagmega.egraph.graph import EClassView, EGraph, ENode, attrs_key_for
@@ -243,19 +244,7 @@ class _CostCallback:
 
 
 def _materialize(graph: EGraph, module: IRModule, picks: Mapping[ENode, bool]) -> IRModule:
-    selected: dict[int, ENode] = {}
-    for view in graph.classes():
-        chosen = tuple(node for node in view.nodes if picks.get(node, False))
-        if len(chosen) > 1:
-            raise IRVerificationError(f"E-class {view.id} selected more than one representative.")
-        if chosen:
-            selected[view.id] = chosen[0]
-
-    original_order = {node.id: index for index, node in enumerate(module.nodes)}
-    original_by_class: dict[int, list[str]] = {}
-    for node in module.nodes:
-        if graph.has_node_id(node.id):
-            original_by_class.setdefault(graph.class_for_node(node.id), []).append(node.id)
+    selected, original_order, original_by_class = _index_selected_representatives(graph, picks, module)
 
     emitted: list[Node] = []
     emitted_ids: set[str] = set()
@@ -323,12 +312,7 @@ def _materialize(graph: EGraph, module: IRModule, picks: Mapping[ENode, bool]) -
         active_originals.remove(node_id)
         return node_id
 
-    for function in module.functions:
-        for parameter in function.parameters:
-            emit_original(parameter)
-    for node in module.nodes:
-        if not node.effect.is_pure:
-            emit_original(node.id)
+    _emit_eager_roots(module, emit_original)
     functions = tuple(replace(
         function,
         parameters=tuple(emit_original(value) for value in function.parameters),
@@ -353,6 +337,32 @@ def _materialize(graph: EGraph, module: IRModule, picks: Mapping[ENode, bool]) -
         selections=tuple(record for record in module.selections if record.point_id in point_ids),
     )
     return verify_module(post)
+
+
+def _index_selected_representatives(graph, picks, module):
+    selected: dict[int, ENode] = {}
+    for view in graph.classes():
+        chosen = tuple(node for node in view.nodes if picks.get(node, False))
+        if len(chosen) > 1:
+            raise IRVerificationError(f"E-class {view.id} selected more than one representative.")
+        if chosen:
+            selected[view.id] = chosen[0]
+
+    original_order = {node.id: index for index, node in enumerate(module.nodes)}
+    original_by_class: dict[int, list[str]] = {}
+    for node in module.nodes:
+        if graph.has_node_id(node.id):
+            original_by_class.setdefault(graph.class_for_node(node.id), []).append(node.id)
+    return selected, original_order, original_by_class
+
+
+def _emit_eager_roots(module, emit_original):
+    for function in module.functions:
+        for parameter in function.parameters:
+            emit_original(parameter)
+    for node in module.nodes:
+        if not node.effect.is_pure:
+            emit_original(node.id)
 
 
 def _attrs_key(node: Node) -> str:

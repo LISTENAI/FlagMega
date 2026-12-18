@@ -10,17 +10,20 @@ from __future__ import annotations
 
 from math import prod
 
-from flagmega.codegen.readonly_layout import (
-    apply_readonly_layout as _apply_readonly_layout,
-    readonly_roots as _readonly_roots,
-)
+from flagmega.abi.memory.readonly_layout import CPP_READONLY_LAYOUT_SCHEMA as READONLY_LAYOUT_SCHEMA
+from flagmega.abi.memory.readonly_layout import apply_cpp_readonly_layout as _compat_apply_cpp_readonly_layout
+from flagmega.abi.memory.readonly_layout import apply_readonly_layout as _compat_apply_readonly_layout
+from flagmega.abi.memory.readonly_layout import readonly_roots as _readonly_roots
+
+apply_readonly_layout = _compat_apply_cpp_readonly_layout
+_apply_readonly_layout = _compat_apply_readonly_layout
 from flagmega.errors import CodegenError
 from flagmega.ir import (
-    ContiguousSplit, DistributedBufferStorageKind, block_owner_axes,
-    block_owner_count, verify_buffer_plan,
+    ContiguousSplit,
+    DistributedBufferStorageKind,
+    block_owner_axes,
+    verify_buffer_plan,
 )
-
-READONLY_LAYOUT_SCHEMA = "flagmega.cpp-readonly-layout/v1"
 
 
 def select_readonly_layouts(module, descriptor):
@@ -67,32 +70,7 @@ def select_readonly_layouts(module, descriptor):
                     or groups % ((warps // tiles) * batch)):
                 continue
         selected = []
-        for formal in formals:
-            argument = next((item for item in call["inputs"] if item["formal"] == formal), None)
-            if argument is None or len(argument.get("buffers", ())) != 1:
-                break
-            binding = argument["buffers"][0]
-            abi = binding["abi"]
-            if (abi.get("storage_kind") != "canonical_global"
-                    or abi.get("scalar_dtype") != "bfloat16"
-                    or abi["logical_shape"][0] != groups
-                    or abi["local_capacity_shape"][0] != groups
-                    or abi.get("owner_count") != owners
-                    or prod(abi["logical_shape"]) * abi["scalar_lane_count"] != groups * stride):
-                break
-            # Owners must select consecutive N slices in row-major placement
-            # order; a block-cyclic or permuted owner map is a different layout.
-            distributed = plan.buffer_map[binding["actual"]].distributed_type
-            splits = [(axis, stage) for axis, policy in enumerate(distributed.axis_policies)
-                      for stage in getattr(policy, "stages", ())]
-            if (len(splits) != 1 or splits[0][0] != 1
-                    or not isinstance(splits[0][1].distribution, ContiguousSplit)
-                    or tuple(splits[0][1].hierarchy_axes) != tuple(block_owner_axes(distributed))):
-                break
-            roots = _readonly_roots(plan, plan.buffer_map[binding["actual"]])
-            if not roots:
-                break
-            selected.append(roots)
+        selected = _readonly_operand_groups(formals, call, groups, owners, stride, plan, selected)
         if len(selected) != len(formals):
             continue
         for roots in selected:
@@ -113,6 +91,42 @@ def select_readonly_layouts(module, descriptor):
     # Repacking one readonly root affects all of its users. Every weight
     # consumer must have the same explicit device-address contract; a second
     # canonical reader cannot continue to use the original K-group stride.
+    _validate_readonly_layout_closure(descriptor, plan, layouts)
+    return {"schema": READONLY_LAYOUT_SCHEMA,
+            "buffers": sorted(layouts.values(), key=lambda item: item["offset"])}
+
+
+def _readonly_operand_groups(formals, call, groups, owners, stride, plan, selected):
+    for formal in formals:
+        argument = next((item for item in call["inputs"] if item["formal"] == formal), None)
+        if argument is None or len(argument.get("buffers", ())) != 1:
+            break
+        binding = argument["buffers"][0]
+        abi = binding["abi"]
+        if (abi.get("storage_kind") != "canonical_global"
+                or abi.get("scalar_dtype") != "bfloat16"
+                or abi["logical_shape"][0] != groups
+                or abi["local_capacity_shape"][0] != groups
+                or abi.get("owner_count") != owners
+                or prod(abi["logical_shape"]) * abi["scalar_lane_count"] != groups * stride):
+            break
+        # Owners must select consecutive N slices in row-major placement
+        # order; a block-cyclic or permuted owner map is a different layout.
+        distributed = plan.buffer_map[binding["actual"]].distributed_type
+        splits = [(axis, stage) for axis, policy in enumerate(distributed.axis_policies)
+                  for stage in getattr(policy, "stages", ())]
+        if (len(splits) != 1 or splits[0][0] != 1
+                or not isinstance(splits[0][1].distribution, ContiguousSplit)
+                or tuple(splits[0][1].hierarchy_axes) != tuple(block_owner_axes(distributed))):
+            break
+        roots = _readonly_roots(plan, plan.buffer_map[binding["actual"]])
+        if not roots:
+            break
+        selected.append(roots)
+    return selected
+
+
+def _validate_readonly_layout_closure(descriptor, plan, layouts):
     for call in descriptor.get("render_calls", ()):
         weight_formals = (("gate_weight", "up_weight")
                           if call.get("family") == "dense_matmul_glu" else ("rhs",))
@@ -123,10 +137,3 @@ def select_readonly_layouts(module, descriptor):
                         not call.get("cpp_shard_major_weight")
                         or argument["formal"] not in weight_formals):
                     raise CodegenError("A C++ readonly layout has a consumer without its device-address contract.")
-    return {"schema": READONLY_LAYOUT_SCHEMA,
-            "buffers": sorted(layouts.values(), key=lambda item: item["offset"])}
-
-
-def apply_readonly_layout(pool, contract, module):
-    """Preserve the existing C++ artifact schema over the shared byte proof."""
-    return _apply_readonly_layout(pool, contract, module, schema=READONLY_LAYOUT_SCHEMA)

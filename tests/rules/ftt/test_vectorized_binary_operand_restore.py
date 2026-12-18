@@ -14,9 +14,9 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.rewriter import DataflowPass
-from flagmega.rules.ftt.vectorize.propagation.binary import binary_propagation_rules
-from flagmega.rules.ftt.vectorize.propagation.producer_demand import final_axis_pack_demand
+from flagmega.passes.core.rewriter import DataflowPass
+from flagmega.dialects.ftt.rules.vectorize.propagation.binary import binary_propagation_rules
+from flagmega.dialects.ftt.rules.vectorize.propagation.producer_demand import final_axis_pack_demand
 
 PACK = {"lanes": (8, ), "axes": (1, )}
 VECTOR = fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, 4))
@@ -73,7 +73,7 @@ def test_qwen3_residual_adds_form_norm_stats_combines(target):
     from flagmega.compiler import Compiler
     from flagmega.importer import apply_numerical_profile, import_qwen3_model
     from flagmega.options import CompileOptions
-    from tests.qwen3.helpers import full_checkpoint
+    from tests.integration.qwen3.helpers import full_checkpoint
 
     # The nncase profile keeps default statistics; FormAddNormStats leaves the
     # vLLM profile's custom-compute statistics unfused on purpose.

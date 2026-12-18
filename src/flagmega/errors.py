@@ -24,6 +24,14 @@ class FlagMegaError(Exception):
         }
 
 
+class LintError(FlagMegaError):
+    code = "lint_error"
+
+    def __init__(self, report: dict[str, object]) -> None:
+        super().__init__(str(report["summary"]))
+        self.report = report
+
+
 class IRSchemaError(FlagMegaError):
     code = "ir_schema_error"
 

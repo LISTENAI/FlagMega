@@ -2,18 +2,30 @@
 # SPDX-License-Identifier: Apache-2.0
 """Materialized distributed reshard operation."""
 
+from collections.abc import Mapping, Sequence
 from math import prod
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import DistributedType, IRType, Node, TensorType, TupleType
-from flagmega.ir.ops.core import OpCost, OpCostFactors, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_elements, tensor_nbytes
-from flagmega.ir.distributed_inference import broadcast_ir_type
-from flagmega.ir.distributed_type import (
-    SBPSplit, boxing_crossing_chip_axes, is_local_shard_subview, local_tensor_type,
+from flagmega.ir.core.model import DistributedType, IRType, Node, TensorType, TupleType
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpCostFactors,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_elements,
+    tensor_nbytes,
 )
-from flagmega.ir.local_shard import chip_active_element_bounds
-from flagmega.ir.type_pattern import is_ir_type
+from flagmega.ir.types.distributed_inference import broadcast_ir_type
+from flagmega.ir.types.distributed_type import (
+    SBPSplit,
+    boxing_crossing_chip_axes,
+    is_local_shard_subview,
+    local_tensor_type,
+)
+from flagmega.ir.types.local_shard import chip_active_element_bounds
+from flagmega.ir.types.type_pattern import is_ir_type
 
 
 @op_definition(
@@ -48,10 +60,6 @@ class Boxing(OpDefinition):
         if not _same_logical_type(source, target):
             raise IRSchemaError("Distributed.Boxing cannot change the logical tensor type.")
         return target
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return cls.value.read(arguments)
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):
@@ -199,7 +207,7 @@ def _same_logical_type(lhs: IRType, rhs: IRType) -> bool:
             and len(lhs.fields) == len(rhs.fields)
             and all(
                 _same_logical_type(lhs_field, rhs_field)
-                for lhs_field, rhs_field in zip(lhs.fields, rhs.fields)
+                for lhs_field, rhs_field in zip(lhs.fields, rhs.fields, strict=True)
             )
         )
     lhs_tensor = lhs.tensor if isinstance(lhs, DistributedType) else lhs

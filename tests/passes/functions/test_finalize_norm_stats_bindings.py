@@ -4,7 +4,7 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.graph.norm.norm_stats import finalize_norm_stats_bindings
+from flagmega.passes.graph.norm.form_norm_stats import finalize_norm_stats_bindings
 
 
 def _module():

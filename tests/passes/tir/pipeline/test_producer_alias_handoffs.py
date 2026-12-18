@@ -8,7 +8,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.passes.tir.transfer_pipeline_regions import _add_execution_source_handoffs
+from flagmega.passes.tir.lowering.lower_transfer_pipeline_regions import _add_execution_source_handoffs
 
 
 @pytest.mark.parametrize("offset", (0, 8, 16, 32))

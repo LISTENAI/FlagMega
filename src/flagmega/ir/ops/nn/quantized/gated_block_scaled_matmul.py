@@ -5,21 +5,21 @@
 from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, placement_of, tensor_of
-from flagmega.ir.model import DistributedType, SBP, SBPPartial, tensor_type
-from flagmega.ir.distributed_type import SBPSplit
-from flagmega.ir.distributed_type import scale_split_units
-from flagmega.ir.ops.core import _local_cost_type
-from flagmega.ir.ops.math._matmul_cost import matmul_cost_factors
-from flagmega.ir.ops.core import OpDefinition, attribute_parameter, input_parameter, op_definition
+from flagmega.ir.core.model import SBP, DistributedType, SBPPartial, tensor_type
+from flagmega.ir.formats.quantized import BLOCK_BYTES, aligned_quantized_split, block_elements
+from flagmega.ir.ops.core import OpDefinition, _local_cost_type, attribute_parameter, input_parameter, op_definition
 from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
-from flagmega.ir.ops.math._quantized import BLOCK_BYTES, aligned_quantized_split, block_elements
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.ir.ops.math.matmul_cost import matmul_cost_factors
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit, scale_split_units
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition("nn.gated_block_scaled_matmul", namespace="nn", functional_name="gated_block_scaled_matmul",
                display_name="NN.GatedBlockScaledMatMul")
+
+
 class GatedBlockScaledMatMul(OpDefinition):
     """Return four contiguous gate-scaled copies of the FP32 projection."""
 
@@ -54,12 +54,19 @@ class GatedBlockScaledMatMul(OpDefinition):
         gate = tensor_of(gate_type)
         encoding = attrs.get("weight_encoding")
         quantization = "ggml_q8_1_fp32" if encoding == "IQ4_XS" else "none"
-        if (encoding not in {"IQ4_XS", "Q4_0", "Q8_0"} or attrs["weight_block_n"] != 1
-                or attrs["weight_block_k"] != block_elements(encoding)
-                or attrs.get("activation_quantization") != quantization
-                or value.dtype != DType.FLOAT32 or output.dtype != DType.FLOAT32
-                or gate.dtype != DType.FLOAT32 or gate.shape != tensor_type(DType.FLOAT32, (value.shape[0], 4)).shape):
-            raise IRSchemaError("GatedBlockScaledMatMul requires a supported native FP32 projection and four FP32 gates.")
+        if (
+            encoding not in {"IQ4_XS", "Q4_0", "Q8_0"}
+            or attrs["weight_block_n"] != 1
+            or attrs["weight_block_k"] != block_elements(encoding)
+            or attrs.get("activation_quantization") != quantization
+            or value.dtype != DType.FLOAT32
+            or output.dtype != DType.FLOAT32
+            or gate.dtype != DType.FLOAT32
+            or gate.shape != tensor_type(DType.FLOAT32, (value.shape[0], 4)).shape
+        ):
+            raise IRSchemaError(
+                "GatedBlockScaledMatMul requires a supported native FP32 projection and four FP32 gates."
+            )
         result = tensor_type(output.dtype, (output.shape[0], output.shape[1] * 4))
         placement = placement_of(*types)
         if placement is None:
@@ -92,12 +99,6 @@ class GatedBlockScaledMatMul(OpDefinition):
             output_type=return_type, m=m, n=width // 4, k=k, is_dp4a=True,
             extra_elementwise_ops=m * width, extra_read_types=(inputs[3].type,),
         )
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        projection = BlockScaledMatMul.evaluate(node, arguments[:3], context)
-        gate = arguments[3]
-        return (projection[:, None, :] * gate[:, :, None]).flatten(1)
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

@@ -4,14 +4,12 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
-from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.ops._compute_profile import normalize_compute_profile, require_host_reference, verify_complete_f32
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import SBPBroadCast
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import DistributedType, DType, Effect, IRType, Node, effect
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import DistributedType, DType, Effect, IRType, Node, effect
+from flagmega.ir.ops.compute_profile import normalize_compute_profile, verify_complete_f32
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -20,15 +18,12 @@ from flagmega.ir.ops.core import (
     input_parameter,
     op_definition,
 )
-from flagmega.ir.ops.nn.attention._attention_layout import (
-    from_seq_head_dim,
-    normalize_attention_layout,
-    to_seq_head_dim,
-)
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionState, paged_attention_state_config_from_type
-from flagmega.ir.ops.nn.attention.qwen3_paged_attention import _scalar_int
-from flagmega.ir.type_pattern import has_dtype, has_rank, is_ref, is_tensor
+from flagmega.ir.ops.nn.attention.attention_layout import normalize_attention_layout
+from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
 from flagmega.ir.types import VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPBroadCast
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
 
 @op_definition(
@@ -79,10 +74,15 @@ class PagedAttention(OpDefinition):
             config = paged_attention_state_config_from_type(cls.state.type_of(inputs))
             tokens = query.shape[layout.index("seq")].value
             rowwise = attrs["compute_profile"] == "ggml_cpu_f16_rowwise_1t_v1"
-            if (config.cache_dtype != DType.FLOAT16 or (tokens not in range(2, 9) if rowwise else tokens != 1)
-                    or query.shape[layout.index("dim")].value != config.head_dim
-                    or query.shape[layout.index("head")].fixed_value % config.num_kv_heads):
-                raise IRSchemaError("PagedAttention native profile requires its exact F32 query count and compatible F16 KV heads.")
+            if (
+                config.cache_dtype != DType.FLOAT16
+                or (tokens not in range(2, 9) if rowwise else tokens != 1)
+                or query.shape[layout.index("dim")].value != config.head_dim
+                or query.shape[layout.index("head")].fixed_value % config.num_kv_heads
+            ):
+                raise IRSchemaError(
+                    "PagedAttention native profile requires its exact F32 query count and compatible F16 KV heads."
+                )
         head_axis = layout.index("head")
         dim_axis = layout.index("dim")
         if (
@@ -108,39 +108,6 @@ class PagedAttention(OpDefinition):
         return effect("read", "paged_attention_kv_cache")
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        return cls._evaluate(
-            node, arguments, context,
-            probability_rounding=node.attrs.get("probability_rounding", "normalized"),
-        )
-
-    @classmethod
-    def _evaluate(cls, node, arguments, context, *, probability_rounding):
-        require_host_reference(node)
-        query_type = tensor_of(context.types[cls.q.read(node.inputs)])
-        result = paged_attention_scalar_value(
-            cls.q.read(arguments),
-            query_type,
-            cls.state.read(arguments),
-            cls.layer_id.read(arguments),
-            scale=float(node.attrs["scale"]),
-            layout=tuple(node.attrs["layout"]),
-            context=context,
-            probability_rounding=probability_rounding,
-            softmax_block_size=node.attrs.get("softmax_block_size", 64),
-            softmax_traversal=node.attrs.get("softmax_traversal", "forward"),
-        )
-        if isinstance(query_type.dtype, VectorType):
-            from flagmega.ir.ops.ftt._paged_attention_split import pack_dim_from_scalar
-
-            result = pack_dim_from_scalar(
-                result,
-                query_type.dtype,
-                tuple(node.attrs["layout"]).index("dim"),
-            )
-        return result.contiguous()
-
-    @classmethod
     def cost(cls, node: Node) -> OpCost:
         return OpCost(notes=("stateful-paged-attention-read",))
 
@@ -148,7 +115,9 @@ class PagedAttention(OpDefinition):
 def normalize_paged_attention_attrs(
     attributes: Mapping[str, object],
 ) -> dict[str, object]:
-    profile = normalize_compute_profile(attributes, "PagedAttention", supported=("ggml_cpu_f16_1t_v1", "ggml_cpu_f16_rowwise_1t_v1"))
+    profile = normalize_compute_profile(
+        attributes, "PagedAttention", supported=("ggml_cpu_f16_1t_v1", "ggml_cpu_f16_rowwise_1t_v1")
+    )
     scale = float(attributes["scale"])
     hidden_size = attributes["hidden_size"]
     if scale <= 0:
@@ -193,94 +162,20 @@ def paged_attention_scalar_value(
     softmax_block_size=64,
     softmax_traversal="forward",
 ):
-    """Evaluate attention as scalar elements, independent of vector packing."""
+    from flagmega.ir.ops.core import get_evaluation_helper
 
-    from flagmega.ir.ops.ftt._paged_attention_split import unpack_dim_to_scalar
-
-    query_value = unpack_dim_to_scalar(
-        query_value, query_type, layout.index("dim")
+    return get_evaluation_helper("paged_attention_scalar_value")(
+        query_value,
+        query_type,
+        state,
+        layer_id_value,
+        scale=scale,
+        layout=layout,
+        context=context,
+        probability_rounding=probability_rounding,
+        softmax_block_size=softmax_block_size,
+        softmax_traversal=softmax_traversal,
     )
-    query_value = to_seq_head_dim(query_value, layout)
-    if query_value.ndim != 3 or query_value.shape[0] == 0:
-        raise EvaluationError("PagedAttention requires a nonempty [seq, head, dim] query chunk.")
-    if not isinstance(state, PagedAttentionState):
-        raise EvaluationError("PagedAttention state must evaluate to PagedAttentionState.")
-    state.validate()
-    layer_id = _scalar_int(layer_id_value)
-    base_position = int(state.slot_mapping[0].item())
-    if base_position < 0:
-        raise EvaluationError("PagedAttention query chunk base must be non-negative.")
-    tokens, query_heads, head_dim = query_value.shape
-    key_history, value_history = state.gather(layer_id=layer_id, length=base_position + tokens)
-    kv_heads = state.config.num_kv_heads
-    if query_heads % kv_heads or head_dim != state.config.head_dim:
-        raise EvaluationError("PagedAttention query shape disagrees with cache config.")
-    groups = query_heads // kv_heads
-    head_to_kv = context.torch.arange(query_heads, device=query_value.device) // groups
-    expanded_key = key_history[:, head_to_kv, :].permute(1, 0, 2)
-    expanded_value = value_history[:, head_to_kv, :].permute(1, 0, 2)
-    results = []
-    for row, query in enumerate(query_value):
-        length = base_position + row + 1
-        if probability_rounding == "online_bf16":
-            torch = context.torch
-            maximum = torch.full((query_heads, 1), -float("inf"), device=query.device, dtype=torch.float32)
-            denominator = torch.zeros_like(maximum)
-            accumulator = torch.zeros_like(query, dtype=torch.float32)
-            starts = range(0, length, softmax_block_size)
-            if softmax_traversal == "reverse":
-                starts = reversed(starts)
-            for start in starts:
-                keys = expanded_key[:, start:min(start + softmax_block_size, length)]
-                values = expanded_value[:, start:min(start + softmax_block_size, length)]
-                valid = keys.shape[1]
-                if query.is_cuda and valid < softmax_block_size:
-                    # Retain the declared MMA tile for a causal tail. A short
-                    # GEMM can select a different accumulation schedule even
-                    # when all products have the same BF16 operand dtype.
-                    padding = (0, 0, 0, softmax_block_size - valid)
-                    keys = torch.nn.functional.pad(keys, padding)
-                    values = torch.nn.functional.pad(values, padding)
-                score = (torch.bmm(query[:, None, :], keys.transpose(1, 2), out_dtype=torch.float32).squeeze(1)
-                         if query.is_cuda else torch.einsum("hd,hsd->hs", query.float(), keys.float())) * scale
-                if query.is_cuda and valid < softmax_block_size:
-                    score = score.masked_fill(torch.arange(softmax_block_size, device=query.device)[None, :] >= valid,
-                                              -float("inf"))
-                updated = torch.maximum(maximum, score.max(-1, keepdim=True).values)
-                previous_scale = torch.exp2((maximum - updated) * 1.4426950408889634)
-                if query.is_cuda:
-                    from flagmega.evaluator.cuda_attention_math import probability as online_probability
-                    probability = online_probability(score, updated)
-                else:
-                    probability = torch.exp2(score * 1.4426950408889634 - updated * 1.4426950408889634)
-                denominator = denominator * previous_scale + probability.sum(-1, keepdim=True)
-                accumulator = accumulator * previous_scale
-                if query.is_cuda:
-                    accumulator = torch.baddbmm(accumulator[:, None, :], probability.bfloat16()[:, None, :],
-                                               values, out_dtype=torch.float32).squeeze(1)
-                else:
-                    accumulator += torch.einsum("hs,hsd->hd", probability.bfloat16().float(), values.float())
-                maximum = updated
-            if query.is_cuda:
-                from flagmega.evaluator.cuda_attention_math import normalize
-                result = normalize(accumulator, denominator)
-            else:
-                result = accumulator / denominator
-            results.append(result.to(query.dtype))
-            continue
-        scores = context.torch.einsum(
-            "hd,hsd->hs", query.float(), expanded_key[:, :length].float()
-        ) * scale
-        probabilities = context.torch.softmax(scores, dim=-1, dtype=context.torch.float32)
-        values = expanded_value[:, :length]
-        if probability_rounding == "none":
-            # Fused online GQA keeps probabilities and the PV accumulator in FP32.
-            attended = context.torch.einsum("hs,hsd->hd", probabilities, values.float()).to(query.dtype)
-        else:
-            attended = context.torch.einsum("hs,hsd->hd", probabilities.to(query.dtype), values)
-        results.append(attended)
-    result = context.torch.stack(results)
-    return from_seq_head_dim(result, layout).contiguous()
 
 
 __all__ = [

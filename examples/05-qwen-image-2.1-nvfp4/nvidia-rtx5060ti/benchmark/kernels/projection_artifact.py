@@ -1,3 +1,5 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Compile and audit a FlagMega projection artifact through its executable ABI."""
 
 import importlib.util
@@ -56,7 +58,7 @@ class ProjectionArtifact:
 
         from flagmega import ir
         from flagmega.artifacts.rdata import read_rdata_index
-        from flagmega.runtime.source_rdata import load_source_rdata
+        from flagmega.runtime.memory.source_rdata import load_source_rdata
 
         assets = self.path / "assets"
         index = read_rdata_index(assets)

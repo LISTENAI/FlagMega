@@ -1,5 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 from math import prod
 from flagmega import ir as fm
@@ -7,7 +9,7 @@ from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.targets import NvidiaSm90Target
 from flagmega.artifacts import write_artifact
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 
 CONFIG = PagedAttentionStateConfig(1, 1, 32, num_blocks=8)
 
@@ -70,12 +72,12 @@ def graph(**kwargs):
 def compile_attention(path, *, schedule="bf16_mma", **kwargs):
     c = Compiler(CompileOptions(placement=kwargs["mesh"]))
     base = c.target.triton_implementation_model
-    c.target = NvidiaSm90Target(triton_implementation_model=replace(
+    c = compiler_for_target((NvidiaSm90Target(triton_implementation_model=replace(
         base,
         implementations=tuple(
             replace(i, parameters={**i.parameters, "decode_schedule": schedule, "compute_num_warps": 8}) if i.id ==
             "tir.dsa_paged_attention.decode" else i for i in base.implementations),
-    ))
+    ))), c.options)
     m = c.compile(graph(**kwargs)).module
     r = fm.load_module(fm.emit_module(m, path / "compiled.py"))
     assert r.semantic_hash == m.semantic_hash

@@ -7,8 +7,8 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import TorchEvaluator, DictWeightResolver
-from flagmega.passes.graph.matmul.interleaved_projection import form_interleaved_projection
-from flagmega.passes.functions.post_boundary_pack import post_function_boundary_pack_propagation
+from flagmega.passes.graph.matmul.form_interleaved_projection import form_interleaved_projection
+from flagmega.passes.functions.propagate_post_boundary_pack import post_function_boundary_pack_propagation
 from flagmega.targets import NvidiaSm120Target
 
 

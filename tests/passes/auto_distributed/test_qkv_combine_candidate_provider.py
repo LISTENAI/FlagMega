@@ -4,10 +4,9 @@
 from flagmega import ir as fm
 from dataclasses import replace
 from collections import Counter
-from flagmega.passes.auto_distributed import DistributedCandidateContext
-from flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
-from flagmega.passes.auto_distributed.providers import (
-    PackedQKVParallelLinearCombineCandidateProvider, )
+from flagmega.passes.distributed import DistributedCandidateContext
+from flagmega.passes.distributed.cost.operation_cost import DistributedOperationCostModel
+from flagmega.passes.distributed.providers.registry import PackedQKVParallelLinearCombineCandidateProvider
 
 
 class QKVCombineModule(fm.Module):
@@ -27,7 +26,7 @@ class QKVCombineModule(fm.Module):
 
 
 def test_demanded_combine_relation_is_costed_once_per_context(monkeypatch):
-    from flagmega.passes.auto_distributed import providers
+    from flagmega.passes.distributed.providers import registry as providers
 
     module = QKVCombineModule().build()
     node = module.node_map["combine"]
@@ -55,7 +54,8 @@ def test_demanded_combine_relation_is_costed_once_per_context(monkeypatch):
         counted[candidate.return_type, candidate.input_types] += 1
         return original(context, candidate)
 
-    monkeypatch.setattr(providers, "_target_qkv_cost", cost)
+    from flagmega.passes.distributed.providers import attention as _providers_attention
+    monkeypatch.setattr(_providers_attention, "_target_qkv_cost", cost)
     for _ in range(3):
         assert target in provider.get_return_candidate_types(context, (target, ))
         relations = provider.try_get_input_type_tuples(context, target)
@@ -190,7 +190,7 @@ def test_combine_cost_accounts_for_one_grid_synchronization():
 
 
 def test_combine_cost_is_scaled_by_target_memory_bandwidth():
-    from flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
+    from flagmega.passes.distributed.cost.operation_cost import DistributedOperationCostModel
 
     module = QKVCombineModule().build()
     node = module.node_map["combine"]

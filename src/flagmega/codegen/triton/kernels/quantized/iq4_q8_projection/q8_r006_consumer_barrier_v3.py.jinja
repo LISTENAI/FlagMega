@@ -1,6 +1,6 @@
 {# Generated from the accepted numerical AST by the r006 transport lowering. #}
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_kernels import E,packets
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_consumer_barrier import typed_reduce
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.common import E,packets
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.consumer_barrier import typed_reduce
 import triton.experimental.tle.language.gpu as gpu
 {% for call in render_calls %}
 {% if call.variant == 'q8_r006_consumer_barrier_v3' and call.family == 'iq4_q8_projection' %}

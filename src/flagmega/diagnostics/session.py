@@ -12,11 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from flagmega.diagnostics.dump import DumpFlags, DumpManager, Dumper
+from flagmega.diagnostics.dump import Dumper, DumpFlags, DumpManager
 from flagmega.ir import IRModule
 
 if TYPE_CHECKING:
-    from flagmega.passes.manager import PassExecution
+    from flagmega.diagnostics.records import PassExecution
 
 
 @dataclass(frozen=True)

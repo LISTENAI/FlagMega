@@ -21,10 +21,10 @@ dependencies = [
 safetensors = ["safetensors"]
 gguf = ["gguf"]
 chat = ["transformers"]
-test = ["pytest", "pytest-xdist>=3.2", "safetensors", "gguf"]
+test = ["pytest", "pytest-xdist>=3.2", "safetensors", "gguf", "ruff>=0.15,<0.16"]
 
 [project.scripts]
-flagmega = "flagmega.cli:main"
+flagmega = "flagmega.__main__:main"
 
 [project.urls]
 Repository = "https://github.com/flagos-ai/FlagMega"
@@ -40,8 +40,10 @@ namespaces = false
 
 [tool.setuptools.package-data]
 flagmega = [
+    "ir/functional.pyi",
+    "pattern_match/functional.pyi",
     "codegen/triton/**/*.jinja",
-    "codegen/triton/**/*.cu",
+    "codegen/triton/assets/**/*.cu",
     "codegen/cpp/templates/**/*.jinja",
     "codegen/cpp/ftt/include/**/*.h",
     "codegen/cpp/ftt/THIRD-PARTY-LICENSE",
@@ -59,3 +61,38 @@ markers = [
     "requires_reflink: needs a filesystem that supports reflinks",
     "requires_flagcx: needs the FlagCX distributed runtime",
 ]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+src = ["src", "tests"]
+extend-exclude = ["build", ".local"]
+
+[tool.ruff.lint]
+select = [
+    "F", "E7", "E501", "B", "PLE", "PLR0124", "PLC0208",
+    "I", "UP", "SIM", "N", "C90",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 18
+
+[tool.ruff.lint.per-file-ignores]
+# Auto-generated op type stubs and dynamic F.<namespace> facade classes use lowercase namespace classes.
+"*.pyi" = ["F401", "F811", "N801"]
+"src/flagmega/ir/functional.py" = ["N801", "N804"]
+"src/flagmega/pattern_match/functional.py" = ["N801"]
+# @triton.jit kernels follow the uppercase tl.constexpr / matrix-pointer launch ABI convention.
+"src/flagmega/runtime/backends/triton/kernels/**/*.py" = ["N803", "N806"]
+"src/flagmega/codegen/triton/microkernels/**/*.py" = ["N803", "N806"]
+"src/flagmega/runtime/memory/source_rdata_kernel.py" = ["N803", "N806"]
+# GGML Q8_1 quantization dtype names contain a canonical underscore (e.g. IQ4XSQ8_1MatMul).
+"src/flagmega/dialects/quantized/*/ops/*.py" = ["N801"]
+# Python AST reflective visitor methods mirror ast.<NodeClass> names (_Constant, _BinOp, ...).
+"src/flagmega/codegen/cpp/expressions.py" = ["N802"]
+# Public CLI/optimize status exceptions preserve documented public API names (e.g. ReviewRequired).
+"src/flagmega/errors.py" = ["N818"]
+"src/flagmega/optimize/errors.py" = ["N818"]
+# Strict style gate applies to src/flagmega; tests/examples keep baseline correctness rules only.
+"tests/**/*.py" = ["E501", "I", "UP", "SIM", "N", "C90", "B905", "E731", "E741"]
+"examples/**/*.py" = ["E501", "I", "UP", "SIM", "N", "C90", "B905", "E731", "E741"]

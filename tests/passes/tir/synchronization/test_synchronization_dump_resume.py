@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.passes.tir import materialize_memory_synchronization
+from flagmega.passes.tir.lowering.materialize_memory_synchronization import materialize_memory_synchronization
 
 from .test_materialize_memory_synchronization import _plan
 from ..execution.helpers import scheduled_nested_module

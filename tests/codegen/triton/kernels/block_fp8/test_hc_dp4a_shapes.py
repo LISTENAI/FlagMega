@@ -12,12 +12,12 @@ from triton.compiler import ASTSource
 
 from flagmega import ir
 from flagmega.codegen.triton import render_triton_package
-from flagmega.codegen.triton.renderers.quantized.iq4_xs_dp4a import iq4_xs_dp4a_rows
+from flagmega.runtime.backends.triton.kernels.nvidia.common.iq4_xs_dp4a import iq4_xs_dp4a_rows
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.execution_mesh import ExecutionMesh
-from flagmega.ir.ops.math._block_scaled import _ggml_q8_1_quantize
-from flagmega.ir.ops.math._quantized import decode_native_rows
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh
+from flagmega.ir.formats.block_scaled import _ggml_q8_1_quantize
+from flagmega.ir.formats.quantized import decode_native_rows
 from flagmega.selection import apply_plan, override_plan
 from tests.codegen.triton.ttgir_checks import assert_no_layout_changes
 from tests.codegen.triton.kernels.block_fp8.test_dequantized_runtime import _artifact, _require_sm90, _run

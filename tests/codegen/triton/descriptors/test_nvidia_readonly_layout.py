@@ -13,7 +13,7 @@ import pytest
 from flagmega.codegen.readonly_layout_policy import ReadonlyLayoutPolicy
 from flagmega.codegen.triton import describe_tir_package
 from flagmega.codegen.triton.renderer import render_triton_package
-from flagmega.codegen.triton.layout.nvidia_readonly_layout import (
+from flagmega.codegen.triton.layout.platforms.nvidia.readonly_layout import (
     plan_readonly_layout,
     validate_layout_data,
 )
@@ -99,10 +99,12 @@ def test_manifest_descriptor_and_layout_digest_agree(readonly_glu_module, tmp_pa
 
 
 def test_incompatible_shared_readonly_pool_fails_before_mapping():
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
-    instance = SimpleNamespace(codegen={"triton_readonly_device_layout": {"schema": "test"}}, manifest={"rdata": {}})
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
+    instance = GeneratedTirCallGraphModule.__new__(GeneratedTirCallGraphModule)
+    instance.codegen = {"triton_readonly_device_layout": {"schema": "test"}}
+    instance.manifest = {"rdata": {}}
     with pytest.raises(ArtifactError, match="Shared readonly.*device layout"):
-        GeneratedTirCallGraphModule._load_rdata(instance, None, "cpu", 0, shared_rdata=object())
+        instance._load_rdata(None, "cpu", 0, shared_rdata=object())
 
 
 @pytest.mark.parametrize("field,value", [("storage_kind", "compact_per_owner"), ("coordinate_space", "local"),
@@ -122,7 +124,7 @@ def test_artifact_roundtrip_and_runtime_fresh_pool_preserve_canonical_bits(reado
     import torch
     from flagmega.artifacts import load_artifact, write_artifact
     from flagmega.artifacts.module import refresh_artifact_codegen
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
     class Checkpoint:
 
@@ -150,9 +152,11 @@ def test_artifact_roundtrip_and_runtime_fresh_pool_preserve_canonical_bits(reado
     layout = manifest["codegen"]["triton_readonly_layout"]
     assert any(s["name"] == "codegen.readonly_layout" for s in manifest["sections"])
     canonical = torch.frombuffer(bytearray(canonical_image), dtype=torch.uint8)
-    runtime = SimpleNamespace(artifact=root, ir_module=reloaded, manifest=manifest, codegen=manifest["codegen"])
+    runtime = GeneratedTirCallGraphModule.__new__(GeneratedTirCallGraphModule)
+    runtime.artifact, runtime.ir_module, runtime.manifest = root, reloaded, manifest
+    runtime.codegen = manifest["codegen"]
     for _ in range(2):
-        actual = GeneratedTirCallGraphModule._load_rdata(runtime, torch, "cpu", canonical.numel())
+        actual = runtime._load_rdata(torch, "cpu", canonical.numel())
         expected = canonical.clone()
         for record in layout["device_layout"]["buffers"]:
             before = canonical.narrow(0, record["offset"], record["nbytes"]).view(*record["shape"])

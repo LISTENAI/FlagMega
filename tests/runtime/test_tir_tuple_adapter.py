@@ -5,7 +5,8 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.runtime import module as runtime_module
+from flagmega.runtime.entries import entry_adapters
+from flagmega.runtime.core import module as runtime_module
 
 
 @pytest.mark.parametrize("nested_input,nested_output", [(False, True), (True, False), (True, True)])
@@ -19,5 +20,5 @@ def test_aggregate_entry_selects_flat_buffer_call_graph_adapter(monkeypatch, nes
     builder.function("main", (source, ), (result, ))
     module = fm.verify_module(builder.build(entry="main"))
     marker = object()
-    monkeypatch.setattr(runtime_module, "GeneratedTirCallGraphModule", lambda *args: marker)
+    monkeypatch.setattr(entry_adapters, "TritonCallGraphRuntime", lambda *args: marker)
     assert runtime_module.create_tir_runtime(None, None, module, None) is marker

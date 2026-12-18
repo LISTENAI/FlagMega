@@ -8,12 +8,9 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.ir.bufferization import LEGACY_BUFFER_PLAN_SCHEMA
-from flagmega.passes.tir import (
-    bind_prim_function_buffers,
-    materialize_execution_functions,
-    materialize_kernel_prim_functions,
-)
+from flagmega.passes.tir import materialize_kernel_prim_functions
+from flagmega.passes.tir.lowering.bind_prim_function_buffers import bind_prim_function_buffers
+from flagmega.passes.tir.lowering.materialize_execution_functions import materialize_execution_functions
 
 from .helpers import kernel_attrs, scheduled_nested_module
 
@@ -86,7 +83,7 @@ def test_verifier_rejects_execution_call_to_missing_target():
 
 
 def test_codegen_call_abi_does_not_recover_order_from_graph(monkeypatch):
-    import flagmega.codegen.triton.abi.call_abi as call_abi
+    import flagmega.abi.package.call_abi as call_abi
 
     result = scheduled_nested_module()
     monkeypatch.setattr(
@@ -173,7 +170,7 @@ def test_materialization_preserves_effect_resource_order_without_data_edge():
 
 def _as_legacy_v5_buffer_plan(data):
     legacy = deepcopy(data)
-    legacy["schema"] = LEGACY_BUFFER_PLAN_SCHEMA
+    legacy["schema"] = "flagmega.buffer-plan/v5"
     legacy.pop("default_workspace")
     for function in legacy["functions"]:
         pool = next(value for value in function.pop("memory_pools") if value["memory_space"] == "workspace")
@@ -241,7 +238,7 @@ def _scheduled_nested_module_with_a_nonempty_callee_pool():
     return materialize_execution_functions(allocated)
 
 
-def test_legacy_v5_execution_workspace_frame_resumes_without_allocation_id():
+def test_execution_workspace_requires_v6_and_an_allocation_id():
     result = _scheduled_nested_module_with_a_nonempty_callee_pool()
     main = result.execution_function_map["main"]
     fields = list(main.body.fields)
@@ -267,7 +264,11 @@ def test_legacy_v5_execution_workspace_frame_resumes_without_allocation_id():
         },
     )
 
-    assert fm.verify_module(resumed) is resumed
+    with pytest.raises(IRVerificationError, match="flagmega.buffer-plan/v6"):
+        fm.verify_module(resumed)
+    missing_allocation = replace(resumed, metadata=result.metadata)
+    with pytest.raises(IRVerificationError, match="memory-pool frames differ"):
+        fm.verify_module(missing_allocation)
 
     wrong = replace(
         fields[0],
@@ -280,7 +281,7 @@ def test_legacy_v5_execution_workspace_frame_resumes_without_allocation_id():
     )
     wrong_main = replace(main, body=fm.T.sequential((wrong, )))
     corrupted = replace(
-        resumed,
+        missing_allocation,
         execution_functions=tuple(wrong_main if value.name == "main" else value
                                   for value in resumed.execution_functions),
     )

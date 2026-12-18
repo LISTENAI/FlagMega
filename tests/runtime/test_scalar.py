@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega.errors import RuntimeContractError
-from flagmega.runtime.scalar import validate_scalar_argument
+from flagmega.runtime.core.scalar import validate_scalar_argument
 
 
 @pytest.mark.parametrize("dtype,value", [

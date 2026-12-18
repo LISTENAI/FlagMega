@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compile-time scalar values used by semantic TIR call sites."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.ir.model import IRModule, IRType, Node, TensorType
+from flagmega.ir.core.model import IRModule, IRType, Node, TensorType
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -22,6 +22,8 @@ from flagmega.ir.ops.core import (
     display_name="T.ScalarConst",
 )
 class ScalarConst(OpDefinition):
+    pattern_type_parameter = "result_type"
+
     result_type = attribute_parameter(positional=True)
     value = attribute_parameter(positional=True)
 

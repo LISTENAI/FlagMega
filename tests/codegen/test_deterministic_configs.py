@@ -1,3 +1,5 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 import json
 import os
 import subprocess
@@ -6,17 +8,23 @@ import sys
 import pytest
 
 from flagmega import ir
+from flagmega.contracts.target import ModuleProfile
 from flagmega.codegen.cpp import renderer
 from flagmega.codegen.cpp.package import cpp_runtime_metadata
-from flagmega.codegen.cpp.program_abi import identity
+from flagmega.abi.native.program_abi import identity
 from flagmega.codegen.cpp.program_profile import MODE as CPP_PROGRAM_PROFILE
-from flagmega.codegen.triton.renderers.quantized import continuous_iq4_stream, iq4_q8_dispatch, iq4_q8_renderer, iq4_q8_transport_renderer
+from flagmega.codegen.triton.renderers.quantized.iq4_xs_q8_1 import (
+    continuous_stream as continuous_iq4_stream,
+    dispatch as iq4_q8_dispatch,
+    projection as iq4_q8_renderer,
+    transport as iq4_q8_transport_renderer,
+)
 from flagmega.compiler import Compiler
 from flagmega.errors import ArtifactError, CodegenError
 from flagmega.options import CompileOptions
-from flagmega.runtime.cpp_programs import verified_cpp_programs
-from flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
-from tests.codegen.test_iq4_q8_mlp_down_renderer import binding
+from flagmega.runtime.programs.cpp_programs import verified_cpp_programs
+from flagmega.targets.iluvatar.bi_v150.target import IluvatarBiV150Target
+from tests.codegen.test_iq4_xs_q8_1_mlp_down_renderer import binding
 from tests.compiler.test_structured_execution_programs import mixed_calls_module
 
 
@@ -76,7 +84,13 @@ def test_serial_cpp_verifies_with_recorded_config(monkeypatch, tmp_path, profile
     programs = codegen["cpp_programs"]
     assert {entry["block_threads"] for entry in programs["entries"]} == {256}
     assert verified_cpp_programs(codegen, module) == programs
-    assert verified_cpp_programs({"cpp_programs": default["cpp_programs"]}, module) == default["cpp_programs"]
+    from flagmega.abi.package.launch_attestation import DIGEST_FIELD, launch_identity
+
+    defaults = {"cpp_programs": default["cpp_programs"]}
+    with pytest.raises(ArtifactError, match="manifest differs from authoritative typed TIR"):
+        verified_cpp_programs(defaults, module)
+    defaults[DIGEST_FIELD] = launch_identity(defaults, module.semantic_hash)
+    assert verified_cpp_programs(defaults, module) == default["cpp_programs"]
 
     monkeypatch.setenv("FLAGMEGA_CPP_BLOCK_THREADS", "invalid")
     assert verified_cpp_programs(codegen, module) == programs
@@ -102,7 +116,7 @@ def test_iluvatar_config_is_per_compile_and_explicit_config_wins(monkeypatch, ta
     monkeypatch.setenv("FLAGMEGA_QKV_PIPELINE_STAGES", "4")
     monkeypatch.setenv("FLAGMEGA_QKV_BLOCK_N", "16")
     monkeypatch.setenv("FLAGMEGA_QKV_PIPELINE", "1")
-    active = compiler._target_for_module(module)
+    active = compiler.host.create_session(compiler.options, module).target
     assert active.machine.config == IluvatarTargetConfig(4, 16, True)
     assert active.codegen_backend == "triton"
     assert compiler.target.machine.config == default
@@ -113,17 +127,17 @@ def test_iluvatar_config_is_per_compile_and_explicit_config_wins(monkeypatch, ta
     assert pipeline.parameters["block_n"] == 16
     assert model.preferences["qkv_parallel_linear"][0] == pipeline_id
     explicit = target_cls(config=IluvatarTargetConfig(2, 64, False))
-    assert explicit.for_module(module) is explicit
+    assert explicit.for_profile(ModuleProfile.from_module(module)) is explicit
     assert explicit.machine.config == IluvatarTargetConfig(2, 64, False)
     supplied_model = target_cls(triton_implementation_model=explicit.triton_implementation_model)
-    assert supplied_model.for_module(module) is supplied_model
-    assert target_cls().for_module(module).machine.config == IluvatarTargetConfig(4, 16, True)
+    assert supplied_model.for_profile(ModuleProfile.from_module(module)) is supplied_model
+    assert target_cls().for_profile(ModuleProfile.from_module(module)).machine.config == IluvatarTargetConfig(4, 16, True)
 
 
 def test_import_ignores_invalid_transport_environment():
     probe = subprocess.run(
         [sys.executable, "-c", """
-from flagmega.codegen.triton.renderers.quantized import iq4_q8_transport_renderer as transport
+from flagmega.codegen.triton.renderers.quantized.iq4_xs_q8_1 import transport
 from flagmega.errors import CodegenError
 try:
     transport.Iq4TransportConfig.from_env_or_defaults()

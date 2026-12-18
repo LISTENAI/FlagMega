@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """FP32 coefficients used to construct the native CPU rotary cache."""
 
-from functools import lru_cache
+from functools import cache
 
 
-@lru_cache(maxsize=None)
+@cache
 def native_rope_inverse_frequencies(head_dim: int, theta: float) -> tuple[float, ...]:
     import torch
 

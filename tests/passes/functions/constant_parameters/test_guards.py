@@ -7,7 +7,7 @@ import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError, StageError
 from flagmega.ir.ops.tensors.cast import Cast
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 from flagmega.passes.functions import lift_constant_parameter_expressions as lift
 from flagmega.passes.functions.lift_constant_expressions import _storage_value
 from .helpers import module

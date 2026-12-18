@@ -1,10 +1,10 @@
 {
   "entries": {
     ".": {
-      "artifact_path": "/root/repos/FlagMega/examples/01-llama3.2-1b/nvidia-h800-bf16/.local/optimize/artifacts/g008",
-      "artifact_sha256": "e9e99480cd41a5369864ebb56ca518582ee0ed6fb76f41c1e6130cae617eefe1",
+      "artifact_path": "/root/repos/FlagMega/examples/01-llama3.2-1b/nvidia-h800-bf16/.local/optimize/artifacts/g008-taxonomy-t3",
+      "artifact_sha256": "a3f89cb758a3694acbce947134a38b2385d5927efbd45ae1f227a5f69e23c77a",
       "files": {
-        "generated/generated_kernels.py": "a2426f259ec883025355b56f69b0258ddac536f2760d29499713476d7e58bf2a",
+        "generated/generated_kernels.py": "802795c09016aef0a4de489eaaf351f3b73b6d8aac56fada4c0a619958c88174",
         "ir/bufferized_tir/final.script": "363365f8aa02ce7404cdb1a7c5c202d596800a9cf5350bf29992801d9d444a11",
         "ir/distributed/final.il": "665821977b47a896fff70a0009cdb81b8d211365dbb16934bff17ff7c5b4256c",
         "ir/distributed/final.py": "f2fc08999346de4527f47fa3620861cfdf4ef8618dbea30c0632e1d96de06f41",

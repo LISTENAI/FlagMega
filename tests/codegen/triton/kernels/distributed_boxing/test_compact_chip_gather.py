@@ -147,7 +147,7 @@ def test_device_compact_owner_reshard_preserves_all_lanes(tmp_path):
     if not is_nvidia_sm90():
         pytest.skip("requires SM90")
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Run
 
     rt = load(
         write_artifact(compile_graph(), tmp_path / "artifact", target="nvidia-sm90", emit_executable=True),

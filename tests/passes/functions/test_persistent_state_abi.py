@@ -9,7 +9,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.functions.persistent_state_abi import specialize_persistent_state_abi
+from flagmega.passes.functions.bind_persistent_state_abi import specialize_persistent_state_abi
 
 
 def state_module(*, observer=False, exported=False, mismatched=False, packed=False):

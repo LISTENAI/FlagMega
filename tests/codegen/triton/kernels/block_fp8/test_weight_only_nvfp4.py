@@ -8,7 +8,7 @@ import torch
 from flagmega import ir
 from flagmega.cli import main
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.backends.triton.runtime import TritonCallGraphRuntime
 
 
 @pytest.mark.parametrize("attrs", [{}, {"scale_policy": "mse"}])
@@ -29,7 +29,7 @@ def test_nvfp4_pack_known_codes(attrs):
 def test_nvfp4_mse_scale_improves_block_reconstruction():
     from types import SimpleNamespace
 
-    from flagmega.ir.ops.nn.quantized.nvfp4 import decode_operands
+    from flagmega.dialects.quantized.nvfp4.ops.ops import decode_operands
     from flagmega.ir.ops.nn.quantized.pack_nvfp4_weight import PackNvfp4Weight
 
     weight = torch.randn((48, 512), generator=torch.Generator().manual_seed(42)).bfloat16()
@@ -80,8 +80,8 @@ def test_nvfp4_gemv_artifact_matches_decoded_weights(tmp_path, rows, width):
         args = {"weight": weight, "value": value, "scales": scale.view(torch.uint8)}
         abi = tuple(output if spec["role"] == "result" else args[spec["value"]]
                     for spec in runtime.external_arguments)
-        GeneratedTirCallGraphModule.prepare(runtime, *abi)
-        GeneratedTirCallGraphModule.run_into(runtime, *abi)
+        TritonCallGraphRuntime.prepare(runtime, *abi)
+        TritonCallGraphRuntime.run_into(runtime, *abi)
         torch.testing.assert_close(output, reference)
     finally:
         runtime.close()

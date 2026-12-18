@@ -14,8 +14,8 @@ from dataclasses import replace
 import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.ir import verify as verify_impl
-from flagmega.passes.constants import FreezeConstantIslandsPass
+from flagmega.ir.core import verify as verify_impl
+from flagmega.passes.core.constants import FreezeConstantIslandsPass
 
 
 def _frozen_module() -> fm.IRModule:

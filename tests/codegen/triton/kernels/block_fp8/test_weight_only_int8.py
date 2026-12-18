@@ -8,7 +8,7 @@ import torch
 from flagmega import ir
 from flagmega.cli import main
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.backends.triton.runtime import TritonCallGraphRuntime
 
 
 def _compile(tmp_path, width, block_k, scale_dtype="float32", rows=32, paired_swiglu=False):
@@ -88,8 +88,8 @@ def test_int8_scale_blocks_match_fp32_reference(tmp_path, width, block_k, scale_
         tensors = dict(value=value.cuda(), weight=codes.view(torch.uint8).cuda(), scales=scales.cuda())
         args = tuple(output if spec["role"] == "result" else tensors[spec["value"]]
                      for spec in runtime.external_arguments)
-        GeneratedTirCallGraphModule.prepare(runtime, *args)
-        GeneratedTirCallGraphModule.run_into(runtime, *args)
+        TritonCallGraphRuntime.prepare(runtime, *args)
+        TritonCallGraphRuntime.run_into(runtime, *args)
         torch.testing.assert_close(output.cpu(), expected, atol=1e-3, rtol=1e-5)
         reports = runtime.resource_report
         if isinstance(reports, dict):
@@ -101,7 +101,7 @@ def test_int8_scale_blocks_match_fp32_reference(tmp_path, width, block_k, scale_
 
 @pytest.mark.gpu
 def test_screened_head_refinement_covers_all_candidates_and_preserves_ties():
-    from flagmega.codegen.triton.microkernels.quantized.sm120_int8_head import project, screened_argmax
+    from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.int8_head import project, screened_argmax
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires NVIDIA SM120")

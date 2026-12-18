@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-from typing import Callable, Mapping
+from collections.abc import Callable, Mapping
 
-from flagmega.ir.model import Node, canonical_attributes
+from flagmega.ir.core.model import Node, canonical_attributes
 from flagmega.pattern_match.pattern import Pattern
 
 

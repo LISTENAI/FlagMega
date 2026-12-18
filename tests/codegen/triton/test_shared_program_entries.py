@@ -8,7 +8,7 @@ import math
 
 from flagmega.codegen.triton import render_triton_package
 from flagmega.errors import ArtifactError
-from flagmega.runtime.kernel_programs import verified_kernel_programs
+from flagmega.runtime.programs.kernel_programs import verified_kernel_programs
 from tests.codegen.triton.test_function_programs import compile_repeated_stages
 from tests.codegen.triton.test_kernel_programs import import_source
 from tests.devices import is_nvidia_sm90
@@ -42,7 +42,7 @@ def test_shared_entry_rejects_forged_manifest_and_source_binding(tmp_path, chang
     forged = deepcopy(package)
     spec = forged["kernels"][-1] if change == "record" else forged["kernels"][6]
     if change == "record":
-        from flagmega.codegen.triton.abi.function_pool_abi import CALL_RECORD
+        from flagmega.abi.memory.function_pool_abi import CALL_RECORD
 
         binding = spec["argument_bindings"][kernels[-1].arg_names.index(CALL_RECORD)]
         assert binding["kind"] == "immediate" and binding["dtype"] == "int64"
@@ -64,7 +64,7 @@ def test_shared_entry_rejects_forged_manifest_and_source_binding(tmp_path, chang
 
 def test_pointer_projection_is_a_byte_addressed_no_copy_view():
     torch = pytest.importorskip("torch")
-    from flagmega.runtime.program_arguments import project_arguments
+    from flagmega.runtime.programs.program_arguments import project_arguments
 
     root = torch.arange(32, dtype=torch.int32)
     binding = dict(kind="pointer", source=0, dtype="int32", byte_offset=12, scope_stride_bytes=64)
@@ -77,7 +77,7 @@ def test_pointer_projection_is_a_byte_addressed_no_copy_view():
 
 @pytest.mark.parametrize("value,dtype", [(True, "bool"), (-0., "float64")])
 def test_identity_scalar_projection_preserves_boolean_and_signed_zero(value, dtype):
-    from flagmega.runtime.program_arguments import project_arguments
+    from flagmega.runtime.programs.program_arguments import project_arguments
 
     (actual, ) = project_arguments((dict(kind="scalar_argument", source=0, dtype=dtype, add=0), ), (value, ))
     assert type(actual) is type(value)

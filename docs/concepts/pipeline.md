@@ -49,6 +49,24 @@ is set, a stage with an adapter checkpoint also runs the G3 adapter inventory ch
 This is why a resumed checkpoint is trustworthy: the boundary is checked, not inferred from
 a filename.
 
+## Compiler and runtime boundaries
+
+`CompilerHost` assembles the dialect, target, stage, and codegen registries.
+Each `CompileSession` resolves the target and backend for one compilation.
+Named stages enforce checkpoint contracts, and target and backend plugins
+register their passes at the pipeline extension points.
+
+The bufferized TIR and `flagmega.abi` define the boundary between compilation
+and execution. An executable records the typed call schedule and buffer
+bindings in `package_abi.json` and the backend launch facts in
+`program_abi.json`. Both are hashed artifact sections. The runtime verifies
+those sections against the IR and checks the generated entry ABI before
+device preparation.
+
+`RuntimeHost` selects a runtime adapter and a `DeviceHal`. The Triton and
+C++ adapters share `BaseCallGraphRuntime` for memory pools, argument
+validation, and execution. [Compiler contracts](../internals/compiler-contracts.md#architecture-layers)
+
 ## Three ways to drive it
 
 ### One-shot

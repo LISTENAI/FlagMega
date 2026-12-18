@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.programs.kernel_dispatch import selected_kernel_node
+from flagmega.abi.programs.kernel_dispatch import selected_kernel_node
 from flagmega.errors import CodegenError, IRSchemaError
-from flagmega.ir.tir.serialization import tir_from_data, tir_to_data
+from flagmega.ir.tir.serde_verify.serialization import tir_from_data, tir_to_data
 
 
 def _dispatch(*, microkernel: fm.TIRMicroKernelSelection | None = None) -> fm.KernelDispatch:
@@ -86,41 +86,35 @@ def test_semantic_dispatch_is_valid_before_microkernel_selection():
         selected_kernel_node(_module(dispatch), "result")
 
 
-def test_legacy_dispatch_constructor_upgrades_target_data():
-    dispatch = fm.T.kernel_dispatch(
-        semantic_op="ftt.matmul",
-        candidate="triton.matmul.blocked",
-        arguments=("lhs", "rhs"),
-        outputs=("output", ),
-        parameters={"family": "matmul", "variant": "blocked", "block_m": 16},
-        facts={"requires": "tensor_core", "estimated_cycles": 7},
-    )
-
-    assert dispatch.semantic_candidate == "triton.matmul.blocked"
-    assert dispatch.microkernel is not None
-    assert dispatch.microkernel.requires == ("tensor_core", )
-    assert dispatch.candidate == "triton.matmul.blocked"
-    assert dispatch.parameters["block_m"] == 16
+def test_legacy_dispatch_constructor_rejects_target_fields():
+    with pytest.raises(TypeError, match="candidate"):
+        fm.T.kernel_dispatch(
+            semantic_op="ftt.matmul",
+            candidate="triton.matmul.blocked",
+            arguments=("lhs", "rhs"),
+            outputs=("output",),
+            parameters={"family": "matmul", "variant": "blocked", "block_m": 16},
+            facts={"requires": "tensor_core", "estimated_cycles": 7},
+        )
 
 
-def test_split_tir_data_round_trip_and_legacy_data_upgrade():
+def test_split_tir_data_round_trip_and_legacy_data_rejection():
     dispatch = _dispatch(microkernel=_microkernel())
     restored = tir_from_data(tir_to_data(dispatch))
 
     assert restored == dispatch
     assert restored.microkernel.implementation == "triton.packed_qkv.blocked"
 
-    legacy = tir_from_data({
-        "kind": "kernel_dispatch",
-        "semantic_op": "ftt.matmul",
-        "candidate": "triton.matmul.blocked",
-        "arguments": {"$tuple": ["lhs", "rhs"]},
-        "outputs": {"$tuple": ["output"]},
-        "parameters": {"family": "matmul", "variant": "blocked"},
-        "facts": {"requires": "tensor_core"},
-    })
-    assert legacy.microkernel is not None
-    assert legacy.microkernel.requires == ("tensor_core", )
+    with pytest.raises(IRSchemaError, match="candidate"):
+        tir_from_data({
+            "kind": "kernel_dispatch",
+            "semantic_op": "ftt.matmul",
+            "candidate": "triton.matmul.blocked",
+            "arguments": {"$tuple": ["lhs", "rhs"]},
+            "outputs": {"$tuple": ["output"]},
+            "parameters": {"family": "matmul", "variant": "blocked"},
+            "facts": {"requires": "tensor_core"},
+        })
 
 
 def test_editable_python_round_trip_exposes_both_selection_layers(tmp_path: Path):

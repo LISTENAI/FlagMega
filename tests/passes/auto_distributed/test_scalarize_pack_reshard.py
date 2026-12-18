@@ -7,7 +7,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagmega.passes.distributed.policy import lower_vectorization_contracts
 
 
 @pytest.mark.parametrize("adapter", ["distributed.sharded_view", "distributed.boxing"])

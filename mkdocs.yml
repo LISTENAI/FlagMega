@@ -1,15 +1,21 @@
 site_name: FlagMega
+site_url: https://flagos-ai.github.io/FlagMega/
 site_description: A staged model compiler and runtime for FlagTree — with an IR you can stop, edit, and resume.
 repo_url: https://github.com/flagos-ai/FlagMega
 repo_name: flagos-ai/FlagMega
 edit_uri: edit/main/docs/
 docs_dir: docs
+hooks: [scripts/mkdocs_site_hook.py]
+extra_css: [stylesheets/extra.css]
 copyright: Apache License 2.0 · FlagOS Contributors
 
 theme:
   name: material
   language: en
   features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.expand
     - navigation.sections
     - navigation.indexes
     - navigation.top
@@ -36,11 +42,39 @@ theme:
 
 nav:
   - Home: README.md
+  - Design:
+      - design/index.md
+      - System layering and taxonomy: design/00-architecture.md
+      - Core IR, fusion, and dialects: design/01-ir-and-dialects.md
+      - Staged pipeline, rewrites, and selection: design/02-pipeline-and-selection.md
+      - Targets, codegen, and microkernels: design/03-targets-and-codegen.md
+      - ABI, artifacts, and runtime: design/04-abi-artifacts-and-runtime.md
+      - Numerical contracts, lint, and query: design/05-numerics-and-gates.md
+  - Code Atlas:
+      - atlas/index.md
+      - Review Radar: atlas/radar.md
+      - Subsystems:
+          - I/O and errors: atlas/subsystems/io.md
+          - Pattern matching and contracts: atlas/subsystems/contracts.md
+          - Core IR: atlas/subsystems/ir.md
+          - ABI: atlas/subsystems/abi.md
+          - Evaluation and rewrite engines: atlas/subsystems/engines.md
+          - Passes and stages: atlas/subsystems/passes.md
+          - Artifacts: atlas/subsystems/artifacts.md
+          - Shared code generation: atlas/subsystems/codegen.md
+          - C++ code generation: atlas/subsystems/codegen-cpp.md
+          - Triton code generation: atlas/subsystems/codegen-triton.md
+          - Dialects: atlas/subsystems/dialects.md
+          - Importers: atlas/subsystems/importer.md
+          - Targets: atlas/subsystems/targets.md
+          - Runtime: atlas/subsystems/runtime.md
+          - Hosts and developer tools: atlas/subsystems/tooling.md
   - Start:
       - Installation: start/installation.md
       - Quickstart: start/quickstart.md
       - First model: start/first-model.md
   - Concepts:
+      - Architecture: concepts/architecture.md
       - Pipeline: concepts/pipeline.md
       - IR: concepts/ir.md
       - Targets: concepts/targets.md
@@ -75,6 +109,7 @@ nav:
 markdown_extensions:
   - admonition
   - attr_list
+  - md_in_html
   - def_list
   - tables
   - toc:
@@ -95,3 +130,7 @@ extra:
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/flagos-ai/FlagMega
+
+validation:
+  nav:
+    omitted_files: warn

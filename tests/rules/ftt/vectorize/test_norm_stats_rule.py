@@ -6,7 +6,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.rules import DataflowRewriter, RewriteRule
-from flagmega.rules.ftt.vectorize import VectorizeNormStats
+from flagmega.dialects.ftt.rules.vectorize import VectorizeNormStats
 
 
 class _StatsModule(fm.Module):

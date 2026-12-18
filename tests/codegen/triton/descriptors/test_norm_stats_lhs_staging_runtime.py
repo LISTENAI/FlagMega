@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared-LHS and direct-LHS variants must preserve the same arithmetic."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -50,8 +52,7 @@ def test_shared_lhs_matches_direct_lhs_exactly_with_capacity_padding(tmp_path, r
             base, implementations=tuple(
                 replace(i, parameters={**i.parameters, "accumulation_mode": accumulation_mode, "mma_block_k": 128}
                         ) if i.id in {BASE, BASE + "_lhs8192"} else i for i in base.implementations))
-        compiler = Compiler()
-        compiler.target = NvidiaSm90Target(triton_implementation_model=model)
+        compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=model))
         module = _packed_norm_stats_pipeline_module(BASE + suffix, reduction_extent=reduction_extent, compiler=compiler)
         artifact = write_artifact(module, tmp_path / (suffix or "direct"), target="nvidia-sm90", checkpoint=checkpoint,
                                   emit_executable=True)

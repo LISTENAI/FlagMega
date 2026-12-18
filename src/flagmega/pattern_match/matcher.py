@@ -8,7 +8,7 @@ import weakref
 from dataclasses import dataclass, field
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import IRModule, Node
+from flagmega.ir.core.model import IRModule, Node
 from flagmega.pattern_match.call_pattern import CallPattern
 from flagmega.pattern_match.op_pattern import OpPattern
 from flagmega.pattern_match.options import MatchOptions
@@ -167,7 +167,7 @@ def _match_call(
     branch = scope.clone()
     if not _match(node, pattern.target, module, branch, options):
         return False
-    for operand, operand_pattern in zip(operands, operand_patterns):
+    for operand, operand_pattern in zip(operands, operand_patterns, strict=True):
         if not _match(operand, operand_pattern, module, branch, options):
             return False
     if not branch.capture(pattern.arguments, operands):
@@ -182,7 +182,7 @@ def _same_value(lhs: object, rhs: object) -> bool:
     if isinstance(lhs, Node) and isinstance(rhs, Node):
         return lhs.id == rhs.id
     if isinstance(lhs, tuple) and isinstance(rhs, tuple):
-        return len(lhs) == len(rhs) and all(_same_value(a, b) for a, b in zip(lhs, rhs))
+        return len(lhs) == len(rhs) and all(_same_value(a, b) for a, b in zip(lhs, rhs, strict=True))
     return lhs == rhs
 
 

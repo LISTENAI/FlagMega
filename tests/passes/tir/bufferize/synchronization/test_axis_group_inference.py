@@ -60,9 +60,11 @@ def _kernel(
     output_parameter = fm.PrimParameter("result", value_type, fm.PrimParameterRole.OUTPUT)
     dispatch = fm.KernelDispatch(
         semantic_op=f"test.{name}",
-        candidate=f"test.{name}",
-        parameters={"family": "test", "variant": name},
-        facts={"requires": requires} if requires else {},
+        semantic_candidate=f"test.{name}",
+        microkernel=fm.TIRMicroKernelSelection(
+            f"test.{name}", "test", name, parameters={"family": "test", "variant": name},
+            requires=requires,
+        ),
         arguments=("input", ),
         outputs=("result", ),
         reads=("input", ),
@@ -87,8 +89,10 @@ def _typed_kernel(
     output_parameter = fm.PrimParameter("result", output_type, fm.PrimParameterRole.OUTPUT)
     dispatch = fm.KernelDispatch(
         semantic_op=f"test.{name}",
-        candidate=f"test.{name}",
-        parameters={"family": "test", "variant": name},
+        semantic_candidate=f"test.{name}",
+        microkernel=fm.TIRMicroKernelSelection(
+            f"test.{name}", "test", name, parameters={"family": "test", "variant": name},
+        ),
         arguments=("input", ),
         outputs=("result", ),
         reads=("input", ),

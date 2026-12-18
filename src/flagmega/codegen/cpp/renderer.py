@@ -2,45 +2,36 @@
 # SPDX-License-Identifier: Apache-2.0
 """Render a bufferized TIR call graph as a C++ FTT package.
 
-The descriptor this consumes is the same one ``codegen/triton`` builds: the
-buffer plan, the call ABI, the index/predicate algebra and the event schedule
-are all language-neutral facts about the artifact. Only the emission differs.
-Reusing the descriptor is deliberate -- a second derivation of the same
-addresses would be a second thing to keep correct.
-
-What this renderer does *not* do is fall back to Triton for a kernel it cannot
-emit. A package is entirely C++ or entirely Triton; a kernel family without a
-C++ template raises, so an unsupported model fails at compile time rather than
-silently producing a mixed package nobody asked for.
+The execution ABI supplies verified buffer bindings, index expressions and the
+call schedule. The C++ source generator types these bindings and resolves each
+selected kernel using its own template registry.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields
 import ast
-import os
 import hashlib
+from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
-from flagmega.codegen.safe_expr import SafeExpressionError, parse_arithmetic_expr
-
+from flagmega.abi.native.config import CppCodegenConfig
+from flagmega.abi.native.program_abi import CPP_PACKAGE_DESCRIPTOR_SCHEMA, CPP_RENDERER_VERSION
+from flagmega.abi.package.package_descriptor import describe_execution_package
+from flagmega.abi.package.safe_expr import SafeExpressionError, parse_arithmetic_expr
 from flagmega.codegen.cpp.templates import (
     CppKernelTemplateSpec,
     CppTemplateRegistry,
 )
-from flagmega.codegen.triton.tir_package import describe_tir_package
+from flagmega.codegen.source_package import default_source_services, project_source_package
+from flagmega.contracts.codegen import resolve_capability_snapshot
 from flagmega.errors import CodegenError
 from flagmega.ir import IRModule, verify_buffer_plan, verify_module
 
 if TYPE_CHECKING:
     from flagmega.diagnostics import Dumper
 
-
-CPP_RENDERER_VERSION = "flagmega-cpp-renderer/v3"
-
-CPP_PACKAGE_DESCRIPTOR_SCHEMA = "flagmega.cpp-package-descriptor/v1"
 
 # Threads per CTA for a generated C++ entry.
 #
@@ -170,104 +161,12 @@ CPP_BLOCK_THREADS = 1024
 # one per MP. Off by default; kept because the ordering inverts with occupancy.
 
 
-@dataclass(frozen=True)
-class CppCodegenConfig:
-    """Tuning values shared by every entry in one C++ source package."""
-
-    block_threads: int | None = None
-    tiled_depth: int = 2
-    use_sme: bool = True
-    sme_slots: int = 4
-    sme_pad: int = 0
-    qkv_tiled: bool = False
-    qkv_hoist: bool = False
-    qkv_pair: bool = True
-    narrow_loads: bool = False
-
-    def __post_init__(self) -> None:
-        if self.block_threads is not None and (type(self.block_threads) is not int or self.block_threads <= 0):
-            raise CodegenError("CppCodegenConfig.block_threads must be a positive integer or None.")
-        if type(self.tiled_depth) is not int or self.tiled_depth <= 0:
-            raise CodegenError("CppCodegenConfig.tiled_depth must be a positive integer.")
-        if type(self.sme_slots) is not int or self.sme_slots <= 0:
-            raise CodegenError("CppCodegenConfig.sme_slots must be a positive integer.")
-        if type(self.sme_pad) is not int or self.sme_pad < 0:
-            raise CodegenError("CppCodegenConfig.sme_pad must be a non-negative integer.")
-        for item in fields(self):
-            if type(item.default) is bool and type(getattr(self, item.name)) is not bool:
-                raise CodegenError(f"CppCodegenConfig.{item.name} must be a boolean.")
-
-    @classmethod
-    def from_data(cls, data: Mapping[str, object]) -> CppCodegenConfig:
-        if not isinstance(data, Mapping) or data.keys() != {item.name for item in fields(cls)}:
-            raise CodegenError("Invalid C++ codegen configuration.")
-        return cls(**data)
-
-    @classmethod
-    def from_env_or_defaults(cls, env: Mapping[str, str] | None = None) -> CppCodegenConfig:
-        source = os.environ if env is None else env
-
-        def int_env(name: str, default: int) -> int:
-            raw = source.get(name)
-            if raw is None:
-                return default
-            try:
-                return int(raw)
-            except ValueError as error:
-                raise CodegenError(f"{name} must be an integer.") from error
-
-        return cls(
-            block_threads=int_env("FLAGMEGA_CPP_BLOCK_THREADS", 0) if "FLAGMEGA_CPP_BLOCK_THREADS" in source else None,
-            tiled_depth=int_env("FLAGMEGA_CPP_TILED_DEPTH", 2),
-            use_sme=source.get("FLAGMEGA_CPP_SME", "1") == "1",
-            sme_slots=int_env("FLAGMEGA_CPP_SME_SLOTS", 4),
-            sme_pad=int_env("FLAGMEGA_CPP_SME_PAD", 0),
-            qkv_tiled=source.get("FLAGMEGA_CPP_QKV_TILED", "0") == "1",
-            qkv_hoist=source.get("FLAGMEGA_CPP_QKV_HOIST", "0") == "1",
-            qkv_pair=source.get("FLAGMEGA_CPP_QKV_PAIR", "1") == "1",
-            narrow_loads=source.get("FLAGMEGA_CPP_NARROW_LOADS", "0") == "1",
-        )
-
-
-def _target_warp_size(architecture: str) -> int:
-    """Warp width for the rendered target, from its registered capability.
-
-    Warp geometry belongs to the target, not to FTT: the reductions fold inside
-    a warp before touching shared memory, so the shared slot count follows this
-    number. Reading it from the registry means a target with a different warp
-    width renders correct buffer sizes instead of silently mis-sizing them.
-    """
-
-    from flagmega.targets import get_target, target_names
-
-    for name in target_names():
-        target = get_target(name)
-        if str(getattr(target, "codegen_architecture", "")) != architecture:
-            continue
-        width = getattr(getattr(target, "capability", None), "warp_size", None)
-        if width:
-            return int(width)
-    raise CodegenError(
-        f"No registered target reports a warp size for architecture "
-        f"{architecture!r}; the C++ reductions cannot size their shared buffers."
-    )
-
-
-def _target_capability(architecture: str):
-    from flagmega.targets import get_target, target_names
-    for name in target_names():
-        target = get_target(name)
-        if str(getattr(target, "codegen_architecture", "")) == architecture:
-            return target.capability
-    raise CodegenError(f"No registered C++ capability for {architecture!r}.")
-
-
 def _cpp_block_threads(descriptor, capability, config: CppCodegenConfig) -> int:
     # Preserve the measured COREX default. NVIDIA follows the saved physical
     # launch plan instead of inheriting a 16-warp, 64-lane Iluvatar setting.
     threads = config.block_threads
     if threads is None:
-        threads = (CPP_BLOCK_THREADS if descriptor["platform"] == "corex"
+        threads = (CPP_BLOCK_THREADS if descriptor["platform"] == "iluvatar"
                    else int(descriptor["num_warps"]) * int(capability.warp_size))
     if threads <= 0 or threads % capability.warp_size or threads > capability.max_threads_per_block:
         raise CodegenError(
@@ -278,6 +177,7 @@ def _cpp_block_threads(descriptor, capability, config: CppCodegenConfig) -> int:
 
 def describe_cpp_package(
     module: IRModule, *, config: CppCodegenConfig | None = None,
+    capability_snapshot: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Extend the shared TIR descriptor with the C++ package's own facts."""
 
@@ -289,18 +189,34 @@ def describe_cpp_package(
     # is not a buffer at all. Ask the shared descriptor for the unpooled
     # convention rather than teaching every template to undo it.
     active = CppCodegenConfig.from_env_or_defaults() if config is None else config
-    descriptor = dict(describe_tir_package(module, pool_function_arguments=False))
+    abi = describe_execution_package(module, pool_function_arguments=False)
+    registry = CppTemplateRegistry()
+
+    def resolve_templates(specs, platform, architecture):
+        templates = (CppKernelTemplateSpec(str(spec["kernel"]), str(spec["variant"]), platform, architecture)
+                     for spec in specs)
+        return tuple(registry.resolve(spec) if registry.available(spec) else None for spec in templates)
+
+    descriptor = project_source_package(
+        module, abi, services=default_source_services(), resolve_templates=resolve_templates,
+        descriptor_schema=CPP_PACKAGE_DESCRIPTOR_SCHEMA, pool_function_arguments=False,
+    )
     descriptor["cpp_codegen_config"] = asdict(active)
     if 'counter_epoch_plan' in module.metadata and (
             not descriptor.get('programs') or descriptor.get('platform') != 'nvidia'):
         raise CodegenError('Counter epoch plans require a serial NVIDIA program package.', stage=module.stage)
     if descriptor.get("programs"):
         from .programs import describe_cpp_programs
-        return describe_cpp_programs(module, descriptor, lambda m, d: _describe_cpp_entry(m, d, config=active))
-    return _describe_cpp_entry(module, descriptor, config=active)
+
+        return describe_cpp_programs(
+            module,
+            descriptor,
+            lambda m, d: _describe_cpp_entry(m, d, config=active, capability_snapshot=capability_snapshot),
+        )
+    return _describe_cpp_entry(module, descriptor, config=active, capability_snapshot=capability_snapshot)
 
 
-def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig):
+def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capability_snapshot=None):
     descriptor = dict(descriptor)
     platform = str(descriptor.get("platform", ""))
     architecture = str(descriptor.get("target_architecture", ""))
@@ -332,15 +248,17 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig):
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)
-    from flagmega.codegen.cpp.readonly_layout import select_readonly_layouts
     # The flat SME ISA and FIFO count waits are an ivcore11 capability.
-    capability = _target_capability(architecture)
-    # Lowering freezes the actual target capability, including injected
-    # machine overrides. The registry is only a fallback for legacy IR.
-    snapshot = module.metadata.get("target_capability")
-    if isinstance(snapshot, Mapping):
-        from types import SimpleNamespace
-        capability = SimpleNamespace(**snapshot)
+    from types import SimpleNamespace
+
+    from flagmega.codegen.cpp.readonly_layout import select_readonly_layouts
+
+    snapshot = capability_snapshot or module.metadata.get("target_capability")
+    if not isinstance(snapshot, Mapping):
+        snapshot = resolve_capability_snapshot(architecture)
+    if snapshot is None:
+        raise CodegenError(f"No registered C++ capability for {architecture!r}.")
+    capability = SimpleNamespace(**snapshot)
     block_threads = _cpp_block_threads(descriptor, capability, config)
     warp_size = int(capability.warp_size)
     if platform == "nvidia" and warp_size != 32:
@@ -422,7 +340,7 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig):
         "grid_barrier_group_bases": _barrier_group_bases(descriptor),
         "argument_types": _argument_types(descriptor, module),
     })
-    from flagmega.codegen.triton.renderers.recurrent.gdn_head_gates import validate_call as validate_head_gates
+    from flagmega.codegen.gdn_head_gates import validate_call as validate_head_gates
     for call in descriptor.get("render_calls", ()):
         validate_head_gates(call, descriptor)
     if use_sme and descriptor["sme_arena_elems"]:
@@ -618,16 +536,9 @@ def _sme_arena_elems(
             continue
         # `config.sme_slots` ring slots per projection the kernel stages.
         projections = 2 if family == "dense_matmul_glu" else 1
-        if family == "dense_matmul" and tiles < warps:
-            # A site whose k-group holds fewer tiles than there are warps
-            # stages several groups at once instead, so that every warp owns a
-            # tile: `warps // tiles` groups concurrently, `warps` tiles in all.
-            # Sizing this from `tiles` alone would under-allocate the arena,
-            # and an undersized arena does not fail the launch -- it silently
-            # reads garbage.
-            staged = (warps // tiles) * tiles
-        else:
-            staged = tiles
+        # Dense sites with fewer tiles than warps stage several groups at once
+        # so every warp owns a tile and the arena covers all active groups.
+        staged = (warps // tiles) * tiles if family == "dense_matmul" and tiles < warps else tiles
         largest = max(
             largest,
             staged * slots * projections * (512 + config.sme_pad))
@@ -691,7 +602,7 @@ def _gemv_k_streams(descriptor: Mapping[str, object]) -> None:
     Four streams is the measured optimum for the vectorized GEMV form, where
     each iteration already issues two or three 16-byte loads, so the depth that
     eight scalar streams bought is reached with less register pressure. End to
-    end on the 28-layer Qwen3-1.7B batch-1 decode model at context 1:
+    end on a 28-layer batch-1 decode model at context 1:
 
         2 streams   24.01 ms/token
         4 streams   20.04
@@ -928,9 +839,9 @@ def _argument_types(
     default here, so there is none.
     """
 
+    from flagmega.abi.package.call_abi import describe_local_buffer_abi
+    from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
     from flagmega.codegen.cpp.expressions import cpp_scalar_type
-    from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
-    from flagmega.codegen.triton.abi.runtime_binding import describe_function_runtime_binding
     from flagmega.ir import verify_buffer_plan
 
     byte_pointer = "unsigned char"
@@ -1111,6 +1022,7 @@ def render_cpp_source_package(
     dumper: Dumper | None = None,
     cpp_operator_profile: str | None = None,
     config: CppCodegenConfig | None = None,
+    capability_snapshot: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Write one generated ``generated_kernels.cpp`` and describe it."""
 
@@ -1122,7 +1034,7 @@ def render_cpp_source_package(
     verify_buffer_plan(module)
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    descriptor = describe_cpp_package(module, config=config)
+    descriptor = describe_cpp_package(module, config=config, capability_snapshot=capability_snapshot)
     if cpp_operator_profile is not None:
         from flagmega.codegen.cpp.operator_profile import configure_descriptor
         descriptor = configure_descriptor(descriptor, cpp_operator_profile)
@@ -1157,13 +1069,16 @@ def render_cpp_source_package(
         },
     }
     if dumper is not None:
-        from flagmega.codegen.triton.programs.diagnostics import (
+        from flagmega.codegen.package_diagnostics import (
             dump_codegen,
             dump_schedules,
         )
 
         dump_schedules(module, dumper)
         dump_codegen(module, package, source, dumper)
+    from flagmega.abi.package.launch_attestation import DIGEST_FIELD, launch_identity
+
+    package[DIGEST_FIELD] = launch_identity(package, module.semantic_hash)
     return package
 
 

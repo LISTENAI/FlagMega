@@ -8,7 +8,7 @@ import pytest
 import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.functions.reduction_rounding import fuse_materialized_reduction_rounding
+from flagmega.passes.functions.canonicalize_reduction_rounding import fuse_materialized_reduction_rounding
 
 
 def graph(
@@ -152,7 +152,7 @@ def test_two_owner_local_values_are_a_real_rounding_counterexample():
 
 def test_vector_contract_lowering_retains_the_new_physical_reduction_owner():
     from dataclasses import replace
-    from flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+    from flagmega.passes.distributed.policy import lower_vectorization_contracts
 
     original = graph(lanes=(8, ), mode="partial")
     reduction = original.node_map["sum"]

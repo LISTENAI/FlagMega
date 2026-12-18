@@ -282,7 +282,7 @@ def test_a_kernel_measurement_cannot_contradict_the_jobs_numerics(harness) -> No
 def test_a_measurement_needs_the_worker_receipt(harness) -> None:
     h = harness()
     job = h.job([20.0, 20.1])
-    (h.work / "optimize" / "jobs" / job / "done.json").unlink()
+    (h.work / ".local" / "optimize" / "jobs" / job / "done.json").unlink()
 
     measurement = make_measurement(kind="baseline", id="baseline-1", value=20.0, job=job)
     with pytest.raises(StateError, match="worker receipt is missing"):
@@ -292,7 +292,7 @@ def test_a_measurement_needs_the_worker_receipt(harness) -> None:
 def test_a_measurement_needs_the_worker_runs_file(harness) -> None:
     h = harness()
     job = h.job([20.0, 20.1])
-    (h.work / "optimize" / "jobs" / job / "runs.json").unlink()
+    (h.work / ".local" / "optimize" / "jobs" / job / "runs.json").unlink()
 
     measurement = make_measurement(kind="baseline", id="baseline-1", value=20.0, job=job)
     with pytest.raises(StateError, match="recorded no runs.json"):
@@ -891,7 +891,10 @@ def test_an_artifact_record_carries_a_digest_and_a_verify_receipt(harness) -> No
     h = to_kernel_loops(harness)
     h.kernel_result("k", 0.9)
     h.integrate()
-    base = {"type": "record_artifact", "path": "artifact", "artifact_sha256": FAKE_DIGEST}
+    base = {
+        "type": "record_artifact", "path": "artifact", "artifact_sha256": FAKE_DIGEST,
+        "generalization": {"ok": True, "summary": "ok"}, "architecture": {"ok": True, "summary": "ok"},
+    }
     with pytest.raises(StateError, match="sha256 of artifact.json"):
         h.apply({**base, "artifact_sha256": "abc", "verify_exit_code": 0, "verified": True})
     with pytest.raises(StateError, match="exit code of `flagmega artifact verify`"):
@@ -1379,7 +1382,7 @@ def test_a_measurement_may_cite_a_runs_document_inside_its_job(harness) -> None:
 
     h = harness()
     job = h.job([20.0, 20.1])
-    directory = h.work / "optimize" / "jobs" / job / "measurements" / "arm-1"
+    directory = h.work / ".local" / "optimize" / "jobs" / job / "measurements" / "arm-1"
     directory.mkdir(parents=True)
     (directory / "runs.json").write_text(
         json.dumps({"runs": [30.0, 30.2], "runs_ms": [33.3, 33.1], "unit": "tokens/s"}),

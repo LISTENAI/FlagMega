@@ -1,0 +1,11 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.norm_q8 import add_rms_norm_q8_sm120 as _add_rms_norm_q8
+
+{% for call in render_calls if call.family == "add_rms_norm_q8" and call.variant == "sm120_fused" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _add_rms_norm_q8({{ call.source }}, {{ call.addend }}, {{ call.scale }}, {{ call.residual }}, {{ call.q8 }},
+                     {{ call.parameters.hidden_size }}, {{ call.epsilon }}, {{ call.parameters.num_warps }},
+                     {{ call.parameters.keep_in_regs }})
+
+{% endfor %}

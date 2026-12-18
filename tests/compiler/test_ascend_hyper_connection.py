@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from flagmega import ir
-from flagmega.importer.qwen4_moe.decoder import hyper_inject
+from flagmega.importer.models.qwen4_moe.decoder import hyper_inject
 
 
 TARGET = "ascend-910"
@@ -58,9 +58,11 @@ def test_ascend_forms_hyper_inject(tmp_path):
 
 @pytest.mark.parametrize(("target_name", "expected"), [(TARGET, "sharded_view"), ("nvidia-sm90", "boxing")])
 def test_stream_parameter_reshard_regroups_unit_block_axes(target_name, expected):
-    from flagmega.passes.auto_distributed.realization import (
-        DistributedReshardRealization, DistributedReshardRealizationContext,
-        DistributedReshardSourceKind, DistributedReshardUsageKind,
+    from flagmega.passes.distributed.materialize.realization import (
+        DistributedReshardRealization,
+        DistributedReshardRealizationContext,
+        DistributedReshardSourceKind,
+        DistributedReshardUsageKind,
     )
     from flagmega.targets import get_target
 

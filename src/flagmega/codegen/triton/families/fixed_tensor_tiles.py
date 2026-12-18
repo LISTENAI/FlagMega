@@ -5,10 +5,10 @@
 from math import prod
 
 from flagmega.ir import DistributedType, TensorType
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.execution_mesh import effective_execution_mesh
 from flagmega.ir.ops.core import tensor_nbytes
 from flagmega.ir.ops.tensors.pack import axis_lane_products
+from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 def uses_fixed_tensor_tiles(node, context):

@@ -29,16 +29,16 @@ from bench_fused_norm_q8_prepare import COMPILE_OPTIONS, D, EPS, LAYERS, _g001_n
 from bench_fused_norm_q8_prepare_m6 import (
     _activation, _dequantize, _environment, _inputs, _launch, _q8, _stats, default_geometry, numerical_gate,
 )
-from bench_iq4_q8_attn_proj import Config, LUT, accepted_prepare, activation, dot_references, weight
-from bench_iq4_q8_attn_proj_m6 import project, projection
-from bench_iq4_q8_mlp_glu import kernel_stats
+from bench_iq4_xs_q8_1_attn_proj import Config, LUT, accepted_prepare, activation, dot_references, weight
+from bench_iq4_xs_q8_1_attn_proj_m6 import project, projection
+from bench_iq4_xs_q8_1_mlp_glu import kernel_stats
 from flagmega.codegen.triton import templates
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_mlp_down_kernels import iq4_xs_q8_mlp_down_wpr_dp4a
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_warp_row import iq4_q8_gemm_warp_row
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_warp_row_renderer import (
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.mlp_down import iq4_xs_q8_mlp_down_wpr_dp4a
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.warp_row import iq4_q8_gemm_warp_row
+from flagmega.codegen.triton.renderers.quantized.iq4_xs_q8_1.warp_row import (
     MULTIROW_PROJECTION_CONFIGS, PROJECTION_CONFIGS, MultirowConfig,
 )
-from flagmega.codegen.triton.renderers.norm.norm_q8_sm120 import dual_rms_norm_q8_sm120
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.norm_q8 import dual_rms_norm_q8_sm120
 
 MTP = (5120, 10240, 0)
 G001_NORMS = {
@@ -391,10 +391,10 @@ def gate_dual(rows):
 
 def artifact_component(path, component, runs, candidate):
     from flagmega.runtime import load, prepare_jit_kernel
-    from flagmega.runtime.kernel_programs import _verify_source_program_literals
-    from flagmega.runtime.module import _resource_contract
-    from flagmega.runtime.nvidia_launch import compilation_knobs, compilation_options
-    from flagmega.runtime.program_arguments import project_arguments
+    from flagmega.runtime.programs.kernel_programs import _verify_source_program_literals
+    from flagmega.runtime.core.module import _resource_contract
+    from flagmega.runtime.hal.nvidia.launch import compilation_knobs, compilation_options
+    from flagmega.runtime.programs.program_arguments import project_arguments
     from numerics_mtp import FIRST_TOKEN, LENGTH, SLOT, external_values, read_prompt, HERE
 
     subprocess.run([sys.executable, "-m", "flagmega", "artifact", "verify", str(path), "--json"],
@@ -480,7 +480,7 @@ def artifact_component(path, component, runs, candidate):
 
 
 def gdn_management(runs):
-    from flagmega.ir.ops.nn.recurrent.gdn_fused_q8 import STATE_VIEWS
+    from flagmega.dialects.quantized.iq4_xs_q8_1.ops.gdn_fused_q8 import STATE_VIEWS
 
     banks = []
     for dtype, shape in STATE_VIEWS.values():

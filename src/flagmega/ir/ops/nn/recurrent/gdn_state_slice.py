@@ -8,15 +8,14 @@ times the field's single-layer byte size. Lowering must preserve these views,
 not allocate or copy new state. This op itself does not read/write field data.
 """
 
-from dataclasses import replace
 
-from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import DType, RefType, TensorType, tensor_type
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import DType, RefType, TensorType, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, ParameterKind, input_parameter, op_definition
-from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetState, GatedDeltaNetStateDimKind
-from flagmega.ir.type_pattern import has_dtype, has_rank, is_ref, is_tensor
+from flagmega.ir.schemas.states.gdn import GDN_STATE_REF_KIND
 from flagmega.ir.types import VectorType
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
 
 @op_definition("nn.gdn_state_slice", namespace="nn", functional_name="gated_delta_net_state_slice",
@@ -30,13 +29,16 @@ class GatedDeltaNetStateSlice(OpDefinition):
     @classmethod
     def infer_type(cls, inputs, attrs):
         source = cls.state.type_of(inputs)
-        if source.name != "qwen3_5_gated_delta_net_state":
+        if source.name != GDN_STATE_REF_KIND:
             raise IRSchemaError("GatedDeltaNetStateSlice requires a configured GDN state reference.")
         fields = dict(source.fields)
         if set(fields) != {"convolution", "recurrent"}:
             raise IRSchemaError("GatedDeltaNetStateSlice requires convolution/recurrent fields.")
         result = []
-        for name, rank, dtype in (("convolution", 3, {DType.BFLOAT16, DType.FLOAT32}), ("recurrent", 4, {DType.FLOAT32})):
+        for name, rank, dtype in (
+            ("convolution", 3, {DType.BFLOAT16, DType.FLOAT32}),
+            ("recurrent", 4, {DType.FLOAT32}),
+        ):
             field = fields[name]
             if (not isinstance(field, TensorType) or field.rank != rank or not isinstance(field.dtype, VectorType)
                     or field.dtype.elem_type not in dtype
@@ -46,19 +48,6 @@ class GatedDeltaNetStateSlice(OpDefinition):
         if fields["convolution"].shape[0] != fields["recurrent"].shape[0]:
             raise IRSchemaError("GatedDeltaNetStateSlice fields must have the same layer extent.")
         return RefType(source.name, tuple(result))
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        state = cls.state.read(arguments)
-        if not isinstance(state, GatedDeltaNetState):
-            raise EvaluationError("GatedDeltaNetStateSlice requires GatedDeltaNetState backing.")
-        layer_id = int(cls.layer_id.read(arguments).item())
-        state._validate_layer(layer_id)
-        if any(layout[0] != GatedDeltaNetStateDimKind.NUM_LAYERS
-               for layout in (state.config.convolution_layout, state.config.recurrent_layout)):
-            raise EvaluationError("GatedDeltaNetStateSlice requires a leading layer axis.")
-        return GatedDeltaNetState(state.convolution[layer_id:layer_id + 1], state.recurrent[layer_id:layer_id + 1],
-                                  replace(state.config, num_layers=1))
 
     @classmethod
     def cost(cls, node):

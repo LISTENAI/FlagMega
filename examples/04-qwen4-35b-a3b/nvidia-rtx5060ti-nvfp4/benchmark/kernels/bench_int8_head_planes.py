@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import triton as tr
-from flagmega.codegen.triton.microkernels.quantized.sm120_int8_head import compact, max_blocks, project
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.int8_head import compact, max_blocks, project
 
 
 def pack(weights):

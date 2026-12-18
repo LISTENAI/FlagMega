@@ -8,7 +8,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.rules.ftt.vectorize import VectorizeMatMul
+from flagmega.dialects.ftt.rules.vectorize import VectorizeMatMul
 
 
 def _matmul_module(make_op_module, lhs_shape=(8, 8), rhs_shape=(8, 8), *, dtype="bfloat16", **attrs):

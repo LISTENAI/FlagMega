@@ -7,11 +7,9 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.passes.tir import (
-    bind_prim_function_buffers,
-    materialize_kernel_prim_functions,
-)
-from flagmega.ir.printer import script_source
+from flagmega.passes.tir import materialize_kernel_prim_functions
+from flagmega.passes.tir.lowering.bind_prim_function_buffers import bind_prim_function_buffers
+from flagmega.ir.serde.printer import script_source
 
 
 def _selected_workspace_kernels(lifetime="invocation") -> fm.IRModule:

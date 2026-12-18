@@ -1,13 +1,15 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """One native K128 dot may carry independent K groups in its row/column pairs."""
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
-from flagmega.ir.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.targets import NvidiaSm90Target
 from tests.compiler.test_dynamic_partitioned_fp8_linear import (
     dynamic_fp8_projection_graph,
@@ -27,18 +29,17 @@ def grouped_compiler(groups, tile=16, accumulator='vector', row_order='group_maj
                     **i.parameters, 'k_blocks_per_mma': groups, 'k_group_row_order': row_order, 'tile_n': tile,
                     'compute_num_warps': 4, 'activation_layout': 'warp', 'accumulator_layout': accumulator
                 }) if i.id == 'tir.partitioned_block_scaled_linear.local' else i for i in model.implementations))
-    compiler.target = target
+    compiler = compiler_for_target(target, compiler.options)
     return compiler
 
 
 def test_existing_selection_without_K_groups_keeps_default_contract(tmp_path):
-    from flagmega.targets.nvidia.ops.quantized.partitioned_block_scaled_linear import (
+    from flagmega.codegen.triton.catalogs.quantized.partitioned_block_scaled_linear import (
         partitioned_block_scaled_linear_implementations, )
     implementation, = partitioned_block_scaled_linear_implementations()
     assert 'k_blocks_per_mma' not in implementation.parameters
     assert 'k_group_row_order' not in implementation.parameters
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target()
+    compiler = compiler_for_target(NvidiaSm90Target())
     module = compiler.compile(dynamic_fp8_projection_graph(tokens=1, n=80, k=3072, parts=1)).module
     restored = fm.load_module(fm.emit_module(module, tmp_path / 'default.py'))
     assert restored.semantic_hash == module.semantic_hash

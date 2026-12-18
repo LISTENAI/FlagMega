@@ -9,16 +9,16 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from flagmega.codegen.triton.programs.diagnostics import (
+from flagmega.codegen.package_diagnostics import (
     dump_codegen,
     dump_schedules,
 )
+from flagmega.codegen.triton.programs.program_sources import render_program_source_files
 from flagmega.codegen.triton.registry import (
     PackageRendererRegistry,
     PackageRendererSpec,
     PreparedSourceRenderer,
 )
-from flagmega.codegen.triton.programs.program_sources import render_program_source_files
 from flagmega.codegen.triton.tir_package import (
     describe_tir_package,
     prepare_tir_package,
@@ -74,7 +74,9 @@ def render_triton_package(
     for call in descriptor.get("render_calls", ()):
         required = call.get("facts", {}).get("required_codegen_backend")
         if required is not None and required != "triton":
-            raise CodegenError(f"Selected implementation {call.get('implementation')!r} requires codegen backend {required!r}.")
+            raise CodegenError(
+                f"Selected implementation {call.get('implementation')!r} requires codegen backend {required!r}."
+            )
     prepared = spec.prepare(descriptor, RENDERER_VERSION) if spec.prepare is not None else descriptor
     source = spec.render(prepared, RENDERER_VERSION)
     source_path = destination / "generated_kernels.py"
@@ -102,7 +104,7 @@ def render_triton_package(
         **program_sources,
     }
     if readonly_layout_policy is not None:
-        from .layout.nvidia_readonly_layout import write_layout_manifest
+        from flagmega.codegen.triton.layout.platforms.nvidia.readonly_layout import write_layout_manifest
         write_layout_manifest(destination, package)
     if triton_trace is not None:
         trace = package["triton_trace"]
@@ -114,6 +116,9 @@ def render_triton_package(
             trace[field + "_file_sha256"] = hashlib.sha256(text.encode()).hexdigest()
     dump_schedules(module, dumper)
     dump_codegen(module, package, source, dumper)
+    from flagmega.abi.package.launch_attestation import DIGEST_FIELD, launch_identity
+
+    package[DIGEST_FIELD] = launch_identity(package, module.semantic_hash)
     return package
 
 

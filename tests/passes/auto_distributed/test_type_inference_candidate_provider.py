@@ -6,11 +6,14 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.execution_mesh import placement_for_execution_mesh
-from flagmega.passes.auto_distributed import DistributedCandidateContext
-from flagmega.passes.auto_distributed.inference_providers import (
+from flagmega.passes.distributed import DistributedCandidateContext
+from flagmega.passes.distributed.providers.core import TypeInferenceCandidateProvider
+
+from flagmega.ir.schemas.execution_mesh import placement_for_execution_mesh
+from flagmega.passes.distributed import DistributedCandidateContext
+from flagmega.passes.distributed.providers.core import (
     TypeInferenceCandidateProvider, )
-from flagmega.passes.auto_distributed.search import _provider_candidates
+from flagmega.passes.distributed.search.search import _provider_candidates
 
 PLACEMENT = fm.Placement((8, 16), "yx", "bb")
 

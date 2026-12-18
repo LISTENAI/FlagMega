@@ -149,7 +149,7 @@ def _compare_q8_parameters(
 @pytest.mark.parametrize("pack", [1, 2, 4])
 def test_gated_iq4_subwarp_q8_parameters_match_reference_bits(tmp_path, pack):
     _require_sm90()
-    template = TritonTemplateRegistry().root / "kernels/quantized/block_fp8/_iq4_xs_dp4a_v2.py.jinja"
+    template = TritonTemplateRegistry().root / "kernels/_shared/ggml/_iq4_xs_dp4a_v2.py.jinja"
     source = tmp_path / "q8_parameters.py"
     source.write_text("import triton\nimport triton.language as tl\n" + template.read_text())
     spec = spec_from_file_location(source.stem, source)
@@ -286,7 +286,7 @@ def _run_int8_rows(
 @pytest.mark.parametrize(("tile", "warps"), [(t, w) for _, t, w in V2_GEOMETRIES])
 def test_gated_iq4_int8_geometry(tmp_path, tile, warps):
     _require_sm90()
-    template = TritonTemplateRegistry().root / "kernels/quantized/block_fp8/_iq4_xs_dp4a_v2.py.jinja"
+    template = TritonTemplateRegistry().root / "kernels/_shared/ggml/_iq4_xs_dp4a_v2.py.jinja"
     source = tmp_path / "int8_rows.py"
     source.write_text("import triton\nimport triton.language as tl\n"
                       "import triton.experimental.tle.language as tle\n"

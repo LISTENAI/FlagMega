@@ -5,7 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.ir.bufferization.descriptor import BufferDescriptor
-from flagmega.ir.tir.buffer import Buffer
+from flagmega.ir.tir.nodes.buffer import Buffer
 from flagmega.errors import IRSchemaError
 
 

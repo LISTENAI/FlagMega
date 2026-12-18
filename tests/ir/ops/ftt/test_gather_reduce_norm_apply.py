@@ -7,8 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.ftt.gather_reduce_norm_apply import (
-    GatherReduceNormApply, )
+from flagmega.dialects.ftt.ops.gather_reduce_norm_apply import GatherReduceNormApply
 
 
 def _types(reduce_op=fm.ReduceOp.SUM):

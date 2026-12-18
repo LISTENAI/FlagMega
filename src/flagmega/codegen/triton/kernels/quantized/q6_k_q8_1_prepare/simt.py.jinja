@@ -1,4 +1,4 @@
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_quantize as _flagmega_prepare_q8_1_quantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import q8_1_quantize as _flagmega_prepare_q8_1_quantize
 
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls if call.family == "q6_k_q8_1_prepare" %}

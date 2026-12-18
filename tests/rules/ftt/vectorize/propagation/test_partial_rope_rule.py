@@ -7,7 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.passes import DataflowPass
-from flagmega.rules.ftt.vectorize.propagation.rope import rope_propagation_rules
+from flagmega.dialects.ftt.rules.vectorize.propagation.rope import rope_propagation_rules
 
 
 @pytest.mark.parametrize("head,rotary", [(24, 16), (256, 64)])

@@ -8,8 +8,8 @@ kernel using 102,400 bytes would then pass the resource check even though Ada
 (sm_89) only exposes a 99 KB (101,376-byte) opt-in limit.
 """
 
-from flagmega.runtime.module import _resource_contract
-from flagmega.runtime.prepared import ResourceContract
+from flagmega.runtime.core.module import _resource_contract
+from flagmega.runtime.core.prepared import ResourceContract
 
 _ADA_SMEM = 101376
 _HOPPER_SMEM = ResourceContract.shared_memory_capacity_bytes  # dataclass default (227328)

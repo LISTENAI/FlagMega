@@ -4,23 +4,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Mapping, Sequence
 
 from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.ops._compute_profile import normalize_compute_profile, require_host_reference, verify_complete_f32
-from flagmega.ir.distributed_inference import tensor_of, all_broadcast
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import (
-    DistributedType,
-    DType,
-    Effect,
-    IRType,
-    Node,
-    TensorType,
-    TupleType,
-    effect,
-)
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import DistributedType, DType, Effect, IRType, Node, TensorType, TupleType, effect
+from flagmega.ir.ops.compute_profile import normalize_compute_profile, verify_complete_f32
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -32,36 +22,20 @@ from flagmega.ir.ops.core import (
     tensor_elements,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn.attention._attention_layout import (
-    normalize_attention_layout,
-    require_decode_token,
-    to_seq_head_dim,
-)
-from flagmega.ir.ops.nn.norm._norm import (
-    norm_apply_value,
-    normalize_axis,
-)
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionState
-from flagmega.ir.ops.nn.attention._paged_attention_state import (
-    paged_attention_state_config_from_type,
-)
-from flagmega.ir.ops.nn.norm.norm_apply import NormApply
-from flagmega.ir.ops.nn.norm.norm_stats import _local_cost_tensor
-from flagmega.ir.ops.nn.attention.qwen3_paged_attention import _scalar_bool, _scalar_int
+from flagmega.ir.ops.nn.attention.attention_layout import normalize_attention_layout
 from flagmega.ir.ops.nn.attention.rope import RoPE
 from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache import (
     UpdatePagedAttentionKVCache,
 )
+from flagmega.ir.ops.nn.norm.norm_apply import NormApply
+from flagmega.ir.ops.nn.norm.norm_common import norm_apply_value, normalize_axis
+from flagmega.ir.ops.nn.norm.norm_stats import _local_cost_tensor
 from flagmega.ir.ops.tensors.pack import Pack, pack_physical
 from flagmega.ir.ops.tensors.unpack import Unpack, unpack_physical
-from flagmega.ir.type_pattern import (
-    has_dtype,
-    has_rank,
-    is_ref,
-    is_tensor,
-    is_tuple,
-)
+from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
 from flagmega.ir.types import VectorType
+from flagmega.ir.types.distributed_inference import all_broadcast, tensor_of
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor, is_tuple
 
 
 @op_definition(
@@ -113,7 +87,9 @@ class QKVRoPEWithCache(OpDefinition):
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
         attrs = super().normalize_attrs(attributes)
-        profile = normalize_compute_profile(attrs, "QKVRoPEWithCache", key="norm_compute_profile", supported="ggml_f32_v1")
+        profile = normalize_compute_profile(
+            attrs, "QKVRoPEWithCache", key="norm_compute_profile", supported="ggml_f32_v1"
+        )
         output_lanes = attrs["query_output_lanes"]
         if output_lanes is not None and (not isinstance(output_lanes, (tuple, list)) or output_lanes):
             raise IRSchemaError("QKVRoPEWithCache query_output_lanes must be None or empty for scalar output.")
@@ -172,7 +148,9 @@ class QKVRoPEWithCache(OpDefinition):
                 raise IRSchemaError("QKVRoPEWithCache ggml_f32_v1 requires F16 cache storage.")
             for field in qkv_type.fields:
                 verify_complete_f32(field, "QKVRoPEWithCache")
-                if tensor_of(field).rank != 3 or tensor_of(field).shape[tuple(attrs["qkv_layout"]).index("seq")].value not in range(1, 9):
+                if tensor_of(field).rank != 3 or tensor_of(field).shape[
+                    tuple(attrs["qkv_layout"]).index("seq")
+                ].value not in range(1, 9):
                     raise IRSchemaError("QKVRoPEWithCache ggml_f32_v1 requires one to eight query tokens.")
             head_axis = tuple(attrs["qkv_layout"]).index("head")
             dim_axis = tuple(attrs["qkv_layout"]).index("dim")
@@ -293,146 +271,6 @@ class QKVRoPEWithCache(OpDefinition):
         return effect("read_write", "paged_attention_kv_cache")
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        require_host_reference(node, key="norm_compute_profile")
-        qkv = cls.qkv.read(arguments)
-        if not isinstance(qkv, (tuple, list)) or len(qkv) != 3:
-            raise EvaluationError("QKVRoPEWithCache expects three Q/K/V values.")
-        qkv_type = context.types[cls.qkv.read(node.inputs)]
-        if not isinstance(qkv_type, TupleType):
-            raise EvaluationError("QKVRoPEWithCache qkv input has no tuple type.")
-        cache_config = paged_attention_state_config_from_type(
-            context.types[cls.state.read(node.inputs)]
-        )
-        qkv_layout = tuple(node.attrs["qkv_layout"])
-        q_type, k_type, v_type = qkv_type.fields
-        q_value = _logical_attention_value(
-            qkv[0], q_type, cache_config.lanes, qkv_layout, "q"
-        )
-        k_value = _logical_attention_value(
-            qkv[1], k_type, cache_config.lanes, qkv_layout, "k"
-        )
-        v_value = _logical_attention_value(
-            qkv[2], v_type, cache_config.lanes, qkv_layout, "v"
-        )
-        q_scale = _logical_norm_parameter_value(
-            cls.q_scale.read(arguments),
-            context.types[cls.q_scale.read(node.inputs)],
-            tensor_of(q_type).rank,
-            int(node.attrs["q_axis"]),
-            cache_config.lanes,
-            qkv_layout,
-            "q_scale",
-        )
-        q_bias = _logical_norm_parameter_value(
-            cls.q_bias.read(arguments),
-            context.types[cls.q_bias.read(node.inputs)],
-            tensor_of(q_type).rank,
-            int(node.attrs["q_axis"]),
-            cache_config.lanes,
-            qkv_layout,
-            "q_bias",
-        )
-        k_scale = _logical_norm_parameter_value(
-            cls.k_scale.read(arguments),
-            context.types[cls.k_scale.read(node.inputs)],
-            tensor_of(k_type).rank,
-            int(node.attrs["k_axis"]),
-            cache_config.lanes,
-            qkv_layout,
-            "k_scale",
-        )
-        k_bias = _logical_norm_parameter_value(
-            cls.k_bias.read(arguments),
-            context.types[cls.k_bias.read(node.inputs)],
-            tensor_of(k_type).rank,
-            int(node.attrs["k_axis"]),
-            cache_config.lanes,
-            qkv_layout,
-            "k_bias",
-        )
-        cos = _logical_rope_parameter_value(
-            cls.cos.read(arguments),
-            context.types[cls.cos.read(node.inputs)],
-            tensor_of(q_type).rank,
-            cache_config.lanes,
-            qkv_layout,
-            "cos",
-        )
-        sin = _logical_rope_parameter_value(
-            cls.sin.read(arguments),
-            context.types[cls.sin.read(node.inputs)],
-            tensor_of(q_type).rank,
-            cache_config.lanes,
-            qkv_layout,
-            "sin",
-        )
-        q = _normalize_and_rope_value(
-            q_value,
-            cls.q_stats.read(arguments),
-            q_scale,
-            q_bias,
-            cos,
-            sin,
-            axis=int(node.attrs["q_axis"]),
-            epsilon=float(node.attrs["q_epsilon"]),
-            use_mean=bool(node.attrs["q_use_mean"]),
-            round_before_scale=bool(node.attrs.get("q_round_before_scale", False)),
-            round_intermediates=bool(node.attrs.get("round_qk_intermediates", True)),
-            rotary_dim=node.attrs.get("rotary_dim"),
-            torch=context.torch,
-        )
-        k = _normalize_and_rope_value(
-            k_value,
-            cls.k_stats.read(arguments),
-            k_scale,
-            k_bias,
-            cos,
-            sin,
-            axis=int(node.attrs["k_axis"]),
-            epsilon=float(node.attrs["k_epsilon"]),
-            use_mean=bool(node.attrs["k_use_mean"]),
-            round_before_scale=bool(node.attrs.get("k_round_before_scale", False)),
-            round_intermediates=bool(node.attrs.get("round_qk_intermediates", True)),
-            rotary_dim=node.attrs.get("rotary_dim"),
-            torch=context.torch,
-        )
-        q = _physical_attention_value(
-            q, qkv_layout, tuple(node.attrs["attention_layout"]),
-            None if "query_output_lanes" in node.attrs else cache_config.lanes,
-        )
-        k = _permute_attention_value(
-            k, qkv_layout, tuple(node.attrs["attention_layout"])
-        )
-        v = _permute_attention_value(
-            v_value, qkv_layout, tuple(node.attrs["attention_layout"])
-        )
-        state = cls.state.read(arguments)
-        if not isinstance(state, PagedAttentionState):
-            raise EvaluationError(
-                "QKVRoPEWithCache state must evaluate to PagedAttentionState."
-            )
-        state.update(
-            require_decode_token(
-                to_seq_head_dim(k, tuple(node.attrs["attention_layout"])),
-                operation="QKVRoPEWithCache key",
-            ),
-            cache_kind="key",
-            layer_id=_scalar_int(cls.layer_id.read(arguments)),
-            advance_sequence=False,
-        )
-        state.update(
-            require_decode_token(
-                to_seq_head_dim(v, tuple(node.attrs["attention_layout"])),
-                operation="QKVRoPEWithCache value",
-            ),
-            cache_kind="value",
-            layer_id=_scalar_int(cls.layer_id.read(arguments)),
-            advance_sequence=_scalar_bool(cls.advance_sequence.read(arguments)),
-        )
-        return q, state
-
-    @classmethod
     def cost(cls, node: Node) -> OpCost:
         output = node.type.fields[0] if isinstance(node.type, TupleType) else None
         elements = tensor_elements(output) if output is not None else None
@@ -456,13 +294,17 @@ class QKVRoPEWithCache(OpDefinition):
             return None
         operations = 0
         parameter_bytes = 0
-        for role, count, stat in zip(("q", "k"), counts, stats):
+        for role, count, stat in zip(("q", "k"), counts[:2], stats, strict=True):
             components = 2 if attrs[f"{role}_use_mean"] else 1
             outer = tensor_elements(stat) // components
             operations += count * 11 + outer * (7 if components == 2 else 3)
             for name in (f"{role}_scale", f"{role}_bias", "cos", "sin"):
                 dtype = tensor_of(getattr(cls, name).type_of(inputs)).dtype
-                parameter_bytes += count * (dtype.itemsize // getattr(dtype, "lane_count", 1)) * (2 if name.endswith(("scale", "bias")) else 1)
+                parameter_bytes += (
+                    count
+                    * (dtype.itemsize // getattr(dtype, "lane_count", 1))
+                    * (2 if name.endswith(("scale", "bias")) else 1)
+                )
         return OpCostFactors(
             elementwise_operations=operations,
             block_local_memory_load_bytes=sum(sizes) + sum(sizes[:2]) + sum(stats_sizes) + parameter_bytes + 8,

@@ -6,7 +6,7 @@ import pytest
 
 from flagmega.artifacts import write_artifact
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 
 from tests.codegen.triton.test_program_dag import compile_fork_join
 from tests.devices import is_nvidia_sm90

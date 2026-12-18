@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from tests.compiler_host import compiler_for_target
+
 import pytest
 
 from flagmega import ir
@@ -53,8 +55,7 @@ def test_excludes_routing_and_unsupported_extents(rows, width, consumer):
 
 @pytest.mark.parametrize("topology", [RTX_5060TI_36SM, H800_SXM_132SM, RTX_5090_170SM])
 def test_dense_decode_compilation_across_topologies(tmp_path, topology):
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target(topology=topology)
+    compiler = compiler_for_target(NvidiaSm90Target(topology=topology))
     selected = compiler.compile(dense_decode(), stop_after="propose-tir").module
     point = next(point for point in selected.selection_points if point.id == "tir.linear")
     assert point.default_candidate == "tir.dense_matmul.warp_gemv"

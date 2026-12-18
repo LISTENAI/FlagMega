@@ -26,6 +26,22 @@ def test_hygiene_reports_new_source_even_in_legacy_mode(tmp_path, suffix):
     assert {finding["path"] for finding in result["violations"]} == {source.relative_to(tmp_path).as_posix()}
 
 
+def test_frozen_wire_literals_allow_only_the_exact_schema(tmp_path):
+    from flagmega.abi.formats.iq4_xs_q8_1.launch_recipes import PERSISTENT_ROW_SCHEMA
+    from flagmega.optimize.generalization_gate import scan_source_hygiene
+
+    source = tmp_path / "src/flagmega/abi/formats/iq4_xs_q8_1/launch_recipes.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(f"SCHEMA = {PERSISTENT_ROW_SCHEMA!r}\n")
+    assert scan_source_hygiene(tmp_path)["ok"]
+    assert not scan_source_hygiene(tmp_path, strict=True)["ok"]
+
+    source.write_text(source.read_text() + '"r099"\n"r006-unrelated"\nvalue = rows // 36\n')
+    assert {finding["match"] for finding in scan_source_hygiene(tmp_path)["violations"]} == {
+        "r099", "r006", "// 36",
+    }
+
+
 def test_hygiene_strict_and_compilation_matrix():
     from flagmega.optimize.generalization_gate import evaluate_generalization_gate, scan_source_hygiene
 

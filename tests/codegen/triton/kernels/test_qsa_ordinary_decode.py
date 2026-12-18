@@ -14,7 +14,7 @@ from flagmega.compiler import Compiler
 from flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
 from flagmega.ir.ops.nn.attention.qsa_indexer import QsaIndexer
 from flagmega.runtime import load
-from flagmega.rules.neutral._utility import make_node
+from flagmega.rules.neutral.helpers.utility import make_node
 from tests.codegen.triton.kernels.block_fp8.test_dequantized_runtime import _artifact, _run
 from tests.codegen.triton.ttgir_checks import assert_no_layout_changes
 from tests.data.iq4 import packed_rows

@@ -10,7 +10,7 @@ from flagmega.evaluator import (
     TorchEvaluator,
     create_paged_attention_state,
 )
-from flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagmega.passes.distributed.policy import lower_vectorization_contracts
 from flagmega.passes.functions import post_function_boundary_pack_propagation
 from flagmega.targets import NvidiaSm90Target
 

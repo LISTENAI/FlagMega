@@ -322,7 +322,7 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Restore historical example publications
+      - name: Restore pinned example publications
         run: bash ci/restore-example-publications.sh
 
       - name: Download FlagTree wheel
@@ -460,6 +460,7 @@ jobs:
             if [[ -f "$script" ]]; then source "$script"; fi
           done
           source "$VIRTUAL_ENV/bin/activate"
+          python scripts/generate_op_stubs.py --check
           REPORTS_DIR="$RUNNER_TEMP/flagmega-reports"
           mkdir -p "$REPORTS_DIR"
 

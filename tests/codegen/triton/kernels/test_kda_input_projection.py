@@ -10,7 +10,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.ir.ops.core import construction_scope
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
 from tests.ir.ops.nn.test_kda_input_projection import graph
 from tests.devices import is_nvidia_sm90
@@ -18,7 +18,7 @@ from tests.devices import is_nvidia_sm90
 
 def test_injected_catalog_preserves_nvmma_alignment():
     from flagmega.targets import NvidiaSm90Target
-    from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+    from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 
     NvidiaSm90Target(triton_implementation_model=portable_triton_implementation_model())
 

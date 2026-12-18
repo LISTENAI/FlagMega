@@ -6,7 +6,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator, materialize_constant_assets
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 from flagmega.passes.functions import function_nodes
 
 

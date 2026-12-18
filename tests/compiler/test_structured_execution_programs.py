@@ -11,7 +11,7 @@ from tests.passes.auto_distributed.test_loop_yield_reshard import mixed_loop
 
 
 def _walk(statement):
-    from flagmega.ir.tir.visitor import iter_tir_children
+    from flagmega.ir.tir.serde_verify.visitor import iter_tir_children
     yield statement
     for child in iter_tir_children(statement):
         yield from _walk(child)
@@ -208,7 +208,7 @@ def test_scoped_dynamic_program_keeps_its_own_warp_and_register_request():
 def test_scoped_execution_plan_rejects_an_edit_that_disagrees_with_typed_ir(corrupt):
     from flagmega.errors import IRVerificationError
     module = Compiler().compile(mixed_loop(1, second_stop=2), stop_after='finalize-tir-package').module
-    from flagmega.codegen.triton.package_plan import plain_package_value
+    from flagmega.abi.package.package_plan import plain_package_value
     execution = plain_package_value(module.metadata['kernel_program_execution'])
     programs = plain_package_value(module.metadata['kernel_program_partition'])
     if corrupt == 'bounds':

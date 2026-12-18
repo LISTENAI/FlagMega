@@ -6,7 +6,7 @@ import pytest
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.errors import IRVerificationError, StageError
-from flagmega.ir.printer import script_source
+from flagmega.ir.serde.printer import script_source
 from flagmega.options import CompileOptions
 from flagmega.targets import get_target
 

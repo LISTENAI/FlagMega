@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused block-scaled MatMulGlu definition and its local behaviors."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
-from flagmega.ir.model import SBP, DistributedType, IRType, Node, tensor_type
+from flagmega.ir.core.model import SBP, DistributedType, IRType, Node, tensor_type
+from flagmega.ir.formats.block_scaled import (
+    normalize_glu_activation_quantization,
+    verify_block_scaled_precision_inputs,
+)
+from flagmega.ir.formats.quantized import matrix_width, verify_native_scale_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -15,15 +19,10 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.math._block_scaled import (
-    block_scaled_linear,
-    normalize_glu_activation_quantization,
-    verify_block_scaled_precision_inputs,
-)
-from flagmega.ir.ops.math._quantized import matrix_width, verify_native_scale_type
-from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.ir.ops.math.matmul_cost import projection_cost_factors
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition(
@@ -78,7 +77,7 @@ class MatMulGlu(OpDefinition):
                 result[name] is not None for name in ("gate_clamp_max", "up_clamp")):
             raise IRSchemaError("Native MatMulGlu does not support clamp attributes.")
         result.update(normalize_glu_activation_quantization(attributes, "MatMulGlu"))
-        from flagmega.ir.ops._compute_profile import normalize_compute_profile
+        from flagmega.ir.ops.compute_profile import normalize_compute_profile
         profile = normalize_compute_profile(attributes, "MatMulGlu", key="native_compute_profile",
                                             default="f32", supported=())
         result.update(profile)
@@ -100,10 +99,19 @@ class MatMulGlu(OpDefinition):
             raise IRSchemaError("MatMulGlu gate/up weight types must match.")
         if value.shape[1] != matrix_width(gate, attrs.get("gate_weight_encoding")):
             raise IRSchemaError("MatMulGlu value/weight K dimensions must match.")
-        for weight, scale, encoding in ((gate, tensor_of(gate_scale_type), attrs.get("gate_weight_encoding")),
-                                        (up, tensor_of(up_scale_type), attrs.get("up_weight_encoding"))):
-            verify_native_scale_type(value, weight, scale, encoding=encoding,
-                                     block_n=attrs["weight_block_n"], block_k=attrs["weight_block_k"], opname="MatMulGlu")
+        for weight, scale, encoding in (
+            (gate, tensor_of(gate_scale_type), attrs.get("gate_weight_encoding")),
+            (up, tensor_of(up_scale_type), attrs.get("up_weight_encoding")),
+        ):
+            verify_native_scale_type(
+                value,
+                weight,
+                scale,
+                encoding=encoding,
+                block_n=attrs["weight_block_n"],
+                block_k=attrs["weight_block_k"],
+                opname="MatMulGlu",
+            )
         output = tensor_type(value.dtype, (value.shape[0], gate.shape[0]))
         placement = placement_of(*input_types)
         if placement is None:
@@ -117,35 +125,6 @@ class MatMulGlu(OpDefinition):
                 and all_broadcast(gate_scale_type) and all_broadcast(up_scale_type)):
             return DistributedType(output, (SBP.broadcast(), gate_split), placement)
         raise IRSchemaError("MatMulGlu distributed inputs do not describe replicated or output sharding.")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        from flagmega.ir.ops._compute_profile import require_host_reference
-        require_host_reference(node, key="native_compute_profile", default="f32")
-        native = node.attrs.get("gate_weight_encoding") is not None
-        output_dtype = context.torch_dtype(tensor_of(node.type).dtype)
-        projection_dtype = context.torch.float32 if native else output_dtype
-        gate = block_scaled_linear(
-            cls.value.read(arguments), cls.gate_weight.read(arguments), cls.gate_scale.read(arguments),
-            weight_encoding=node.attrs.get("gate_weight_encoding"),
-            block_n=int(cls.weight_block_n.read(arguments, node.attrs)),
-            block_k=int(cls.weight_block_k.read(arguments, node.attrs)),
-            output_dtype=projection_dtype,
-            activation_quantization=node.attrs.get("activation_quantization", "dynamic_fp8"),
-        )
-        up = block_scaled_linear(
-            cls.value.read(arguments), cls.up_weight.read(arguments), cls.up_scale.read(arguments),
-            weight_encoding=node.attrs.get("up_weight_encoding"),
-            block_n=int(cls.weight_block_n.read(arguments, node.attrs)),
-            block_k=int(cls.weight_block_k.read(arguments, node.attrs)),
-            output_dtype=projection_dtype,
-            activation_quantization=node.attrs.get("activation_quantization", "dynamic_fp8"),
-        )
-        if node.attrs["gate_clamp_max"] is not None:
-            gate = context.torch.clamp(gate, max=node.attrs["gate_clamp_max"])
-        if node.attrs["up_clamp"] is not None:
-            up = context.torch.clamp(up, min=-node.attrs["up_clamp"], max=node.attrs["up_clamp"])
-        return (context.torch.nn.functional.silu(gate) * up).to(output_dtype)
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):

@@ -7,7 +7,7 @@ from flagmega.codegen.triton.candidates.core import TritonCandidateContext
 from flagmega.codegen.triton.candidates.residual.mhc import MhcCandidateProvider
 from flagmega.errors import CodegenError
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
+from flagmega.targets.iluvatar.bi_v150.target import IluvatarBiV150Target
 
 from tests.ir.ops.nn.test_mhc_ordered_projection import module
 

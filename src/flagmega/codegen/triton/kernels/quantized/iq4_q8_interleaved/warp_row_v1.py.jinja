@@ -1,5 +1,5 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_warp_row import iq4_q8_gemv_warp_row as _iq4_q8_gemv_warp_row
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.warp_row import iq4_q8_gemv_warp_row as _iq4_q8_gemv_warp_row
 {% for call in render_calls %}
 {% if call.family == "iq4_q8_interleaved" and call.variant == "warp_row_v1" %}
 @triton.jit

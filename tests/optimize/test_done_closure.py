@@ -24,7 +24,8 @@ from .conftest import FAKE_DIGEST, record_profile_job
 def _make_exec_artifact(directory: Path, *, tag: str = "v1") -> tuple[Path, str]:
     directory.mkdir(parents=True, exist_ok=True)
     manifest = {
-        "schema": "flagmega.artifact/v1",
+        "schema": "flagmega.artifact/v2",
+        "flagmega_artifact_version": 2,
         "target": "nvidia-sm120",
         "tag": tag,
     }
@@ -72,6 +73,8 @@ def test_done_phase_accepts_final_best_profile_and_gates_closure(harness, capsys
     h.advance("INTEGRATE")
     h.apply({
         "type": "record_artifact",
+        "generalization": {"ok": True, "summary": "ok"},
+        "architecture": {"ok": True, "summary": "ok"},
         "path": str(art2),
         "artifact_sha256": sha2,
         "verify_exit_code": 0,
@@ -204,6 +207,8 @@ def test_done_phase_accepts_best_profile_when_top_is_within_noise_band(harness, 
         h.integrate()
         h.apply({
             "type": "record_artifact",
+            "generalization": {"ok": True, "summary": "ok"},
+            "architecture": {"ok": True, "summary": "ok"},
             "path": str(artifact),
             "artifact_sha256": digest,
             "verify_exit_code": 0,

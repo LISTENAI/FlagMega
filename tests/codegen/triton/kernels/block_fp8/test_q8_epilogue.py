@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir
-from flagmega.ir.model import Function
+from flagmega.ir.core.model import Function
 from flagmega.codegen.triton.programs.q8_epilogue import fuse_q8_epilogues
-from flagmega.rules.neutral._utility import make_node
+from flagmega.rules.neutral.helpers.utility import make_node
 
 
 def _kernel(name, op, inputs, type_, params, attrs=None):

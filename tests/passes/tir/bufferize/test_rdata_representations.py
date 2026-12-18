@@ -9,7 +9,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
 from flagmega.evaluator import DictWeightResolver, materialize_constant_assets
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 from flagmega.passes.tir.bufferize.planner import BufferizationOptions
 from flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 

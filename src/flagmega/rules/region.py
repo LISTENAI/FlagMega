@@ -41,13 +41,7 @@ def apply_region(module, root, result, rule):
     anchor = result.insertion_before or root.id
     if anchor not in nodes or anchor in removed:
         fail("helper insertion boundary must survive the rewrite.")
-    for node in module.nodes:
-        if node.id == anchor:
-            rewritten.extend(result.prefix_nodes)
-        if node.id == root.id:
-            rewritten.append(result.replacement)
-        elif node.id not in removed:
-            rewritten.append(extras.get(node.id, node))
+    _replace_region_outputs(module, anchor, rewritten, result, root, removed, extras)
     available = set()
     for node in rewritten:
         missing = set(node.inputs) - available
@@ -65,13 +59,25 @@ def apply_region(module, root, result, rule):
                 selections=tuple(record for record in module.selections if record.point_id in point_ids)))
 
 
+def _replace_region_outputs(module, anchor, rewritten, result, root, removed, extras):
+    for node in module.nodes:
+        if node.id == anchor:
+            rewritten.extend(result.prefix_nodes)
+        if node.id == root.id:
+            rewritten.append(result.replacement)
+        elif node.id not in removed:
+            rewritten.append(extras.get(node.id, node))
+
+
 def verify_opaque_constants(before, after):
     """Frozen recipes are read-only leaves, never a late rewrite substrate."""
     for node in after.nodes:
-        if node.op == "builtin.const_asset" or (node.id in before.node_map
-                                                and before.node_map[node.id].op == "builtin.const_asset"):
-            if before.node_map.get(node.id) != node:
-                raise IRVerificationError("Dataflow rewrite cannot modify opaque constant assets.", stage=before.stage,
-                                          node_id=node.id)
+        if (
+            node.op == "builtin.const_asset"
+            or (node.id in before.node_map and before.node_map[node.id].op == "builtin.const_asset")
+        ) and (before.node_map.get(node.id) != node):
+            raise IRVerificationError(
+                "Dataflow rewrite cannot modify opaque constant assets.", stage=before.stage, node_id=node.id
+            )
     if before.constant_recipes != after.constant_recipes:
         raise IRVerificationError("Dataflow rewrite cannot modify opaque constant recipes.", stage=before.stage)

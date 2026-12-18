@@ -17,7 +17,7 @@ from flagmega.compiler import Compiler
 from flagmega.errors import ArtifactError
 from flagmega.importer import Qwen3LayerImporter, TensorByteRange
 
-from ..qwen3.helpers import checkpoint
+from tests.integration.qwen3.helpers import checkpoint
 
 
 def _write_rdata_artifact(tmp_path):

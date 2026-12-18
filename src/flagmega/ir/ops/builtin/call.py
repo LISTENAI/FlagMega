@@ -7,10 +7,10 @@ callee therefore remains visible in editable Python checkpoints instead of
 being rediscovered from a flattened graph by code generation.
 """
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.ir.model import Effect, IRModule, IRType, Node, PURE, TupleType
+from flagmega.ir.core.model import PURE, Effect, IRModule, IRType, Node, TupleType
 from flagmega.ir.ops.core import (
     NodeRef,
     OpCost,
@@ -20,7 +20,7 @@ from flagmega.ir.ops.core import (
     op_definition,
     variadic_input_parameter,
 )
-from flagmega.ir.type_pattern import is_ir_type
+from flagmega.ir.types.type_pattern import is_ir_type
 
 
 @op_definition(
@@ -30,6 +30,9 @@ from flagmega.ir.type_pattern import is_ir_type
     display_name="Call",
 )
 class Call(OpDefinition):
+    pattern_type_parameter = "result_type"
+    pattern_effect_parameter = True
+
     supports_broadcast_lifting = False
     arguments = variadic_input_parameter(is_ir_type())
     result_type = attribute_parameter()

@@ -7,7 +7,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.functions.function_boundary_layout import propagate_function_boundary_layouts
+from flagmega.passes.functions.propagate_function_boundary_layout import propagate_function_boundary_layouts
 
 
 @pytest.mark.parametrize("tuple_result", [False, True])

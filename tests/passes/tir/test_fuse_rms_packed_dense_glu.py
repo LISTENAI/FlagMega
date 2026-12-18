@@ -1,11 +1,13 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.passes.tir.rms_packed_dense_glu import (
+from flagmega.passes.tir.fusion.fuse_rms_packed_dense_glu import (
     find_complete_rms_glu_matches,
     fuse_rms_packed_dense_glu,
 )
@@ -113,8 +115,7 @@ def explicit_target():
 @pytest.fixture(scope='module')
 def compiled_fused():
     from flagmega.compiler import Compiler
-    compiler = Compiler()
-    compiler.target = explicit_target()
+    compiler = compiler_for_target(explicit_target())
     return compiler.compile(fuse_rms_packed_dense_glu(graph(extra='raw'), partial_group_size=32)).module
 
 
@@ -141,7 +142,7 @@ def test_real_planner_publishes_complete_raw_and_retains_live_residual(compiled_
 def test_encoder_rejects_invalid_explicit_rms_abi(compiled_fused, mutation):
     from copy import deepcopy
     from flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_glu_call
-    from flagmega.codegen.triton.abi.runtime_binding import describe_function_runtime_binding
+    from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
     from flagmega.errors import CodegenError
     binding = describe_function_runtime_binding(compiled_fused)
     raw = deepcopy(next(c for c in binding['call_abi']['kernel_calls'] if c['family'] == 'dense_matmul_glu'))
@@ -161,8 +162,7 @@ def test_encoder_rejects_invalid_explicit_rms_abi(compiled_fused, mutation):
 
 def test_explicit_variant_is_never_offered_to_the_ordinary_three_input_glu():
     from flagmega.compiler import Compiler
-    compiler = Compiler()
-    compiler.target = explicit_target()
+    compiler = compiler_for_target(explicit_target())
     proposed = compiler.compile(graph(extra='norm'), stop_after='propose-tir').module
     point = next(p for p in proposed.selection_points if p.owner == 'glu')
     assert 'tir.dense_matmul_glu.test_explicit_rms' not in {c.id for c in point.candidates}

@@ -1,6 +1,6 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
 # flagmega-kernel: routed_bank_gate_up/dp4a_iq4_xs platform=nvidia architecture=sm90
-from flagmega.codegen.triton.renderers.moe.routed_bank_gate_up import routed_gate_up_v2, routed_gate_up_v3, routed_gate_up_v4
+from flagmega.runtime.backends.triton.kernels.portable.routed_bank_gate_up import routed_gate_up_v2, routed_gate_up_v3, routed_gate_up_v4
 
 {% for call in render_calls if call.family == "routed_bank_gate_up" and call.variant == "dp4a_iq4_xs" %}
 @triton.jit

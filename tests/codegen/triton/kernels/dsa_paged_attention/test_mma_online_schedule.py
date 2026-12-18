@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16 MMA score accumulation preserves the selected online schedule."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -14,7 +16,7 @@ from flagmega.compiler import Compiler
 from flagmega.errors import CodegenError
 from flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
 from flagmega.runtime import load
-from flagmega.runtime.prepared import ResourceContract, _spill_resource_report
+from flagmega.runtime.core.prepared import ResourceContract, _spill_resource_report
 from flagmega.targets import NvidiaSm90Target
 from tests.devices import is_nvidia_sm90
 
@@ -67,9 +69,9 @@ def _compile(module, path, schedule, *, placement=None):
             replace(value, parameters={**value.parameters, "decode_schedule": schedule, "compute_num_warps": 8}
                     ) if value.id == "tir.dsa_paged_attention.decode" else value for value in base.implementations),
     )
-    compiler.target = NvidiaSm90Target(triton_implementation_model=catalog)
+    compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=catalog), compiler.options)
     if placement is not None:
-        compiler.target = compiler.target.with_placement(placement)
+        compiler = compiler_for_target(compiler.target.with_placement(placement), compiler.options)
     compiled = compiler.compile(module).module
     restored = fm.load_module(fm.emit_module(compiled, path / "selected.py"))
     assert restored.semantic_hash == compiled.semantic_hash

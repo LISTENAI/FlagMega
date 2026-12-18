@@ -154,7 +154,7 @@ def test_torch_and_numpy_materialization_agree_with_the_element_map(policies):
 
     from itertools import product
 
-    from flagmega.ir.local_shard import local_shard_descriptor
+    from flagmega.ir.types.local_shard import local_shard_descriptor
 
     placement = fm.Placement((2, 2), "yx", "bb")
     value_type = fm.DistributedType(fm.tensor_type("float32", (4, 8)), policies, placement)

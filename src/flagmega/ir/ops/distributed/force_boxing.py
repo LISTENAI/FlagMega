@@ -4,7 +4,7 @@
 
 from flagmega.ir.ops.core import attribute_parameter, input_parameter, op_definition
 from flagmega.ir.ops.distributed.boxing import Boxing
-from flagmega.ir.type_pattern import is_ir_type
+from flagmega.ir.types.type_pattern import is_ir_type
 
 
 @op_definition(

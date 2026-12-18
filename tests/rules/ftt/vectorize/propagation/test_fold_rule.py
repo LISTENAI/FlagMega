@@ -3,7 +3,7 @@
 
 from flagmega import ir as fm
 from flagmega.rules import RewriteRedirect
-from flagmega.rules.ftt.vectorize.propagation import fold_boundary_rules
+from flagmega.dialects.ftt.rules.vectorize.propagation import fold_boundary_rules
 
 
 def _rule(name):

@@ -7,7 +7,7 @@ from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
-from tests.sparse_experts.helpers import operand_types, operands
+from tests.codegen.triton.kernels.sparse_experts.helpers import operand_types, operands
 
 B = fm.SBP.broadcast()
 MESH = fm.Placement((2, 2), "yx", "bb")

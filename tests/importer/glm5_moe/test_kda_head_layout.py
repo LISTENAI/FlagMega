@@ -21,9 +21,9 @@ import pytest
 import torch
 
 from flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
-from flagmega.importer.glm5_moe import Glm5MoeModelImporter
-from flagmega.ir.model import DistributedType
-from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
+from flagmega.importer.models.glm5_moe import Glm5MoeModelImporter
+from flagmega.ir.core.model import DistributedType
+from flagmega.runtime.states.paged_attention import create_paged_attention_state
 
 from tests.importer.glm5_moe.helpers import REDUCED, checkpoint, configuration
 

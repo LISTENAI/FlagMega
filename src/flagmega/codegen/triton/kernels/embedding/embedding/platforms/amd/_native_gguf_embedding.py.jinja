@@ -1,7 +1,7 @@
 {#- AMD RDNA: the IQ4_XS embedding row maps its codebook with the v_perm_b32
     table lookup of the native GEMV instead of a tl.where chain. The codebook
     values are exact integers, so the result is bitwise the generic one. #}
-{% include "kernels/quantized/block_fp8/platforms/amd/_native_gguf.py.jinja" %}
+{% include "kernels/_shared/ggml/platforms/amd/_native_gguf.py.jinja" %}
 @triton.jit
 def _flagmega_iq4_xs_embedding(weight, token_id, feature, mask, H: tl.constexpr):
     u8 = weight.to(tl.pointer_type(tl.uint8))

@@ -4,10 +4,14 @@
 from dataclasses import replace
 from math import copysign
 
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import composition_nodes
-from flagmega.passes.tir.norm_consumer import _constant_splat_value
 from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
+from flagmega.dialects.ftt.ops.rms_packed_dense_matmul_glu import composition_nodes
+from flagmega.dialects.hardware.nvidia.sm90.ops.dense_projection import (
+    supports_rms_partial_placement,
+)
+from flagmega.ir.fusion.norm_consumer import _constant_splat_value
+from flagmega.ir.types.distributed_inference import tensor_of
+
 from .dense_matmul_glu import dense_glu_implementation_applicable
 
 
@@ -54,11 +58,6 @@ class PartialRmsPackedDenseMatmulGluCandidateProvider:
         return TritonCandidateProposal(variants, context.choose_default('dense_matmul_glu', variants, node=node))
 
 
-def supports_rms_partial_placement(partial_type, consumer_placement):
-    placement = partial_type.placement
-    return set(placement.hierarchy_levels) == {'b'} and (
-        partial_type.partial.axes == tuple(range(placement.rank)) or placement == consumer_placement
-    )
 
 
 __all__ = ['PartialRmsPackedDenseMatmulGluCandidateProvider']

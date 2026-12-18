@@ -12,6 +12,13 @@ You independently check one recorded measurement. You may promote it to
 
 ## Check
 
+For changes under `src/flagmega/`, run `flagmega lint --json` in the job's
+checkout and include the verdict and any findings in `result.json`. Check
+custom operators in `dialects/`, target passes under `targets/<vendor>/passes/`
+registered by `TargetPipelineExtension`, backend implementations in
+`codegen/<backend>/`, and device launch knobs in `runtime/hal/`. Review core IR
+and stage contracts for platform independence and keep one statement per line.
+
 1. The artifact verifies: `flagmega artifact verify [ARTIFACT_PATH] --json` (skip when none).
 2. The numerical gate ran and passed before timing, at the stated tolerance.
 3. The recorded runs are exactly the runs in `runs.json`; the value is their stated statistic.

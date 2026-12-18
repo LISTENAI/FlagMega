@@ -16,11 +16,11 @@ from flagmega.artifacts import write_artifact
 from flagmega.codegen.triton.renderer import RENDERER_VERSION
 from flagmega.codegen.triton.tir_package import describe_tir_package, prepare_tir_package
 from flagmega.compiler import Compiler
-from flagmega.ir.execution_mesh import ExecutionMesh
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh
 from flagmega.options import CompileOptions, parse_placement
 from flagmega.runtime import load
-from flagmega.runtime.kernel_programs import verified_kernel_programs
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.programs.kernel_programs import verified_kernel_programs
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 from flagmega.selection import apply_plan, override_plan
 from tests.codegen.triton.ttgir_checks import assert_no_layout_changes
 from tests.codegen.triton.kernels.block_fp8.test_dequantized_runtime import _require_sm90

@@ -94,7 +94,7 @@ def test_device_mhc_post_reads_packed_value_without_materializing_it(tmp_path, c
     from flagmega.artifacts import write_artifact
     from flagmega.compiler import Compiler
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 
     if not is_nvidia_sm90():
         pytest.skip("SM90 required")

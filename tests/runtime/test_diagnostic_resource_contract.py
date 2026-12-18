@@ -12,10 +12,11 @@ from types import SimpleNamespace
 import pytest
 
 from flagmega.errors import ArtifactError, RuntimeContractError
-from flagmega.runtime import loader
-from flagmega.runtime import prepared
-from flagmega.runtime import module as runtime_module
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.programs import call_graph_runtime
+from flagmega.runtime.core import loader
+from flagmega.runtime.core import prepared
+from flagmega.runtime.core import module as runtime_module
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
 
 def _digest(value):
@@ -130,7 +131,7 @@ def _public_prepare(monkeypatch, root, manifest, payload, compiled):
     kernels = tuple(
         SimpleNamespace(run=lambda *args, _compiled=item, **kwargs: (calls.append(kwargs), _compiled)[1])
         for item in compilers)
-    monkeypatch.setattr(runtime_module, "verify_buffer_plan", lambda ir: SimpleNamespace())
+    monkeypatch.setattr(call_graph_runtime, "verify_buffer_plan", lambda ir: SimpleNamespace())
     module = GeneratedTirCallGraphModule(root, manifest, SimpleNamespace(metadata={}),
                                          kernels if len(kernels) > 1 else kernels[0])
     module._test_jit_calls = calls
@@ -142,9 +143,8 @@ def _public_prepare(monkeypatch, root, manifest, payload, compiled):
     module._materialize_tensor_descriptors = lambda args: ()
     module._mark_prepared = lambda: None
     factory = lambda *args: module
-    monkeypatch.setattr(loader, "load_artifact", lambda *args, **kwargs: (manifest, None))
-    monkeypatch.setattr(loader, "create_tir_runtime", factory)
-    monkeypatch.setattr(loader.package_registry, "resolve", lambda *args: SimpleNamespace(factory=factory))
+    monkeypatch.setattr(loader, "load_artifact", lambda *args, **kwargs: (manifest, None, None))
+    monkeypatch.setattr(loader.package_registry, "resolve", lambda *args: SimpleNamespace(factory=factory, configure_host=False, python_source=True, supports_specializations=True))
     names = ([spec["symbol"] for spec in manifest["codegen"]["kernels"]]
              if manifest["codegen"].get("kernels") is not None else ["entry"])
     monkeypatch.setattr(loader, "_import_source",
@@ -152,9 +152,9 @@ def _public_prepare(monkeypatch, root, manifest, payload, compiled):
     monkeypatch.setattr(prepared, "_prepare_global_scratch", lambda *args, **kwargs: None)
     try:
         contract_type = importlib.import_module(
-            "flagmega.runtime.diagnostic_resources").DiagnosticResourceContract
+            "flagmega.runtime.profiling.diagnostic_resources").DiagnosticResourceContract
     except ModuleNotFoundError as error:
-        if error.name != "flagmega.runtime.diagnostic_resources":
+        if error.name != "flagmega.runtime.profiling.diagnostic_resources":
             raise
         typed = payload
     else:
@@ -178,7 +178,7 @@ def test_reviewed_diagnostic_uses_public_loader_and_real_validator(tmp_path, mon
 
 
 def _typed(payload):
-    from flagmega.runtime.diagnostic_resources import DiagnosticResourceContract
+    from flagmega.runtime.profiling.diagnostic_resources import DiagnosticResourceContract
     return DiagnosticResourceContract.from_data(payload)
 
 
@@ -385,8 +385,8 @@ def test_bound_context_cannot_disable_ordinary_guard_or_enter_non_ptxas_backend(
 
 def test_unknown_adapter_rejects_before_import_or_device_load(tmp_path, monkeypatch):
     root, manifest, payload, _ = _fixture(tmp_path)
-    monkeypatch.setattr(loader, "load_artifact", lambda *args, **kwargs: (manifest, None))
-    monkeypatch.setattr(loader.package_registry, "resolve", lambda *args: SimpleNamespace(factory=lambda *args: None))
+    monkeypatch.setattr(loader, "load_artifact", lambda *args, **kwargs: (manifest, None, None))
+    monkeypatch.setattr(loader.package_registry, "resolve", lambda *args: SimpleNamespace(factory=lambda *args: None, supports_specializations=False))
     monkeypatch.setattr(loader, "_import_source", lambda *args: pytest.fail("must reject before source/device load"))
     with pytest.raises(ArtifactError, match="adapter does not support"):
         loader.load(root, diagnostic_resources=_typed(payload))
@@ -416,7 +416,7 @@ def test_multiple_entries_select_their_own_native_contract(tmp_path, monkeypatch
 
 
 def test_unbound_or_forged_context_is_not_a_resource_permission(tmp_path):
-    from flagmega.runtime.diagnostic_resources import BoundDiagnosticEntry
+    from flagmega.runtime.profiling.diagnostic_resources import BoundDiagnosticEntry
     with pytest.raises(RuntimeContractError, match="bound typed"):
         prepared.ResourceContract(8, 1, diagnostic_resources={"accepted_timing_eligible": False})
     forged = BoundDiagnosticEntry("{}", (), "{}", object())

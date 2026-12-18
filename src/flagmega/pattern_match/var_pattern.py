@@ -4,8 +4,8 @@
 
 from __future__ import annotations
 
-from flagmega.ir.model import Node
-from flagmega.ir.type_pattern import TypePattern
+from flagmega.ir.core.model import Node
+from flagmega.ir.types.type_pattern import TypePattern
 from flagmega.pattern_match.pattern import Pattern
 
 

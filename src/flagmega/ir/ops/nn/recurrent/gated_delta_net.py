@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused GatedDeltaNet definition and its local behaviors."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
-from flagmega.ir.model import Effect, IRType, Node, TupleType, effect
-from flagmega.ir.type_pattern import has_rank, is_ref, is_tensor
+from flagmega.ir.core.model import Effect, IRType, Node, TupleType, effect
+from flagmega.ir.formats.block_scaled import block_scaled_linear
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -13,10 +13,10 @@ from flagmega.ir.ops.core import (
     input_parameter,
     op_definition,
 )
-from flagmega.ir.ops.nn.recurrent._gdn_attrs import GDN_ATTRIBUTE_NAMES, normalize_gdn_attrs
+from flagmega.ir.ops.nn.recurrent.gdn_attrs import GDN_ATTRIBUTE_NAMES, normalize_gdn_attrs
 from flagmega.ir.ops.nn.recurrent.gdn_convolution import gated_delta_net_convolution
 from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import gated_delta_net_recurrent_core
-from flagmega.ir.ops.math._block_scaled import block_scaled_linear
+from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
 
 
 @op_definition(
@@ -69,27 +69,6 @@ class GatedDeltaNet(OpDefinition):
     @classmethod
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> Effect:
         return effect("read_write", "gated_delta_net_state")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return gated_delta_net(
-            hidden=cls.value.read(arguments),
-            state=cls.state.read(arguments),
-            qkv_weight=cls.qkv_weight.read(arguments),
-            qkv_scale=cls.qkv_scale.read(arguments),
-            z_weight=cls.z_weight.read(arguments),
-            z_scale=cls.z_scale.read(arguments),
-            b_weight=cls.b_weight.read(arguments),
-            a_weight=cls.a_weight.read(arguments),
-            conv_weight=cls.conv_weight.read(arguments),
-            a_log=cls.a_log.read(arguments),
-            dt_bias=cls.dt_bias.read(arguments),
-            norm_weight=cls.norm_weight.read(arguments),
-            output_weight=cls.output_weight.read(arguments),
-            output_scale=cls.output_scale.read(arguments),
-            attrs=node.attrs,
-            torch=context.torch,
-        )
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

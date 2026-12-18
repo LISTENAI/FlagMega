@@ -2,28 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stateful convolution stage of decomposed Gated DeltaNet."""
 
-from typing import Mapping, Sequence
-
+from collections.abc import Mapping, Sequence
 from math import prod
 
-from flagmega.ir.ops.core import OpCostFactors, _local_cost_type, tensor_nbytes
-from flagmega.ir.ops.distributed.boxing import Boxing
-from flagmega.ir.distributed_type import boxing_crossing_chip_axes
-from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.distributed_inference import placement_of, tensor_of
-from flagmega.ir.distributed_type import SBPBroadCast, SBPSplit
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import DistributedType, Effect, IRType, Node, SBP, TupleType, effect
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import SBP, DistributedType, Effect, IRType, Node, TupleType, effect
 from flagmega.ir.ops.core import (
     OpCost,
+    OpCostFactors,
     OpDefinition,
+    _local_cost_type,
     attribute_parameter,
     input_parameter,
     op_definition,
+    tensor_nbytes,
     variadic_input_parameter,
 )
-from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetState
-from flagmega.ir.type_pattern import has_rank, is_ref, is_tensor
+from flagmega.ir.ops.distributed.boxing import Boxing
+from flagmega.ir.types.distributed_inference import placement_of, tensor_of
+from flagmega.ir.types.distributed_type import SBPBroadCast, SBPSplit, boxing_crossing_chip_axes
+from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
 
 
 @op_definition(
@@ -34,6 +33,8 @@ from flagmega.ir.type_pattern import has_rank, is_ref, is_tensor
 )
 class GatedDeltaNetConvolution(OpDefinition):
     """Apply depthwise state convolution to an already projected QKV."""
+    functional_optional_operand = "state_out"
+
 
     qkv = input_parameter(is_tensor() & has_rank(2))
     state = input_parameter(is_ref(), memory_effect=MemoryEffect.for_fields(convolution=MemoryEffect.READ_WRITE))
@@ -101,21 +102,6 @@ class GatedDeltaNetConvolution(OpDefinition):
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> Effect:
         del inputs, attrs
         return effect("read_write", "gated_delta_net_state")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        outputs = cls.state_out.read(arguments)
-        return gated_delta_net_convolution(
-            qkv=cls.qkv.read(arguments),
-            state=cls.state.read(arguments),
-            conv_weight=cls.conv_weight.read(arguments),
-            conv_kernel_size=int(node.attrs["conv_kernel_size"]),
-            round_products=bool(node.attrs.get("round_products", True)),
-            round_before_activation=bool(node.attrs.get("round_before_activation", True)),
-            accumulation_order=str(node.attrs.get("accumulation_order", "current_first")),
-            torch=context.torch,
-            state_out=outputs[0] if outputs else None,
-        )
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):
@@ -197,51 +183,21 @@ def gated_delta_net_convolution(
     torch=None,
     state_out=None,
 ):
-    torch = torch or _torch()
-    if not isinstance(state, GatedDeltaNetState):
-        raise EvaluationError(
-            f"GatedDeltaNet state must be GatedDeltaNetState, got {type(state).__name__}."
-        )
-    conv_dim = int(qkv.shape[-1])
-    if state.config.conv_dim != conv_dim or state.config.conv_kernel_size != conv_kernel_size:
-        raise EvaluationError(
-            "Packed GatedDeltaNet convolution state configuration does not match the operation."
-        )
-    conv_state = state.convolution_layer(0)
-    weight = conv_weight.reshape(conv_dim, conv_kernel_size).to(dtype=qkv.dtype)
-    outputs = []
-    for token in range(qkv.shape[0]):
-        current = qkv[token].reshape(conv_dim, 1)
-        history = torch.cat((conv_state, current), dim=1)
-        conv_state = history[:, 1:]
-        order = range(conv_kernel_size)
-        if accumulation_order == "current_first":
-            order = (conv_kernel_size - 1, *range(conv_kernel_size - 1))
-        value = torch.zeros(conv_dim, device=qkv.device, dtype=torch.float32)
-        for index in order:
-            if round_products:
-                value = value + (history[:, index] * weight[:, index]).float()
-            else:
-                value = torch.addcmul(value, history[:, index].float(), weight[:, index].float())
-        if round_before_activation:
-            value = value.to(qkv.dtype).float()
-        if value.is_cuda and torch.version.hip is None:
-            from flagmega.evaluator.cuda_activation_math import fast_silu
-            activated = fast_silu(value)
-        else:
-            activated = torch.nn.functional.silu(value)
-        outputs.append(activated.to(dtype=qkv.dtype))
-    state_out = state if state_out is None else state_out
-    state_out.update_convolution_layer(conv_state, 0)
-    return torch.stack(outputs), state_out
+    from flagmega.ir.ops.core import get_evaluation_helper
+
+    return get_evaluation_helper("gated_delta_net_convolution")(
+        qkv=qkv,
+        state=state,
+        conv_weight=conv_weight,
+        conv_kernel_size=conv_kernel_size,
+        round_products=round_products,
+        round_before_activation=round_before_activation,
+        accumulation_order=accumulation_order,
+        torch=torch,
+        state_out=state_out,
+    )
 
 
-def _torch():
-    try:
-        import torch
-    except ImportError as error:
-        raise EvaluationError("Gated DeltaNet evaluation requires PyTorch.") from error
-    return torch
 
 
 def _materialized_or_partial_axes(value: DistributedType, tensor_axis: int) -> tuple[int, ...]:

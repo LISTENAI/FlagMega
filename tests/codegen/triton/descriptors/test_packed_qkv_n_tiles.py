@@ -110,7 +110,7 @@ def check_exact_coordinates_and_partials(module, identity, widths, input_extent,
     from flagmega.artifacts import write_artifact
     from flagmega.importer import MemoryCheckpoint, TensorInfo
     from flagmega.ir import DType
-    from flagmega.ir.local_shard import local_shard_descriptor
+    from flagmega.ir.types.local_shard import local_shard_descriptor
     from flagmega.runtime import load
 
     names = ("q_weight", "k_weight", "v_weight")

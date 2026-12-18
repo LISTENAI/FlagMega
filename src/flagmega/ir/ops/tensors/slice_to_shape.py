@@ -4,14 +4,21 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import IRType, Node, tensor_type
-from ._shape_transform import inverse_unchanged_axes, preserve_unchanged_axes
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.core.model import IRType, Node, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
+from flagmega.ir.ops.tensors.shape_transform import inverse_unchanged_axes, preserve_unchanged_axes
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition(
@@ -24,7 +31,7 @@ class SliceToShape(OpDefinition):
     const_evaluable = True
     numpy_materializable = True
     value = input_parameter(is_tensor())
-    shape = attribute_parameter()
+    shape = attribute_parameter(positional=True)
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
@@ -43,7 +50,7 @@ class SliceToShape(OpDefinition):
         shape = tuple(int(value) for value in attrs["shape"])
         if len(shape) != value_type.rank:
             raise IRSchemaError(f"F.tensors.slice_to_shape expected rank {value_type.rank}, got {len(shape)}.")
-        for requested, extent in zip(shape, value_type.shape):
+        for requested, extent in zip(shape, value_type.shape, strict=True):
             if extent.value is not None and requested > extent.fixed_value:
                 raise IRSchemaError("F.tensors.slice_to_shape cannot grow a tensor dimension.")
         return preserve_unchanged_axes(source_type, tensor_type(value_type.dtype, shape, layout=value_type.layout))
@@ -51,15 +58,6 @@ class SliceToShape(OpDefinition):
     @classmethod
     def infer_distributed_input_types(cls, output_type, input_types, attrs):
         return inverse_unchanged_axes(output_type, tensor_of(input_types[0]))
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        value_type = tensor_of(context.types[cls.value.read(node.inputs)])
-        shape = tuple(int(item) for item in node.attrs["shape"])
-        slices = tuple(slice(0, extent) for extent in shape)
-        slices += tuple(slice(None) for _ in range(value.ndim - value_type.rank))
-        return value[slices].contiguous()
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

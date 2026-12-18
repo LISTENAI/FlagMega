@@ -3,9 +3,9 @@
 
 import pytest
 from flagmega import ir as fm
-from flagmega.passes.target_independent import decompose_complex_ops
+from flagmega.passes.core.target_independent import decompose_complex_ops
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.neutral.fold_matmul_cast import fold_matmul_cast_rule
+from flagmega.rules.neutral.algebraic.fold_matmul_cast import fold_matmul_cast_rule
 
 
 def graph(shared=False, exported=False, dtype="bfloat16", output_dtype=None):

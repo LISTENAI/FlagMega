@@ -5,7 +5,7 @@
 from math import isfinite
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import tensor_type
+from flagmega.ir.core.model import tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, op_definition
 
 
@@ -40,12 +40,6 @@ class RotaryCacheTable(OpDefinition):
     @classmethod
     def infer_type(cls, inputs, attrs):
         return tensor_type(attrs["output_dtype"], (attrs["positions"], 2, 2 * len(attrs["inverse_frequencies"])))
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        from flagmega.evaluator.nvidia_rotary_cache import rotary_table
-        return rotary_table(node.attrs["positions"], node.attrs["inverse_frequencies"],
-                            node.attrs["attention_scaling"], node.attrs["output_dtype"])
 
     @classmethod
     def cost(cls, node):

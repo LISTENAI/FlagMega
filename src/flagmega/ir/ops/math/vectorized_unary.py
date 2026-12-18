@@ -4,13 +4,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from math import prod
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType, IRType, Node
+from flagmega.ir.core.model import DistributedType, IRType, Node
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -25,8 +24,9 @@ from flagmega.ir.ops.math.exp import Exp
 from flagmega.ir.ops.math.sigmoid import Sigmoid
 from flagmega.ir.ops.math.silu import Silu
 from flagmega.ir.ops.pointwise import SameTypePointwiseOp
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition(
@@ -63,12 +63,6 @@ class VectorizedUnary(SameTypePointwiseOp):
         scalar_attrs = {"math_mode": attrs["math_mode"]} if "math_mode" in attrs else {}
         cls.scalar_definitions[str(attrs["unary_op"])].infer_type((replace(inputs[0], type=scalar_type),), scalar_attrs)
         return value_type
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        # Reuse the op-local scalar contract, including Sigmoid's FP32
-        # computation followed by its declared BF16/FP32 output rounding.
-        return cls.scalar_definitions[str(node.attrs["unary_op"])].evaluate(node, arguments, context)
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

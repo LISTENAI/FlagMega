@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
+
+from math import prod
+
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
     emit_global_scalar_offset,
@@ -9,14 +12,16 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_logical_coordinate,
 )
 from flagmega.codegen.triton.renderers.common import _buffer, _pointer, _static_shape, _triton_dtype
-from flagmega.codegen.triton.renderers.distributed.boxing import _owner_local_operand_offset, _tensor_output_writer_active
+from flagmega.codegen.triton.renderers.distributed.boxing import (
+    _owner_local_operand_offset,
+    _tensor_output_writer_active,
+)
 from flagmega.errors import CodegenError
-from math import prod
 
 
 def _embedding_call(raw) -> dict[str, object]:
-    from flagmega.codegen.triton.layout.fusion import producer_post_program
     from flagmega.codegen.triton.implementation import ASCEND_BYTE_EMBEDDING_TILE
+    from flagmega.codegen.triton.layout.fusion import producer_post_program
     indices = _buffer(raw, "inputs", "indices")
     weight = _buffer(raw, "inputs", "weight")
     result = _buffer(raw, "outputs", "result")
@@ -35,7 +40,9 @@ def _embedding_call(raw) -> dict[str, object]:
                 or tuple(result_abi.get("scalar_lane_shape", ())) != declared
                 or lanes != prod(declared)):
             raise CodegenError("Native embedding requires scalar UINT8 rows and the declared output lanes and dtype.")
-    if encoding is None and (tuple(weight["abi"].get("scalar_lane_shape", ())) != tuple(result_abi.get("scalar_lane_shape", ()))):
+    if encoding is None and (
+        tuple(weight["abi"].get("scalar_lane_shape", ())) != tuple(result_abi.get("scalar_lane_shape", ()))
+    ):
         raise CodegenError("Embedding weight and output must have identical vector element lanes.")
     local_feature = "local_offsets" if lanes == 1 else f"(local_offsets // {lanes})"
     lane_coordinate = None if lanes == 1 else f"(local_offsets % {lanes})"
@@ -76,7 +83,7 @@ def _embedding_call(raw) -> dict[str, object]:
     hidden = _static_shape(weight_abi, "logical_shape")[1]
     block_bytes = 0
     if encoding is not None:
-        from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
+        from flagmega.ir.formats.quantized import BLOCK_BYTES, block_elements
 
         block_bytes = BLOCK_BYTES[encoding]
         if hidden % block_bytes:
@@ -133,6 +140,4 @@ def _embedding_call(raw) -> dict[str, object]:
         "native_value_type": _triton_dtype(raw.get("semantic_attrs", {}).get("output_data_type", "bfloat16")),
         "weight_block_bytes":
         block_bytes,
-        "weight_hidden":
-        hidden,
     }

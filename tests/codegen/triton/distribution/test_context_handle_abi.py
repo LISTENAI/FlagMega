@@ -21,9 +21,9 @@ _PROBE_MODULE = 'tests.codegen.triton.distribution.test_context_handle_abi'
 
 def _compile_context(package_path, memory, communication, mode_token):
     import torch
-    from flagmega.runtime.module import _torch_dtype
-    from flagmega.runtime.nvidia_launch import compilation_options
-    from flagmega.runtime.prepared import ResourceContract
+    from flagmega.runtime.core.module import _torch_dtype
+    from flagmega.runtime.hal.nvidia.launch import compilation_options
+    from flagmega.runtime.core.prepared import ResourceContract
 
     path = Path(package_path)
     package = json.loads((path / 'codegen.json').read_text())
@@ -161,7 +161,7 @@ def test_host_descriptor_cannot_shadow_a_runtime_handle(tmp_path):
     from dataclasses import replace
 
     from flagmega.codegen.triton import render_triton_package
-    from flagmega.codegen.triton.package_plan import plain_package_value
+    from flagmega.abi.package.package_plan import plain_package_value
     from flagmega.errors import CodegenError
 
     from tests.codegen.triton.kernels.norm_apply.test_cross_chip_stats_runtime import (

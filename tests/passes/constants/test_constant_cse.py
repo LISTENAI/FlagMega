@@ -44,7 +44,7 @@ def test_constant_cse_preserves_unchanged_node_identities():
 
 
 def test_constant_cse_encodes_shared_type_once(monkeypatch):
-    from flagmega.ir import model
+    from flagmega.ir.core import model
 
     module = _duplicate_weight_module()
     value_type = module.node_map["first"].type

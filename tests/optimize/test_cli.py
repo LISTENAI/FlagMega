@@ -246,7 +246,7 @@ def test_kernel_trace_capture_records_nothing_while_its_job_runs(
     h.begin()
     h.to_kernel_loops([h.plan_kernel("k", covers=["attn"])])
     job_id = "job-live"
-    job_dir = h.work / "optimize" / "jobs" / job_id
+    job_dir = h.work / ".local" / "optimize" / "jobs" / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("FLAGMEGA_JOB_ID", job_id)
     monkeypatch.setenv("FLAGMEGA_JOB_DIR", str(job_dir))
@@ -297,7 +297,7 @@ def test_kernel_record_pins_the_trace_of_a_succeeded_job(harness, capsys, progra
     h.begin()
     h.to_kernel_loops([h.plan_kernel("k", covers=["flagmega_main"])])
     job_id = h.job([1.0, 1.0])
-    directory = h.work / "optimize" / "jobs" / job_id
+    directory = h.work / ".local" / "optimize" / "jobs" / job_id
     path, _, _ = make_kernel_trace(
         directory,
         job_id=job_id,

@@ -4,17 +4,23 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
-from flagmega.ir.distributed_type import SBPSplit
-from flagmega.ir.model import DistributedType, IRType, Node, SBP, SBPPartial, TensorType, tensor_type
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.core.model import SBP, DistributedType, IRType, Node, SBPPartial, TensorType, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
+from flagmega.ir.ops.math.matmul_cost import projection_cost_factors
 from flagmega.ir.types import DType, VectorType
-
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit
+from flagmega.ir.types.type_pattern import is_tensor
 
 SPLIT_K4_REDUCTION_ORDER = "split_k4_k32_mma_k16_pairtree"
 
@@ -116,19 +122,6 @@ class MatMul(OpDefinition):
             "Distributed MatMul operand policies do not form a legal M, N, K, "
             "or disjoint output/reduction partition."
         )
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        lhs = cls.lhs.read(arguments)
-        rhs = cls.rhs.read(arguments)
-        if node.attrs.get("round_product"):
-            return (lhs * rhs.to(lhs.dtype)).float().sum(dim=1).to(lhs.dtype).unsqueeze(0)
-        if node.attrs["transpose_a"]:
-            lhs = lhs.transpose(-2, -1)
-        if node.attrs["transpose_b"]:
-            rhs = rhs.transpose(-2, -1)
-        return matmul_value(lhs, rhs, node.attrs.get("output_data_type"), context,
-                            reduction_order=node.attrs.get("reduction_order"))
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):

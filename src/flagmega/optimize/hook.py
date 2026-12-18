@@ -29,8 +29,9 @@ import re
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any
 
 WORK_ENV = "FLAGMEGA_OPT_WORK_DIR"
 PROJECT_ENV = "CLAUDE_PROJECT_DIR"
@@ -67,7 +68,7 @@ MIN_WAIT_TIMEOUT_SECONDS = 60.0
 #: Match both run layouts by their shared ``optimize/`` component.
 _PROTECTED = re.compile(r"(^|/)optimize/((state|jobs)(/|$)|task\.frozen\.(yaml|sha256)$)")
 _OPTIMIZE_ROOT = re.compile(r"(^|/)optimize/?$")
-_PROTECTED_TEXT = re.compile(r"optimize/(state|jobs)\b|optimize/task\.frozen\.")
+_PROTECTED_TEXT = re.compile(r"\.local/optimize/(state|jobs)\b|\.local/optimize/task\.frozen\.")
 _JOB_DIR_VAR = re.compile(r"\$(?:\{FLAGMEGA_JOB_DIR\}|FLAGMEGA_JOB_DIR\b)")
 _COMMAND_PATH = re.compile(r"""[^\s'"<>()=,;|&]+""")
 _WRITE_CALL = re.compile(
@@ -91,23 +92,12 @@ _COPIERS = {"cp", "install", "ln", "rsync"}
 
 
 def optimize_dir(work: Path) -> Path:
-    """Resolve the run directory, preserving legacy runs even without a draft."""
-
-    legacy = work / WORK_DIR_NAME
-    if (legacy / "task.yaml").is_file() or (legacy / "state").exists():
-        return legacy
     return work / LOCAL_DIR_NAME / WORK_DIR_NAME
 
 
 def _has_task(directory: Path) -> bool:
-    legacy = directory / WORK_DIR_NAME
-    if (legacy / "task.yaml").is_file():
-        return True
-    legacy_state = legacy / "state"
-    if legacy_state.exists():
-        return (legacy_state / "run.json").is_file()
-    local = directory / LOCAL_DIR_NAME / WORK_DIR_NAME
-    return (local / "task.yaml").is_file() or (local / "state" / "run.json").is_file()
+    run = optimize_dir(directory)
+    return (run / "task.yaml").is_file() or (run / "state" / "run.json").is_file()
 
 
 def _read_project_pointer(project: Path) -> Path | None:
@@ -405,10 +395,10 @@ def polls(command: str) -> bool:
 def launches_codex(command: str) -> bool:
     """True when a shell line runs ``codex exec`` itself rather than through ``opt dispatch``."""
 
-    for program, args in commands(command)[0]:
-        if program == "codex" and ("exec" in args or args[:1] == ["e"]):
-            return True
-    return False
+    return any(
+        program == "codex" and ("exec" in args or args[:1] == ["e"])
+        for program, args in commands(command)[0]
+    )
 
 
 def _orchestrator_command(command: str) -> str | None:
@@ -466,13 +456,12 @@ def _inside_state(path_text: str, work: Path, cwd: str | None = None) -> bool:
     if not path_text:
         return False
     path = _resolve_target(path_text, cwd)
-    for run_root in (work, work / LOCAL_DIR_NAME):
-        optimize = (run_root / WORK_DIR_NAME).resolve()
-        if path in {optimize / "task.frozen.yaml", optimize / "task.frozen.sha256"}:
-            return True
-        if path.is_relative_to(optimize / "state") or path.is_relative_to(optimize / "jobs"):
-            return True
-    return False
+    run = optimize_dir(work).resolve()
+    return (
+        path in {run / "task.frozen.yaml", run / "task.frozen.sha256"}
+        or path.is_relative_to(run / "state")
+        or path.is_relative_to(run / "jobs")
+    )
 
 
 def writes_source(path_text: str, work: Path, cwd: str | None = None) -> bool:
@@ -499,7 +488,25 @@ def _worker_path(path: str, work: Path, job_id: str) -> str:
 def _inside_worker_job(path: str, work: Path, cwd: str | None, job_id: str) -> bool:
     jobs = (optimize_dir(work) / "jobs").resolve()
     directory = (jobs / job_id).resolve()
-    return directory.parent == jobs and directory.name == job_id and _resolve_target(path, cwd).is_relative_to(directory)
+    return (
+        directory.parent == jobs and directory.name == job_id
+        and _resolve_target(path, cwd).is_relative_to(directory)
+    )
+
+
+def _guard_worker_command(command: str, work: Path, cwd: str | None, worker_job: str) -> str | None:
+    if name := _orchestrator_command(command):
+        return worker_command_error(name, worker_job)
+
+    def protected(target: str) -> bool:
+        path = _worker_path(target, work, worker_job)
+        if target != path and not _inside_worker_job(path, work, cwd, worker_job):
+            return True
+        return bool(_PROTECTED.search(path) or _inside_state(path, work, cwd)) and not (
+            _inside_worker_job(path, work, cwd, worker_job)
+        )
+
+    return STATE_REASON if touches_state(command, protected=protected) else None
 
 
 def guard(payload: Mapping[str, Any], work: Path | None = None) -> str | None:
@@ -528,18 +535,7 @@ def guard(payload: Mapping[str, Any], work: Path | None = None) -> str | None:
                 "so the job is recorded, leased to a GPU, and awaitable with `flagmega opt wait`"
             )
         if worker_job:
-            if name := _orchestrator_command(command):
-                return worker_command_error(name, worker_job)
-
-            def protected(target: str) -> bool:
-                path = _worker_path(target, work, worker_job)
-                if target != path and not _inside_worker_job(path, work, cwd, worker_job):
-                    return True
-                return bool(_PROTECTED.search(path) or _inside_state(path, work, cwd)) and not (
-                    _inside_worker_job(path, work, cwd, worker_job)
-                )
-
-            return STATE_REASON if touches_state(command, protected=protected) else None
+            return _guard_worker_command(command, work, cwd, worker_job)
         if touches_state(command):
             return STATE_REASON
         jobs = running_jobs(state)

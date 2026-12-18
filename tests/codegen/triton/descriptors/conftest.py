@@ -1,6 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 # Shared pytest fixtures for descriptor code generation tests.
 
@@ -8,13 +10,8 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
-from flagmega.passes.auto_distributed import (
-    DistributedCandidateProviderRegistry,
-    build_search_graph,
-    solve_search_graph,
-)
-from flagmega.passes.auto_distributed.materializer import (
-    distribution_selection_state, )
+from flagmega.passes.distributed import DistributedCandidateProviderRegistry, build_search_graph, solve_search_graph
+from flagmega.passes.distributed.materialize.materializer import distribution_selection_state
 from flagmega.selection import override_plan
 
 
@@ -141,7 +138,7 @@ def _packed_descriptor_pipeline_module(
     compiler = compiler or Compiler()
     source = DenseProjection().build()
     if output_policy is not None:
-        from flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+        from flagmega.passes.distributed.pass_driver import AutoDistributedPass
 
         distribution = compiler.compile(source, stop_after="propose-distribution").module
         graph = AutoDistributedPass._build_graph(distribution, compiler.target)
@@ -315,7 +312,7 @@ def _packed_norm_stats_pipeline_module(
         # output vector groups over the default 8 x 16 block mesh.
         output_policy = fm.SBP.split_contiguous((0, 1), granularity=2)
     if output_policy is not None:
-        from flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+        from flagmega.passes.distributed.pass_driver import AutoDistributedPass
 
         distribution = compiler.compile(source, stop_after="propose-distribution").module
         graph = AutoDistributedPass._build_graph(distribution, compiler.target)
@@ -436,7 +433,7 @@ def _packed_qkv_mma_pipeline_module(
     # made this codegen UT change shape when distribution costs evolved.
     compiler = Compiler()
     if target is not None:
-        compiler.target = target
+        compiler = compiler_for_target(target, compiler.options)
     distribution_proposal = compiler.compile(PackedQKV().build(), stop_after="propose-distribution").module
     qkv_point = next(value for value in distribution_proposal.selection_points
                      if value.id == "distribution.qkv.packed_projection")
@@ -491,7 +488,7 @@ def _packed_qkv_mma_pipeline_module(
 def packed_qkv_mma_aligned_pipeline_module():
     from dataclasses import replace
     from flagmega.targets import NvidiaSm90Target
-    from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+    from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 
     model = portable_triton_implementation_model()
     model = replace(

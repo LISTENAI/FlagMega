@@ -6,9 +6,9 @@ Broadcasting remains explicit IR. This relation never supplies a reduction,
 conversion, or implicit broadcast to make incompatible operands agree.
 """
 
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType
+from flagmega.ir.core.model import DistributedType
 from flagmega.ir.ops.core import OpDefinition
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 class SameTypePointwiseOp(OpDefinition):

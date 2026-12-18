@@ -15,11 +15,11 @@ follows the brief cannot drift from the workflow.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
-from flagmega.optimize import evidence
-from flagmega.optimize import gates
+from flagmega.optimize import evidence, gates
 from flagmega.optimize import state as state_mod
 from flagmega.optimize import task as task_mod
 
@@ -131,24 +131,29 @@ def _done_action(state: Mapping[str, Any], work_dir: Path | None = None) -> str:
     best = (state.get("measurements") or {}).get("best")
     best_digest = best.get("artifact_sha256") if isinstance(best, Mapping) and gates.promotable(best) else None
     profile = state.get("profile")
-    if kind != "manual" and isinstance(best_digest, str) and best_digest and isinstance(profile, Mapping):
-        if str(profile.get("artifact_sha256") or "") != best_digest:
-            return (
-                "profile the final best artifact before reporting: "
-                "`flagmega opt profile capture --artifact <best artifact> --input <input.pt>`, then "
-                "`flagmega opt profile --file <profile.json> --job <job>`"
-            )
+    if (
+        (kind != 'manual' and isinstance(best_digest, str) and best_digest and isinstance(profile, Mapping))
+        and (str(profile.get('artifact_sha256') or '') != best_digest)
+    ):
+        return (
+            "profile the final best artifact before reporting: "
+            "`flagmega opt profile capture --artifact <best artifact> --input <input.pt>`, then "
+            "`flagmega opt profile --file <profile.json> --job <job>`"
+        )
 
     if kind != "manual" and isinstance(best_digest, str) and best_digest:
         root = work_dir
         report_rec = state.get("report")
         if root is None and isinstance(report_rec, Mapping) and report_rec.get("sha256") and report_rec.get("path"):
             root = Path(str(report_rec["path"])).parent
-        if root is not None and ((root / "artifacts").is_dir() or (state.get("artifacts") or {}).get("published")):
-            if artifacts_mod.verify_published(
-                root / "artifacts", expected_best_sha256=best_digest, allow_superseded=True
-            ):
-                return "publish lightweight reviewable artifacts for the best build: `flagmega opt artifact publish`"
+        if (
+            root is not None
+            and ((root / "artifacts").is_dir() or (state.get("artifacts") or {}).get("published"))
+            and artifacts_mod.verify_published(
+                root / "artifacts", expected_best_sha256=best_digest, allow_superseded=True,
+            )
+        ):
+            return "publish lightweight reviewable artifacts for the best build: `flagmega opt artifact publish`"
 
     report = state.get("report")
     if not isinstance(report, Mapping) or not report.get("path"):
@@ -203,21 +208,7 @@ def next_action(state: Mapping[str, Any], work_dir: Path | None = None) -> str:
             "--input <input.pt>`; record its file: `flagmega opt profile --file <profile.json> --job <job>`"
         )
     if stage == "GRAPH_PLAN":
-        if isinstance(state.get("plan"), Mapping):
-            return _advance_action(state, "KERNEL_LOOPS")
-        current, missing = state_mod.analysis_current(state)
-        if not current:
-            return (
-                "analyze the profiled artifact: `flagmega opt analyze`"
-                + (f" — {'; '.join(missing)}" if missing else "")
-            )
-        ready, problems = state_mod.analysis_ready(state)
-        if not ready:
-            return (
-                "record the plan, dispositioning every open finding as fix or accept: "
-                "`flagmega opt plan --file plan.json` — " + "; ".join(problems)
-            )
-        return "record the graph expert's plan: `flagmega opt plan --file plan.json`"
+        return _next_graph_plan_action(state)
     if stage == "KERNEL_LOOPS":
         return _kernel_action(state)
     if stage == "INTEGRATE":
@@ -248,6 +239,24 @@ def next_action(state: Mapping[str, Any], work_dir: Path | None = None) -> str:
             return f"{first.detail}{gap}; {first.remedy}"
         return "run the decision, then close with its outcome: `flagmega opt decide`"
     return f"unknown stage {stage!r}; inspect `flagmega opt status`"
+
+
+def _next_graph_plan_action(state):
+    if isinstance(state.get("plan"), Mapping):
+        return _advance_action(state, "KERNEL_LOOPS")
+    current, missing = state_mod.analysis_current(state)
+    if not current:
+        return (
+            "analyze the profiled artifact: `flagmega opt analyze`"
+            + (f" — {'; '.join(missing)}" if missing else "")
+        )
+    ready, problems = state_mod.analysis_ready(state)
+    if not ready:
+        return (
+            "record the plan, dispositioning every open finding as fix or accept: "
+            "`flagmega opt plan --file plan.json` — " + "; ".join(problems)
+        )
+    return "record the graph expert's plan: `flagmega opt plan --file plan.json`"
 
 
 def _inactive(draft: bool, next_step: str) -> dict[str, Any]:

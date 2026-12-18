@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read-only distributed alias over a logical tensor."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_type import sharded_view_error
-from flagmega.ir.model import DistributedType, IRType, Node
+from flagmega.ir.core.model import DistributedType, IRType, Node
 from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types.distributed_type import sharded_view_error
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition(
@@ -42,10 +42,6 @@ class ShardedView(OpDefinition):
         if reason is not None:
             raise IRSchemaError(reason)
         return target
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return cls.value.read(arguments)
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

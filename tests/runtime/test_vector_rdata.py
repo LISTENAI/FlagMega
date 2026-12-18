@@ -3,7 +3,7 @@
 
 import torch
 
-from flagmega.runtime.module import _typed_byte_view
+from flagmega.runtime.core.module import _typed_byte_view
 
 
 def test_structured_vector_rdata_uses_trailing_physical_lanes():

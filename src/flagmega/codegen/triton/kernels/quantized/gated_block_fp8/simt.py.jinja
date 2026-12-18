@@ -1,15 +1,15 @@
 # flagmega-kernel: gated_block_fp8/simt platform=generic
 {% if render_calls | selectattr("family", "equalto", "gated_block_fp8") | selectattr("weight_encoding", "defined") | selectattr("weight_encoding", "in", ("Q4_0", "Q8_0")) | list %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import small_block_dot as _flagmega_small_block_dot
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import small_block_dot as _flagmega_small_block_dot
 {% endif %}
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% if platform | default("") == "nvidia" %}
 {% set iq4_calls = render_calls | selectattr("family", "equalto", "gated_block_fp8") | selectattr("iq4_xs_dp4a", "defined") | list %}
 {% if iq4_calls | rejectattr("iq4_xs_dp4a_v2", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_iq4_xs_dp4a.py.jinja" %}
+{% include "kernels/_shared/ggml/_iq4_xs_dp4a.py.jinja" %}
 {% endif %}
 {% if iq4_calls | selectattr("iq4_xs_dp4a_v2", "defined") | list %}
-{% include "kernels/quantized/block_fp8/_iq4_xs_dp4a_v2.py.jinja" %}
+{% include "kernels/_shared/ggml/_iq4_xs_dp4a_v2.py.jinja" %}
 {% endif %}
 {% endif %}
 {% set gated_iq4 = true %}
@@ -17,11 +17,11 @@ from flagmega.codegen.triton.renderers.quantized.ggml_quantization import small_
 {% set warps = num_warps | default(4) %}
 {% set use_iq4_tle = platform | default("") == "nvidia" and use_tle | default(false) and warps >= 4 and warps % 4 == 0 %}
 {% if platform | default("") == "ascend" %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import ascend_q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import ascend_q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
 {% else %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
 {% endif %}
-{% include "kernels/quantized/block_fp8/_iq4_xs_simt.py.jinja" %}
+{% include "kernels/_shared/ggml/_iq4_xs_simt.py.jinja" %}
 
 {% for call in render_calls if call.family == "gated_block_fp8" %}
 {{ entry.kernel_decorator(call, prefer_inline=call.iq4_xs_dp4a_v2 | default(false)) }}

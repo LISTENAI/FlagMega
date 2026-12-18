@@ -4,17 +4,22 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
-from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DType, DistributedType, Effect, IRType, Node, RefType, TensorType, TupleType, effect
-from flagmega.ir.distributed_type import SBPBroadCast
-from flagmega.ir.ops.core import OpCost, OpDefinition, ParameterKind, attribute_parameter, input_parameter, op_definition
-from flagmega.ir.ops.nn.attention._dsa_indexer_state import DsaIndexerState
-from flagmega.ir.ops.nn.attention.qwen3_paged_attention import _scalar_bool, _scalar_int
-from flagmega.ir.type_pattern import has_dtype, has_rank, is_ref, is_tensor
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import DistributedType, DType, Effect, IRType, Node, RefType, TensorType, effect
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    ParameterKind,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+)
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPBroadCast
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
 
 def _dsa_broadcast_choices(choices, tensor_indices):
@@ -67,8 +72,8 @@ class DsaIndexer(OpDefinition):
     index_head_dim = attribute_parameter()
     index_n_heads = attribute_parameter()
     index_kpool = attribute_parameter()
-    always_select_tail = attribute_parameter()
-    epsilon = attribute_parameter()
+    always_select_tail = attribute_parameter(default=True)
+    epsilon = attribute_parameter(default=1e-6)
     state_layer_ids = attribute_parameter(default=())
 
     @classmethod
@@ -126,93 +131,6 @@ class DsaIndexer(OpDefinition):
     @classmethod
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> Effect:
         return effect("read_write", "dsa_indexer_state")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        import torch
-        q_flat = cls.q.read(arguments)
-        key = cls.key.read(arguments)
-        gate = cls.gate.read(arguments)
-        weights = cls.weights.read(arguments)
-        state = cls.state.read(arguments)
-        if not isinstance(state, DsaIndexerState):
-            raise EvaluationError("DSA indexer state must evaluate to DsaIndexerState.")
-        if node.attrs.get("state_layer_ids") and tuple(node.attrs["state_layer_ids"]) != state.config.layer_ids:
-            raise EvaluationError("DSA state_layer_ids disagree with the runtime state contract.")
-        layer = _scalar_int(cls.layer_id.read(arguments))
-        advance = _scalar_bool(cls.advance_sequence.read(arguments))
-        d = int(node.attrs["index_head_dim"])
-        heads = int(node.attrs["index_n_heads"])
-        pool = int(node.attrs["index_kpool"])
-        topk = int(node.attrs["index_topk"])
-        eps = float(node.attrs["epsilon"])
-        tokens = q_flat.shape[0]
-        q = q_flat.float().reshape(tokens, heads, d)
-        k = key.float()
-        norm_weight = cls.k_norm_weight.read(arguments).float()
-        norm_bias = cls.k_norm_bias.read(arguments).float()
-        k = (k - k.mean(-1, keepdim=True)) / torch.sqrt(k.var(-1, unbiased=False, keepdim=True) + eps)
-        k = (k * norm_weight + norm_bias).to(key.dtype)
-        gate = gate.to(key.dtype)
-        valid = torch.ones((tokens, 1), dtype=key.dtype, device=key.device)
-        packed = torch.cat((k, gate, valid), dim=-1)
-        base = state.sequence_length
-        state.append(packed, layer_id=layer, advance_sequence=advance)
-        length = base + tokens
-        packed_states = state.history(layer_id=layer, length=length)
-        keys = packed_states[:, :d]
-        gate_scores = packed_states[:, d:2 * d]
-        valid_keys = packed_states[:, -1].bool()
-        first = int(torch.nonzero(valid_keys, as_tuple=False)[0].item()) if bool(valid_keys.any()) else length
-        pool_count = (length - first + pool - 1) // pool if first < length else 0
-        if pool_count:
-            offsets = torch.arange(pool_count * pool, device=key.device).reshape(pool_count, pool)
-            pool_indices = first + offsets
-            safe = pool_indices.clamp(0, max(length - 1, 0))
-            grouped_keys = keys[safe]
-            grouped_gate = gate_scores[safe]
-            grouped_valid = valid_keys[safe] & (pool_indices < length)
-            pool_valid = grouped_valid.all(-1)
-            logits = grouped_gate.float() + cls.compress_ape.read(arguments).float()[None, :, :]
-            logits = logits.masked_fill(~grouped_valid[:, :, None], float("-inf"))
-            probabilities = torch.nan_to_num(torch.softmax(logits, dim=1)).to(keys.dtype)
-            pool_keys = (probabilities * grouped_keys).sum(dim=1)
-            scores = torch.einsum("thd,pd->thp", q.float(), pool_keys.float())
-            scores = torch.relu(scores * (d ** -0.5))
-            index_scores = (weights.float()[:, :, None] * scores).sum(dim=1)
-        else:
-            pool_indices = torch.empty((0, pool), dtype=torch.int64, device=key.device)
-            pool_valid = torch.empty((0,), dtype=torch.bool, device=key.device)
-            index_scores = torch.empty((tokens, 0), dtype=torch.float32, device=key.device)
-        visible = torch.zeros((tokens, length), dtype=torch.bool, device=key.device)
-        positions = base + torch.arange(tokens, device=key.device)
-        visible = (torch.arange(length, device=key.device)[None, :] <= positions[:, None]) & valid_keys[None, :]
-        pool_end = pool_indices[:, -1].clamp(0, max(length - 1, 0)) if pool_count else pool_indices.new_empty((0,))
-        candidates = (visible[:, pool_end] if pool_count else visible.new_empty((tokens, 0)))
-        candidates &= pool_valid[None, :] if pool_count else candidates
-        select = min(topk // pool, index_scores.shape[-1])
-        if select:
-            masked = index_scores.masked_fill(~candidates, torch.finfo(index_scores.dtype).min)
-            selected = torch.topk(masked, select, dim=-1).indices
-            selected_valid = candidates.gather(-1, selected)
-            selected_indices = pool_indices[selected]
-            selected_indices = selected_indices.masked_fill(~selected_valid[..., None], -1).reshape(tokens, -1)
-        else:
-            selected_indices = torch.empty((tokens, 0), dtype=torch.int64, device=key.device)
-        width = topk + (pool - 1 if node.attrs["always_select_tail"] else 0)
-        result = torch.full((tokens, width), -1, dtype=torch.int32, device=key.device)
-        result[:, :min(selected_indices.shape[1], width)] = selected_indices[:, :width].to(torch.int32)
-        if node.attrs["always_select_tail"] and pool > 1:
-            visible_count = visible.sum(-1)
-            tail_count = visible_count.remainder(pool)
-            tail_start = first + visible_count - tail_count
-            offsets = torch.arange(pool - 1, device=key.device)
-            tail = tail_start[:, None] + offsets[None, :]
-            tail_valid = (offsets[None, :] < tail_count[:, None]) & (tail < length)
-            tail = tail.masked_fill(~tail_valid, -1).to(torch.int32)
-            begin = topk
-            result[:, begin:begin + pool - 1] = tail
-        return result
 
     @classmethod
     def cost(cls, node):

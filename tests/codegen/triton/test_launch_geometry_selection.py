@@ -7,11 +7,11 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.programs.execution_programs import plan_execution_programs, selected_task_recipe
-from flagmega.codegen.triton.programs.kernel_dispatch import selected_kernel_nodes
+from flagmega.targets.core.execution_programs import plan_execution_programs, selected_task_recipe
+from flagmega.abi.programs.kernel_dispatch import selected_kernel_nodes
 from flagmega.codegen.triton.selection import TritonTirSelectionPolicy
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.ir.launch_recipe import TASK_LAUNCH_SCHEMA
+from flagmega.ir.schemas.launch_recipe import TASK_LAUNCH_SCHEMA
 from flagmega.selection import apply_plan, override_plan
 from flagmega.targets import NvidiaSm90Target
 

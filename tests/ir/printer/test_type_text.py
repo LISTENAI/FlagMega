@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.printer import il_source
+from flagmega.ir.serde.printer import il_source
 
 
 def _identity_module(value_type: fm.IRType):

@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from flagmega import ir
-from flagmega.ir.execution_mesh import ExecutionMesh
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh
 
 
 TWO_PHASE = "tir.greedy_sample.ascend_two_phase_greedy_argmax"

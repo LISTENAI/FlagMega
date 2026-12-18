@@ -11,11 +11,11 @@ import pytest
 from flagmega import cli, ir
 from flagmega.codegen.triton.candidates.norm.add_norm_stats import AddNormStatsCandidateProvider
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from flagmega.codegen.triton.renderers.norm.norm_q8_sm120_metadata import Sm120NormQ8CandidateProvider
-from flagmega.ir.distributed_inference import broadcast_type
-from flagmega.passes.constants import freeze_constant_islands
-from flagmega.passes.tir.fuse_sm120_norm_q8 import fuse_sm120_norm_q8
-from flagmega.targets.nvidia_sm120 import NvidiaSm120Machine
+from flagmega.codegen.triton.candidates.norm.platforms.nvidia.sm120.norm_q8 import Sm120NormQ8CandidateProvider
+from flagmega.ir.types.distributed_inference import broadcast_type
+from flagmega.passes.core.constants import freeze_constant_islands
+from flagmega.targets.nvidia.sm120.passes.fuse_norm_q8 import fuse_sm120_norm_q8
+from flagmega.targets.nvidia.sm120.target import NvidiaSm120Machine
 
 D = 5120
 OPTIONS = ("--target", "nvidia-sm120", "--placement", "x=1/b", "--bufferize-opt-level", "fast")
@@ -193,7 +193,7 @@ def test_dual_rms_norm_fuses_mixed_activation_types(tmp_path, capsys, monkeypatc
     class DualNorm(ir.Module):
         def forward(self):
             from flagmega.ir import F
-            from flagmega.ir.ops.nn.norm.add_rms_norm_q8_prepare import SCALES, activation_types
+            from flagmega.dialects.quantized.iq4_xs_q8_1.ops.add_rms_norm_q8_prepare import SCALES, activation_types
 
             placement = ir.Placement((1,), "x", "b")
             operands, branches = [], []
@@ -236,7 +236,7 @@ def test_dual_rms_norm_fuses_mixed_activation_types(tmp_path, capsys, monkeypatc
 
 def test_secondary_program_symbols_are_distinct(tmp_path, capsys, monkeypatch):
     from dataclasses import replace
-    from flagmega.rules.neutral._utility import make_node
+    from flagmega.rules.neutral.helpers.utility import make_node
 
     module = NormGraph().build()
     function = module.function_map["main"]

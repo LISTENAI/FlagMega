@@ -145,7 +145,7 @@ def test_device_result_mapping_writes_exact_addresses(tmp_path, shape, lanes, ax
         actual = runtime.run(lhs, rhs)
         torch.cuda.synchronize()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        from flagmega.ir.launch_recipe import TaskLaunchRecipe
+        from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
         recipe = TaskLaunchRecipe.from_data(runtime.codegen['kernels'][0]['launch_recipe'])
         assert recipe.work_size >= prod(physical_shape)
         reports = runtime.resource_report

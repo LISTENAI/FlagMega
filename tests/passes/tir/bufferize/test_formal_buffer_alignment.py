@@ -17,7 +17,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.passes.tir import bind_prim_function_buffers
+from flagmega.passes.tir.lowering.bind_prim_function_buffers import bind_prim_function_buffers
 
 
 def _unary_prim_function(value_type, *, alignment_bytes):

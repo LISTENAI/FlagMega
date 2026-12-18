@@ -4,4 +4,4 @@
     over DRAM (R9700 qkv 31.5 -> 28.4 us/layer). Rows are independent, so values
     are unchanged. W7900 (gfx1100) measured ~1% slower end to end. #}
 {% set qkv_rotate_owner_n_tiles = true %}
-{% include "kernels/matmul/qkv_parallel_linear/platforms/amd/_packed_fused_gemv.py.jinja" %}
+{% include "kernels/matmul/qkv_parallel_linear/platforms/amd/_packed_fused_gemv_body.py.jinja" %}

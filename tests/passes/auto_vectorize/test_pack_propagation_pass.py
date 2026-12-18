@@ -6,7 +6,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.passes import DataflowPass
-from flagmega.rules.ftt.vectorize.propagation import propagation_rules
+from flagmega.dialects.ftt.rules.vectorize.propagation import propagation_rules
 
 
 def test_pack_propagation_reaches_fixpoint_across_two_devectorized_operands():

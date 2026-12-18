@@ -7,7 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.codegen.triton.layout.fusion import fusion_rules
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.rewriter import DataflowPass
+from flagmega.passes.core.rewriter import DataflowPass
 from tests.devices import is_nvidia_sm90
 
 
@@ -62,7 +62,7 @@ def test_exported_cast_is_not_removed_through_its_view():
 
 
 def test_numeric_bit_reinterpretation_is_not_commuted():
-    from flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
+    from flagmega.rules.neutral.algebraic.commute_cast_view import commute_cast_view_rules
 
     class Graph(fm.Module):
 
@@ -78,7 +78,7 @@ def test_numeric_bit_reinterpretation_is_not_commuted():
 
 @pytest.mark.parametrize("kind", ["shared", "nontrailing"])
 def test_cast_with_shared_uses_or_nontrailing_lane_axes_is_not_commuted(kind):
-    from flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
+    from flagmega.rules.neutral.algebraic.commute_cast_view import commute_cast_view_rules
 
     class Graph(fm.Module):
 
@@ -99,7 +99,7 @@ def test_cast_with_shared_uses_or_nontrailing_lane_axes_is_not_commuted(kind):
 
 @pytest.mark.parametrize("source_dtype,target_dtype", [("float32", "bfloat16"), ("bfloat16", "float32")])
 def test_scalar_numeric_cast_commutes_with_lane_grouping_exactly(source_dtype, target_dtype):
-    from flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
+    from flagmega.rules.neutral.algebraic.commute_cast_view import commute_cast_view_rules
 
     class Graph(fm.Module):
 

@@ -5,11 +5,12 @@
 from math import isfinite, prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, broadcast_ir_type, placement_of, tensor_of
-from flagmega.ir.model import DistributedType, NoneType, TupleType, tensor_type
-from flagmega.ir.ops.core import OpDefinition, attribute_parameter, input_parameter, op_definition
-from flagmega.ir.type_pattern import has_rank, is_none, is_tensor
+from flagmega.ir.core.model import DistributedType, NoneType, TupleType, logical_type, tensor_type
+from flagmega.ir.formats.quantized import BLOCK_BYTES, decode_native_rows
+from flagmega.ir.ops.core import OpDefinition, PythonCall, attribute_parameter, input_parameter, op_definition
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import all_broadcast, broadcast_ir_type, placement_of, tensor_of
+from flagmega.ir.types.type_pattern import has_rank, is_none, is_tensor
 
 
 def _broadcast_result(inputs, result):
@@ -59,6 +60,12 @@ def _numpy_sigmoid(value, np):
 
 @op_definition("nn.hc_pre_norm", namespace="nn", functional_name="hc_pre_norm", display_name="NN.HcPreNorm")
 class HcPreNorm(OpDefinition):
+    @classmethod
+    def construct_functional(cls, streams, residual, norm_weight, **kwargs):
+        from flagmega.ir.ops.builtin.none import NoneValue
+
+        return cls.construct(streams, NoneValue.construct() if residual is None else residual, norm_weight, **kwargs)
+
     streams = input_parameter(is_tensor() & has_rank(2))
     residual = input_parameter((is_tensor() & has_rank(2)) | is_none())
     norm_weight = input_parameter(is_tensor())
@@ -100,18 +107,6 @@ class HcPreNorm(OpDefinition):
         return _broadcast_result(inputs, TupleType((streams, output)) if residual else output)
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        streams, residual, weight = arguments
-        attrs = node.attrs
-        updated = streams if residual is None else streams + residual
-        groups = updated.reshape(updated.shape[0], attrs["hc_count"], -1)
-        variance = groups.square().sum(dim=-1, keepdim=True) / groups.shape[-1]
-        normalized = groups * (variance + attrs["epsilon"]).rsqrt()
-        flat = normalized.reshape_as(updated) * (weight.float().reshape(-1, updated.shape[-1]) + attrs["weight_bias"])
-        output = flat.to(context.torch_dtype(attrs["output_dtype"]))
-        return output if residual is None else (updated, output)
-
-    @classmethod
     def materialize_numpy(cls, node, arguments, context):
         streams, residual, weight = arguments
         attrs, np = node.attrs, context.numpy
@@ -127,7 +122,9 @@ class HcPreNorm(OpDefinition):
         return output if residual is None else (updated, output)
 
 
-@op_definition("nn.hc_pre_down_gate", namespace="nn", functional_name="hc_pre_down_gate", display_name="NN.HcPreDownGate")
+@op_definition(
+    "nn.hc_pre_down_gate", namespace="nn", functional_name="hc_pre_down_gate", display_name="NN.HcPreDownGate"
+)
 class HcPreDownGate(OpDefinition):
     down = input_parameter(is_tensor() & has_rank(2))
     up_rank = attribute_parameter()
@@ -155,16 +152,6 @@ class HcPreDownGate(OpDefinition):
             inject = tensor_type("float32", (tokens, rank.fixed_value - up_rank))
             up = TupleType((up, inject))
         return _broadcast_result(inputs, up)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        down, = arguments
-        attrs = node.attrs
-        up_rank = attrs["up_rank"]
-        up = context.torch.nn.functional.silu(down[:, :up_rank] * attrs["down_scale"])
-        if down.shape[1] == up_rank:
-            return up
-        return up, (down[:, up_rank:] * attrs["inject_in_scale"]).sigmoid() * attrs["inject_out_scale"]
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):
@@ -205,13 +192,111 @@ class HcPreCollapse(OpDefinition):
         return _broadcast_result(inputs, tensor_type("float32", (tokens, width // count)))
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        norm, up = arguments
-        shape = (norm.shape[0], node.attrs["hc_count"], -1)
-        return (norm * up.sigmoid()).reshape(shape).sum(dim=1) * node.attrs["stream_scale"]
-
-    @classmethod
     def materialize_numpy(cls, node, arguments, context):
         norm, up = arguments
         shape = (norm.shape[0], node.attrs["hc_count"], -1)
         return (norm * _numpy_sigmoid(up, context.numpy)).reshape(shape).sum(axis=1) * node.attrs["stream_scale"]
+
+
+_HC_COUNT = 4
+_HC_WIDTH = 2048
+_HC_RANK = 256
+_HC_DOWN_TILE = 8
+_HC_UP_TILE = 16
+_HC_PACKED = _HC_COUNT * _HC_WIDTH
+_Q4_BYTES = BLOCK_BYTES["Q4_0"]
+_TILED_U8 = "tiled_transposed"
+_TILED_F16 = "tiled_transposed_f16_codes"
+_TILED_LAYOUTS = (_TILED_U8, _TILED_F16)
+
+
+def _hc_weight_layout(attrs):
+    if attrs["weight_layout"] not in ("legacy", *_TILED_LAYOUTS):
+        raise IRSchemaError("Unsupported packed HC Q4_0 weight layout.")
+    return attrs
+
+
+def _packed_row_bytes(k, layout):
+    return k // 32 * (34 if layout == _TILED_F16 else _Q4_BYTES)
+
+
+class _HcProjection(OpDefinition):
+    @classmethod
+    def python_call(cls, node):
+        call = super().python_call(node)
+        return PythonCall(f"fm.get_definition({cls.op_name!r}).construct", call.positional, call.keywords)
+
+
+def _decode_planar(weight, context, k, tile=None, layout="legacy"):
+    rows = weight.shape[0]
+    groups = k // 32
+    code_count = rows * groups * 16
+    code_bytes = code_count * (2 if layout == _TILED_F16 else 1)
+    codes, scales = weight.flatten().split((code_bytes, rows * groups * 2))
+    if layout == _TILED_F16:
+        codes = (codes.view(context.torch.float16) - 256).to(context.torch.uint8)
+    if tile is not None:
+        codes = codes.reshape(rows // tile, groups, 16, tile).permute(0, 3, 1, 2)
+        scales = scales.reshape(rows // tile, groups, tile, 2).permute(0, 2, 1, 3)
+    blocks = context.torch.cat((scales.reshape(rows, groups, 2), codes.reshape(rows, groups, 16)), dim=2)
+    return decode_native_rows(blocks.flatten(1), "Q4_0")
+
+
+@op_definition("nn.hc_norm_down_gate")
+class HcNormDownGate(_HcProjection):
+    streams = input_parameter(is_tensor())
+    residual = input_parameter(is_tensor() | is_none())
+    norm_weight = input_parameter(is_tensor())
+    down_weight = input_parameter(is_tensor())
+    epsilon = attribute_parameter()
+    weight_bias = attribute_parameter()
+    down_scale = attribute_parameter()
+    weight_layout = attribute_parameter(default="legacy")
+
+    @classmethod
+    def normalize_attrs(cls, attributes):
+        attrs = _finite(super().normalize_attrs(attributes), ("epsilon", "weight_bias", "down_scale"))
+        if attrs["epsilon"] <= 0:
+            raise IRSchemaError("HC RMS epsilon must be positive.")
+        return _hc_weight_layout(attrs)
+
+    @classmethod
+    def infer_type(cls, inputs, attrs):
+        streams, residual, weight, down = (logical_type(node.type) for node in inputs)
+        packed = tensor_type("float32", (1, _HC_PACKED))
+        rows = down.shape[0].value if down.rank == 2 else None
+        if (streams != packed or residual not in (packed, NoneType())
+                or any(not dim.is_fixed for dim in weight.shape)
+                or prod(dim.fixed_value for dim in weight.shape) != _HC_PACKED
+                or weight.dtype not in (DType.FLOAT32, DType.BFLOAT16)
+                or rows not in (_HC_RANK, _HC_RANK + _HC_COUNT)
+                or down != tensor_type("uint8", (rows, _packed_row_bytes(_HC_PACKED, attrs["weight_layout"])))):
+            raise IRSchemaError("HC normalization and down projection require the packed single-row decode ABI.")
+        fields = [packed, tensor_type("float32", (1, _HC_RANK))]
+        if rows > _HC_RANK:
+            fields.append(tensor_type("float32", (1, _HC_COUNT)))
+        if residual == packed:
+            fields.append(packed)
+        return _broadcast_result(inputs, TupleType(tuple(fields)))
+
+
+@op_definition("nn.hc_up_collapse")
+class HcUpCollapse(_HcProjection):
+    norm_x = input_parameter(is_tensor())
+    head = input_parameter(is_tensor())
+    up_weight = input_parameter(is_tensor())
+    stream_scale = attribute_parameter()
+    weight_layout = attribute_parameter(default="legacy")
+
+    @classmethod
+    def normalize_attrs(cls, attributes):
+        return _hc_weight_layout(_finite(super().normalize_attrs(attributes), ("stream_scale",)))
+
+    @classmethod
+    def infer_type(cls, inputs, attrs):
+        norm, head, weight = (logical_type(node.type) for node in inputs)
+        if (norm != tensor_type("float32", (1, _HC_PACKED))
+                or head != tensor_type("float32", (1, _HC_RANK))
+                or weight != tensor_type("uint8", (_HC_PACKED, _packed_row_bytes(_HC_RANK, attrs["weight_layout"])))):
+            raise IRSchemaError("HC up projection and collapse require the packed single-row decode ABI.")
+        return _broadcast_result(inputs, tensor_type("float32", (1, _HC_WIDTH)))

@@ -3,8 +3,7 @@
 
 from flagmega import ir as fm
 from flagmega.ir.bufferization import AliasKind
-from flagmega.ir.ops.ftt.add_norm_stats import (
-    AddNormStats, )
+from flagmega.dialects.ftt.ops.add_norm_stats import AddNormStats
 
 
 def _module_with_live_root_behind_a_dead_view():

@@ -17,12 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_glu_wpr import q8_prepare_w8
-from flagmega.codegen.triton.renderers.norm.norm_q8_sm120 import (
-    add_norm_stats_sm120_fast,
-    add_rms_norm_q8_sm120,
-    norm_apply_q8_sm120,
-)
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.glu_wpr import q8_prepare_w8
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.norm_q8 import add_norm_stats_sm120_fast, add_rms_norm_q8_sm120, norm_apply_q8_sm120
 
 D = 5120
 EPS = 9.999999974752427e-07

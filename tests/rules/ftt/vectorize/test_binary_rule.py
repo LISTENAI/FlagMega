@@ -6,7 +6,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.rules.ftt.vectorize import VectorizeBinary
+from flagmega.dialects.ftt.rules.vectorize import VectorizeBinary
 
 
 @pytest.mark.parametrize("op", ["math.add", "math.mul"])

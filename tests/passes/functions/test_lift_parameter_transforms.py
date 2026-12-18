@@ -8,7 +8,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 from flagmega.passes.functions import lift_parameter_constant_transforms
 
 

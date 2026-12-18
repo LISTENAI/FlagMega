@@ -5,7 +5,12 @@
 from math import log, prod, sqrt
 
 from flagmega.codegen.triton.families.static_tensor import (
-    FUSED_TENSOR_FAMILIES, _ceil, _column_tile, _head_tile, _pow2, task_count,
+    FUSED_TENSOR_FAMILIES,
+    _ceil,
+    _column_tile,
+    _head_tile,
+    _pow2,
+    task_count,
 )
 from flagmega.errors import CodegenError
 
@@ -115,8 +120,18 @@ def static_tensor_call(raw):
         oh, ow, oc = out
         factor = attrs["factor"]
         temporal = attrs["temporal_factor"]
-        fields.update(tile=params.get("elements_per_cta", 128), w=w, c=c, oh=oh, ow=ow, oc=oc, factor=factor, temporal=temporal,
-                      subpixel=attrs["channels"] is not None, repeats=oc * temporal * factor**2 // c)
+        fields.update(
+            tile=params.get("elements_per_cta", 128),
+            w=w,
+            c=c,
+            oh=oh,
+            ow=ow,
+            oc=oc,
+            factor=factor,
+            temporal=temporal,
+            subpixel=attrs["channels"] is not None,
+            repeats=oc * temporal * factor**2 // c,
+        )
     if family in ("block_scaled_fp4_matmul", "dense_projection", "causal_conv_frame"):
         tile_elements = params.get("bm", 16) * params.get("bn", 32)
     elif family in ("row_normalize", "sequence_attention", "timestep_features"):
@@ -167,9 +182,22 @@ def fused_tensor_fields(family, input_shapes, pointers, output_shapes, results, 
             block_q = block_k = _head_tile(max(hq, hk))
         else:
             block_q, block_k = _head_tile(hq), _head_tile(hk)
-        fields.update(key=pointers[1], q_weight=pointers[2], k_weight=pointers[3], table=pointers[4],
-                      paired=attrs["interleaved"] and pair_aligned, hq=hq, hk=hk, block_q=block_q, block_k=block_k, half=width // 2, half_tile=_pow2(width // 2),
-                      tiles_q=_ceil(hq, block_q), tiles_k=_ceil(hk, block_k), split=split)
+        fields.update(
+            key=pointers[1],
+            q_weight=pointers[2],
+            k_weight=pointers[3],
+            table=pointers[4],
+            paired=attrs["interleaved"] and pair_aligned,
+            hq=hq,
+            hk=hk,
+            block_q=block_q,
+            block_k=block_k,
+            half=width // 2,
+            half_tile=_pow2(width // 2),
+            tiles_q=_ceil(hq, block_q),
+            tiles_k=_ceil(hk, block_k),
+            split=split,
+        )
         tile_elements = width * (max(block_q, block_k) if split else hq + hk)
     elif family == "gated_residual_norm_scale":
         fields.update(update_ptr=pointers[1], gate=pointers[2], scale=pointers[3], tile=_pow2(width))

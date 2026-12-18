@@ -5,9 +5,11 @@
 from types import SimpleNamespace
 
 import pytest
-from flagmega.runtime import module as runtime_module
-from flagmega.runtime import tensor_descriptor
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.programs import call_graph_runtime
+from flagmega.runtime.backends.triton import runtime as triton_runtime
+from flagmega.runtime.core import module as runtime_module
+from flagmega.runtime.entries import tensor_descriptor
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
 from .helpers import single_spec
 
@@ -22,8 +24,8 @@ def test_prepared_pool_descriptors_do_not_rematerialize_per_launch(monkeypatch, 
         prepared_arguments.append(arguments)
         return SimpleNamespace(launch=lambda *args, stream=None: launches.append((args, stream)))
 
-    monkeypatch.setattr(runtime_module, "verify_buffer_plan", lambda module: object())
-    monkeypatch.setattr(runtime_module, "prepare_jit_kernel", prepare)
+    monkeypatch.setattr(call_graph_runtime, "verify_buffer_plan", lambda module: object())
+    monkeypatch.setattr(triton_runtime, "prepare_jit_kernel", prepare)
     specs = [single_spec(name=f"pool_{i}", source="weights") for i in range(pool_count)]
     if has_external_descriptor:
         specs.insert(1, single_spec(name="external", source="source"))

@@ -10,7 +10,7 @@ import torch
 import triton as tr
 
 from flagmega.artifacts.source_layout import nvfp4_bank_tables
-from flagmega.evaluator.routed_experts import gather, ordered_combine, project_nvfp4
+from flagmega.evaluator.math_ref.quantized.routed_experts import gather, ordered_combine, project_nvfp4
 from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout
 
 
@@ -74,10 +74,10 @@ def test_nvfp4_bank_cpu_reference():
 def test_nvfp4_bank_mapped_gather_and_gemv(tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires NVIDIA SM120")
-    from flagmega.codegen.triton.renderers.moe.routed_kernels import (
+    from flagmega.runtime.backends.triton.kernels.portable.routed_experts import (
         gather_mapped_experts, routed_combine, routed_project_nvfp4,
     )
-    from flagmega.runtime.source_rdata import (
+    from flagmega.runtime.memory.source_rdata import (
         _MappedBankPointer, _PinnedBankArena, _ReadonlyRegistrationUnsupported, _RegisteredFile,
     )
     import hashlib
@@ -173,7 +173,7 @@ def test_nvfp4_bank_mapped_gather_and_gemv(tmp_path):
     ],
 )
 def test_preactivated_nvfp4_uses_multirow_tiles(family, inputs, output, expected, block_k):
-    from flagmega.codegen.triton.renderers.moe.routed import _launch
+    from flagmega.abi.programs.routed_experts import routed_launch as _launch
 
     inputs = {**inputs, "ids": (1, 8), "expert_offsets": (40, 256, 2), "stage_base": (8 * 1736704,)}
     grid, constants = _launch(family, {"layer_id": 0, "preactivated": True}, inputs, output, {"vectorized": True})
@@ -185,10 +185,10 @@ def test_preactivated_nvfp4_uses_multirow_tiles(family, inputs, output, expected
 def test_nvfp4_hit_and_miss_routes_match_serial_projection():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires NVIDIA SM120")
-    from flagmega.codegen.triton.renderers.moe.routed_kernels import (
+    from flagmega.runtime.backends.triton.kernels.portable.routed_experts import (
         gather_mapped_experts, plan_expert_cache, routed_project_nvfp4,
     )
-    from flagmega.runtime.expert_cache import cache_tables
+    from flagmega.runtime.memory.expert_cache import cache_tables
 
     _, _, _, weights, ids, _, x, _ = make_case()
     layout = NVFP4ExpertLayout(1, 9, 8, 2048, 512, 8)
@@ -241,8 +241,8 @@ def test_nvfp4_hit_and_miss_routes_match_serial_projection():
 @pytest.mark.gpu
 def test_consecutive_fp32_route_reduction_in_gated_inject():
     import torch
-    from flagmega.codegen.triton.renderers.moe.routed_kernels import routed_combine
-    from flagmega.codegen.triton.renderers.residual.gated_residual_inject import gated_residual_inject
+    from flagmega.runtime.backends.triton.kernels.portable.routed_experts import routed_combine
+    from flagmega.runtime.backends.triton.kernels.portable.residual_inject import gated_residual_inject
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires SM120")

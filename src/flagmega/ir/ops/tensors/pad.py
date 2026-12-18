@@ -4,14 +4,21 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType, IRType, Node, tensor_type
-from ._shape_transform import inverse_unchanged_axes, preserve_unchanged_axes
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.core.model import DistributedType, IRType, Node, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
+from flagmega.ir.ops.tensors.shape_transform import inverse_unchanged_axes, preserve_unchanged_axes
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("tensors.pad", namespace="tensors", functional_name="pad", display_name="Tensors.Pad")
@@ -19,7 +26,7 @@ class Pad(OpDefinition):
     const_evaluable = True
     numpy_materializable = True
     value = input_parameter(is_tensor())
-    pad_end = attribute_parameter()
+    pad_end = attribute_parameter(positional=True)
     pad_value = attribute_parameter(default=0.0)
 
     @classmethod
@@ -46,7 +53,7 @@ class Pad(OpDefinition):
             raise IRSchemaError(f"F.tensors.pad expected {value_type.rank} pad values, got {len(pads)}.")
         output = tensor_type(
             value_type.dtype,
-            tuple(dimension + pad for dimension, pad in zip(value_type.shape, pads)),
+            tuple(dimension + pad for dimension, pad in zip(value_type.shape, pads, strict=True)),
             layout=value_type.layout,
         )
         return preserve_unchanged_axes(source_type, output)
@@ -54,19 +61,6 @@ class Pad(OpDefinition):
     @classmethod
     def infer_distributed_input_types(cls, output_type, input_types, attrs):
         return inverse_unchanged_axes(output_type, tensor_of(input_types[0]))
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        value_type = tensor_of(context.types[cls.value.read(node.inputs)])
-        pads = tuple(int(item) for item in node.attrs["pad_end"])
-        output_shape = list(value.shape)
-        for axis, pad in enumerate(pads):
-            output_shape[axis] += pad
-        output = value.new_full(tuple(output_shape), node.attrs["pad_value"])
-        slices = tuple(slice(0, int(value.shape[axis])) for axis in range(value_type.rank))
-        output[slices] = value
-        return output
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

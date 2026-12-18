@@ -352,17 +352,17 @@ def test_render_refuses_to_write_the_run_state(harness, capsys, worker_work) -> 
     h = _two_loops(harness)
     figures.collect(h.work)
     source = figures.figures_dir(h.work) / "sources" / "comparison.json"
-    frozen = (h.work / "optimize" / "task.frozen.yaml").read_text(encoding="utf-8")
+    frozen = (h.work / ".local" / "optimize" / "task.frozen.yaml").read_text(encoding="utf-8")
     for target in (
-        h.work / "optimize" / "state" / "run.json",
-        h.work / "optimize" / "jobs" / "j-1" / "result.json",
-        h.work / "optimize" / "task.frozen.yaml",
+        h.work / ".local" / "optimize" / "state" / "run.json",
+        h.work / ".local" / "optimize" / "jobs" / "j-1" / "result.json",
+        h.work / ".local" / "optimize" / "task.frozen.yaml",
     ):
         code = cli.main(["opt", "figures", "render", "--source", str(source), "--output", str(target)])
         assert code == 40, target
         assert "would write the run state" in capsys.readouterr().err
     assert state_mod.load_state(h.work) is not None
-    assert (h.work / "optimize" / "task.frozen.yaml").read_text(encoding="utf-8") == frozen
+    assert (h.work / ".local" / "optimize" / "task.frozen.yaml").read_text(encoding="utf-8") == frozen
 
 
 def test_render_refuses_a_symlinked_run_state(harness, capsys, tmp_path) -> None:
@@ -370,7 +370,7 @@ def test_render_refuses_a_symlinked_run_state(harness, capsys, tmp_path) -> None
     figures.collect(h.work)
     source = figures.figures_dir(h.work) / "sources" / "comparison.json"
     outside = tmp_path / "outside"
-    outside.symlink_to(h.work / "optimize" / "state", target_is_directory=True)
+    outside.symlink_to(h.work / ".local" / "optimize" / "state", target_is_directory=True)
 
     code = cli.main(
         ["opt", "figures", "render", "--source", str(source), "--output", str(outside / "run.json")]
@@ -516,7 +516,7 @@ def test_publish_writes_a_movable_self_contained_bundle(harness, tmp_path, worke
 
 def test_publish_refuses_to_write_the_run_state(harness) -> None:
     h = _two_loops(harness)
-    for output in (h.work / "optimize" / "state", h.work / "optimize" / "jobs" / "figures"):
+    for output in (h.work / ".local" / "optimize" / "state", h.work / ".local" / "optimize" / "jobs" / "figures"):
         with pytest.raises(FigureError, match="run state"):
             figures.publish(h.work, output)
 

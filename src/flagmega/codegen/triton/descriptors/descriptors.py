@@ -52,7 +52,7 @@ def coalesce_dense_weight_groups(
     cursor = first_offset
     row_cursor = 0
     row_layout: dict[str, dict[str, int]] = {}
-    for role, member, shape in zip(role_names, members, shapes):
+    for role, member, shape in zip(role_names, members, shapes, strict=True):
         member_nbytes = int(member["member_nbytes"])
         stride = int(member["stride"])
         if stride != member_nbytes:

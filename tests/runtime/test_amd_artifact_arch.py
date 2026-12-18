@@ -10,7 +10,7 @@ load time instead of failing later at JIT / launch.
 import pytest
 
 from flagmega.errors import RuntimeContractError
-from flagmega.runtime.module import _validate_artifact_device
+from flagmega.runtime.core.module import _validate_artifact_device
 
 
 class _Props:

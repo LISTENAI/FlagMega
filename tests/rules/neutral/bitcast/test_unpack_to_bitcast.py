@@ -6,7 +6,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.neutral.unpack_to_bitcast import unpack_to_bitcast_rule
+from flagmega.rules.neutral.algebraic.rewrite_unpack_to_bitcast import unpack_to_bitcast_rule
 
 
 class _UnpackLastAxis(fm.Module):

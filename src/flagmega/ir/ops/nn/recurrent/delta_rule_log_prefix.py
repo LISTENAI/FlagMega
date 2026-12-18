@@ -11,11 +11,18 @@ not a bitwise oracle for a target's approximate log2 instruction.
 import math
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType, SBP, tensor_type
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.ir.core.model import SBP, DistributedType, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition("nn.delta_rule_log_prefix", namespace="nn", functional_name="delta_rule_log_prefix",
@@ -64,39 +71,22 @@ class DeltaRuleLogPrefix(OpDefinition):
         return result
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        return delta_rule_log_prefix(cls.alpha.read(arguments), block_size=node.attrs["block_size"],
-                                     scan_group_size=node.attrs["scan_group_size"], epsilon=node.attrs["epsilon"],
-                                     log2_mode=node.attrs["log2_mode"],
-                                     torch=context.torch)
-
-    @classmethod
     def cost(cls, node):
         return OpCost(bytes_written=tensor_nbytes(tensor_of(node.type)),
                       notes=("block-local-grouped-log2-scan", "fp32-addition-tree"))
 
 
-def delta_rule_log_prefix(alpha, *, block_size=64, scan_group_size=32, epsilon=1e-10,
-                          log2_mode="fast", torch):
-    from flagmega.evaluator.cuda_log_math import log2
-    tokens, heads = alpha.shape
-    blocks = (tokens + block_size - 1) // block_size
-    values = alpha.new_ones((blocks * block_size, heads))
-    values[:tokens] = alpha
-    # Padding has log decay zero, including when epsilon is large enough to
-    # change log2(1 + epsilon); it is not an extra recurrence step.
-    valid = torch.arange(blocks * block_size, device=alpha.device) < tokens
-    values = torch.where(valid[:, None], log2(values + epsilon, mode=log2_mode, torch=torch), 0)
-    values = values.reshape(blocks, block_size, heads).transpose(1, 2)
-    groups = values.reshape(blocks, heads, block_size // scan_group_size, scan_group_size)
-    distance = 1
-    while distance < scan_group_size:
-        groups = torch.cat((groups[..., :distance], groups[..., distance:] + groups[..., :-distance]), dim=-1)
-        distance *= 2
-    groups = groups.clone()
-    for group in range(1, block_size // scan_group_size):
-        groups[..., group, :] += groups[..., group - 1, -1:]
-    return groups.reshape(blocks, heads, block_size).contiguous()
+def delta_rule_log_prefix(alpha, *, block_size=64, scan_group_size=32, epsilon=1e-10, log2_mode='fast', torch):
+    from flagmega.ir.ops.core import get_evaluation_helper
+
+    return get_evaluation_helper("delta_rule_log_prefix")(
+        alpha,
+        block_size=block_size,
+        scan_group_size=scan_group_size,
+        epsilon=epsilon,
+        log2_mode=log2_mode,
+        torch=torch,
+    )
 
 
 __all__ = ["DeltaRuleLogPrefix"]

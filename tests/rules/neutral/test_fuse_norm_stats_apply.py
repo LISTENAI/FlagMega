@@ -6,8 +6,8 @@ from dataclasses import replace
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.graph.norm.norm_stats import fuse_norm_stats_apply
-from flagmega.passes.rewriter import DataflowPass
+from flagmega.passes.graph.norm.form_norm_stats import fuse_norm_stats_apply
+from flagmega.passes.core.rewriter import DataflowPass
 from flagmega.rules.neutral import decompose_rms_norm_rule
 
 

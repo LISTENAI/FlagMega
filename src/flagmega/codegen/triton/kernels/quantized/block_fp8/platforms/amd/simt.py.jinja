@@ -3,5 +3,5 @@
     per-group scales, one reduction per tile) instead of the generic
     per-element dequant; every other block-FP8 path is the generic one. #}
 {% set block_fp8_simt_platform = "amd" %}
-{% set block_fp8_native_gguf_helpers = "kernels/quantized/block_fp8/platforms/amd/_native_gguf_linear.py.jinja" %}
+{% set block_fp8_native_gguf_helpers = "kernels/_shared/ggml/platforms/amd/_native_gguf_linear.py.jinja" %}
 {% include "kernels/quantized/block_fp8/simt.py.jinja" %}

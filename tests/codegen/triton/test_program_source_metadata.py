@@ -12,7 +12,7 @@ from flagmega.codegen.triton import render_triton_package
 from flagmega.artifacts import write_artifact
 from flagmega.errors import ArtifactError
 from flagmega.runtime import load
-from flagmega.runtime.kernel_programs import verified_kernel_programs
+from flagmega.runtime.programs.kernel_programs import verified_kernel_programs
 
 
 def _program_metadata(path):
@@ -56,26 +56,24 @@ def test_scoped_source_metadata_remains_exactly_verified(tmp_path, corruption):
         verified_kernel_programs(runtime.codegen, runtime.kernels, module)
 
 
-def test_v1_full_metadata_keeps_jit_identity_and_runtime_verification(tmp_path, monkeypatch):
-    from flagmega.codegen.triton import renderer
-    from flagmega.codegen.triton.programs.program_sources import LEGACY_PROGRAM_SOURCE_LAYOUT
+def test_v1_program_source_layout_is_rejected(tmp_path):
+    import json
+
+    from flagmega.artifacts import load_artifact
+    from flagmega.cli import main
 
     module = compile_pair("tir.dense_matmul.packed_k_major_mma")
-    scoped = load(write_artifact(module, tmp_path / "scoped", target="nvidia-sm90", emit_executable=True))
-    original = renderer.render_program_source_files
+    root = write_artifact(module, tmp_path / "scoped", target="nvidia-sm90", emit_executable=True)
+    runtime = load(root)
+    assert len(verified_kernel_programs(runtime.codegen, runtime.kernels, module)) == 2
 
-    def legacy(descriptor, version, render, destination, source):
-
-        def full_metadata(context, version):
-            return render({**context, "kernels": descriptor["kernels"]}, version)
-
-        result = original(descriptor, version, full_metadata, destination, source)
-        return {**result, "program_source_layout": LEGACY_PROGRAM_SOURCE_LAYOUT}
-
-    monkeypatch.setattr(renderer, "render_program_source_files", legacy)
-    full = load(write_artifact(module, tmp_path / "full", target="nvidia-sm90", emit_executable=True))
-    assert [kernel.cache_key for kernel in full.kernels] == [kernel.cache_key for kernel in scoped.kernels]
-    assert len(verified_kernel_programs(full.codegen, full.kernels, module)) == 2
-    declared_v1 = {**scoped.codegen, "program_source_layout": LEGACY_PROGRAM_SOURCE_LAYOUT}
-    with pytest.raises(ArtifactError, match="launch resources"):
-        verified_kernel_programs(declared_v1, scoped.kernels, module)
+    path = root / "artifact.json"
+    manifest = json.loads(path.read_text())
+    manifest["codegen"]["program_source_layout"] = "flagmega.triton-program-sources/v1"
+    path.write_text(json.dumps(manifest))
+    message = "Unsupported Triton program source layout"
+    with pytest.raises(ArtifactError, match=message):
+        load_artifact(root)
+    with pytest.raises(ArtifactError, match=message):
+        verified_kernel_programs(manifest["codegen"], runtime.kernels, module)
+    assert main(["artifact", "verify", str(root), "--json"]) == 50

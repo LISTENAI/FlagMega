@@ -6,9 +6,7 @@ from itertools import combinations
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import SBPBroadCast, SBPSplit, local_tensor_type
-from flagmega.ir.model import SBP, DistributedType, DType, TensorType, TupleType, VectorType, tensor_type
+from flagmega.ir.core.model import SBP, DistributedType, DType, TensorType, TupleType, VectorType, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -18,7 +16,9 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPBroadCast, SBPSplit, local_tensor_type
+from flagmega.ir.types.type_pattern import is_tensor
 
 _NO_LANES = ((),) * 6
 
@@ -179,18 +179,6 @@ class KdaInputProjection(OpDefinition):
             return ()
         return (tuple(_typed(t, placement, head, 0 if 1 <= i <= 4 else None)
                       for i, t in enumerate(logical_input_types)),)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments).reshape(1, -1).float()
-        results = []
-        for weight, field, lanes in zip(arguments[1:], node.type.fields, node.attrs.get("output_lanes", _NO_LANES), strict=True):
-            # The evaluator's FP32 projection keeps the sole BF16 boundary at
-            # the result. Packed types reshape that already rounded result.
-            result = (value @ weight.reshape(-1, value.shape[-1]).float().T).bfloat16()
-            shape = tuple(dim.fixed_value for dim in tensor_of(field).shape)
-            results.append(result.reshape(*shape, *lanes))
-        return tuple(results)
 
     @classmethod
     def cost(cls, node):

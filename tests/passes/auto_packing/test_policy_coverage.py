@@ -1,7 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-from flagmega.rules.ftt.packing import FttPackingPolicy
+from flagmega.dialects.ftt.rules.promote_packing import FttPackingPolicy
 
 
 def test_pyftt_packing_policy_catalog_covers_every_represented_rule_family():

@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """Mixed execution domains retain fork/join lifetimes, launches and graphs."""
+from tests.compiler_host import compiler_for_target
+
 from copy import deepcopy
 from dataclasses import replace
 import importlib.util
@@ -9,13 +11,13 @@ import pytest
 from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.codegen.triton import render_triton_package
-from flagmega.codegen.triton.programs.execution_programs import plan_execution_programs
-from flagmega.codegen.triton.programs.kernel_dispatch import selected_kernel_nodes
+from flagmega.targets.core.execution_programs import plan_execution_programs
+from flagmega.abi.programs.kernel_dispatch import selected_kernel_nodes
 from flagmega.compiler import Compiler
 from flagmega.errors import ArtifactError
 from flagmega.runtime import load
-from flagmega.runtime.kernel_programs import verified_kernel_programs
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagmega.runtime.programs.kernel_programs import verified_kernel_programs
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 from flagmega.targets import NvidiaSm90Target, NvidiaSm120Target
 from tests.devices import is_nvidia_sm90
 
@@ -33,8 +35,7 @@ def test_sm90_splits_single_owner_q6_k_gemv(tmp_path):
             tail = fm.F.math.add(gemv, gemv, name='tail')
             self.function('main', (value, weight, scale), (tail,))
 
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target().with_placement(fm.Placement((1,), 'x', 'b'))
+    compiler = compiler_for_target(NvidiaSm90Target().with_placement(fm.Placement((1,), 'x', 'b')))
     module = compiler.compile(Graph(
         dialect='nn', stage='imported', entry='main',
         metadata={'execution_mesh': (1,), 'tokens_per_call': 1}).build()).module
@@ -60,9 +61,8 @@ def test_ordinary_decode_fuses_compatible_single_cta_entry_calls(tmp_path):
             tail = fm.F.math.add(middle, value, name='tail', metadata={'kernel_num_warps': 8})
             self.function('main', (value,), (tail,))
 
-    compiler = Compiler()
-    compiler.target = NvidiaSm120Target().with_placement(fm.Placement((1,), 'x', 'b'))
-    compiler.target.ordinary_decode = True
+    options = replace(NvidiaSm120Target().options, placements=(fm.Placement((1,), 'x', 'b'),))
+    compiler = compiler_for_target(NvidiaSm120Target(options=options, ordinary_decode=True))
     module = compiler.compile(Graph(dialect='nn', stage='imported', entry='main').build()).module
     fm.verify_module(module)
     package = render_triton_package(module, tmp_path)
@@ -118,8 +118,7 @@ def compile_mesh_fork():
                           for request, dependencies in zip(requests, parents, strict=True))
                 })
 
-    compiler = Compiler()
-    compiler.target = Target()
+    compiler = compiler_for_target(Target())
     return compiler.compile(Graph(dialect='nn', stage='imported', entry='main').build()).module
 
 

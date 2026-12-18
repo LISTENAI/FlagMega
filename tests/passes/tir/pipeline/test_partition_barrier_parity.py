@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from flagmega import ir as fm
 from flagmega.ir.tir import Barrier
-from flagmega.passes.tir.transfer_pipeline_regions import _build_producer
+from flagmega.passes.tir.lowering.lower_transfer_pipeline_regions import _build_producer
 
 
 def _barriers(body):

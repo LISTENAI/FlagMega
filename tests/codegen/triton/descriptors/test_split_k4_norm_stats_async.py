@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """Normal typed split-K4 projection epilogue with a published owned LHS."""
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 from flagmega import ir as fm
@@ -44,8 +46,7 @@ def test_normal_split_k4_async_norm_stats_preserves_projection_boundary(tmp_path
                 functions=(fm.Function("main", ("value", "rhs", "addend"), ("result", )), ),
                 metadata={"auto_distribution": {"placement": lhs.type.placement.to_data()}}))
 
-    compiler = Compiler()
-    compiler.target = target
+    compiler = compiler_for_target(target)
     proposed = compiler.run_stage(module, "propose-tir").module
     point = next(p for p in proposed.selection_points if p.id == "tir.result")
     assert [c.id for c in point.candidates] == [name]

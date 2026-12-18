@@ -69,6 +69,6 @@ def test_partial_broadcast_policies_are_not_treated_as_replicated():
         partial=fm.SBP.partial((0, )),
     )
 
-    from flagmega.ir.distributed_inference import all_broadcast
+    from flagmega.ir.types.distributed_inference import all_broadcast
 
     assert not all_broadcast(partial)

@@ -102,3 +102,36 @@ def test_qwen4_registry_supports_full_model_decode(model_type):
     spec = importer_registry.resolve({"model_type": model_type}, full_model=True)
     assert spec.name == "qwen4_moe"
     assert "decode-1" in spec.execution_modes
+
+
+def test_execution_modes_extend_registry_and_cli(monkeypatch):
+    from flagmega import cli
+    from flagmega.importer.core.model import register_builtin_importers
+    from flagmega.importer.core.registry import EXECUTION_MODES
+
+    registry = ModelImporterRegistry()
+    register_builtin_importers(registry)
+    assert [spec.name for spec in registry.specs] == [spec.name for spec in importer_registry.specs]
+    for actual, expected in zip(registry.specs, importer_registry.specs, strict=True):
+        assert actual.architectures == expected.architectures
+        assert actual.model_types == expected.model_types
+        assert actual.execution_modes == expected.execution_modes
+    assert registry.execution_modes == tuple(sorted(EXECUTION_MODES))
+    registry.register_execution_mode("external-step")
+    spec = registry.register(ModelImporterSpec(
+        "unit", frozenset(), frozenset({"unit"}), _layer, execution_modes=frozenset({"unit-step"}),
+    ))
+    assert registry.execution_modes == tuple(sorted((*EXECUTION_MODES, "external-step", "unit-step")))
+    assert registry.resolve({"model_type": "unit"}, full_model=False) is spec
+    monkeypatch.setattr(cli, "importer_registry", registry)
+    for command in ("import", "compile"):
+        argv = [command, "--model", "checkpoint", "--mode", "unit-step", "--output", "out"]
+        if command == "compile":
+            argv.extend(["--target", "nvidia-sm90"])
+        assert cli._parser().parse_args(argv).mode == "unit-step"
+
+
+@pytest.mark.parametrize("mode", ["", "Uppercase", "-leading", "with space", "under_score", 17])
+def test_importer_spec_rejects_invalid_execution_mode(mode):
+    with pytest.raises(ImporterError, match="canonical identifiers"):
+        ModelImporterSpec("unit", frozenset(), frozenset({"unit"}), _layer, execution_modes=[mode])

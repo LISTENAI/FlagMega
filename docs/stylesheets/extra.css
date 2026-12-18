@@ -1,0 +1,56 @@
+.md-typeset .review-cards > ul > li,
+.md-typeset .review-figure {
+  background: var(--md-code-bg-color);
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.5rem;
+}
+
+.md-typeset .review-cards > ul > li {
+  padding: 1rem;
+}
+
+.md-typeset .review-figure {
+  display: block;
+  max-width: none;
+  margin: 1rem 0 1.5rem;
+  padding: 0.75rem;
+}
+
+.md-typeset .review-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #fff;
+  border-radius: 0.25rem;
+}
+
+.md-typeset .review-figure figcaption {
+  max-width: none;
+  margin: 0.7rem 0.25rem 0.25rem;
+  color: var(--md-default-fg-color--light);
+  text-align: start;
+  font-size: 0.75rem;
+  font-style: normal;
+}
+
+.md-typeset table:not([class]) th,
+.md-typeset table:not([class]) td {
+  padding: 0.55em 0.8em;
+  vertical-align: top;
+}
+
+.md-typeset details.note > summary {
+  overflow-wrap: anywhere;
+}
+
+.md-typeset .mermaid {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+@media screen and (min-width: 76.25em) {
+  .md-grid {
+    max-width: 78rem;
+  }
+}

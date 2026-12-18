@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.errors import ImporterError
+from flagmega.errors import ImporterError, StageError
 from flagmega.importer import apply_numerical_profile, import_model
 from flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
 from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import GatedDeltaNetRecurrentCore
@@ -17,7 +17,7 @@ from tests.importer.qwen3_5_moe.helpers import checkpoint
 def test_prefill_norm_parameter_rounding_survives_decomposition():
     import torch
     from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-    from flagmega.passes.target_independent import decompose_complex_ops
+    from flagmega.passes.core.target_independent import decompose_complex_ops
 
     module = import_model(checkpoint(), numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3, mode="prefill", num_tokens=32)
     rounded = next(n for n in module.nodes if n.id.endswith("recurrent.norm_weight_bf16"))
@@ -235,8 +235,8 @@ def test_wide_residual_and_moe_additions_follow_independent_arithmetic():
     torch = pytest.importorskip("torch")
     from flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
     from flagmega.importer import Qwen35MoeImporter
-    from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
-    from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
+    from flagmega.runtime.states.gdn import create_gdn_state
+    from flagmega.runtime.states.paged_attention import create_paged_attention_state
     source = checkpoint(with_values=True)
     importer = Qwen35MoeImporter(source)
     module = apply_numerical_profile(importer.import_module(), VLLM_AE10_INDUCTOR_LEVEL3)
@@ -254,3 +254,10 @@ def test_wide_residual_and_moe_additions_follow_independent_arithmetic():
         moe = module.node_map[name + "_moe_output"]
         expected_moe = trace[moe.inputs[0]].float() + trace[moe.inputs[1]].float()
         torch.testing.assert_close(trace[name + "_output"], residual + expected_moe, rtol=0, atol=0)
+
+
+def test_numerical_profile_requires_open_constants():
+    module = import_model(checkpoint())
+    frozen = replace(module, metadata={**module.metadata, "constant_phase": "frozen"})
+    with pytest.raises(StageError, match="requires constants_open IR"):
+        apply_numerical_profile(frozen, VLLM_AE10_INDUCTOR_LEVEL3)

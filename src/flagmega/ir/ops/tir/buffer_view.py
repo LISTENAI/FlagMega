@@ -2,32 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Typed alias of an already planned physical buffer span."""
 
-from typing import Mapping, Sequence
-
-from flagmega.errors import IRSchemaError, IRVerificationError
+from collections.abc import Mapping, Sequence
 from functools import reduce
 from operator import mul
 
-from flagmega.ir.dim_expr import dim
-from flagmega.ir.distributed_type import local_shape
-from flagmega.ir.model import (
-    DistributedType,
-    IRModule,
-    IRType,
-    Node,
-    TensorType,
-    logical_type,
-)
+from flagmega.errors import IRSchemaError, IRVerificationError
+from flagmega.ir.core.model import DistributedType, IRModule, IRType, Node, TensorType, logical_type
 from flagmega.ir.ops.core import (
-    OpCost,
     NodeRef,
+    OpCost,
     OpDefinition,
     PythonCall,
     attribute_parameter,
     input_parameter,
     op_definition,
 )
-from flagmega.ir.type_pattern import is_ir_type
+from flagmega.ir.types.dim_expr import dim
+from flagmega.ir.types.distributed_type import local_shape
+from flagmega.ir.types.type_pattern import is_ir_type
 
 
 @op_definition(
@@ -44,11 +36,13 @@ class BufferView(OpDefinition):
     makes editable Python dumps preserve the logical distributed coordinate
     map without retaining a higher-level distributed dialect operation.
     """
+    pattern_type_parameter = "new_type"
+
 
     value = input_parameter(is_ir_type())
     byte_preserving_input_parameters = (value,)
     new_type = attribute_parameter(positional=True)
-    alias_kind = attribute_parameter()
+    alias_kind = attribute_parameter(default="sharded_view", positional=True)
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
@@ -81,10 +75,6 @@ class BufferView(OpDefinition):
     @classmethod
     def ir_attrs(cls, attrs: Mapping[str, object]) -> Mapping[str, object]:
         return {"alias_kind": cls.alias_kind.read((), attrs)}
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return cls.value.read(arguments)
 
     @classmethod
     def verify(cls, node: Node, module: IRModule) -> None:

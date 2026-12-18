@@ -12,7 +12,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
 torch = pytest.importorskip("torch")
 
@@ -202,7 +202,7 @@ def test_a_k_sharded_canonical_weight_row_still_starts_at_k0(tmp_path, monkeypat
 
 def _compact_raw():
     """A native IQ4_XS GEMV whose readonly weight is stored compact per chip."""
-    from flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagmega.abi.package.call_abi import describe_kernel_call_abis
 
     placement = fm.Placement((2, 2, 4), "cyx", "cbb")
     row_bytes = K // 256 * BLOCK_BYTES["IQ4_XS"]
@@ -264,7 +264,7 @@ def test_compact_weight_without_complete_k_rows_is_rejected():
 
 def _compact_local_raw():
     """A native IQ4_XS GEMV on a 2x2 block mesh whose in-graph weight is compact_local."""
-    from flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagmega.abi.package.call_abi import describe_kernel_call_abis
 
     placement = fm.Placement((2, 2), "yx", "bb")
     row_bytes = K // 256 * BLOCK_BYTES["IQ4_XS"]
@@ -299,7 +299,7 @@ def _compact_local_raw():
 
 def _local_weight_distribution(placement, k_policy):
     """ABI fields of an (N, K-bytes) weight with rows split over y and ``k_policy`` on the byte axis."""
-    from flagmega.codegen.triton.dimension_expression import emit_dimension
+    from flagmega.abi.package.dim_format import emit_dimension
     from flagmega.ir import local_shard_descriptor
 
     row_bytes = K // 256 * BLOCK_BYTES["IQ4_XS"]

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Chip-cooperative FP8 blocks retain the ordered WGMMA scale merge."""
 
+from tests.compiler_host import compiler_for_target
+
 from copy import deepcopy
 from dataclasses import replace
 from math import prod
@@ -14,7 +16,7 @@ from flagmega.compiler import Compiler
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.options import CompileOptions
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.nvidia.ops.moe.sparse_experts import sparse_experts_cooperative_implementations
+from flagmega.codegen.triton.catalogs.moe.sparse_experts import sparse_experts_cooperative_implementations
 
 from tests.codegen.triton.kernels.sparse_experts.test_wgmma_runtime import expert_module
 from tests.devices import is_nvidia_sm90
@@ -37,8 +39,7 @@ def cooperative_target(warps=8):
 
 
 def compile_cooperative(graph, warps=8):
-    compiler = Compiler()
-    compiler.target = cooperative_target(warps)
+    compiler = compiler_for_target(cooperative_target(warps))
     return compiler.compile(graph).module
 
 
@@ -176,7 +177,7 @@ def compile_stage(graph, placement, cooperative, warps=8):
                 "tir.sparse_experts_gate_up.wgmma" else value for value in base.implementations),
             preferences={**base.preferences, "sparse_experts_gate_up": ("tir.sparse_experts_gate_up.wgmma", )},
         )
-    compiler.target = target
+    compiler = compiler_for_target(target, compiler.options)
     return compiler.compile(graph).module
 
 
@@ -228,7 +229,7 @@ def test_cooperative_complete_stage_bitwise(tmp_path, tokens, routes, rows, redu
     if not is_nvidia_sm90():
         pytest.skip("SM90 CUDA required")
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
     placement = fm.Placement((8, 16), "yx", "bb") if distributed else None
     graph = stage_graph(
@@ -288,7 +289,7 @@ def test_cooperative_complete_stage_bitwise(tmp_path, tokens, routes, rows, redu
 
 @pytest.fixture(scope="module")
 def cooperative_raw():
-    from flagmega.codegen.triton.abi.call_abi import describe_kernel_call_abis
+    from flagmega.abi.package.call_abi import describe_kernel_call_abis
 
     placement = fm.Placement((4, 8, 16), "cyx", "cbb")
     graph = stage_graph(placement=placement, rows=2048, readonly=True)
@@ -375,7 +376,7 @@ def test_cooperative_rejects_unproved_physical_access(cooperative_raw, group, fo
 def test_optional_implementation_does_not_change_generic_target():
     assert NvidiaSm90Target().triton_implementation_model.implementation(IDENTITY) is None
     (implementation, ) = sparse_experts_cooperative_implementations()
-    from flagmega.targets.nvidia_sm120 import NvidiaSm120Target
+    from flagmega.targets.nvidia.sm120.target import NvidiaSm120Target
 
     assert "mma_v3" in NvidiaSm120Target().capability.missing(implementation.requires)
 

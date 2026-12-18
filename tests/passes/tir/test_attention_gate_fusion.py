@@ -11,7 +11,7 @@ from flagmega import ir as fm
 from flagmega.codegen.triton.layout.fusion import fusion_rules
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+from flagmega.passes.tir.fusion.fuse_distributed_ops import fuse_distributed_ops
 
 
 def graph(*, lanes=1, shared=False, swapped=False, distributed=False, dimension=16):
@@ -121,7 +121,7 @@ def test_shared_gate_input_survives():
 
 
 def test_formation_invalidates_only_replaced_and_removed_selections():
-    from flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
+    from flagmega.passes.tir.fusion.fuse_attention_gate import fuse_attention_gate
     original = graph(distributed=True)
     points = tuple(
         fm.SelectionPoint(f"distribution.{node.id}", "distribution", (

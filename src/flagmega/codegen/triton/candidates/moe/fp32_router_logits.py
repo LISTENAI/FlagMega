@@ -2,13 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM120 implementation of the ordered K256 router projection."""
 
+from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
 from flagmega.codegen.triton.implementation import TritonImplementation
 from flagmega.errors import CodegenError
-from flagmega.ir.distributed_inference import tensor_of
 from flagmega.ir.ops.nn.moe.fp32_router_logits import Fp32RouterLogits
-
-from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
-
+from flagmega.ir.types.distributed_inference import tensor_of
 
 FAMILY = "fp32_router_logits"
 SM120_IMPLEMENTATION = TritonImplementation(

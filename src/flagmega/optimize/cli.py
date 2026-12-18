@@ -23,16 +23,18 @@ import secrets
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
+from flagmega import lint
 from flagmega.optimize import artifacts as artifacts_mod
 from flagmega.optimize import brief as brief_mod
-from flagmega.optimize import clock, evidence as evidence_mod, figures as figures_mod, gates, hook, jobs, resources
-from flagmega.optimize import generalization_gate
+from flagmega.optimize import clock, gates, generalization_gate, hook, jobs, resources, stage_ir
+from flagmega.optimize import evidence as evidence_mod
+from flagmega.optimize import figures as figures_mod
 from flagmega.optimize import kernel_trace as kernel_trace_mod
 from flagmega.optimize import profile as profile_mod
-from flagmega.optimize import stage_ir
 from flagmega.optimize import state as state_mod
 from flagmega.optimize import task as task_mod
 from flagmega.optimize.errors import (
@@ -116,10 +118,6 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
     init.add_argument("--apply", action="store_true", help="Freeze the answered contract")
     init.add_argument("--force", action="store_true", help="Rewrite an existing draft")
     _json_option(init)
-
-    migrate = subparsers.add_parser("migrate-layout", help="Move a legacy run into .local/optimize")
-    migrate.add_argument("--work-dir")
-    _json_option(migrate)
 
     worktree = subparsers.add_parser("worktree", help="Manage isolated executor checkouts")
     worktree_subparsers = worktree.add_subparsers(dest="worktree_command", required=True)
@@ -279,7 +277,9 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
     kernel_trace_parser.add_argument(
         "--output", help="Trace directory inside the job directory (default: $FLAGMEGA_JOB_DIR/kernel-trace)"
     )
-    kernel_trace_parser.add_argument("--device", help="PyTorch device (default: npu:0 for Ascend tasks, cuda:0 otherwise)")
+    kernel_trace_parser.add_argument(
+        "--device", help="PyTorch device (default: npu:0 for Ascend tasks, cuda:0 otherwise)"
+    )
     kernel_trace_parser.add_argument("--warmup", type=int, default=kernel_trace_mod.DEFAULT_WARMUP)
     kernel_trace_parser.add_argument("--json", action="store_true", dest="json_output",
                                      default=argparse.SUPPRESS)
@@ -471,7 +471,9 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
         "figures", help="Derive the run's figures and dashboard, render one source, or publish a bundle"
     )
     figures_subparsers = figures.add_subparsers(dest="figures_command", required=True)
-    collect = figures_subparsers.add_parser("collect", help="Freeze the state and rebuild every figure and the dashboard")
+    collect = figures_subparsers.add_parser(
+        "collect", help="Freeze the state and rebuild every figure and the dashboard"
+    )
     collect.add_argument("--work-dir")
     _json_option(collect)
     render = figures_subparsers.add_parser("render", help="Validate one figure source and draw its SVG")
@@ -484,7 +486,7 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
     )
     publish.add_argument("--work-dir")
     publish.add_argument(
-        "--output", help="Bundle directory (defaults to figures/ in the work directory, or optimize/figures/ for legacy runs)"
+        "--output", help="Bundle directory (defaults to figures/ in the work directory)"
     )
     publish.add_argument(
         "--clean", dest="clean", action="store_true", default=True,
@@ -728,11 +730,7 @@ def _cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     root = _init_root(args)
     answers = _json_arg(args.answers, "--answers")
     run = task_mod.optimize_dir(root)
-    legacy = run == root / hook.WORK_DIR_NAME
-    if legacy:
-        task_mod.ignore_legacy_publications(root)
-    else:
-        task_mod.prepare_local_layout(root, run)
+    task_mod.prepare_local_layout(root, run)
     path = run / task_mod.TASK_FILE
 
     written = False
@@ -760,28 +758,12 @@ def _cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
         if unresolved:
             lines.append("ask the user for: " + ", ".join(unresolved))
         lines.append("next: fill every ASK value, then `flagmega opt init --apply`")
-    if legacy:
-        try:
-            (run / ".layout-hint-shown").touch(exist_ok=False)
-        except OSError:
-            # A previous init or a read-only directory needs no new marker.
-            pass
-        else:
-            hint = "This run uses optimize/. A new work directory would use .local/optimize/."
-            data["layout_hint"] = hint
-            lines.insert(0, hint)
     return data, lines
 
 
 def _layout_root(args: argparse.Namespace) -> Path:
     return Path(args.work_dir or os.environ.get(hook.WORK_ENV, "").strip()
                 or task_mod.discover_work_dir() or Path.cwd())
-
-
-def _cmd_migrate_layout(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
-    result = task_mod.migrate_layout(_layout_root(args))
-    action = "already local" if result["already_local"] else "migrated run"
-    return result, [f"{action}: {result['run_dir']}"]
 
 
 def _cmd_worktree(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
@@ -807,10 +789,7 @@ def _cmd_start(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
 
 
 def _cmd_brief(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
-    if args.work_dir:
-        root = Path(args.work_dir)
-    else:
-        root = task_mod.discover_work_dir(Path.cwd()) or Path.cwd()
+    root = Path(args.work_dir) if args.work_dir else task_mod.discover_work_dir(Path.cwd()) or Path.cwd()
     report = brief_mod.build(root)
     if args.hook and not report.get("active"):
         return {}, []
@@ -1536,6 +1515,17 @@ def _record_artifact(root: Path, args: argparse.Namespace) -> tuple[dict[str, An
         }
         if _sha256_file(manifest) != before:
             raise ArtifactCheckError(f"{manifest} changed during the generalization gate; record the artifact again")
+        architecture = lint.evaluate_lint_gate(lint.find_repo_root())
+        if architecture["ok"] is not True:
+            details = [
+                f"{item['path']}:{item['line']} {item['rule']} ({item['message']})"
+                for item in architecture["findings"][:5]
+            ]
+            summary = "; ".join((architecture["summary"], *details))
+            raise TaskError(f"Architecture gate failed: {summary}")
+        event["architecture"] = {key: architecture[key] for key in ("schema", "ok", "summary")}
+        if _sha256_file(manifest) != before:
+            raise ArtifactCheckError(f"{manifest} changed during the architecture gate; record the artifact again")
     state = state_mod.apply_event(root, event)
     loop_id = state["loop"]["id"]
     data = {
@@ -1564,6 +1554,7 @@ def _record_artifact(root: Path, args: argparse.Namespace) -> tuple[dict[str, An
             f"{detail}; recorded as unverified for loop {loop_id}"
         )
     data["generalization"] = event["generalization"]
+    data["architecture"] = event["architecture"]
     lines = [f"artifact {path} verified (sha256 {before[:12]}) for loop {loop_id}"]
     stage_manifest = stage_ir.find_manifest(jobs.jobs_root(root), before)
     if stage_manifest is not None:
@@ -1940,7 +1931,6 @@ def _cmd_check(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
 
 _HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[dict[str, Any], list[str]]]] = {
     "init": _cmd_init,
-    "migrate-layout": _cmd_migrate_layout,
     "worktree": _cmd_worktree,
     "start": _cmd_start,
     "brief": _cmd_brief,
@@ -1971,7 +1961,21 @@ _HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[dict[str, Any], list[s
 
 #: Commands that change the run and so end with the brief's next action,
 #: unless they already print a command-specific one.
-_NEXT_AFTER = frozenset({"measure", "profile", "kernel", "analyze", "plan", "loop", "waive", "verify-measurement", "job", "wait", "artifact"})
+_NEXT_AFTER = frozenset(
+    {
+        "measure",
+        "profile",
+        "kernel",
+        "analyze",
+        "plan",
+        "loop",
+        "waive",
+        "verify-measurement",
+        "job",
+        "wait",
+        "artifact",
+    }
+)
 
 
 def _has_next(lines: list[str]) -> bool:

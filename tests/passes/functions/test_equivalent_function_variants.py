@@ -7,9 +7,9 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import PyFttDistributedReshardRealizationPolicy
+from flagmega.passes.distributed import PyFttDistributedReshardRealizationPolicy
 from flagmega.passes.functions import propagate_post_auto_distributed_function_boundary_layouts
-from flagmega.passes.graph.norm.norm_stats import finalize_norm_stats_bindings
+from flagmega.passes.graph.norm.form_norm_stats import finalize_norm_stats_bindings
 
 
 def _module(*, partial_variant=False, variant_op="silu", special=True):

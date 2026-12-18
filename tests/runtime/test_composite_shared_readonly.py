@@ -6,12 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from flagmega.runtime import loader
-from flagmega.runtime.module import (
-    GeneratedTirCallGraphModule,
-    GeneratedTirCompositeModelModule,
-)
-from flagmega.runtime.shared_readonly import SharedReadonlyPool
+from flagmega.runtime.core import loader
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule, GeneratedTirCompositeModelModule
+from flagmega.runtime.memory.shared_readonly import SharedReadonlyPool
 
 
 @pytest.mark.parametrize("share", [False, True])
@@ -37,8 +34,8 @@ def test_public_composite_loading_preserves_shared_pool(monkeypatch, tmp_path, s
         "codegen_backend": "triton",
         "codegen": {"kind": "tir_call_graph/v1", "source": source.name, "symbol": "run"},
     }
-    monkeypatch.setattr(loader, "load_artifact", lambda *a, **k: (manifest, None))
-    monkeypatch.setattr(loader.package_registry, "resolve", lambda *a: SimpleNamespace(factory=lambda *a: runtime))
+    monkeypatch.setattr(loader, "load_artifact", lambda *a, **k: (manifest, None, None))
+    monkeypatch.setattr(loader.package_registry, "resolve", lambda *a: SimpleNamespace(factory=lambda *a: runtime, configure_host=False, python_source=True, supports_specializations=False))
     pool = SharedReadonlyPool(16, device="cpu") if share else None
     result = loader.load(tmp_path, device="cpu", shared_rdata=pool)
     assert result is runtime

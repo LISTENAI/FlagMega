@@ -101,7 +101,7 @@ def _compare_input_conversion(tmp_path, lanes, use_mean, round_before_scale, fam
     assert len(active) == 1, f"Cooperative kernels require an exclusive GPU: {active}"
     del context
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 
     output_dtype = "float32" if round_before_scale or virtual_dtype == "float32" else "bfloat16"
     runtimes, outputs, arguments, guards = [], [], [], []

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from flagmega.ir.model import IRType, Node, NoneType
+from flagmega.ir.core.model import IRType, Node, NoneType
 from flagmega.ir.ops.core import OpCost, OpDefinition, op_definition
 
 
@@ -23,10 +23,6 @@ class NoneValue(OpDefinition):
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
         return NoneType()
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return None
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

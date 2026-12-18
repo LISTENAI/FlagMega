@@ -13,7 +13,7 @@ from flagmega.ir import (
     logical_type,
     scale_split_units,
 )
-from flagmega.ir.distributed_type import ContiguousSplit, SBPSplit
+from flagmega.ir.types.distributed_type import ContiguousSplit, SBPSplit
 
 
 @dataclass(frozen=True)

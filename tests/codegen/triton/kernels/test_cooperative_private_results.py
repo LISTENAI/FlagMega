@@ -70,7 +70,7 @@ def test_private_merge_matches_shared_stage_and_preserves_guards(tmp_path, famil
     if not is_nvidia_sm90():
         pytest.skip("requires SM90")
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
     graph, private_module = private_stage(family)
     _, shared_module = private_stage(family, private=False)

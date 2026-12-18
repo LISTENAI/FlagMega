@@ -32,10 +32,10 @@ def test_census_rejects_untyped_configuration(change, message):
 
 def nested_plan(monkeypatch, *, values=(0, 1), dtype='int32', services=False):
     from flagmega import ir as fm
-    from flagmega.codegen.triton.programs import function_programs
-    # Constant lookup is already owned/tested by function_programs; these typed
+    from flagmega.abi.memory import function_pool_abi
+    # Constant lookup is already owned by function_pool_abi; these typed
     # edges exercise census call-domain proof and schedule projection separately.
-    monkeypatch.setattr(function_programs, '_constant', lambda module, key: {'zero': 0, 'one': 1}[key])
+    monkeypatch.setattr(function_pool_abi, 'constant_binding_value', lambda module, key: {'zero': 0, 'one': 1}[key])
     calls = tuple(
         fm.PrimFunctionCall(f'call{i}', 'decoder', arguments=(fm.PrimCallBinding('layer_value', ('zero',
                                                                                                  'one')[value]), ))

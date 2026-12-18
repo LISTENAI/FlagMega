@@ -11,8 +11,8 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from flagmega import cli, ir
-from flagmega.evaluator.torch_backend import CheckpointWeightResolver, TorchEvaluator
-from flagmega.importer.checkpoint import DirectoryCheckpoint, checkpoint_from_path
+from flagmega.evaluator.backends.torch_backend import CheckpointWeightResolver, TorchEvaluator
+from flagmega.importer.core.checkpoint import DirectoryCheckpoint, checkpoint_from_path
 from flagmega.ir.ops.nn.tensor.image_primitives import dequantize_e2m1
 from flagmega.optimize.generalization_gate import scan_source_hygiene
 from flagmega.passes.graph.tensor.fuse_static_tensor_blocks import fuse_static_tensor_blocks

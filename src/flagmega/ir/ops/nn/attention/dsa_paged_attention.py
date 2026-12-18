@@ -7,10 +7,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from itertools import product
 
-from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import DistributedType, DType, Effect, IRType, Node, effect, tensor_type
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import DistributedType, DType, Effect, IRType, Node, effect, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -19,12 +18,11 @@ from flagmega.ir.ops.core import (
     input_parameter,
     op_definition,
 )
-from flagmega.ir.ops.nn.attention._attention_layout import from_seq_head_dim, normalize_attention_layout, to_seq_head_dim
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionState
-from flagmega.ir.distributed_type import SBPBroadCast, SBPSplit
-from flagmega.ir.ops.nn.attention.qwen3_paged_attention import _scalar_int
-from flagmega.ir.type_pattern import has_dtype, has_rank, is_ref, is_tensor
+from flagmega.ir.ops.nn.attention.attention_layout import normalize_attention_layout
 from flagmega.ir.types import VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPBroadCast, SBPSplit
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
 
 @op_definition(
@@ -57,7 +55,11 @@ class DsaPagedAttention(OpDefinition):
         attrs["layout"] = normalize_attention_layout(attrs["layout"])
         if isinstance(attrs["lanes"], bool) or not isinstance(attrs["lanes"], int) or attrs["lanes"] <= 0:
             raise IRSchemaError("DSA paged-attention lanes must be positive.")
-        if isinstance(attrs["hidden_size"], bool) or not isinstance(attrs["hidden_size"], int) or attrs["hidden_size"] <= 0:
+        if (
+            isinstance(attrs["hidden_size"], bool)
+            or not isinstance(attrs["hidden_size"], int)
+            or attrs["hidden_size"] <= 0
+        ):
             raise IRSchemaError("DSA paged-attention hidden_size must be positive.")
         if attrs["probability_rounding"] not in {"normalized", "online_bf16"}:
             raise IRSchemaError("DSA probability_rounding must be normalized or online_bf16.")
@@ -116,61 +118,6 @@ class DsaPagedAttention(OpDefinition):
     @classmethod
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> Effect:
         return effect("read", "paged_attention_kv_cache")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        from flagmega.ir.ops.ftt._paged_attention_split import pack_dim_from_scalar, unpack_dim_to_scalar
-        input_type = tensor_of(context.types[cls.q.read(node.inputs)])
-        query_type = input_type
-        if not isinstance(input_type.dtype, VectorType):
-            dim_axis = tuple(node.attrs["layout"]).index("dim")
-            dim = input_type.shape[dim_axis].fixed_value
-            lanes = int(node.attrs["lanes"])
-            if dim % lanes:
-                raise EvaluationError("DSA scalar query dimension is not divisible by the configured lanes.")
-            shape = list(input_type.shape)
-            shape[dim_axis] = dim // lanes
-            query_type = tensor_type(VectorType(input_type.dtype, (lanes,)), shape,
-                                     layout=input_type.layout)
-        q = unpack_dim_to_scalar(cls.q.read(arguments), input_type, tuple(node.attrs["layout"]).index("dim"))
-        q = to_seq_head_dim(q, tuple(node.attrs["layout"]))
-        topk = cls.topk.read(arguments)
-        state = cls.state.read(arguments)
-        if not isinstance(state, PagedAttentionState):
-            raise EvaluationError("DSA paged-attention state must evaluate to PagedAttentionState.")
-        state.validate()
-        layer = _scalar_int(cls.layer_id.read(arguments))
-        base = int(state.slot_mapping[0].item())
-        keys, values = state.gather(layer_id=layer, length=base + q.shape[0])
-        if q.shape[1] % keys.shape[1]:
-            raise EvaluationError("DSA query heads must be divisible by KV heads.")
-        group = q.shape[1] // keys.shape[1]
-        if group != 1:
-            keys = keys.repeat_interleave(group, dim=1)
-            values = values.repeat_interleave(group, dim=1)
-        results = []
-        for row, query in enumerate(q):
-            length = base + row + 1
-            indices = topk[row].to(dtype=context.torch.int64)
-            valid = (indices >= 0) & (indices < length)
-            indices = indices[valid]
-            if indices.numel() == 0:
-                raise EvaluationError("DSA top-k selection produced no visible key.")
-            if node.attrs.get("probability_rounding", "normalized") == "online_bf16":
-                traversed = indices if node.attrs.get("index_traversal", "slots") == "compact" else topk[row]
-                results.append(_online_attention(context.torch, query, traversed, keys, values,
-                                                 length, float(node.attrs["scale"])))
-                continue
-            selected_keys = keys[indices]
-            selected_values = values[indices]
-            scores = context.torch.einsum("hd,shd->hs", query.float(), selected_keys.float()) * float(node.attrs["scale"])
-            probabilities = context.torch.softmax(scores, dim=-1, dtype=context.torch.float32).to(dtype=query.dtype)
-            results.append(context.torch.einsum("hs,shd->hd", probabilities, selected_values.to(probabilities.dtype)))
-        result = context.torch.stack(results)
-        result = from_seq_head_dim(result, tuple(node.attrs["layout"]))
-        if isinstance(query_type.dtype, VectorType):
-            result = pack_dim_from_scalar(result, query_type.dtype, tuple(node.attrs["layout"]).index("dim"))
-        return result.contiguous()
 
     @classmethod
     def cost(cls, node):

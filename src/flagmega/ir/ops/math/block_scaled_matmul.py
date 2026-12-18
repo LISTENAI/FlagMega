@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Block-scaled FP8 matmul definition and its local behaviors."""
 
+from collections.abc import Mapping, Sequence
 from math import prod
-from typing import Mapping, Sequence
 
-from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.dim_expr import try_div_exactly
-from flagmega.ir.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
-from flagmega.ir.distributed_type import scale_split_units
-from flagmega.ir.model import SBP, DistributedType, IRType, Node, SBPPartial, tensor_type
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.model import SBP, DistributedType, IRType, Node, SBPPartial, tensor_type
+from flagmega.ir.formats.block_scaled import (
+    normalize_block_scaled_precision,
+    normalize_output_lanes,
+    verify_block_scaled_precision_inputs,
+)
+from flagmega.ir.formats.quantized import matrix_width, verify_native_scale_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -18,16 +21,12 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.math._block_scaled import (
-    block_scaled_linear,
-    normalize_block_scaled_precision,
-    normalize_output_lanes,
-    verify_block_scaled_precision_inputs,
-)
-from flagmega.ir.ops.math._quantized import matrix_width, verify_native_scale_type
-from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.ir.ops.math.matmul_cost import projection_cost_factors
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.dim_expr import try_div_exactly
+from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, split_policy, tensor_of
+from flagmega.ir.types.distributed_type import scale_split_units
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition(
@@ -108,8 +107,15 @@ class BlockScaledMatMul(OpDefinition):
         verify_block_scaled_precision_inputs(value, weight, tensor_of(scale_type), attrs, "BlockScaledMatMul")
         if value.shape[1] != matrix_width(weight, attrs.get("weight_encoding")):
             raise IRSchemaError("BlockScaledMatMul value/weight K dimensions must match.")
-        verify_native_scale_type(value, weight, tensor_of(scale_type), encoding=attrs.get("weight_encoding"),
-                                 block_n=attrs["weight_block_n"], block_k=attrs["weight_block_k"], opname="BlockScaledMatMul")
+        verify_native_scale_type(
+            value,
+            weight,
+            tensor_of(scale_type),
+            encoding=attrs.get("weight_encoding"),
+            block_n=attrs["weight_block_n"],
+            block_k=attrs["weight_block_k"],
+            opname="BlockScaledMatMul",
+        )
         lanes = tuple(attrs.get("output_lanes", ()))
         paired = attrs.get("paired_swiglu", False)
         screen = attrs.get("int8_plane_screen", False)
@@ -161,43 +167,6 @@ class BlockScaledMatMul(OpDefinition):
             )
         raise IRSchemaError("BlockScaledMatMul distributed inputs do not describe replicated, output-, or K-sharding.")
 
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        profile = node.attrs.get("native_compute_profile", "f32")
-        if profile != "f32":
-            raise EvaluationError(
-                f"BlockScaledMatMul native_compute_profile={profile!r} requires a validated hardware reference; "
-                "no software evaluator is registered."
-            )
-        dtype = tensor_of(node.type).dtype
-        weight = cls.weight.read(arguments)
-        if node.attrs.get("int8_plane_screen"):
-            n, k = weight.shape
-            packed = weight.flatten()
-            segments = packed.split((n * k // 2, n * k // 4, n * k // 4))
-            decoded = context.torch.zeros_like(weight)
-            for segment, bits, shift in zip(segments, (4, 2, 2), (4, 2, 0), strict=True):
-                group = 8 // bits
-                shifts = context.torch.arange(group, dtype=context.torch.uint8, device=weight.device) * bits
-                fields = (segment.reshape(n, k // group, 1) >> shifts) & ((1 << bits) - 1)
-                decoded |= fields.reshape(n, k) << shift
-            weight = decoded
-        output = block_scaled_linear(
-            cls.value.read(arguments),
-            weight,
-            cls.weight_scale.read(arguments),
-            block_n=int(cls.weight_block_n.read(arguments, node.attrs)),
-            block_k=int(cls.weight_block_k.read(arguments, node.attrs)),
-            output_dtype=context.torch_dtype(dtype.elem_type if isinstance(dtype, VectorType) else dtype),
-            activation_quantization=node.attrs.get("activation_quantization", "dynamic_fp8"),
-            weight_dequant_dtype=node.attrs.get("weight_dequant_dtype"),
-            weight_encoding=node.attrs.get("weight_encoding"),
-        )
-        if node.attrs.get("paired_swiglu"):
-            gate, up = output.chunk(2, dim=-1)
-            output = context.torch.nn.functional.silu(gate) * up
-        lanes = tuple(node.attrs.get("output_lanes", ()))
-        return output.reshape(output.shape[0], output.shape[1] // prod(lanes), *lanes)
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):

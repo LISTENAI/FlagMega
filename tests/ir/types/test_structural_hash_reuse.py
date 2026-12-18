@@ -5,7 +5,7 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed.realization import (
+from flagmega.passes.distributed.materialize.realization import (
     DistributedReshardRealizationContext,
     DistributedReshardSourceKind,
     DistributedReshardUsageKind,

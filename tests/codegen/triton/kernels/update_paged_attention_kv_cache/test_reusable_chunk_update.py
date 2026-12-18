@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runtime-uniform sequence advance remains safe inside a reusable worker."""
 
+from tests.compiler_host import compiler_for_target
+
 import pytest
 from dataclasses import replace
 
@@ -72,7 +74,7 @@ def test_reusable_chunk_worker_advances_after_all_owner_reads(tmp_path, dag):
 
     compiler = Compiler()
     if dag:
-        compiler.target = Target()
+        compiler = compiler_for_target(Target(), compiler.options)
     module = compiler.compile(fm.load_module(tmp_path / "input.py")).module
     artifact = write_artifact(module, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)
     source = (artifact / "generated_kernels.py").read_text()

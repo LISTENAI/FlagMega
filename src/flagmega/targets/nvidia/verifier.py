@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from flagmega.codegen.triton.implementation import TritonImplementationModel
-from flagmega.codegen.triton.programs.kernel_dispatch import selected_kernel_nodes
+from flagmega.abi.programs.kernel_dispatch import selected_kernel_nodes
+from flagmega.contracts.target import ImplementationCatalog
 from flagmega.errors import IRSchemaError, IRVerificationError
 from flagmega.ir import (
     IRModule,
@@ -24,7 +24,7 @@ from flagmega.passes.tir import (
     memory_synchronization_from_execution_functions,
 )
 from flagmega.passes.tir.bufferize import plan_memory_synchronization
-from flagmega.targets.ftt_options import FttTargetOptions
+from flagmega.targets.ftt.options import FttTargetOptions
 from flagmega.targets.nvidia.capability import Sm90Capability
 from flagmega.targets.nvidia.package import sm90_codegen_package_plan
 
@@ -40,7 +40,7 @@ def verify_sm90_module(
     target_name: str,
     policy_version: str,
     target_options: FttTargetOptions,
-    implementation_model: TritonImplementationModel,
+    implementation_model: ImplementationCatalog,
 ) -> None:
     points = {point.id: point for point in module.selection_points}
     for point in module.selection_points:
@@ -84,59 +84,9 @@ def verify_sm90_module(
         "bufferized_tir",
     }
     if module.stage in tir_stages:
-        if module.metadata.get("target") != target_name:
-            raise IRVerificationError(
-                f"SM90 TIR target identity must be {target_name!r}.",
-                stage=module.stage,
-            )
-        if module.metadata.get("target_policy") != policy_version:
-            raise IRVerificationError(
-                f"SM90 TIR policy must be {policy_version!r}.",
-                stage=module.stage,
-            )
-        options_snapshot = module.metadata.get("target_options")
-        try:
-            snapshot_options = (
-                FttTargetOptions.from_data(options_snapshot)
-                if isinstance(options_snapshot, Mapping)
-                else None
-            )
-        except (IRSchemaError, KeyError, TypeError, ValueError) as error:
-            raise IRVerificationError(
-                "SM90 TIR has an invalid FTT target-options snapshot.",
-                stage=module.stage,
-            ) from error
-        if snapshot_options != target_options:
-            raise IRVerificationError(
-                "SM90 TIR FTT target-options snapshot differs from the active target.",
-                stage=module.stage,
-            )
-        implementation_snapshot = module.metadata.get("target_implementation_model")
-        if implementation_snapshot != implementation_model.snapshot():
-            raise IRVerificationError(
-                "SM90 TIR implementation-model snapshot differs from the active target.",
-                stage=module.stage,
-            )
-        snapshot = module.metadata.get("target_capability")
-        try:
-            # Class-agnostic: parse the snapshot with the active capability's own
-            # schema (Sm90Capability for NV, AmdCapability for RDNA) so this
-            # verifier can serve any FttTargetMachine, not just SM90.
-            snapshot_capability = (
-                type(capability).from_data(snapshot)
-                if isinstance(snapshot, Mapping)
-                else None
-            )
-        except (IRSchemaError, KeyError, TypeError, ValueError) as error:
-            raise IRVerificationError(
-                "SM90 TIR has an invalid capability snapshot.",
-                stage=module.stage,
-            ) from error
-        if snapshot_capability != capability:
-            raise IRVerificationError(
-                "SM90 TIR capability snapshot differs from the active target.",
-                stage=module.stage,
-            )
+        _verify_sm90_target_snapshot(
+            module, target_name, policy_version, target_options, implementation_model, capability
+        )
         launch = module.metadata.get("launch_contract")
         if not isinstance(launch, Mapping):
             raise IRVerificationError("SM90 TIR requires a launch contract.", stage=module.stage)
@@ -215,95 +165,163 @@ def verify_sm90_module(
                     stage=module.stage,
                     node_id=node.id,
                 )
-        for function in (*module.prim_functions, *module.kernel_definitions):
-            dispatch = kernel_dispatch_of(function)
-            if dispatch is None:
-                continue
-            require_microkernel = module.stage in {
-                "selected_microkernels",
-                "packaged_tir",
-                "memory_placed_tir",
-                "allocated_tir",
-                "scheduled_tir",
-                "synchronized_tir",
-                "bufferized_tir",
-            }
-            if dispatch.microkernel is None and not require_microkernel:
-                continue
-            if dispatch.microkernel is None:
-                raise IRVerificationError(
-                    f"SM90 PrimFunction @{function.name} has no selected microkernel.",
-                    stage=module.stage,
-                )
-            implementation = implementation_model.implementation(
-                dispatch.microkernel.implementation
-            )
-            if implementation is None or _implementation_mismatches(
-                dispatch, implementation
-            ):
-                raise IRVerificationError(
-                    f"SM90 PrimFunction @{function.name} does not match the active "
-                    "Triton implementation model.",
-                    stage=module.stage,
-                )
-            missing = capability.missing(_requirements(dispatch.facts.get("requires", ())))
-            if missing:
-                raise IRVerificationError(
-                    f"SM90 PrimFunction @{function.name} requires unavailable features {missing}.",
-                    stage=module.stage,
-                )
-            pipeline = dispatch.microkernel.transfer_pipeline
-            body_fields = function.body.fields
-            is_lowered = (
-                len(body_fields) == 1
-                and isinstance(body_fields[0], ProducerConsumerRegion)
-            )
-            if (module.stage == "bufferized_tir" and pipeline is not None and not is_lowered
-                    and function.name in module.prim_function_map):
-                raise IRVerificationError(
-                    f"SM90 transfer-pipeline PrimFunction @{function.name} has no "
-                    "explicit producer/consumer region.",
-                    stage=module.stage,
-                )
-            if module.stage != "bufferized_tir" and is_lowered:
-                raise IRVerificationError(
-                    f"SM90 PrimFunction @{function.name} was pipeline-lowered before "
-                    "the LowerTransferPipelineRegions stage.",
-                    stage=module.stage,
-                )
+        _verify_sm90_primitive_contracts(module, implementation_model, capability)
 
         if module.stage == "allocated_tir" and module.execution_functions:
             raise IRVerificationError(
                 "Execution functions were materialized before their TIR pass.",
                 stage=module.stage,
             )
-        if module.stage in {"scheduled_tir", "synchronized_tir", "bufferized_tir"}:
-            if set(module.execution_function_map) != set(module.function_map):
+        _verify_sm90_selected_launches(module)
+
+    _verify_sm90_bufferized_runtime(module)
+
+
+def _verify_sm90_target_snapshot(module, target_name, policy_version, target_options, implementation_model, capability):
+    if module.metadata.get("target") != target_name:
+        raise IRVerificationError(
+            f"SM90 TIR target identity must be {target_name!r}.",
+            stage=module.stage,
+        )
+    if module.metadata.get("target_policy") != policy_version:
+        raise IRVerificationError(
+            f"SM90 TIR policy must be {policy_version!r}.",
+            stage=module.stage,
+        )
+    options_snapshot = module.metadata.get("target_options")
+    try:
+        snapshot_options = (
+            FttTargetOptions.from_data(options_snapshot)
+            if isinstance(options_snapshot, Mapping)
+            else None
+        )
+    except (IRSchemaError, KeyError, TypeError, ValueError) as error:
+        raise IRVerificationError(
+            "SM90 TIR has an invalid FTT target-options snapshot.",
+            stage=module.stage,
+        ) from error
+    if snapshot_options != target_options:
+        raise IRVerificationError(
+            "SM90 TIR FTT target-options snapshot differs from the active target.",
+            stage=module.stage,
+        )
+    implementation_snapshot = module.metadata.get("target_implementation_model")
+    if implementation_snapshot != implementation_model.snapshot():
+        raise IRVerificationError(
+            "SM90 TIR implementation-model snapshot differs from the active target.",
+            stage=module.stage,
+        )
+    snapshot = module.metadata.get("target_capability")
+    try:
+        # Class-agnostic: parse the snapshot with the active capability's own
+        # schema (Sm90Capability for NV, AmdCapability for RDNA) so this
+        # verifier can serve any FttTargetMachine, not just SM90.
+        snapshot_capability = (
+            type(capability).from_data(snapshot)
+            if isinstance(snapshot, Mapping)
+            else None
+        )
+    except (IRSchemaError, KeyError, TypeError, ValueError) as error:
+        raise IRVerificationError(
+            "SM90 TIR has an invalid capability snapshot.",
+            stage=module.stage,
+        ) from error
+    if snapshot_capability != capability:
+        raise IRVerificationError(
+            "SM90 TIR capability snapshot differs from the active target.",
+            stage=module.stage,
+        )
+
+
+def _verify_sm90_primitive_contracts(module, implementation_model, capability):
+    for function in (*module.prim_functions, *module.kernel_definitions):
+        dispatch = kernel_dispatch_of(function)
+        if dispatch is None:
+            continue
+        require_microkernel = module.stage in {
+            "selected_microkernels",
+            "packaged_tir",
+            "memory_placed_tir",
+            "allocated_tir",
+            "scheduled_tir",
+            "synchronized_tir",
+            "bufferized_tir",
+        }
+        if dispatch.microkernel is None and not require_microkernel:
+            continue
+        if dispatch.microkernel is None:
+            raise IRVerificationError(
+                f"SM90 PrimFunction @{function.name} has no selected microkernel.",
+                stage=module.stage,
+            )
+        implementation = implementation_model.implementation(
+            dispatch.microkernel.implementation
+        )
+        if implementation is None or _implementation_mismatches(
+            dispatch, implementation
+        ):
+            raise IRVerificationError(
+                f"SM90 PrimFunction @{function.name} does not match the active "
+                "Triton implementation model.",
+                stage=module.stage,
+            )
+        missing = capability.missing(_requirements(dispatch.facts.get("requires", ())))
+        if missing:
+            raise IRVerificationError(
+                f"SM90 PrimFunction @{function.name} requires unavailable features {missing}.",
+                stage=module.stage,
+            )
+        pipeline = dispatch.microkernel.transfer_pipeline
+        body_fields = function.body.fields
+        is_lowered = (
+            len(body_fields) == 1
+            and isinstance(body_fields[0], ProducerConsumerRegion)
+        )
+        if (module.stage == "bufferized_tir" and pipeline is not None and not is_lowered
+                and function.name in module.prim_function_map):
+            raise IRVerificationError(
+                f"SM90 transfer-pipeline PrimFunction @{function.name} has no "
+                "explicit producer/consumer region.",
+                stage=module.stage,
+            )
+        if module.stage != "bufferized_tir" and is_lowered:
+            raise IRVerificationError(
+                f"SM90 PrimFunction @{function.name} was pipeline-lowered before "
+                "the LowerTransferPipelineRegions stage.",
+                stage=module.stage,
+            )
+
+
+def _verify_sm90_selected_launches(module):
+    if module.stage in {"scheduled_tir", "synchronized_tir", "bufferized_tir"}:
+        if set(module.execution_function_map) != set(module.function_map):
+            raise IRVerificationError(
+                "Post-Bufferize TIR requires one ExecutionFunction per graph function.",
+                stage=module.stage,
+            )
+        pipeline_functions = _pipeline_execution_functions(module)
+        for function in module.execution_functions:
+            fields = function.body.fields
+            is_lowered = (
+                len(fields) == 1
+                and isinstance(fields[0], ProducerConsumerRegion)
+            )
+            expected = function.name in pipeline_functions
+            if module.stage == "bufferized_tir" and expected != is_lowered:
                 raise IRVerificationError(
-                    "Post-Bufferize TIR requires one ExecutionFunction per graph function.",
+                    f"ExecutionFunction @{function.name} pipeline-region state "
+                    "does not match its call graph.",
                     stage=module.stage,
                 )
-            pipeline_functions = _pipeline_execution_functions(module)
-            for function in module.execution_functions:
-                fields = function.body.fields
-                is_lowered = (
-                    len(fields) == 1
-                    and isinstance(fields[0], ProducerConsumerRegion)
+            if module.stage != "bufferized_tir" and is_lowered:
+                raise IRVerificationError(
+                    f"ExecutionFunction @{function.name} was pipeline-lowered "
+                    "before LowerTransferPipelineRegions.",
+                    stage=module.stage,
                 )
-                expected = function.name in pipeline_functions
-                if module.stage == "bufferized_tir" and expected != is_lowered:
-                    raise IRVerificationError(
-                        f"ExecutionFunction @{function.name} pipeline-region state "
-                        "does not match its call graph.",
-                        stage=module.stage,
-                    )
-                if module.stage != "bufferized_tir" and is_lowered:
-                    raise IRVerificationError(
-                        f"ExecutionFunction @{function.name} was pipeline-lowered "
-                        "before LowerTransferPipelineRegions.",
-                        stage=module.stage,
-                    )
 
+
+def _verify_sm90_bufferized_runtime(module):
     if module.stage in {"allocated_tir", "scheduled_tir", "synchronized_tir", "bufferized_tir"}:
         plan = verify_buffer_plan(module)
         if module.stage in {"synchronized_tir", "bufferized_tir"}:
@@ -333,7 +351,9 @@ def verify_sm90_module(
 
 def _pipeline_execution_functions(module: IRModule) -> frozenset[str]:
     if module.metadata.get('kernel_program_execution') is not None:
-        from flagmega.passes.tir.transfer_pipeline_regions import _pipeline_execution_functions as native_domains
+        from flagmega.passes.tir.lowering.lower_transfer_pipeline_regions import (
+            _pipeline_execution_functions as native_domains,
+        )
         return native_domains(module)
     result = {
         function.name
@@ -371,7 +391,7 @@ def _verify_candidate(candidate, capability: Sm90Capability, stage: str) -> None
 
 def _verify_implementation_candidate(
     candidate,
-    implementation_model: TritonImplementationModel,
+    implementation_model: ImplementationCatalog,
     stage: str,
     *,
     embedded_identity: bool,

@@ -7,7 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
+from flagmega.dialects.ftt.ops.matmul_norm_stats import MatMulNormStats
 
 
 def _node(name, value_type):

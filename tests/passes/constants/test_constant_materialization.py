@@ -88,7 +88,7 @@ def test_numpy_materializer_falls_back_one_numeric_recipe_to_torch():
 
 
 def test_constant_recipe_verification_does_not_refreeze_module_metadata(monkeypatch):
-    import flagmega.ir.model as model_module
+    import flagmega.ir.core.model as model_module
 
     module = replace(
         (source := _packed_constant_output()),

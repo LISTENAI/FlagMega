@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """One selected TIR graph may require distinct physical launch programs."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 import ast
 import importlib.util
@@ -11,11 +13,11 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.codegen.triton import render_triton_package
 from flagmega.codegen.triton.tir_package import describe_tir_package
-from flagmega.codegen.triton.package_plan import plain_package_value
+from flagmega.abi.package.package_plan import plain_package_value
 from flagmega.compiler import Compiler
 from flagmega.errors import ArtifactError, CodegenError
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 from flagmega.selection import apply_plan, override_plan
 from flagmega.targets import NvidiaSm90Target
 from tests.devices import is_nvidia_sm90
@@ -75,7 +77,7 @@ def graph(*, export_mid=True, packed=False):
     return Graph(dialect="nn", stage="frozen_constants", entry="main").build()
 
 
-def compile_programs(*, export_mid=True, packed=False, dependencies=None):
+def compile_programs(*, export_mid=True, packed=False, dependencies=None, launch_pdl=None):
 
     class Target(NvidiaSm90Target):
 
@@ -101,6 +103,8 @@ def compile_programs(*, export_mid=True, packed=False, dependencies=None):
                 dict(symbol="program_first", calls=calls[:1], num_warps=8),
                 dict(symbol="program_second", calls=calls[1:], num_warps=4),
             )
+            if launch_pdl is not None:
+                programs = tuple({**program, "launch_pdl": launch_pdl} for program in programs)
             if dependencies is not None:
                 programs = tuple({**program, "depends_on": parents}
                                  for program, parents in zip(programs, dependencies, strict=True))
@@ -112,8 +116,7 @@ def compile_programs(*, export_mid=True, packed=False, dependencies=None):
                 },
             )
 
-    compiler = Compiler()
-    compiler.target = Target()
+    compiler = compiler_for_target(Target())
     return compiler.compile(graph(export_mid=export_mid, packed=packed)).module
 
 
@@ -182,7 +185,7 @@ def test_rejects_invalid_program_partition(compiled, cause):
 
 
 def test_runtime_prepares_each_entry_with_its_declared_resource_contract(tmp_path, compiled, monkeypatch):
-    import flagmega.runtime.module as runtime_module
+    import flagmega.runtime.core.module as runtime_module
 
     artifact = write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)
     runtime = load(artifact)
@@ -195,7 +198,8 @@ def test_runtime_prepares_each_entry_with_its_declared_resource_contract(tmp_pat
         seen.append(options)
         return Prepared()
 
-    monkeypatch.setattr(runtime_module, "prepare_jit_kernel", prepare)
+    from flagmega.runtime.backends.triton import runtime as triton_runtime
+    monkeypatch.setattr(triton_runtime, "prepare_jit_kernel", prepare)
     monkeypatch.setattr(runtime, "_validate_external_arguments", lambda args: None)
     runtime._pool_values = {str(v["name"]): object() for v in runtime.runtime_binding["pools"]}
     runtime._mark_loaded("cpu")
@@ -293,8 +297,7 @@ def compile_loop_program(stop):
                 },
             )
 
-    compiler = Compiler()
-    compiler.target = Target()
+    compiler = compiler_for_target(Target())
     return compiler.compile(loop_module(stop=stop)).module
 
 

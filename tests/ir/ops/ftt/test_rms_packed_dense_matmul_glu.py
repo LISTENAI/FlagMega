@@ -57,7 +57,7 @@ def _module():
 
 
 def test_evaluator_preserves_bf16_normalized_and_projection_boundaries():
-    from flagmega.ir.ops.tensors._k_major import unpack_k_major_weight
+    from flagmega.ir.ops.tensors.k_major import unpack_k_major_weight
     torch.manual_seed(42)
     module = _module()
     values = {
@@ -85,7 +85,7 @@ def test_evaluator_preserves_bf16_normalized_and_projection_boundaries():
 def test_three_level_reduction_matches_independent_separate_rn_hierarchy_witness():
     from pathlib import Path
     import numpy as np
-    from flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import hierarchical_square_sum
+    from flagmega.dialects.ftt.ops.rms_packed_dense_matmul_glu import hierarchical_square_sum
     fixture = np.load(Path(__file__).parents[3] / 'data/native_post_rms_three_level.npz')
     actual = hierarchical_square_sum(torch.from_numpy(fixture['raw']),
                                      {'norm_tree_group_size': 16, 'norm_partial_group_size': 32}, torch)

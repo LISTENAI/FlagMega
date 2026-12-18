@@ -4,10 +4,9 @@
 
 from __future__ import annotations
 
-from flagmega.ir import Candidate, Node
-from flagmega.ir.execution_mesh import ExecutionMesh, effective_execution_mesh
-
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
+from flagmega.ir import Candidate, Node
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
 
 
 class PagedAttentionSplitSemanticTIRCandidateProvider:

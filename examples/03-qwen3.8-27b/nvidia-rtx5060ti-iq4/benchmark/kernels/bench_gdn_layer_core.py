@@ -20,15 +20,10 @@ import torch
 import triton
 from triton.errors import TritonError
 
-from flagmega.codegen.triton.renderers.recurrent.gdn_sm120_kernels import (
-    _gdn_ab_gates_kernel,
-    _gdn_conv_l2_kernel,
-    _gdn_prep_fused_kernel,
-    _gdn_rms_silu_out_kernel,
-    _gdn_state_core_kernel,
-)
-from flagmega.ir.ops.math._quantized import decode_native_rows
-from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetState, GatedDeltaNetStateConfig
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.gdn_q8 import _gdn_ab_gates_kernel, _gdn_conv_l2_kernel, _gdn_prep_fused_kernel, _gdn_rms_silu_out_kernel, _gdn_state_core_kernel
+from flagmega.ir.formats.quantized import decode_native_rows
+from flagmega.runtime.states.gdn import GatedDeltaNetState
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
 from flagmega.ir.ops.nn.recurrent.gdn_convolution import gated_delta_net_convolution
 from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import gated_delta_net_recurrent_core
 
@@ -39,17 +34,17 @@ BOUNDARY = "One batch-1 GDN decode step across 48 independent layers, timed with
 SEED_STEP = 0x9E3779B9
 CHANGED_FILES = (
     "examples/03-qwen3.8-27b/nvidia-rtx5060ti-iq4/benchmark/kernels/bench_gdn_layer_core.py",
-    "src/flagmega/codegen/triton/candidates/recurrent/gdn_sm120.py",
+    "src/flagmega/codegen/triton/candidates/recurrent/platforms/nvidia/sm120/gdn.py",
     "src/flagmega/codegen/triton/candidates/recurrent/gdn.py",
-    "src/flagmega/codegen/triton/programs/execution_programs.py",
-    "src/flagmega/codegen/triton/renderers/recurrent/gdn_sm120_kernels.py",
+    "src/flagmega/targets/core/execution_programs.py",
+    "src/flagmega/runtime/backends/triton/kernels/nvidia/sm120/gdn_q8.py",
     "src/flagmega/codegen/triton/kernel_call_renderers.py",
-    "src/flagmega/codegen/triton/kernels/recurrent/gdn_convolution/sm120_conv_l2.py.jinja",
-    "src/flagmega/codegen/triton/kernels/recurrent/gdn_recurrent/sm120_v4_split.py.jinja",
+    "src/flagmega/codegen/triton/kernels/recurrent/gdn_convolution/platforms/nvidia/sm120/conv_l2.py.jinja",
+    "src/flagmega/codegen/triton/kernels/recurrent/gdn_recurrent/platforms/nvidia/sm120/v4_split.py.jinja",
     "src/flagmega/codegen/triton/programs/structured_programs.py",
-    "src/flagmega/targets/nvidia/ops/recurrent/gdn.py",
+    "src/flagmega/codegen/triton/catalogs/recurrent/gdn.py",
     "src/flagmega/targets/nvidia/workspaces.py",
-    "src/flagmega/targets/nvidia_sm120.py",
+    "src/flagmega/targets/nvidia/sm120/target.py",
     "tests/codegen/triton/candidates/test_gdn_sm120_v4_split.py",
 )
 

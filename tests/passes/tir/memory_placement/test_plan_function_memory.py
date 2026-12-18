@@ -7,12 +7,8 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.passes.tir import (
-    FUNCTION_MEMORY_PLACEMENT_SCHEMA,
-    MEMORY_SPACE_METADATA,
-    materialize_kernel_prim_functions,
-    plan_function_memory,
-)
+from flagmega.passes.tir import FUNCTION_MEMORY_PLACEMENT_SCHEMA, MEMORY_SPACE_METADATA, materialize_kernel_prim_functions
+from flagmega.passes.tir.lowering.plan_function_memory import plan_function_memory
 from flagmega.passes.tir.bufferize import BufferizationOptions
 
 

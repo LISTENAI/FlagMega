@@ -44,6 +44,10 @@ do not implement it and you do not report performance numbers.
 
 ## Rules
 
+- Place custom operators in `dialects/`, target passes in `targets/<vendor>/passes/`
+  with `TargetPipelineExtension`, backend implementations in `codegen/<backend>/`,
+  and device launch knobs in `runtime/hal/`. Keep `ir/ops/` and `stages.py`
+  generic. Write a single Python statement per line.
 - Do not edit generated output, artifacts, or `optimize/state/`; you only write under `[OUTPUT_DIR]`.
 - Do not load an untrusted checkpoint; use only `[IR_PATH]` and the task's checkpoint.
 - Every number you mention cites the recorded measurement id it came from.

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ordered FP8 projections cooperate over raw blocks without changing FMA order."""
 
+from tests.compiler_host import compiler_for_target
+
 from copy import deepcopy
 from dataclasses import replace
 from math import ceil, prod
@@ -13,7 +15,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.nvidia.ops.quantized.block_fp8 import block_fp8_cooperative_implementations
+from flagmega.codegen.triton.catalogs.quantized.block_fp8 import block_fp8_cooperative_implementations
 from tests.devices import is_nvidia_sm90
 
 IDENTITY = "tir.block_fp8.cooperative_wgmma"
@@ -114,8 +116,7 @@ def projection_target(cooperative=True, warps=8):
 
 
 def compile_projection(graph, placement=None, cooperative=True, warps=8):
-    compiler = Compiler(CompileOptions(placement=placement))
-    compiler.target = projection_target(cooperative, warps)
+    compiler = compiler_for_target(projection_target(cooperative, warps), CompileOptions(placement=placement))
     module = compiler.compile(graph).module
     if cooperative:
         dispatches = [d.dispatch for d in module.kernel_definitions if d.dispatch.microkernel.family == "block_fp8"]
@@ -189,7 +190,7 @@ def test_projection_complete_stage_bitwise(tmp_path, n, k, lanes, warps, distrib
     if not is_nvidia_sm90():
         pytest.skip("requires SM90")
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
     placement = fm.Placement((8, 16), "yx", "bb") if distributed else None
     graph = projection_graph(n=n, k=k, lanes=lanes, placement=placement, readonly=True)
@@ -258,7 +259,7 @@ def test_projection_candidate_keeps_its_numerical_contract(quantization, block_k
 
 @pytest.fixture(scope="module", params=("cbb", "bcb"))
 def projection_raw(request):
-    from flagmega.codegen.triton.abi.call_abi import describe_kernel_call_abis
+    from flagmega.abi.package.call_abi import describe_kernel_call_abis
 
     placement = (fm.Placement((4, 8, 16), "cyx", "cbb") if request.param == "cbb" else fm.Placement(
         (8, 4, 16), "ycx", "bcb"))

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Check built-in NextN MTP transactions and record their match with T1 greedy decode."""
 
 import argparse
@@ -154,9 +155,7 @@ PREFIX_COMMIT_CORE = (16, 8, 80, 0, 1)
 class GdnPrefixCommit:
     def __init__(self, verify, shared_rdata, backups):
         from triton.language import bfloat16, float32
-        from flagmega.codegen.triton.renderers.recurrent.gdn_sm120_kernels import (
-            _gdn_commit_prefix_kernel, _gdn_commit_prefix_prep_kernel,
-        )
+        from flagmega.runtime.backends.triton.kernels.nvidia.sm120.gdn_q8 import _gdn_commit_prefix_kernel, _gdn_commit_prefix_prep_kernel
 
         self.prep = _gdn_commit_prefix_prep_kernel
         self.commit = _gdn_commit_prefix_kernel
@@ -226,9 +225,7 @@ class GdnPrefixCommit:
 
     def sequential_reference(self, count, *, parity=None):
         """Replay each layer's captured inputs with the ordinary one-row kernels."""
-        from flagmega.codegen.triton.renderers.recurrent.gdn_sm120_kernels import (
-            _gdn_prep_fused_q8_kernel, _gdn_state_core_q8_kernel,
-        )
+        from flagmega.runtime.backends.triton.kernels.nvidia.sm120.gdn_q8 import _gdn_prep_fused_q8_kernel, _gdn_state_core_q8_kernel
         source = 1 if parity is None else parity
         histories = self.banks[0][source].reshape(self.layers, 1280, 3, 8)
         states = self.banks[1][source].reshape(self.layers, 48, 128, 128)

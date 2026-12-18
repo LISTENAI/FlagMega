@@ -8,7 +8,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.codegen.triton.candidates.matmul.dense_matmul import _supports_lhs_staging
-from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 
 
 @pytest.mark.parametrize("shape, policy, expected", (

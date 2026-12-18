@@ -4,12 +4,8 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import (
-    DistributedCandidateProviderRegistry,
-    build_search_graph,
-    solve_search_graph,
-)
-from flagmega.passes.auto_distributed.realization import (
+from flagmega.passes.distributed import DistributedCandidateProviderRegistry, build_search_graph, solve_search_graph
+from flagmega.passes.distributed.materialize.realization import (
     DistributedReshardRealization as Realization,
     DistributedReshardRealizationContext as Context,
     DistributedReshardSourceKind as Source,

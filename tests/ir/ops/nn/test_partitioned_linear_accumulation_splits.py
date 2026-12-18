@@ -135,7 +135,7 @@ def test_device_subdots_round_once_and_keep_guards(tmp_path, k, n, parts, lanes)
     from flagmega.compiler import Compiler
     from flagmega.options import CompileOptions
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
     module = (Compiler(CompileOptions(placement=fm.Placement((8, 16), "yx", "bb"))).compile(
         graph(k=k, n=n, parts=parts, lanes=lanes, input_lanes=lanes)).module)

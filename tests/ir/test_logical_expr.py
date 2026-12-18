@@ -3,7 +3,7 @@
 """A predicate over dimensions is an expression, not stored data."""
 
 import pytest
-from flagmega.codegen.triton.layout.dimension_expression import emit_logical
+from flagmega.abi.package.dim_format import emit_logical
 from flagmega.errors import IRSchemaError
 from flagmega.ir import (
     BoolConst,
@@ -20,7 +20,7 @@ from flagmega.ir import (
     tensor_type,
     verify_module,
 )
-from flagmega.ir.dim_expr import DimVar, dim
+from flagmega.ir.types.dim_expr import DimVar, dim
 
 
 def iv(count=28):

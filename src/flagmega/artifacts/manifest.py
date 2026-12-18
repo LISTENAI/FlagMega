@@ -4,19 +4,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-import hashlib
-import json
-import os
 from pathlib import Path
-from typing import Mapping
 
 from flagmega.errors import ArtifactError
+from flagmega.io.artifact_paths import (
+    _validate_relative_path,
+)
+from flagmega.io.artifact_paths import (
+    resolve_artifact_path as resolve_artifact_path,
+)
+from flagmega.io.file_integrity import hash_file as hash_file
+from flagmega.io.file_integrity import write_json_atomic as _write_json_atomic
 from flagmega.ir import IRModule
 
-
 ARTIFACT_SCHEMA = "flagmega.artifact/v2"
-_HASH_CHUNK_BYTES = 8 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -61,16 +64,6 @@ class ArtifactSection:
             )
         except (KeyError, TypeError, ValueError) as error:
             raise ArtifactError(f"Malformed artifact section: {error}.") from error
-
-
-def hash_file(path: str | Path) -> str:
-    """Return a SHA-256 digest without materializing the complete file."""
-
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        while chunk := stream.read(_HASH_CHUNK_BYTES):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def record_section(
@@ -184,17 +177,6 @@ def require_sections(
                 f"Artifact section {name!r} has kind {section.kind!r}, expected {kind!r}.")
 
 
-def resolve_artifact_path(root: str | Path, relative: str) -> Path:
-    _validate_relative_path(relative)
-    artifact = Path(root).resolve()
-    path = (artifact / relative).resolve()
-    try:
-        path.relative_to(artifact)
-    except ValueError as error:
-        raise ArtifactError(f"Artifact path {relative!r} escapes {artifact}.") from error
-    return path
-
-
 def module_abi(module: IRModule) -> dict[str, object]:
     """Return the runtime-visible function/type contract, independent of codegen."""
 
@@ -220,17 +202,7 @@ def module_abi(module: IRModule) -> dict[str, object]:
 
 
 def write_json_atomic(path: str | Path, value: object) -> None:
-    destination = Path(path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temporary, destination)
-
-
-def _validate_relative_path(value: str) -> None:
-    path = Path(value)
-    if not value or path.is_absolute() or ".." in path.parts or path == Path("."):
-        raise ArtifactError(f"Artifact section path must be a safe relative path, got {value!r}.")
+    _write_json_atomic(path, value)
 
 
 __all__ = [

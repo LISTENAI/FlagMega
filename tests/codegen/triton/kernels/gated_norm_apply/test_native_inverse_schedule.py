@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Keep the selected sqrt/div inverse at a BF16 rounding-sensitive boundary."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -60,8 +62,7 @@ def _compile(tmp_path, dtype, algorithm="sqrt_div"):
         base, implementations=tuple(
             replace(item, parameters={**item.parameters, "compute_num_warps": 8, "inverse_std_algorithm": algorithm}
                     ) if item.family == "gated_norm_apply" else item for item in base.implementations))
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target(triton_implementation_model=catalog)
+    compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=catalog))
     module = compiler.compile(_module(dtype)).module
     restored = fm.load_module(fm.emit_module(module, tmp_path / "selected.py"))
     assert restored.semantic_hash == module.semantic_hash

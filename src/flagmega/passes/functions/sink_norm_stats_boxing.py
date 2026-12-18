@@ -12,8 +12,8 @@ collective and ``NormApply`` to the same later TIR fusion boundary.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Mapping
 
 from flagmega.ir import (
     DistributedType,
@@ -25,8 +25,8 @@ from flagmega.ir import (
     SBPPartial,
     verify_module,
 )
+from flagmega.ir.core.graph_walk import function_nodes
 from flagmega.ir.ops.nn.norm.norm_stats import NormStats
-from flagmega.passes.functions.graph import function_nodes
 
 
 @dataclass(frozen=True)
@@ -77,72 +77,7 @@ def sink_norm_stats_boxing_across_function_boundaries(module: IRModule) -> IRMod
     variants: list[_Variant] = []
     call_plans: dict[str, _CallPlan] = {}
 
-    for function in module.functions:
-        if function.name == module.entry:
-            continue
-        calls = calls_by_callee.get(function.name, ())
-        if not calls:
-            continue
-        candidates = _parameter_candidates(module, function, users)
-        if not candidates:
-            continue
-
-        grouped: dict[
-            tuple[tuple[int, DistributedType, DistributedType], ...],
-            list[tuple[Node, dict[int, _ArgumentPlan]]],
-        ] = {}
-        for call in calls:
-            parameters: dict[int, _ParameterPlan] = {}
-            arguments: dict[int, _ArgumentPlan] = {}
-            for index, (materialized_type, consumer) in candidates.items():
-                argument = _partial_call_argument(
-                    module,
-                    call,
-                    index,
-                    materialized_type,
-                    consumer,
-                )
-                if argument is None:
-                    continue
-                parameters[index] = _ParameterPlan(
-                    argument.partial_type,
-                    materialized_type,
-                )
-                arguments[index] = argument
-            if not parameters:
-                continue
-            key = tuple(
-                (index, plan.partial_type, plan.materialized_type)
-                for index, plan in sorted(parameters.items())
-            )
-            grouped.setdefault(key, []).append((call, arguments))
-
-        if not grouped:
-            continue
-        planned_count = sum(len(values) for values in grouped.values())
-        keep_unspecialized_primary = planned_count != len(calls)
-        suffix = 1
-        for group_index, (key, planned) in enumerate(grouped.items()):
-            primary = not keep_unspecialized_primary and group_index == 0
-            name = function.name if primary else (
-                f"{function.name}_norm_stats_layout_{suffix}"
-            )
-            if not primary:
-                suffix += 1
-            parameter_plans = {
-                index: _ParameterPlan(partial, materialized)
-                for index, partial, materialized in key
-            }
-            variant = _Variant(
-                function,
-                name,
-                parameter_plans,
-                tuple(call.id for call, _ in planned),
-                primary,
-            )
-            variants.append(variant)
-            for call, arguments in planned:
-                call_plans[call.id] = _CallPlan(name, arguments)
+    _plan_norm_stats_call_variants(module, calls_by_callee, users, variants, call_plans)
 
     if not variants:
         return module
@@ -174,54 +109,9 @@ def sink_norm_stats_boxing_across_function_boundaries(module: IRModule) -> IRMod
 
     original_nodes: list[Node] = []
     removable_arguments: set[str] = set()
-    for node in module.nodes:
-        owner = _single_owner(owners, node.id)
-        primary = primary_by_function.get(owner) if owner is not None else None
-        rewritten = node
-        if primary is not None:
-            parameter_index = _parameter_index(primary.source, node.id)
-            if parameter_index in primary.parameters:
-                rewritten = replace(
-                    rewritten,
-                    type=primary.parameters[parameter_index].partial_type,
-                    metadata={
-                        **dict(rewritten.metadata),
-                        "norm_stats_boundary": "partial",
-                    },
-                )
-            substitutions = {
-                primary.source.parameters[index]: inserted_boxings[(owner, index)].id
-                for index in primary.parameters
-            }
-            rewritten = replace(
-                rewritten,
-                inputs=tuple(substitutions.get(value, value) for value in rewritten.inputs),
-            )
-
-        call_plan = call_plans.get(node.id)
-        if call_plan is not None:
-            rewritten, helpers, removed = _rewrite_call(
-                node,
-                rewritten,
-                call_plan,
-                module,
-                occupied,
-                input_map={
-                    original: replacement
-                    for original, replacement in (
-                        zip(node.inputs, rewritten.inputs)
-                    )
-                },
-            )
-            original_nodes.extend(helpers)
-            removable_arguments.update(removed)
-        original_nodes.append(rewritten)
-
-        if primary is not None:
-            parameter_index = _parameter_index(primary.source, node.id)
-            boxing = inserted_boxings.get((owner, parameter_index))
-            if boxing is not None:
-                original_nodes.append(boxing)
+    _rewrite_norm_stats_calls(
+        module, owners, primary_by_function, inserted_boxings, call_plans, occupied, original_nodes, removable_arguments
+    )
 
     extra_variants = tuple(variant for variant in variants if not variant.primary)
     clone_maps: dict[str, dict[str, str]] = {}
@@ -302,6 +192,128 @@ def sink_norm_stats_boxing_across_function_boundaries(module: IRModule) -> IRMod
         selections=tuple(selections),
     )
     return verify_module(result)
+
+
+def _plan_norm_stats_call_variants(module, calls_by_callee, users, variants, call_plans):
+    for function in module.functions:
+        if function.name == module.entry:
+            continue
+        calls = calls_by_callee.get(function.name, ())
+        if not calls:
+            continue
+        candidates = _parameter_candidates(module, function, users)
+        if not candidates:
+            continue
+
+        grouped: dict[
+            tuple[tuple[int, DistributedType, DistributedType], ...],
+            list[tuple[Node, dict[int, _ArgumentPlan]]],
+        ] = {}
+        for call in calls:
+            parameters: dict[int, _ParameterPlan] = {}
+            arguments: dict[int, _ArgumentPlan] = {}
+            for index, (materialized_type, consumer) in candidates.items():
+                argument = _partial_call_argument(
+                    module,
+                    call,
+                    index,
+                    materialized_type,
+                    consumer,
+                )
+                if argument is None:
+                    continue
+                parameters[index] = _ParameterPlan(
+                    argument.partial_type,
+                    materialized_type,
+                )
+                arguments[index] = argument
+            if not parameters:
+                continue
+            key = tuple(
+                (index, plan.partial_type, plan.materialized_type)
+                for index, plan in sorted(parameters.items())
+            )
+            grouped.setdefault(key, []).append((call, arguments))
+
+        if not grouped:
+            continue
+        planned_count = sum(len(values) for values in grouped.values())
+        keep_unspecialized_primary = planned_count != len(calls)
+        suffix = 1
+        for group_index, (key, planned) in enumerate(grouped.items()):
+            primary = not keep_unspecialized_primary and group_index == 0
+            name = function.name if primary else (
+                f"{function.name}_norm_stats_layout_{suffix}"
+            )
+            if not primary:
+                suffix += 1
+            parameter_plans = {
+                index: _ParameterPlan(partial, materialized)
+                for index, partial, materialized in key
+            }
+            variant = _Variant(
+                function,
+                name,
+                parameter_plans,
+                tuple(call.id for call, _ in planned),
+                primary,
+            )
+            variants.append(variant)
+            for call, arguments in planned:
+                call_plans[call.id] = _CallPlan(name, arguments)
+
+
+def _rewrite_norm_stats_calls(
+    module, owners, primary_by_function, inserted_boxings, call_plans, occupied, original_nodes, removable_arguments
+):
+    for node in module.nodes:
+        owner = _single_owner(owners, node.id)
+        primary = primary_by_function.get(owner) if owner is not None else None
+        rewritten = node
+        if primary is not None:
+            parameter_index = _parameter_index(primary.source, node.id)
+            if parameter_index in primary.parameters:
+                rewritten = replace(
+                    rewritten,
+                    type=primary.parameters[parameter_index].partial_type,
+                    metadata={
+                        **dict(rewritten.metadata),
+                        "norm_stats_boundary": "partial",
+                    },
+                )
+            substitutions = {
+                primary.source.parameters[index]: inserted_boxings[(owner, index)].id
+                for index in primary.parameters
+            }
+            rewritten = replace(
+                rewritten,
+                inputs=tuple(substitutions.get(value, value) for value in rewritten.inputs),
+            )
+
+        call_plan = call_plans.get(node.id)
+        if call_plan is not None:
+            rewritten, helpers, removed = _rewrite_call(
+                node,
+                rewritten,
+                call_plan,
+                module,
+                occupied,
+                input_map={
+                    original: replacement
+                    for original, replacement in (
+                        zip(node.inputs, rewritten.inputs, strict=True)
+                    )
+                },
+            )
+            original_nodes.extend(helpers)
+            removable_arguments.update(removed)
+        original_nodes.append(rewritten)
+
+        if primary is not None:
+            parameter_index = _parameter_index(primary.source, node.id)
+            boxing = inserted_boxings.get((owner, parameter_index))
+            if boxing is not None:
+                original_nodes.append(boxing)
 
 
 def _parameter_candidates(module, function, users):

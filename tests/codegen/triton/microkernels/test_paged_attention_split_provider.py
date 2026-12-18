@@ -37,7 +37,7 @@ def test_split_attention_microkernel_provider_is_target_neutral_and_registered()
 def test_gated_tile_follows_fixed_scalar_capacity_without_changing_sbp(capacity, tile, lanes):
     from tests.passes.tir.test_attention_gate_fusion import graph
     from flagmega.compiler import Compiler
-    from flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
+    from flagmega.passes.tir.fusion.fuse_attention_gate import fuse_attention_gate
     from flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext
     compiler = Compiler()
     original = fuse_attention_gate(graph(distributed=True, lanes=lanes, dimension=capacity))

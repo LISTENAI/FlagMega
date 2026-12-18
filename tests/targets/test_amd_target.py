@@ -70,7 +70,7 @@ def test_cooperative_warp_cap_applies_to_a_supplied_implementation_model():
     kernels blow the RDNA register budget (~127K regs vs 65536) and deadlock the
     grid barrier."""
     from flagmega.targets.amd.machine import AmdGfx1100Machine
-    from flagmega.targets.portable_triton_implementations import (
+    from flagmega.codegen.triton.catalogs.core import (
         portable_triton_implementation_model, )
 
     cap = AmdGfx1100Machine._COOPERATIVE_MAX_WARPS
@@ -100,9 +100,9 @@ def test_amd_target_resolves_a_capped_model_from_a_supplied_one(target_cls_name)
     target routing or the machine cap regresses (the machine-only test above
     would not catch a PyFttTarget that uses the supplied model directly)."""
     from flagmega.targets.amd.machine import AmdGfx1100Machine
-    from flagmega.targets.amd_gfx1100 import AmdGfx1100Target
-    from flagmega.targets.amd_gfx1201 import AmdGfx1201Target
-    from flagmega.targets.portable_triton_implementations import (
+    from flagmega.targets.amd.gfx1100.target import AmdGfx1100Target
+    from flagmega.targets.amd.gfx1201.target import AmdGfx1201Target
+    from flagmega.codegen.triton.catalogs.core import (
         portable_triton_implementation_model, )
 
     cap = AmdGfx1100Machine._COOPERATIVE_MAX_WARPS
@@ -123,7 +123,7 @@ def _model_with_injected_impl():
     can tell whether a directly-supplied model is preserved and/or capped."""
     from dataclasses import replace
 
-    from flagmega.targets.portable_triton_implementations import (
+    from flagmega.codegen.triton.catalogs.core import (
         portable_triton_implementation_model, )
 
     model = portable_triton_implementation_model()
@@ -150,7 +150,7 @@ def test_pyftt_target_preserves_a_directly_supplied_model():
     machine with no extra invariants (NVIDIA) it passes through untouched --
     both the injected tile_n and the compute_num_warps survive verbatim."""
     from flagmega.targets.nvidia.machine import NvidiaSm90Machine
-    from flagmega.targets.pyftt import PyFttTarget
+    from flagmega.targets.ftt.pyftt import PyFttTarget
 
     model, cid = _model_with_injected_impl()
     target = PyFttTarget(NvidiaSm90Machine(), triton_implementation_model=model)
@@ -165,7 +165,7 @@ def test_pyftt_target_caps_but_preserves_a_directly_supplied_model():
     (correctness invariant), while every other explicitly injected knob -- here
     tile_n=32 -- is preserved rather than discarded."""
     from flagmega.targets.amd.machine import AmdGfx1100Machine
-    from flagmega.targets.pyftt import PyFttTarget
+    from flagmega.targets.ftt.pyftt import PyFttTarget
 
     cap = AmdGfx1100Machine._COOPERATIVE_MAX_WARPS
     model, cid = _model_with_injected_impl()

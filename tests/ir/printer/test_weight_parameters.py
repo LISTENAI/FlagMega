@@ -5,7 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.diagnostics import DumpFlags, DumpManager
-from flagmega.ir.printer import il_source, script_source
+from flagmega.ir.serde.printer import il_source, script_source
 
 
 def parameter_module(*, dynamic=False, nested=False):
@@ -65,7 +65,7 @@ def test_dump_manager_keeps_parent_proof_without_changing_python_or_adding_files
 
 
 def test_parent_analysis_is_shared_and_invalidated_when_calls_change(tmp_path, monkeypatch):
-    from flagmega.ir.print_weights import WeightPrintAnalysis
+    from flagmega.ir.serde.print_weights import WeightPrintAnalysis
     analyze = WeightPrintAnalysis.analyze
     owners = []
 

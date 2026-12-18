@@ -4,9 +4,10 @@
 
 from dataclasses import replace
 
+from flagmega.passes.tir.bufferize.allocators.first_fit import FirstFitBufferAllocator
+from flagmega.passes.tir.bufferize.allocators.sat import SATBufferAllocator
+
 from .allocation import validate_problem, verify_allocation
-from .first_fit_allocator import FirstFitBufferAllocator
-from .sat_allocator import SATBufferAllocator
 
 
 class AllocationSession:

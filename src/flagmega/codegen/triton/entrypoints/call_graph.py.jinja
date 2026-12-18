@@ -21,7 +21,7 @@
 {# The entrypoint owns only call/event scheduling and shared pipeline resource
    construction.  Selected TIR templates own every algorithm wrapper. #}
 {% import "entrypoints/_common.py.jinja" as entry with context %}
-{% import "entrypoints/_amd_prefetch.py.jinja" as amd_prefetch %}
+{% import "entrypoints/platforms/amd/_prefetch.py.jinja" as amd_prefetch %}
 
 {% if platform | default("") == "nvidia" %}
 {% for call in render_calls if call.prefetch_weights is defined %}
@@ -463,7 +463,7 @@ def {{ symbol }}(
 {% set wrap_pdl = launch_pdl | default(false) and not (handles_pdl | default(false))
     and not (render_calls | selectattr("native_phase", "defined") | list) %}
 {% if wrap_pdl %}
-{% import "entrypoints/_pdl.py.jinja" as pdl %}
+{% import "entrypoints/platforms/nvidia/_pdl.py.jinja" as pdl %}
 {{ pdl.wait() }}
 {% if pdl_release_before_events | default(false) %}
 {{ pdl.launch_dependents() }}

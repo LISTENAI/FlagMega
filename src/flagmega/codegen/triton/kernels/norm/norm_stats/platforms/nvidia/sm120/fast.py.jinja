@@ -1,0 +1,10 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.norm_q8 import norm_stats_sm120_fast as _norm_stats_fast
+
+{% for call in render_calls if call.family == "norm_stats" and call.variant == "sm120_fast" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _norm_stats_fast({{ call.source }}, {{ call.stats }}, {{ call.parameters.hidden_size }},
+                     {{ call.parameters.tile }}, {{ call.parameters.vec }}, {{ call.parameters.num_warps }})
+
+{% endfor %}

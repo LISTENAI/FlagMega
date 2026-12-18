@@ -7,7 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.ftt.vectorize.propagation.embedding import embedding_producer_rule
+from flagmega.dialects.ftt.rules.vectorize.propagation.embedding import embedding_producer_rule
 
 
 def graph(indices_shape, old_lanes, axes, distributed=False):

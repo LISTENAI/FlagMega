@@ -5,8 +5,8 @@
 from dataclasses import replace
 import pytest
 from flagmega import ir as fm
-from flagmega.passes.functions.graph import function_nodes
-from flagmega.passes.tir import bind_prim_function_buffers
+from flagmega.passes.functions.analysis.graph import function_nodes
+from flagmega.passes.tir.lowering.bind_prim_function_buffers import bind_prim_function_buffers
 from flagmega.passes.tir.bufferize import plan_memory_synchronization
 from .synchronization.test_axis_group_inference import _chip_workspace_options
 from .test_call_exit_synchronization import _kernel

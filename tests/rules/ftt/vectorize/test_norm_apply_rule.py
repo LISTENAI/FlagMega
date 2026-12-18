@@ -7,7 +7,7 @@ import pytest
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.rules import DataflowRewriter, RewriteRule
-from flagmega.rules.ftt.vectorize import VectorizeNormApply
+from flagmega.dialects.ftt.rules.vectorize import VectorizeNormApply
 
 
 class _ApplyModule(fm.Module):

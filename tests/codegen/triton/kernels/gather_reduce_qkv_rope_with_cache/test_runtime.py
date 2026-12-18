@@ -11,7 +11,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.evaluator import create_paged_attention_state
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 from tests.passes.test_fuse_qkv_statistics import qkv_statistics_graph
 from tests.devices import is_nvidia_sm90
 

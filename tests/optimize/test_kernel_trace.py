@@ -25,7 +25,7 @@ from flagmega.optimize import gates
 from flagmega.optimize import kernel_trace
 from flagmega.optimize import state as state_mod
 from flagmega.optimize.errors import EvidenceMissing, StateError
-from flagmega.runtime.graph_trace import GRAPH_TRACE_SCHEMA
+from flagmega.runtime.profiling.graph_trace import GRAPH_TRACE_SCHEMA
 
 from .conftest import HARDWARE, at, make_kernel_trace
 
@@ -152,7 +152,7 @@ class FakeGraphClock:
 
 @pytest.fixture(autouse=True)
 def _no_real_launch(monkeypatch: pytest.MonkeyPatch) -> None:
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.core.prepared import PreparedKernel
 
     monkeypatch.setattr(PreparedKernel, "launch", lambda self, *arguments, stream=None: None)
 
@@ -175,7 +175,7 @@ class FakeBackend:
                 backend.resets += 1
 
             def step(self) -> None:
-                from flagmega.runtime.prepared import PreparedKernel
+                from flagmega.runtime.core.prepared import PreparedKernel
 
                 backend.steps += 1
                 for name in backend.kernels:
@@ -357,7 +357,7 @@ def test_state_refuses_a_trace_before_kernel_loops(harness: Any) -> None:
     h.start()
     h.profile()
     job_id = h.job([1.0, 1.0])
-    directory = h.work / "optimize" / "jobs" / job_id
+    directory = h.work / ".local" / "optimize" / "jobs" / job_id
     _, _, pin = make_kernel_trace(
         directory,
         job_id=job_id,
@@ -624,7 +624,7 @@ def test_the_cli_captures_and_records_a_kernel_trace(
     h.to_kernel_loops([h.plan_kernel("k", covers=["attn", "mlp"])])
     h.kernel_result("k", 0.9)
     job_id = h.job([1.0, 1.0])
-    job_dir = h.work / "optimize" / "jobs" / job_id
+    job_dir = h.work / ".local" / "optimize" / "jobs" / job_id
     monkeypatch.setenv("FLAGMEGA_JOB_ID", job_id)
     monkeypatch.setenv("FLAGMEGA_JOB_DIR", str(job_dir))
     seen: dict[str, Any] = {}

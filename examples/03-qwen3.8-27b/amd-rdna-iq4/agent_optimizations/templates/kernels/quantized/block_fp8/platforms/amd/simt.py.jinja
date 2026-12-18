@@ -6,5 +6,5 @@
 {% set native_gguf_activation_prologue = "kernels/_shared/_amd_q8_prologue.py.jinja" %}
 {% set native_gguf_activation_arguments = "q8_words, q8_scales, q8_tail_words, q8_tail_scales, q8_main_groups" %}
 {% include "kernels/quantized/block_fp8/simt.py.jinja" %}
-{% include "kernels/quantized/block_fp8/platforms/amd/_native_gguf.py.jinja" %}
+{% include "kernels/_shared/ggml/platforms/amd/_native_gguf.py.jinja" %}
 {% include "kernels/_shared/_amd_q8.py.jinja" %}

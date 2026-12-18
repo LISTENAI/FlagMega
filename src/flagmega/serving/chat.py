@@ -3,8 +3,8 @@
 """Tokenizer-owned chat formatting and incremental text display."""
 
 import json
-from pathlib import Path
 import time
+from pathlib import Path
 
 
 def load_tokenizer(checkpoint, backend):

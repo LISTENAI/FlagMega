@@ -6,8 +6,9 @@ import pytest
 import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
-from flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.runtime.states.paged_attention import create_paged_attention_state
+from flagmega.passes.distributed.policy import lower_vectorization_contracts
 
 
 def graph(mode, lanes, sharded, large=False, *, external_plain=False, scalar_reference=False, levels='bc'):

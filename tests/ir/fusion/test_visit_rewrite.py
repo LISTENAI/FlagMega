@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.ir.visitor import IRVisitor
+from flagmega.ir.core.visitor import IRVisitor
 from flagmega.egraph import EGraphRewriter
 from flagmega.pattern_match import F, wildcard
 from flagmega.rules import DataflowRewriter, RewriteRule, RewriteRedirect
@@ -59,9 +59,9 @@ def test_candidate_cost_accounts_for_real_boundary_storage():
 
 def test_evaluator_coverage_enters_fusion_bodies(monkeypatch):
     from flagmega.evaluator import inspect_evaluation_support
-    from flagmega.ir.ops.core import OpDefinition
+    from flagmega.evaluator.providers import default_evaluate_registry
     source = make_graph()
-    monkeypatch.setattr(fm.get_definition("tensors.cast"), "evaluate", OpDefinition.evaluate)
+    monkeypatch.delitem(default_evaluate_registry._providers, "tensors.cast")
     support = inspect_evaluation_support(source)
     assert not support.is_complete
     assert {gap.node_id for gap in support.gaps} == {"wide", "narrow"}

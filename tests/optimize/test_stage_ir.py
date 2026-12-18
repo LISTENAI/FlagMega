@@ -27,9 +27,8 @@ def run_cli(capsys, *argv):
     return json.loads(out.out)
 
 
-@pytest.mark.parametrize("layout", ["optimize", ".local/optimize"])
-def test_stage_evidence_is_kept_with_the_job(tmp_path, imported, capsys, monkeypatch, layout):
-    job = tmp_path / layout / "jobs" / "j-test"
+def test_stage_evidence_is_kept_with_the_job(tmp_path, imported, capsys, monkeypatch):
+    job = tmp_path / ".local" / "optimize" / "jobs" / "j-test"
     job.mkdir(parents=True)
     monkeypatch.setenv("FLAGMEGA_JOB_DIR", str(job))
     artifact = tmp_path / "artifact"
@@ -74,7 +73,7 @@ def test_stage_evidence_is_kept_with_the_job(tmp_path, imported, capsys, monkeyp
 
 
 def test_full_stage_evidence_starts_at_the_resume_input(tmp_path, imported, capsys, monkeypatch):
-    job = tmp_path / "optimize" / "jobs" / "j-test"
+    job = tmp_path / ".local" / "optimize" / "jobs" / "j-test"
     job.mkdir(parents=True)
     monkeypatch.setenv("FLAGMEGA_JOB_DIR", str(job))
     stopped = tmp_path / "stopped"

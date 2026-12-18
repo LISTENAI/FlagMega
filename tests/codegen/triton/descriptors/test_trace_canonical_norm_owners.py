@@ -186,10 +186,10 @@ def test_domain_precedes_unchanged_recorder_selection_and_replay_is_deterministi
 
 
 def nested_fixture(monkeypatch, mode):
-    from flagmega.codegen.triton.programs import function_programs
+    from flagmega.abi.memory import function_pool_abi
     # Constant lookup is a separately tested owning dependency. Real full-model
     # typed constants are also exercised by the task's nonpatched CPU probe.
-    monkeypatch.setattr(function_programs, '_constant', lambda module, key: {'zero': 0}[key])
+    monkeypatch.setattr(function_pool_abi, 'constant_binding_value', lambda module, key: {'zero': 0}[key])
     module, bindings, _, raw, _, descriptor, config = fixture(mode)
     call, = prepare_kernel_calls([raw], function_name='decoder')
     event = _kernel_source_event(call, {}, {}, [], (), memory_dependencies=())
@@ -233,14 +233,14 @@ def test_reusable_owner_binds_actual_root_formal_and_static_projection(monkeypat
     'missing_formal'
 ])
 def test_reusable_unbound_dynamic_or_changed_context_rejects(monkeypatch, mode, mutation):
-    from flagmega.codegen.triton.programs import function_programs
+    from flagmega.abi.memory import function_pool_abi
     module, bindings, calls, descriptor, config = nested_fixture(monkeypatch, mode)
     events = descriptor['pipeline_schedule']['consumer_events']
     if mutation == 'changed_projection': events[0]['argument_expressions'] = ('tl.full((), 1, tl.int32)', )
     elif mutation == 'missing_invocation': events.clear()
     elif mutation == 'nonuniform_invocation': events[0]['participation_active'] = 'dynamic'
-    elif mutation == 'dynamic_value': monkeypatch.setattr(function_programs, '_constant', lambda *args: 'dynamic')
-    elif mutation == 'float_value': monkeypatch.setattr(function_programs, '_constant', lambda *args: 0.0)
+    elif mutation == 'dynamic_value': monkeypatch.setattr(function_pool_abi, 'constant_binding_value', lambda *args: 'dynamic')
+    elif mutation == 'float_value': monkeypatch.setattr(function_pool_abi, 'constant_binding_value', lambda *args: 0.0)
     elif mutation == 'missing_formal': descriptor['device_functions'][0]['signature_arguments'] = []
     with pytest.raises(CodegenError):
         TracePlan(module, bindings, calls, config).finish(descriptor)
@@ -249,7 +249,7 @@ def test_reusable_unbound_dynamic_or_changed_context_rejects(monkeypatch, mode, 
 @pytest.mark.parametrize('mode', ['ring', 'census'])
 @pytest.mark.parametrize('value', [True, False, 1, 0.0])
 def test_static_bool_state_actual_is_typed_and_not_an_integer_alias(monkeypatch, mode, value):
-    from flagmega.codegen.triton.programs import function_programs
+    from flagmega.abi.memory import function_pool_abi
     module, bindings, calls, descriptor, config = nested_fixture(monkeypatch, mode)
     bindings['decoder']['arguments'].append(
         {'buffer': 'advance', 'name': 'advance', 'runtime_value_kind': 'scalar', 'scalar_dtype': 'bool'})
@@ -258,7 +258,7 @@ def test_static_bool_state_actual_is_typed_and_not_an_integer_alias(monkeypatch,
                                                             'zero'), fm.PrimCallBinding('advance', 'advance_value')))
     module.execution_function_map['main'].body = fm.Sequential((typed_call, ))
     descriptor['device_functions'][0]['signature_arguments'].append('advance')
-    monkeypatch.setattr(function_programs, '_constant', lambda module, key: 0 if key == 'zero' else value)
+    monkeypatch.setattr(function_pool_abi, 'constant_binding_value', lambda module, key: 0 if key == 'zero' else value)
     for role in ('consumer', 'producer'):
         descriptor['pipeline_schedule'][role +
                                         '_events'][0]['argument_expressions'] = ('tl.full((), 0, tl.int32)',

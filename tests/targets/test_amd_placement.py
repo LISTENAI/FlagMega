@@ -7,14 +7,14 @@ from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.importer import import_qwen3_model
 from flagmega.options import CompileOptions, parse_placement
-from flagmega.targets.amd_gfx1100 import AmdGfx1100Target
-from flagmega.targets.amd_gfx1201 import AmdGfx1201Target
+from flagmega.targets.amd.gfx1100.target import AmdGfx1100Target
+from flagmega.targets.amd.gfx1201.target import AmdGfx1201Target
 
 RDNA_TARGETS = [AmdGfx1100Target, AmdGfx1201Target]
 
 pytest.importorskip("torch")
 
-from tests.qwen3.helpers import full_checkpoint_wmma  # noqa: E402
+from tests.integration.qwen3.helpers import full_checkpoint_wmma  # noqa: E402
 
 DEFAULT = fm.Placement((8, 16), "yx", "bb")
 WIDE = fm.Placement((8, 24), "yx", "bb")

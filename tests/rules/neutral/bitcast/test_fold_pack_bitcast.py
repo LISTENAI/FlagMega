@@ -9,7 +9,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.neutral.fold_pack_bitcast import fold_pack_bitcast_rule
+from flagmega.rules.neutral.algebraic.fold_pack_bitcast import fold_pack_bitcast_rule
 
 
 class _PackBitcast(fm.Module):

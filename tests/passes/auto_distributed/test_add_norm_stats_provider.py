@@ -3,7 +3,7 @@
 
 from flagmega import ir as fm
 import pytest
-from flagmega.passes.auto_distributed import (
+from flagmega.passes.distributed import (
     DistributedCandidateContext,
     DistributedOperationCostModel,
     AddNormStatsCandidateProvider,

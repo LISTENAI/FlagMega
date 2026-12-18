@@ -8,7 +8,10 @@ import pytest
 from flagmega import ir as fm
 from flagmega.codegen.triton.implementation import TritonImplementationModel
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.passes.tir.bufferize.alignment import storage_alignment_requirements, transfer_source_alignment_requirements
+from flagmega.passes.tir.bufferize.analysis.alignment import (
+    storage_alignment_requirements,
+    transfer_source_alignment_requirements,
+)
 from tests.codegen.triton.microkernels.helpers import StubTarget, semantic_packed_qkv_module
 
 

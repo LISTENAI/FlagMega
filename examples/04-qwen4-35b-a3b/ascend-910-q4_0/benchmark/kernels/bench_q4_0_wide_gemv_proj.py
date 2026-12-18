@@ -33,7 +33,7 @@ SCRIPT = Path(__file__).resolve()
 
 def projection(n, k, encoding):
     from flagmega import ir
-    from flagmega.ir.ops.math._quantized import BLOCK_BYTES
+    from flagmega.ir.formats.quantized import BLOCK_BYTES
 
     class Projection(ir.Module):
         def forward(self):
@@ -111,7 +111,7 @@ def compile_projection(directory, n, k, encoding, cache):
 
 def fixture(n, k, encoding):
     import torch
-    from flagmega.ir.ops.math._quantized import BLOCK_BYTES
+    from flagmega.ir.formats.quantized import BLOCK_BYTES
 
     generator = torch.Generator().manual_seed(42)
     activation = torch.randn((1, k), generator=generator)
@@ -135,7 +135,7 @@ def prepared(artifact, host_args):
 
 def check(artifact, n, k, encoding):
     import torch
-    from flagmega.ir.ops.math._quantized import decode_native_rows
+    from flagmega.ir.formats.quantized import decode_native_rows
 
     host_args = fixture(n, k, encoding)
     weight = decode_native_rows(host_args[1], encoding, logical_k=k)

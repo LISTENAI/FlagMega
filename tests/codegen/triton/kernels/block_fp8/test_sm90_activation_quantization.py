@@ -7,7 +7,7 @@ import importlib.util
 import pytest
 import torch
 from flagmega.codegen.triton.templates import TritonTemplateRegistry
-from flagmega.ir.ops.math._sm90_quantization import sm90_bf16_quantize
+from flagmega.dialects.hardware.nvidia.sm90.ops.quantization import sm90_bf16_quantize
 
 from tests.codegen.triton.kernels.block_fp8.test_dequantized_runtime import (
     _artifact,

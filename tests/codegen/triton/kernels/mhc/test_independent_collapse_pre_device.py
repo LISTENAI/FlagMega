@@ -9,7 +9,7 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.runtime import load
 from flagmega.ir.ops.nn.residual.mhc_pre import MhcPre
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Run
 from tests.codegen.triton.kernels.mhc.test_cooperative_stream_fma import distributed_module
 from tests.ir.ops.nn.test_mhc_ordered_projection import module
 from tests.codegen.triton.kernels.mhc._independent_pre_fixture import compile_graph

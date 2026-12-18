@@ -4,17 +4,24 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, broadcast_type, placement_of, tensor_of
-from flagmega.ir.model import DistributedType, IRType, Node, SBP, TensorType
-from flagmega.ir.ops.core import OpCost, OpCostFactors, OpDefinition, _local_cost_type, tensor_elements, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.ops.nn.norm.rms_norm import rms_norm
-from flagmega.ir.ops.tensors.pack import pack_physical
-from flagmega.ir.ops.tensors.unpack import unpack_physical
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.core.model import SBP, DistributedType, IRType, Node, TensorType
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpCostFactors,
+    OpDefinition,
+    _local_cost_type,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_elements,
+    tensor_nbytes,
+)
 from flagmega.ir.types import VectorType
+from flagmega.ir.types.distributed_inference import all_broadcast, broadcast_type, placement_of, tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition(
@@ -84,32 +91,11 @@ class VectorizedRMSNorm(OpDefinition):
         )
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        weight = cls.weight.read(arguments)
-        value_type = tensor_of(context.types[cls.value.read(node.inputs)])
-        weight_type = tensor_of(context.types[cls.weight.read(node.inputs)])
-        assert isinstance(value_type.dtype, VectorType)
-        assert isinstance(weight_type.dtype, VectorType)
-        value_axes = tuple(node.attrs["value_axes"])
-        weight_axes = tuple(node.attrs["weight_axes"])
-        scalar_value = unpack_physical(value, value_type.rank, value_type.dtype.lanes, value_axes)
-        scalar_weight = unpack_physical(weight, weight_type.rank, weight_type.dtype.lanes, weight_axes)
-        extent = int(node.attrs["logical_extent"])
-        normalized = rms_norm(
-            scalar_value[..., :extent],
-            scalar_weight[:extent],
-            epsilon=float(node.attrs["epsilon"]),
-            weight_bias=float(node.attrs["weight_bias"]),
-        )
-        padded = scalar_value.new_zeros(scalar_value.shape)
-        padded[..., :extent] = normalized
-        return pack_physical(padded, value_type.rank, value_type.dtype.lanes, value_axes)
-
-    @classmethod
     def cost(cls, node: Node) -> OpCost:
         assert isinstance(node.type, TensorType)
-        return OpCost(flops=None, bytes_read=None, bytes_written=tensor_nbytes(node.type), notes=("vectorized-rms-norm",))
+        return OpCost(
+            flops=None, bytes_read=None, bytes_written=tensor_nbytes(node.type), notes=("vectorized-rms-norm",)
+        )
 
 
 __all__ = ["VectorizedRMSNorm"]

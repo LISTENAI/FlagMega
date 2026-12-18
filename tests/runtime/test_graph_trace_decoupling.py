@@ -1,17 +1,19 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 import subprocess
 import sys
 
 import pytest
 
 from flagmega.optimize.errors import StateError
-from flagmega.runtime.graph_trace import normalize_trace
+from flagmega.runtime.profiling.graph_trace import normalize_trace
 
 
 def test_runtime_normalization_leaves_optimize_unloaded():
     probe = subprocess.run(
         [sys.executable, "-c", """
 import sys
-from flagmega.runtime.graph_trace import GraphTraceError, normalize_trace
+from flagmega.runtime.profiling.graph_trace import GraphTraceError, normalize_trace
 try:
     normalize_trace([])
 except GraphTraceError as error:

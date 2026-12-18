@@ -15,6 +15,11 @@ run, including failures.
 - Numerical gate (must pass before any timing): [NUMERICS].
 - Timing command (two or more runs; keep every run): [COMMAND].
 
+If operator definitions changed, run `python scripts/generate_op_stubs.py --write`.
+Run `flagmega lint --json` from the edited checkout before a full-model build
+and before writing `result.json`. A passing run covers both steps if the source
+stays the same. A failed lint check is an execution failure.
+
 ## Produce, in the job directory (`$FLAGMEGA_JOB_DIR`)
 
 1. `runs.json` — `{"command": "<argv>", "runs": [<every timing value>], "unit": "[UNIT]",
@@ -32,7 +37,7 @@ Use `"status": "succeeded"` whenever the build, verification, numerical gate,
 and timing commands ran cleanly and produced valid `runs.json` measurements
 (even if the measured number missed the SOTA target, so `flagmega opt measure`
 can record the attempt); use `"status": "failed"` and say why only when the
-build, artifact verification, the numerical gate, or the timing command itself
+lint, build, artifact verification, the numerical gate, or the timing command
 fails/crashes.
 
 ## Fast-Iteration Rules (`KERNEL_LOOPS`)
@@ -61,6 +66,10 @@ fails/crashes.
 
 ## Rules
 
+- Place custom operators in `dialects/`, target passes in `targets/<vendor>/passes/`
+  with `TargetPipelineExtension`, backend implementations in `codegen/<backend>/`,
+  and device launch knobs in `runtime/hal/`. Keep `ir/ops/` and `stages.py`
+  generic. Write a single Python statement per line.
 - Use the FlagMega CLI for compiler actions (`flagmega compile ... --emit-executable`,
   `flagmega artifact verify`); edit the Python IR or the compiler source, never
   `generated_kernels.py`, `artifact.json`, `.script` companions, or packed images.

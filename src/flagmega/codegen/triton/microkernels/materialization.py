@@ -6,10 +6,10 @@ from __future__ import annotations
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir.bufferization import MemSpan, PhysicalBuffer
-from flagmega.ir.dim_expr import dim
 from flagmega.ir.tir import Buffer, KernelDispatch, PrimFunction
-from flagmega.ir.tir.microkernel_selection import TIRMicroKernelSelection
-from flagmega.ir.tir.transfer_pipeline_validation import verify_transfer_sources
+from flagmega.ir.tir.kernels.microkernel_selection import TIRMicroKernelSelection
+from flagmega.ir.tir.pipeline.transfer_pipeline_validation import verify_transfer_sources
+from flagmega.ir.types.dim_expr import dim
 
 
 def validate_transfer_pipeline(

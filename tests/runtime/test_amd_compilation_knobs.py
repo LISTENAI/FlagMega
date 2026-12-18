@@ -9,7 +9,7 @@ import os
 import pytest
 
 from triton import knobs
-from flagmega.runtime.nvidia_launch import compilation_knobs
+from flagmega.runtime.hal.nvidia.launch import compilation_knobs
 
 _ENV = "AMDGCN_USE_BUFFER_OPS"
 

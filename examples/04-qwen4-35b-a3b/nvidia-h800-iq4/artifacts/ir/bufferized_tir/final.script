@@ -1,4 +1,4 @@
-// FlagMega bufferized_tir stage=bufferized_tir semantic_hash=43cc1ea530710c47c64d610d5c05f1f7c515103219c8975ce4a027c3ad2ec4b8
+// FlagMega bufferized_tir stage=bufferized_tir semantic_hash=295ebcf4d29dd72613dbd9f0be5b8715aa38e21ba8e6d9bec73d95e86097bbfd
 
 T.KernelDef("kernel_embedding_decode_61922600b36e3f0e", kind='triton', %indices: Dist(i32[1], (B), [1], ) [input], %weight: Dist(U8[248320,1088], (B,B), [248320,1088], ) [input], %result: Dist(f32[1,2048], (B,B), [1,2048], ) [output]) {
   T.Kernel(SemanticOp: 'nn.embedding', SemanticCandidate: 'tir.embedding.decode', MicroKernel: 'tir.embedding.decode', Parameters: {distribution: {input_types: [Dist(i32[1], (B), [y:8,x:16], Partial: ), Dist(U8[248320,1088], (B,B), [y:8,x:16], Partial: )], output_type: Dist(f32[1,2048], (B,B), [y:8,x:16], Partial: ), placement: {hierarchy: [8, 16], hierarchy_levels: 'bb', name: 'yx'}}, elements_per_program: 16, family: 'embedding', variant: 'decode'}, Inputs: [%indices, %weight], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['indices', 'weight'], Writes: ['result']) -> (%result)

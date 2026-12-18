@@ -5,13 +5,13 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import (
+from flagmega.passes.distributed import (
     DistributedCandidateContext,
     DistributedCandidateProviderRegistry,
     FttDistributedReshardRealizationPolicy,
     build_search_graph,
 )
-from flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
+from flagmega.passes.distributed.providers.core import TypeInferenceCandidateProvider
 
 
 def cast_chain():

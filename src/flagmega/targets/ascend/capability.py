@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Instruction capabilities and resource limits of an Ascend 910 die."""
 
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, fields
-from typing import ClassVar, Iterable, Mapping
+from typing import ClassVar
 
 from flagmega.errors import IRSchemaError
 
@@ -11,6 +12,8 @@ from flagmega.errors import IRSchemaError
 @dataclass(frozen=True)
 class Ascend910Capability:
     schema: ClassVar[str] = "flagmega.ascend-910-capability/v1"
+    # Weight layout support is a compiler contract outside the instruction feature set.
+    supports_planar_q4: ClassVar[bool] = True
     arch: str = "c220"
     cube_core_num: int = 24
     vector_core_num: int = 48
@@ -60,6 +63,9 @@ class Ascend910Capability:
 
     def to_data(self) -> dict[str, object]:
         return {"schema": self.schema, **asdict(self)}
+
+    def to_snapshot(self) -> dict[str, object]:
+        return self.to_data()
 
     @classmethod
     def from_data(cls, data: Mapping[str, object]) -> "Ascend910Capability":

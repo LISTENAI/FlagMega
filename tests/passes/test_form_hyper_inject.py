@@ -14,7 +14,7 @@ from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.ir.ops.nn.residual.hyper_inject import HyperInject
 from flagmega.passes.graph.residual.form_hyper_inject import form_hyper_inject
-from tests.gdn.recurrent_helpers import recurrent_case
+from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_case
 
 
 def _example():

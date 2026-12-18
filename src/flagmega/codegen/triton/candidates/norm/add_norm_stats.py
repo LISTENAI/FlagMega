@@ -6,15 +6,14 @@ from __future__ import annotations
 
 from math import prod
 
-from flagmega.ir import DistributedType, Node, ReduceOp, SBPBroadCast, TupleType
-from flagmega.ir.ops.ftt.add_norm_stats import can_materialize_sum_partial
-from flagmega.codegen.triton.abi.vectorization import (
+from flagmega.abi.package.vectorization import (
     configured_vector_schedule,
     consumed_vector_contracts,
     vectorization_contract,
 )
-
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
+from flagmega.dialects.ftt.ops.add_norm_stats import can_materialize_sum_partial
+from flagmega.ir import DistributedType, Node, ReduceOp, SBPBroadCast, TupleType
 
 
 class AddNormStatsCandidateProvider:

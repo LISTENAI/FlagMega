@@ -8,10 +8,10 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_logical_coordinate,
     emit_triton_scalar_type,
 )
-from flagmega.codegen.triton.renderers.tensor.tensor_transform_renderers import _tensor_type
+from flagmega.codegen.triton.renderers.tensor.tensor_transform import _tensor_type
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, Node, local_shard_descriptor
-from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
+from flagmega.ir.formats.quantized import BLOCK_BYTES, block_elements
 
 
 def last_axis_offset(abi, prefix, scalar):
@@ -112,14 +112,17 @@ def stage_context(raw, definition, weight_parameter, *, partitioned=False):
             scale_offset = emit_local_scalar_offset(binding["abi"], scale_coordinates)
             # Either form multiplies an (N, K) weight tile, so the per-tile
             # column keeps the trailing broadcast the per-lane form has already.
-            block_scale_loads[name] = (f"tl.load({_pointer(binding)} + ({scale_offset}), mask={{group_mask}}, other=1)"
-                                       if groups_per_tile > 1 else
-                                       f"tl.load({_pointer(binding)} + ({scale_offset}), mask={{slot_active}}, other=1)[:, None]")
+            block_scale_loads[name] = (
+                f"tl.load({_pointer(binding)} + ({scale_offset}), mask={{group_mask}}, other=1)"
+                if groups_per_tile > 1
+                else f"tl.load({_pointer(binding)} + ({scale_offset}), mask={{slot_active}}, other=1)[:, None]"
+            )
         else:
             raise CodegenError(f"Sparse expert scale {name!r} must have rank 2 or 3.")
-    if raw.get("platform") == "ascend" and (
-            block_scale_loads or weight["scalar_dtype"] == "float8_e4m3fn"):
-        raise CodegenError("Ascend sparse expert SIMT projections require materialized floating-point weights and scales.")
+    if raw.get("platform") == "ascend" and (block_scale_loads or weight["scalar_dtype"] == "float8_e4m3fn"):
+        raise CodegenError(
+            "Ascend sparse expert SIMT projections require materialized floating-point weights and scales."
+        )
     context = {
         "pointers": {name: _pointer(binding)
                      for name, binding in operands.items()},
@@ -135,10 +138,10 @@ def stage_context(raw, definition, weight_parameter, *, partitioned=False):
         "scalar_k": scalar_k,
         "token_active": f"(_fm_token < ({emit_active_extent(output, token_axis)}))",
         "route_active": "True" if full_routes else f"(_fm_route < ({emit_active_extent(routes_abi, 1)}))",
-        "n_active":
-        f"(_fm_n < (({emit_active_extent(output, len(output['local_capacity_shape']) - 1)}) * {output['scalar_lane_count']}))",
-        "k_active":
-        f"(_fm_k < (({emit_active_extent(activation, len(activation['local_capacity_shape']) - 1)}) * {activation['scalar_lane_count']}))",
+        "n_active": f"(_fm_n < (({emit_active_extent(output, len(output['local_capacity_shape']) - 1)}) * "
+        f"{output['scalar_lane_count']}))",
+        "k_active": f"(_fm_k < (({emit_active_extent(activation, len(activation['local_capacity_shape']) - 1)}) * "
+        f"{activation['scalar_lane_count']}))",
         "writer_active": _canonical_writer_active(output),
         "expert_offset": emit_local_scalar_offset(operands["router_expert_ids"]["abi"], ("_fm_token", "_fm_route")),
         "scale_offsets": scale_offsets,
@@ -164,8 +167,12 @@ def stage_context(raw, definition, weight_parameter, *, partitioned=False):
     # predicate is the weight tile's, not the scalar slot's.
     group_mask = "_fm_n_mask[:, None] & _fm_k_mask[None, :]" if groups_per_tile > 1 else context["slot_active"]
     context["block_scale_loads"] = {
-        name: expression.replace("{slot_active}", "_fm_n_mask" if raw.get("variant") in {"wgmma", "cooperative_wgmma", "complete_k_wgmma"}
-                                 else context["slot_active"]).replace("{group_mask}", group_mask)
+        name: expression.replace(
+            "{slot_active}",
+            "_fm_n_mask"
+            if raw.get("variant") in {"wgmma", "cooperative_wgmma", "complete_k_wgmma"}
+            else context["slot_active"],
+        ).replace("{group_mask}", group_mask)
         for name, expression in context["block_scale_loads"].items()
     }
     # div_rn is lowered as an explicit correctly-rounded operation, so even

@@ -81,7 +81,7 @@ def require_owner_output(binding, name, *, owner):
 
 def require_owner_input(binding, name, *, owner):
     """Read an identical complete activation from the current CTA's replica."""
-    from flagmega.codegen.triton.renderers.tensor.tensor_transform_renderers import _tensor_type
+    from flagmega.codegen.triton.renderers.tensor.tensor_transform import _tensor_type
     from flagmega.ir import SBP, DistributedType
 
     if binding["abi"].get("memory_sharing_scope") != "block":

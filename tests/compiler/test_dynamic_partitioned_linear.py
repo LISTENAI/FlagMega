@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """Independent row tasks keep numerical partitions and chip-shared data."""
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -8,7 +10,7 @@ import pytest
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.codegen.triton.tir_package import describe_tir_package
-from flagmega.ir.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from tests.ir.ops.nn.test_partitioned_linear import graph
 from tests.devices import is_nvidia_sm90
 
@@ -47,8 +49,8 @@ def test_normal_dynamic_projection_has_complete_row_task_coverage(tmp_path, kind
 
 
 def test_complete_task_recipe_does_not_require_an_elementwise_vector_schedule():
-    from flagmega.codegen.triton.programs.execution_programs import selected_task_recipe
-    from flagmega.ir.execution_mesh import KernelProgramKind
+    from flagmega.targets.core.execution_programs import selected_task_recipe
+    from flagmega.ir.schemas.execution_mesh import KernelProgramKind
     recipe = TaskLaunchRecipe(4096, 8, KernelProgramKind.ORDINARY)
     node = fm.Node('projection', 'tir.call', (), fm.tensor_type('bfloat16', (1, 4096)),
                    attrs={'parameters': {'task_mapping': recipe.to_data()}})
@@ -57,9 +59,8 @@ def test_complete_task_recipe_does_not_require_an_elementwise_vector_schedule():
 
 def compile_tp4_dynamic_projection(*, kind='ordinary', max_ctas=None):
     from flagmega.targets import NvidiaSm90Target
-    from flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target().with_placement(fm.Placement((4, 8, 16), 'cyx', 'cbb'))
+    from flagmega.passes.distributed.pass_driver import AutoDistributedPass
+    compiler = compiler_for_target(NvidiaSm90Target().with_placement(fm.Placement((4, 8, 16), 'cyx', 'cbb')))
     proposal = compiler.compile(
         dynamic_projection_graph(kind=kind, max_ctas=max_ctas, k=8192, n=4096, parts=4, lanes=(2, 4),
                                  input_lanes=(2, 4)), stop_after='propose-distribution').module
@@ -98,7 +99,7 @@ def test_gpu_dynamic_projection_preserves_parts_lanes_tails_and_graph(tmp_path, 
     import torch
     from flagmega.artifacts import write_artifact
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
     if not is_nvidia_sm90():
         pytest.skip('requires SM90')
     module = Compiler().compile(
@@ -171,7 +172,7 @@ def test_gpu_nonperiodic_bf16_matches_stable_rounding_and_fp32_error_bound(tmp_p
     import torch
     from flagmega.artifacts import write_artifact
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
     if not is_nvidia_sm90():
         pytest.skip('requires SM90')
     n = 4096

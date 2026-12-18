@@ -6,7 +6,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Run
 from tests.ir.ops.nn._dsa_head_fixtures import compile_attention
 from tests.ir.ops.nn._mla_head_fixtures import policies
 from tests.devices import is_nvidia_sm90

@@ -4,13 +4,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from math import prod
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import SBP, SBPBroadCast, SBPPartial, SBPSplit
-from flagmega.ir.model import DistributedType, IRType, Node, VectorType
+from flagmega.ir.core.model import DistributedType, IRType, Node, VectorType
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -21,13 +19,10 @@ from flagmega.ir.ops.core import (
     tensor_elements,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn.norm._norm import (
-    norm_stats_value,
-    normalize_axis,
-    stats_tensor_type,
-    unpack_default_vector,
-)
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.ops.nn.norm.norm_common import normalize_axis, stats_tensor_type
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBP, SBPBroadCast, SBPPartial, SBPSplit
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition(
@@ -57,7 +52,7 @@ class NormStats(OpDefinition):
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
         attrs = super().normalize_attrs(attributes)
-        from flagmega.ir.ops._compute_profile import normalize_compute_profile
+        from flagmega.ir.ops.compute_profile import normalize_compute_profile
         profile = normalize_compute_profile(attrs, "NormStats", supported="ggml_f32_v1")
         axis = attrs["axis"]
         if isinstance(axis, bool) or not isinstance(axis, int):
@@ -70,14 +65,20 @@ class NormStats(OpDefinition):
             raise IRSchemaError("NormStats reduction_order must be unspecified, tree, tile_fma or group_fma.")
         seed = attrs["reduction_group_seed_index"]
         if type(seed) is not int or not 0 <= seed < group or (seed != 0 and order != "group_fma"):
-            raise IRSchemaError("NormStats reduction_group_seed_index must name a group element, and nonzero seeds require group_fma.")
+            raise IRSchemaError(
+                "NormStats reduction_group_seed_index must name a group element, and nonzero seeds require group_fma."
+            )
         block = attrs["reduction_block_size"]
         if block is not None and (type(block) is not int or block < group or block & (block - 1)):
             raise IRSchemaError("NormStats reduction_block_size must be a power of two at least as large as its group.")
         if (order == "tile_fma") != (block is not None):
             raise IRSchemaError("NormStats tile_fma requires an explicit reduction_block_size.")
         traversal = attrs["reduction_block_traversal"]
-        if not isinstance(traversal, str) or traversal not in {"forward", "reverse"} or (traversal != "forward" and order != "tile_fma"):
+        if (
+            not isinstance(traversal, str)
+            or traversal not in {"forward", "reverse"}
+            or (traversal != "forward" and order != "tile_fma")
+        ):
             raise IRSchemaError("NormStats reduction_block_traversal must be forward, or reverse for tile_fma.")
         tree_group = attrs["reduction_tree_group_size"]
         if tree_group is not None and (type(tree_group) is not int or tree_group <= 0 or tree_group & (tree_group - 1)):
@@ -85,14 +86,20 @@ class NormStats(OpDefinition):
         if tree_group is not None and order == "unspecified":
             raise IRSchemaError("NormStats reduction_tree_group_size requires an explicit reduction_order.")
         if profile and (attrs["use_mean"] or group != 1 or order != "unspecified" or tree_group is not None):
-            raise IRSchemaError("NormStats ggml_f32_v1 requires RMS mean-square statistics without GPU reduction overrides.")
-        return {"axis": axis, "use_mean": bool(attrs["use_mean"]), **profile,
-                **({"reduction_block_size": block} if block is not None else {}),
-                **({"reduction_block_traversal": traversal} if traversal != "forward" else {}),
-                **({"reduction_tree_group_size": tree_group} if tree_group is not None else {}),
-                **({"reduction_group_seed_index": seed} if seed != 0 else {}),
-                **({"reduction_order": order} if order != "unspecified" else {}),
-                **({"reduction_group_size": group} if group > 1 else {})}
+            raise IRSchemaError(
+                "NormStats ggml_f32_v1 requires RMS mean-square statistics without GPU reduction overrides."
+            )
+        return {
+            "axis": axis,
+            "use_mean": bool(attrs["use_mean"]),
+            **profile,
+            **({"reduction_block_size": block} if block is not None else {}),
+            **({"reduction_block_traversal": traversal} if traversal != "forward" else {}),
+            **({"reduction_tree_group_size": tree_group} if tree_group is not None else {}),
+            **({"reduction_group_seed_index": seed} if seed != 0 else {}),
+            **({"reduction_order": order} if order != "unspecified" else {}),
+            **({"reduction_group_size": group} if group > 1 else {}),
+        }
 
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
@@ -100,7 +107,7 @@ class NormStats(OpDefinition):
         value = tensor_of(value_type)
         axis = normalize_axis(int(attrs["axis"]), value.rank)
         if attrs.get("compute_profile", "default") != "default":
-            from flagmega.ir.ops._compute_profile import verify_complete_f32
+            from flagmega.ir.ops.compute_profile import verify_complete_f32
             verify_complete_f32(value_type, "NormStats")
             if axis != value.rank - 1:
                 raise IRSchemaError("NormStats ggml_f32_v1 reduces the final axis.")
@@ -149,66 +156,6 @@ class NormStats(OpDefinition):
         )
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        from flagmega.ir.ops._compute_profile import require_host_reference
-        require_host_reference(node)
-        value_type = tensor_of(context.types[cls.value.read(node.inputs)])
-        value = unpack_default_vector(cls.value.read(arguments), value_type)
-        group = node.attrs.get("reduction_group_size", 1)
-        if group > 1 or node.attrs.get("reduction_order", "unspecified") != "unspecified":
-            torch = context.torch
-            axis = normalize_axis(int(node.attrs["axis"]), value.ndim)
-            outer = value.shape[:axis]
-            if node.attrs.get("reduction_order") == "tile_fma":
-                from flagmega.evaluator.cuda_norm_math import tiled_squares
-                square, total = tiled_squares(value.float(), axis=axis, group=group,
-                                               block=node.attrs["reduction_block_size"], torch=torch,
-                                               traversal=node.attrs.get("reduction_block_traversal", "forward"))
-                grouped = None
-            elif node.attrs.get("reduction_order") == "group_fma":
-                from flagmega.evaluator.cuda_norm_math import grouped_squares
-                square, total = grouped_squares(value.float(), axis=axis, group=group,
-                                                seed=node.attrs.get("reduction_group_seed_index", 0), torch=torch)
-            else:
-                grouped = value.float().reshape(*outer, -1, group)
-                square = torch.zeros_like(grouped[..., 0])
-                total = torch.zeros_like(square)
-                for column in range(group):
-                    square = square + grouped[..., column].square()
-                    if node.attrs["use_mean"]:
-                        total = total + grouped[..., column]
-            count = square.shape[-1]
-            tile = 1 << (count - 1).bit_length()
-            square = torch.nn.functional.pad(square, (0, tile - count))
-            total = torch.nn.functional.pad(total, (0, tile - count))
-            tree_group = node.attrs.get("reduction_tree_group_size")
-            if tree_group is not None:
-                square = square.reshape(*outer, -1, tree_group)
-                total = total.reshape(*outer, -1, tree_group)
-                local_lanes = torch.arange(tree_group, device=value.device)
-                local_mask = tree_group // 2
-                while local_mask:
-                    square = square + square.index_select(-1, local_lanes ^ local_mask)
-                    total = total + total.index_select(-1, local_lanes ^ local_mask)
-                    local_mask //= 2
-                square, total = square[..., 0], total[..., 0]
-                tile //= tree_group
-            lanes = torch.arange(tile, device=value.device)
-            mask = tile // 2
-            while mask:
-                square = square + square.index_select(-1, lanes ^ mask)
-                total = total + total.index_select(-1, lanes ^ mask)
-                mask //= 2
-            shape = (1, *outer, *((1,) * (value.ndim - axis)))
-            square = square[..., :1].reshape(shape)
-            return torch.cat((total[..., :1].reshape(shape), square), dim=0) if node.attrs["use_mean"] else square
-        return norm_stats_value(
-            value,
-            axis=int(node.attrs["axis"]),
-            use_mean=bool(node.attrs["use_mean"]),
-        )
-
-    @classmethod
     def cost(cls, node: Node) -> OpCost:
         output = tensor_of(node.type)
         elements = tensor_elements(output)
@@ -250,7 +197,7 @@ class NormStats(OpDefinition):
 
 
 def _local_cost_tensor(value: IRType):
-    from flagmega.ir.distributed_type import local_tensor_type
+    from flagmega.ir.types.distributed_type import local_tensor_type
 
     return local_tensor_type(value) if isinstance(value, DistributedType) else tensor_of(value)
 

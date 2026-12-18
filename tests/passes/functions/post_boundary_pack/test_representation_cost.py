@@ -8,8 +8,8 @@ import pytest
 from flagmega import ir as fm
 from flagmega.egraph.rewriter import EGraphSession
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.functions.post_boundary_pack import _representation_cost
-from flagmega.rules.neutral.fold_pack_reshape import fold_pack_reshape_rule
+from flagmega.passes.functions.propagate_post_boundary_pack import _representation_cost
+from flagmega.rules.neutral.algebraic.fold_pack_reshape import fold_pack_reshape_rule
 
 
 @pytest.mark.parametrize('operation', [

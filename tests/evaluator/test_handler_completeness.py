@@ -6,6 +6,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.errors import EvaluationError
+from flagmega.ir.functional import construction_scope
 from flagmega.evaluator import (
     DictWeightResolver,
     TorchEvaluator,
@@ -76,3 +77,24 @@ def test_missing_live_handler_is_reported_before_execution():
             module,
             {"source": torch.ones(2)},
         )
+
+
+def test_q6_k_prepare_provider_preserves_codes_and_scale_layout():
+    value = torch.zeros((1, 512), dtype=torch.float32)
+    value[0, :6] = torch.tensor([127.0, -127.0, 63.5, -63.5, 0.5, -0.5])
+    builder = fm.IRBuilder(dialect="high_level", stage="imported")
+    source = builder.var("source", fm.tensor_type("float32", [1, 512]), id="source")
+    with construction_scope(builder):
+        prepared = fm.F.math.q6_k_q8_1_prepare(source, k=512)
+    builder.function("main", (source,), (prepared,))
+    module = builder.build(entry="main")
+
+    assert inspect_evaluation_support(module).is_complete
+    result = TorchEvaluator(DictWeightResolver({})).run(module, {"source": value})[0]
+    expected_codes = torch.zeros((1, 512), dtype=torch.int8)
+    expected_codes[0, :6] = torch.tensor([127, -127, 64, -64, 1, -1], dtype=torch.int8)
+    expected_scales = torch.zeros((1, 16), dtype=torch.float32)
+    expected_scales[0, 0] = 1.0
+    assert result.dtype == torch.uint8
+    torch.testing.assert_close(result[:, :512].view(torch.int8), expected_codes)
+    torch.testing.assert_close(result[:, 512:].view(torch.float32), expected_scales)

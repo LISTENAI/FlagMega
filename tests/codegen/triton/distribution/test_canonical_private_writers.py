@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """Canonical coordinates do not imply that physical allocations are shared."""
+from tests.compiler_host import compiler_for_target
+
 import pytest
 
 from flagmega.codegen.triton.kernel_call_renderers import _canonical_writer_active
@@ -51,7 +53,7 @@ def test_canonical_private_copies_are_read_by_each_physical_owner(tmp_path):
     from flagmega.compiler import Compiler
     from flagmega.options import CompileOptions
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Run
     from flagmega.targets import NvidiaSm90Target
 
     if not is_nvidia_sm90():
@@ -83,7 +85,7 @@ def test_canonical_private_copies_are_read_by_each_physical_owner(tmp_path):
             replace(i, facts={**i.facts, "canonical_global_arguments": (
                 "lhs", "rhs")}) if i.family == "elementwise" and i.variant == "add" else i
             for i in base.triton_implementation_model.implementations))
-    compiler.target = NvidiaSm90Target(options=base.options, triton_implementation_model=catalog)
+    compiler = compiler_for_target(NvidiaSm90Target(options=base.options, triton_implementation_model=catalog), compiler.options)
     module = compiler.compile(source).module
     plan = fm.verify_buffer_plan(module)
     assert any(b.distributed_storage_kind.value == "canonical_global"

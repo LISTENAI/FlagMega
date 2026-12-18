@@ -5,9 +5,10 @@
 from collections import defaultdict
 from dataclasses import replace
 
-from flagmega.ir import DType, TensorType, verify_module
-from flagmega.ir.distributed_inference import all_broadcast
-from flagmega.rules.neutral._utility import make_node
+from flagmega.ir import DType, IRModule, TensorType, verify_module
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, node_execution_mesh
+from flagmega.ir.types.distributed_inference import all_broadcast
+from flagmega.rules.neutral.helpers.utility import make_node
 
 
 def _shape(node):
@@ -254,3 +255,25 @@ def form_parallel_ple(module):
             live.update(node.inputs)
     formed = verify_module(replace(module, nodes=tuple(reversed(result))))
     return _fold_residual_epilogues(formed)
+
+
+def mark_parallel_ple_domains(module: IRModule) -> IRModule:
+    short_convs = {node.id for node in module.nodes if node.op == "nn.ple_short_conv"}
+    residuals = {node.id for node in module.nodes if node.op == "builtin.get_item"
+                 and node.attrs["index"] == 0 and node.inputs[0] in short_convs}
+    warps = {"nn.ple_grouped_gate": 8, "nn.ple_gated_norm": 8, "nn.ple_short_conv": 4}
+    updated = []
+    for node in module.nodes:
+        add = (node.op == "math.add" or (node.op == "math.vectorized_binary" and
+                                        node.attrs.get("binary_op") == "add"))
+        residual = add and node.effect.is_pure and any(name in residuals for name in node.inputs)
+        if residual:
+            residuals.add(node.id)
+        if (node.op in warps or residual) and node_execution_mesh(node) is None:
+            metadata = {**node.metadata, "execution_mesh": ExecutionMesh.dynamic().to_data(),
+                        "kernel_program_kind": "ordinary"}
+            if node.op in warps:
+                metadata.setdefault("kernel_num_warps", warps[node.op])
+            node = replace(node, metadata=metadata)
+        updated.append(node)
+    return replace(module, nodes=tuple(updated))

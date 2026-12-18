@@ -5,12 +5,12 @@
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import local_shape
-from flagmega.ir.model import DistributedType, SBP, TensorType, tensor_type
-from flagmega.ir.types import PointerType
+from flagmega.ir.core.model import SBP, DistributedType, TensorType, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types import PointerType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import local_shape
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 def dense_subspan_offset(source_shape, shape, offsets, itemsize=1):
@@ -18,13 +18,13 @@ def dense_subspan_offset(source_shape, shape, offsets, itemsize=1):
     if len(shape) != len(source_shape) or len(offsets) != len(shape):
         raise IRSchemaError("BufferSubspan offsets/shape must match the source rank.")
     if any(start < 0 or size < 0 or start + size > extent
-           for extent, size, start in zip(source_shape, shape, offsets)):
+           for extent, size, start in zip(source_shape, shape, offsets, strict=True)):
         raise IRSchemaError("BufferSubspan exceeds its source extent.")
     if not prod(shape):
         return 0
     source_stride = result_stride = 1
     offset = 0
-    for extent, size, start in reversed(tuple(zip(source_shape, shape, offsets))):
+    for extent, size, start in reversed(tuple(zip(source_shape, shape, offsets, strict=True))):
         if size > 1 and source_stride != result_stride:
             raise IRSchemaError("BufferSubspan requires a contiguous interval, not strided rows.")
         offset += start * source_stride
@@ -70,19 +70,13 @@ class BufferSubspan(OpDefinition):
         result = tensor_type(tensor.dtype, shape)
         if not isinstance(source, DistributedType):
             return result
-        for extent, size, start, policy in zip(extents, shape, offsets, source.axis_policies):
+        for extent, size, start, policy in zip(extents, shape, offsets, source.axis_policies, strict=True):
             if (size != extent or start) and policy != SBP.broadcast():
                 raise IRSchemaError("BufferSubspan cannot change a split axis or its ownership.")
         result = DistributedType(result, source.axis_policies, source.placement, source.partial, source.exclusive)
         dense_subspan_offset(_fixed_shape(local_shape(source)), _fixed_shape(local_shape(result)), offsets,
                              tensor.dtype.itemsize)
         return result
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        slices = tuple(slice(start, start + size) for start, size in zip(node.attrs["offsets"], node.attrs["shape"]))
-        return value[slices]
 
     @classmethod
     def cost(cls, node):

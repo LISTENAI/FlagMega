@@ -5,7 +5,7 @@ from flagmega.codegen.triton.templates import (
     KernelTemplateSpec,
     TritonTemplateRegistry,
 )
-from flagmega.targets.portable_triton_implementations import (
+from flagmega.codegen.triton.catalogs.core import (
     portable_triton_implementation_model, )
 
 

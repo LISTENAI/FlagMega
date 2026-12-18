@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Compare verified batch-one GDN, projection, and routed-bank NPUGraphs on Ascend.
 
 Prepare one synthetic GGUF workload, then build an artifact from each checkout
@@ -28,8 +29,9 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from flagmega import ir
-from flagmega.ir.ops.math._quantized import native_linear
-from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagmega.ir.formats.quantized import native_linear
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
+from flagmega.runtime.states.gdn import create_gdn_state
 from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import gated_delta_net_recurrent_core
 
 TARGET = "ascend-910"

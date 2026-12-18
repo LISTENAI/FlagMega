@@ -6,7 +6,7 @@ from math import prod
 
 import pytest
 
-from flagmega.codegen.triton.renderers.residual.mhc_renderer import mhc_pre_call
+from flagmega.codegen.triton.renderers.residual.mhc import mhc_pre_call
 from flagmega.errors import CodegenError
 
 

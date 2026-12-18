@@ -6,8 +6,8 @@ from collections import defaultdict
 from dataclasses import replace
 
 from flagmega.ir import DistributedType, TupleType
-from flagmega.ir.distributed_inference import all_broadcast, tensor_of
-from flagmega.rules.neutral._utility import make_node
+from flagmega.ir.types.distributed_inference import all_broadcast, tensor_of
+from flagmega.rules.neutral.helpers.utility import make_node
 
 
 def _kernel(node, op):
@@ -85,39 +85,10 @@ def fuse_q8_epilogues(nodes, functions, entry):
         collapse = source if crossing is None else by_id[crossing[1].outputs[crossing[2]]]
         fused_collapse = _collapse_result(collapse, prep.type, by_id)
         if fused_collapse is not None:
-            if crossing is None:
-                fused = replacements.setdefault(collapse.id, fused_collapse)[0]
-                if fused.type.fields[1] != prep.type:
-                    continue
-                result, index = fused, 1
-            else:
-                call, callee, field = crossing
-                if (collapse.type != source.type or any(
-                    not isinstance(caller.type, TupleType) or any(
-                        user is None or user.op != "builtin.get_item" for user in users[caller.id]
-                    ) for caller in callers[callee.name]
-                )):
-                    continue
-                exports = packed_outputs[callee.name]
-                if field not in exports:
-                    packed_id = f"{collapse.id}.q8_output"
-                    if packed_id in by_id:
-                        continue
-                    fused, float_item = replacements.get(collapse.id, fused_collapse)[:2]
-                    if fused.type.fields[1] != prep.type:
-                        continue
-                    packed = make_node("builtin.get_item", packed_id, (fused,), {"index": 1}, {})
-                    exports[field] = packed, len(callee.outputs) + len(exports)
-                    replacements[collapse.id] = (fused, float_item, packed)
-                packed, index = exports[field]
-                if packed.type != prep.type:
-                    continue
-                fields = (*call.type.fields, *(item.type for item, _ in exports.values()))
-                result = replace(call, type=TupleType(fields))
-            for item in prepares:
-                replacements[item.id] = (
-                    make_node("builtin.get_item", item.id, (result,), {"index": index}, item.metadata),
-                )
+            _rewrite_prepared_collapse(
+                crossing, collapse, source, prep, callers, users, packed_outputs, replacements, by_id,
+                fused_collapse, prepares,
+            )
         elif source.op == "builtin.get_item" and source.attrs["index"] == 0:
             producer = by_id[source.inputs[0]]
             if (not _kernel(producer, "nn.gdn_recurrent_core")
@@ -144,3 +115,54 @@ def fuse_q8_epilogues(nodes, functions, entry):
         tuple(new for node in nodes for new in replacements.get(node.id, (node,))),
         tuple(nested.get(fn.name, fn) for fn in functions),
     )
+
+
+def _export_packed_collapse(
+    crossing, collapse, source, prep, callers, users, packed_outputs, replacements, by_id, fused_collapse,
+):
+    call, callee, field = crossing
+    if (collapse.type != source.type or any(
+        not isinstance(caller.type, TupleType) or any(
+            user is None or user.op != "builtin.get_item" for user in users[caller.id]
+        ) for caller in callers[callee.name]
+    )):
+        return
+    exports = packed_outputs[callee.name]
+    if field not in exports:
+        packed_id = f"{collapse.id}.q8_output"
+        if packed_id in by_id:
+            return
+        fused, float_item = replacements.get(collapse.id, fused_collapse)[:2]
+        if fused.type.fields[1] != prep.type:
+            return
+        packed = make_node("builtin.get_item", packed_id, (fused,), {"index": 1}, {})
+        exports[field] = packed, len(callee.outputs) + len(exports)
+        replacements[collapse.id] = (fused, float_item, packed)
+    packed, index = exports[field]
+    if packed.type != prep.type:
+        return
+    fields = (*call.type.fields, *(item.type for item, _ in exports.values()))
+    result = replace(call, type=TupleType(fields))
+    return result, index
+
+
+def _rewrite_prepared_collapse(
+    crossing, collapse, source, prep, callers, users, packed_outputs, replacements, by_id, fused_collapse, prepares,
+):
+    if crossing is None:
+        fused = replacements.setdefault(collapse.id, fused_collapse)[0]
+        if fused.type.fields[1] != prep.type:
+            return
+        result, index = fused, 1
+    else:
+        exported = _export_packed_collapse(
+            crossing, collapse, source, prep, callers, users, packed_outputs, replacements, by_id,
+            fused_collapse,
+        )
+        if exported is None:
+            return
+        result, index = exported
+    for item in prepares:
+        replacements[item.id] = (
+            make_node("builtin.get_item", item.id, (result,), {"index": index}, item.metadata),
+        )

@@ -5,7 +5,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagmega.passes.distributed.policy import lower_vectorization_contracts
 
 
 @pytest.mark.parametrize("adapter", ["boxing", "force_boxing", "sharded_view"])

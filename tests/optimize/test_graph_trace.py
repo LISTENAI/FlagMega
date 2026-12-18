@@ -24,7 +24,7 @@ from flagmega.optimize import figures
 from flagmega.optimize import state as state_mod
 from flagmega.optimize.errors import EvidenceMissing, StateError
 from flagmega.optimize.render import workspace as renderer
-from flagmega.runtime import graph_trace
+from flagmega.runtime.profiling import graph_trace
 
 # ---------------------------------------------------------------------------
 # the recorder
@@ -59,13 +59,13 @@ def _kernel(name: str) -> Any:
 def _launch_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stand in for the compiled launcher so the recorder runs without CUDA."""
 
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.core.prepared import PreparedKernel
 
     monkeypatch.setattr(PreparedKernel, "launch", lambda self, *arguments, stream=None: None)
 
 
 def test_the_recorder_times_every_launch_at_its_program_boundary() -> None:
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.core.prepared import PreparedKernel
 
     # Step 1: anchor 0, attn [1, 3], mlp [4, 5].  Step 2: anchor 10, attn [11, 13].
     clock = FakeClock([0.0, 1.0, 3.0, 4.0, 5.0, 10.0, 11.0, 13.0])
@@ -100,7 +100,7 @@ def test_the_recorder_times_every_launch_at_its_program_boundary() -> None:
 
 
 def test_launches_outside_a_step_are_passed_through_unrecorded() -> None:
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.core.prepared import PreparedKernel
 
     clock = FakeClock([0.0, 1.0, 2.0])
     recorder = graph_trace.GraphTrace(clock)
@@ -138,7 +138,7 @@ def test_the_recorder_refuses_a_document_while_a_step_is_open() -> None:
 
 
 def test_the_recorder_restores_the_launch_boundary_on_exit() -> None:
-    from flagmega.runtime.prepared import PreparedKernel
+    from flagmega.runtime.core.prepared import PreparedKernel
 
     original = PreparedKernel.launch
     with graph_trace.GraphTrace(FakeClock([])):
@@ -165,7 +165,7 @@ def test_recording_a_profile_binds_its_pinned_graph_trace(harness) -> None:
     trace_path = Path(record["graph_evidence"])
     assert trace_path.is_file()
     assert trace_path.name == graph_trace.GRAPH_TRACE_FILENAME
-    assert trace_path.is_relative_to(h.work / "optimize" / "jobs" / record["job"])
+    assert trace_path.is_relative_to(h.work / ".local" / "optimize" / "jobs" / record["job"])
     document = json.loads(trace_path.read_text(encoding="utf-8"))
     assert document["schema"] == graph_trace.GRAPH_TRACE_SCHEMA
     assert document["launches"]

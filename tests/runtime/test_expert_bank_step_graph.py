@@ -11,12 +11,13 @@ import triton
 import triton.language as tl
 from triton.experimental.tle import language as tle
 
-from flagmega.runtime.module import GeneratedTirCallGraphModule, PreparedKernel
-from flagmega.runtime.prepared import ResourceContract, prepare_jit_kernel
+from flagmega.runtime.backends.triton.runtime import TritonCallGraphRuntime
+from flagmega.runtime.core.prepared import PreparedKernel
+from flagmega.runtime.core.prepared import ResourceContract, prepare_jit_kernel
 
 
 def bank_runtime():
-    runtime = GeneratedTirCallGraphModule.__new__(GeneratedTirCallGraphModule)
+    runtime = TritonCallGraphRuntime.__new__(TritonCallGraphRuntime)
     runtime._device = "cuda:0"
     runtime._expert_bank = object()
     runtime._bank_lock = RLock()

@@ -10,34 +10,18 @@ renderer.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
-from pathlib import Path
 import os
 import shutil
 import subprocess
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 
+from flagmega.abi.native.config import validate_cpp_max_registers as validate_cpp_max_registers
 from flagmega.errors import CodegenError
 
-
 FTT_INCLUDE_DIR = Path(__file__).parent / "ftt" / "include"
-
-
-def validate_cpp_max_registers(
-    value: int | None, *, target: str, codegen_backend: str = "cpp",
-    emit_executable: bool = True,
-) -> None:
-    """Reject unsupported resource requests before compilation or output writes."""
-    if value is None:
-        return
-    if type(value) is not int or not 1 <= value <= 255:
-        raise CodegenError("cpp_max_registers must be an integer between 1 and 255.")
-    if (codegen_backend != "cpp" or not emit_executable
-            or str(target) not in {"nvidia-sm89", "nvidia-sm90", "nvidia-sm120"}):
-        raise CodegenError(
-            "cpp_max_registers requires an executable NVIDIA C++ artifact."
-        )
 
 
 @dataclass(frozen=True)

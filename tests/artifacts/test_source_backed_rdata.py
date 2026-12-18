@@ -13,7 +13,7 @@ from flagmega import ir as fm
 from flagmega.artifacts import pack_rdata, verify_rdata, write_artifact, load_artifact
 from flagmega.errors import ArtifactError
 from flagmega.importer import DirectoryCheckpoint
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 from flagmega.passes.tir.bufferize.planner import BufferizationOptions
 from flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
@@ -63,7 +63,7 @@ def _fixture(tmp_path, *, axis=0, cyclic=False, reshape=False):
 def test_source_snapshots_load_exact_dense_chip_layout(tmp_path, axis, cyclic, reshape, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA source transfer requires a GPU")
-    from flagmega.runtime.source_rdata import load_source_rdata
+    from flagmega.runtime.memory.source_rdata import load_source_rdata
     from flagmega.artifacts.rdata import _extract_local_shard
     module, checkpoint, source = _fixture(tmp_path, axis=axis, cyclic=cyclic, reshape=reshape)
     assets = tmp_path / "assets"
@@ -212,7 +212,7 @@ def test_source_snapshots_are_preserved_by_private_artifact_cache(tmp_path):
 def test_permuted_vector_packing_transfers_without_cpu_reordering(tmp_path, device, lanes, axes):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA source transfer requires a GPU")
-    from flagmega.runtime.source_rdata import load_source_rdata
+    from flagmega.runtime.memory.source_rdata import load_source_rdata
     from flagmega.ir.ops.tensors.pack import pack_physical
     root = tmp_path / "checkpoint"
     root.mkdir()
@@ -275,7 +275,7 @@ _DRIVERS = {
 
 
 def _registered_file(tmp_path, monkeypatch, build, **statuses):
-    from flagmega.runtime import source_rdata
+    from flagmega.runtime.memory import source_rdata
     hip_version, library, names, _ = _DRIVERS[build]
     driver = _FakeDriver(names, **statuses)
     opened = []

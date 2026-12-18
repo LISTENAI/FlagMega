@@ -8,23 +8,21 @@ dump also gets the dialect-appropriate compact ``.il`` or ``.script`` view.
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import re
 import tempfile
 from collections import OrderedDict
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntFlag
 from pathlib import Path, PurePath
-from typing import IO, Iterator
-from contextlib import contextmanager
+from typing import IO
 
 from flagmega.diagnostics.paths import encode_file_component
-from flagmega.ir.print_weights import WeightPrintAnalysis
-
 from flagmega.ir import (
     FunctionDumpInfo,
     IRModule,
@@ -33,6 +31,7 @@ from flagmega.ir import (
     module_source,
     text_source,
 )
+from flagmega.ir.serde.print_weights import WeightPrintAnalysis
 
 
 class DumpFlags(IntFlag):
@@ -491,10 +490,8 @@ def _atomic_text(destination: Path, source: str) -> None:
             os.fsync(stream.fileno())
         os.replace(temporary_name, destination)
     except BaseException:
-        try:
+        with suppress(FileNotFoundError):
             os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
         raise
 
 

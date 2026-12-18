@@ -27,10 +27,8 @@ from collections.abc import Mapping, Sequence
 from math import isfinite, prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import SBPBroadCast, SBPSplit
-from flagmega.ir.model import SBP, DistributedType, Node, TensorType, TupleType, tensor_type
-from flagmega.ir.model import effect as ir_effect
+from flagmega.ir.core.model import SBP, DistributedType, Node, TensorType, TupleType, tensor_type
+from flagmega.ir.core.model import effect as ir_effect
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -39,8 +37,10 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPBroadCast, SBPSplit
+from flagmega.ir.types.type_pattern import is_tensor
 
 #: Every KDA operand and result carries the head count on this tensor axis.
 HEAD_AXIS = 1
@@ -247,7 +247,11 @@ class KdaConvolution(OpDefinition):
     @classmethod
     def normalize_attrs(cls, attributes):
         attrs = super().normalize_attrs(attributes)
-        if isinstance(attrs["kernel_size"], bool) or not isinstance(attrs["kernel_size"], int) or attrs["kernel_size"] < 2:
+        if (
+            isinstance(attrs["kernel_size"], bool)
+            or not isinstance(attrs["kernel_size"], int)
+            or attrs["kernel_size"] < 2
+        ):
             raise IRSchemaError("KdaConvolution kernel_size must be an integer >= 2.")
         if attrs["activation"] not in {"silu"}:
             raise IRSchemaError("KdaConvolution activation must be silu.")
@@ -310,21 +314,6 @@ class KdaConvolution(OpDefinition):
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> None:
         del inputs, attrs
         return ir_effect("read_write", "kda_conv_state")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        torch = context.torch
-        # [3, heads, head_dim]: the published part order is q, k, v.
-        current = torch.stack([parameter.read(arguments).float().squeeze(0)
-                               for parameter in (cls.query, cls.key, cls.value)])
-        state = cls.conv_state.read(arguments).float()                 # [3, heads, head_dim, kernel-1]
-        weight = cls.conv_weight.read(arguments).float()               # [3, heads, head_dim, kernel]
-        kernel = int(node.attrs["kernel_size"])
-        convolved = torch.nn.functional.silu(
-            (state * weight[..., : kernel - 1]).sum(dim=-1) + weight[..., kernel - 1] * current
-        ).to(torch.bfloat16)
-        shifted = torch.cat([state[..., 1:], current.unsqueeze(-1)], dim=-1).to(torch.bfloat16)
-        return (*(convolved[part].unsqueeze(0) for part in range(3)), shifted)
 
     @classmethod
     def cost(cls, node):
@@ -427,29 +416,6 @@ class KdaRecurrentCore(OpDefinition):
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> None:
         del inputs, attrs
         return ir_effect("read_write", "kda_recurrent_state")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        q = cls.query.read(arguments).float()
-        k = cls.key.read(arguments).float()
-        v = cls.value.read(arguments).float()
-        decay = cls.decay.read(arguments).float()
-        beta = cls.beta.read(arguments).float()
-        state = cls.state.read(arguments).float()
-        epsilon = float(node.attrs["epsilon"])
-        if node.attrs["l2norm_in_kernel"]:
-            q = q / context.torch.sqrt(q.pow(2).sum(-1, keepdim=True) + epsilon)
-            k = k / context.torch.sqrt(k.pow(2).sum(-1, keepdim=True) + epsilon)
-        q = q * float(node.attrs.get("query_scale", 1.0))
-        state = state * decay.exp().unsqueeze(-1)
-        correction = (state * k.unsqueeze(-1)).sum(-2)
-        value = v - correction
-        value = value * beta.unsqueeze(-1)
-        state = state + k.unsqueeze(-1) * value.unsqueeze(-2)
-        out = (state * q.unsqueeze(-1)).sum(-2)
-        lanes = tuple(node.attrs.get("output_lanes", ()))
-        out = out.to(context.torch.bfloat16)
-        return out.reshape(1, out.shape[1], out.shape[2] // prod(lanes), *lanes), state
 
     @classmethod
     def cost(cls, node):

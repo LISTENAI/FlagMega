@@ -68,7 +68,7 @@ def _record_device_receipt(tmp_path, runtime, module, case):
     import json
     import os
     from pathlib import Path
-    from flagmega.passes.functions.graph import function_nodes
+    from flagmega.passes.functions.analysis.graph import function_nodes
 
     def counts(nodes):
         result = dict(Pack=0, Slice=0, Cast=0, Concat=0, Unpack=0, Pad=0)
@@ -161,7 +161,7 @@ def test_structured_runtime_rejects_joint_manifest_and_source_forgery(corrupt):
     from copy import deepcopy
     from types import SimpleNamespace
     from flagmega.errors import ArtifactError
-    from flagmega.runtime.kernel_programs import verified_kernel_programs
+    from flagmega.runtime.programs.kernel_programs import verified_kernel_programs
     module = Compiler().compile(mixed_loop(1)).module
     descriptor = describe_tir_package(module)
     forged = deepcopy({k: descriptor[k] for k in ('kernel_program_schema', 'kernels', 'program_execution')})
@@ -196,7 +196,7 @@ def test_device_structured_calls_carry_mutation_rebinding_and_graph(tmp_path, ki
         pytest.skip('requires SM90')
     from flagmega.artifacts import write_artifact
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
     source = embedded_calls_module() if kind == 'embedded' else mixed_calls_module() if kind == 'calls' else mixed_loop(
         stop, kind, second_stop=2 if shared else None)
     module = Compiler().compile(source).module
@@ -327,7 +327,7 @@ def test_device_structured_simultaneous_carries_and_induction(tmp_path, case):
         pytest.skip('requires SM90')
     from flagmega.artifacts import write_artifact
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
     module = Compiler().compile(coupled_carry_module() if case == 'coupled' else induction_module()).module
     dtype = torch.float32 if case == 'coupled' else torch.int64
     feeds = {

@@ -8,7 +8,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, PagedAttentionStateConfig, TorchEvaluator
 from flagmega.evaluator import create_paged_attention_state
-from flagmega.ir.ops.ftt._paged_attention_split import pack_dim_from_scalar, unpack_dim_to_scalar
+from flagmega.dialects.ftt.ops.paged_attention_split_common import pack_dim_from_scalar, unpack_dim_to_scalar
 
 
 @pytest.mark.parametrize("tokens,past", ((1, 3), (3, 0), (5, 3)))

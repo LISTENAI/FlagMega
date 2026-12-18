@@ -8,10 +8,10 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.rewriter import DataflowPass
-from flagmega.passes.target_independent import decompose_complex_ops
+from flagmega.passes.core.rewriter import DataflowPass
+from flagmega.passes.core.target_independent import decompose_complex_ops
 from flagmega.rules.neutral import decompose_sparse_experts_rule
-from tests.sparse_experts.helpers import build_module, values_for
+from tests.codegen.triton.kernels.sparse_experts.helpers import build_module, values_for
 
 
 @pytest.mark.parametrize("roundings", list(itertools.product((False, True), repeat=4)))

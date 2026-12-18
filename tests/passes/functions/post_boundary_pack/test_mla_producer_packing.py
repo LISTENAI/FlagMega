@@ -9,7 +9,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.passes.functions import post_function_boundary_pack_propagation
-from flagmega.passes.functions.post_boundary_pack import _representation_cost
+from flagmega.passes.functions.propagate_post_boundary_pack import _representation_cost
 from flagmega.targets import NvidiaSm90Target
 
 

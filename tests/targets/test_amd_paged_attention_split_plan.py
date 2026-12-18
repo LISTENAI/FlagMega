@@ -7,15 +7,11 @@ from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.importer import import_qwen3_model
 from flagmega.options import CompileOptions
-from flagmega.rules.ftt.decompose_paged_attention import (
-    PagedAttentionWork,
-    head_divisible_paged_attention_split_plan,
-    paged_attention_split_plan,
-)
+from flagmega.dialects.ftt.rules.decompose_paged_attention import PagedAttentionWork, head_divisible_paged_attention_split_plan, paged_attention_split_plan
 
 pytest.importorskip("torch")
 
-from tests.qwen3.helpers import full_checkpoint_wmma  # noqa: E402
+from tests.integration.qwen3.helpers import full_checkpoint_wmma  # noqa: E402
 
 MESH = (fm.Placement((8, 16), "yx", "bb"),)
 

@@ -4,11 +4,11 @@
 import pytest
 
 from flagmega import ir
-from flagmega.ir.execution_mesh import ExecutionMesh, node_execution_mesh
-from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, node_execution_mesh
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
 from flagmega.stages import _prepare_distribution
 from flagmega.targets import H800_SXM_132SM, RTX_5060TI_36SM, RTX_5090_170SM, NvidiaSm90Target
-from tests.gdn.recurrent_helpers import recurrent_module
+from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_module
 
 
 # Hold the ISA and implementation catalog fixed while changing the topology.

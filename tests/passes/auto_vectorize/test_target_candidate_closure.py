@@ -76,7 +76,7 @@ def test_every_published_matmul_layout_reaches_executable_tir(candidate_id):
 
 
 def test_semantic_rules_remain_target_independent_and_can_enumerate_other_axes():
-    from flagmega.rules.ftt.vectorize import VectorizeBinary, VectorizeMatMul
+    from flagmega.dialects.ftt.rules.vectorize import VectorizeBinary, VectorizeMatMul
 
     binary = _elementwise_module("math.add")
     matmul = _matmul_module()

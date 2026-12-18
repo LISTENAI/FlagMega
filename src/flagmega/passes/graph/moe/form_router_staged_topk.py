@@ -7,13 +7,13 @@ from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir import verify_module
-from flagmega.ir.execution_mesh import ExecutionMeshKind, effective_execution_mesh
+from flagmega.ir.core.model import logical_type
 from flagmega.ir.ops.math.matmul import MatMul
 from flagmega.ir.ops.nn.moe.fp32_router_logits import Fp32RouterLogits
 from flagmega.ir.ops.nn.moe.router_staged_topk import RouterStagedTopK
 from flagmega.ir.ops.nn.moe.staged_routing import StagedRouting
-from flagmega.ir.model import logical_type
-from flagmega.rules.neutral._utility import make_node
+from flagmega.ir.schemas.execution_mesh import ExecutionMeshKind, effective_execution_mesh
+from flagmega.rules.neutral.helpers.utility import make_node
 
 
 def form_router_staged_topk(module, supported_shapes):

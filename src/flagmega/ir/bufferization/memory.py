@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Mapping
+from typing import Any
 
 from flagmega.errors import IRSchemaError
 
@@ -88,12 +89,6 @@ class MemorySpace:
     def supports_lifetime_reuse(self) -> bool:
         return self.strategy in (AllocationStrategy.REUSE, AllocationStrategy.SAT)
 
-    @property
-    def shared_scope(self) -> str:
-        """Compatibility spelling used by buffer-plan/v5 checkpoints."""
-
-        return self.allocation_scope.value
-
     def allocation_bytes(self, requested_bytes: int) -> int:
         if requested_bytes < 0:
             raise IRSchemaError("Requested allocation size cannot be negative.")
@@ -126,6 +121,8 @@ class MemorySpace:
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any]) -> MemorySpace:
+        if not {"allocation_scope", "sharing_scope"} <= data.keys():
+            raise IRSchemaError("Memory space requires allocation_scope and sharing_scope.")
         return cls(
             name=str(data["name"]),
             kind=str(data["kind"]),
@@ -134,23 +131,16 @@ class MemorySpace:
             strategy=AllocationStrategy(str(data["strategy"])),
             allocation_policy=AllocationPolicy(str(data["allocation_policy"])),
             allocation_scope=MemoryAllocationScope(
-                str(data.get("allocation_scope", data.get("shared_scope", "function")))
+                str(data["allocation_scope"])
             ),
             sharing_scope=MemorySharingScope(
-                str(data.get("sharing_scope", _legacy_sharing_scope(data)))
+                str(data["sharing_scope"])
             ),
         )
 
 
 def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
-
-
-def _legacy_sharing_scope(data: Mapping[str, Any]) -> str:
-    # Old checkpoints did not distinguish arena ownership from physical
-    # visibility.  CUDA Shared is block-private; every other currently emitted
-    # device/external arena was allocated once for the complete launch.
-    return "block" if str(data.get("kind", "")) == "shared" else "chip"
 
 
 __all__ = [

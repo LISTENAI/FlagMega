@@ -11,7 +11,7 @@ import runpy
 import pytest
 
 from flagmega import ir
-from flagmega.rules.neutral._utility import make_node
+from flagmega.rules.neutral.helpers.utility import make_node
 
 pytest.importorskip("torch")
 pytest.importorskip("safetensors")
@@ -124,7 +124,7 @@ def test_ascend_hc_down_gate_npugraph_parity(hc_down_gate_artifact):
         pytest.skip("Ascend c220 device required")
 
     from safetensors.torch import load_file
-    from flagmega.ir.ops.math._quantized import native_linear
+    from flagmega.ir.formats.quantized import native_linear
     from flagmega.runtime import load
 
     workload, artifact = hc_down_gate_artifact

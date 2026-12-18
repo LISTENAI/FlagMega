@@ -5,7 +5,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.rules.ftt.packing import FttPackingPolicy
+from flagmega.dialects.ftt.rules.promote_packing import FttPackingPolicy
 from flagmega.targets import NvidiaSm90Target
 
 

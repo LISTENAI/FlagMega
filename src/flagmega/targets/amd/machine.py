@@ -16,34 +16,26 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from flagmega.ir import IRModule, Placement
+# T0 placeholders — reused from the NVIDIA machine until RDNA policies land.
+from flagmega.contracts.tir_backend import default_tir_backend
+from flagmega.dialects.ftt.rules.decompose_paged_attention import head_divisible_paged_attention_split_plan
 from flagmega.errors import IRVerificationError
-from flagmega.targets.ftt_options import FttTargetOptions
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.rules.ftt.decompose_paged_attention import (
-    head_divisible_paged_attention_split_plan,
-)
+from flagmega.ir import IRModule, Placement
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.passes.distributed.cost.operation_cost import DistributedOperationCostModel
+from flagmega.passes.distributed.cost.reshard_cost import DistributedReshardCostModel
+from flagmega.passes.distributed.materialize.realization import SameChipParameterViewReshardRealizationPolicy
+from flagmega.passes.graph.norm.form_norm_stats import fold_widening_norm_stats_casts
 from flagmega.targets.amd.capability import (
     AmdCapability,
-    Gfx1100Capability,
-    Gfx1201Capability,
+    gfx1100_capability,
+    gfx1201_capability,
 )
-from flagmega.targets.selection import CapabilitySelectionPolicy
-from flagmega.passes.graph.norm.norm_stats import fold_widening_norm_stats_casts
-from flagmega.passes.auto_distributed.realization import (
-    SameChipParameterViewReshardRealizationPolicy,
-)
-from flagmega.targets.topology import DeviceTopologyProfile, bound_transfer_pipeline_to_shared_memory
-from flagmega.passes.auto_distributed.operation_cost import (
-    DistributedOperationCostModel,
-)
-from flagmega.passes.auto_distributed.reshard_cost import (
-    DistributedReshardCostModel,
-)
-
-# T0 placeholders — reused from the NVIDIA machine until RDNA policies land.
-from flagmega.targets.portable_triton_implementations import (
-    portable_triton_implementation_model as _placeholder_implementation_model,
+from flagmega.targets.core.selection import CapabilitySelectionPolicy
+from flagmega.targets.core.topology import DeviceTopologyProfile, bound_transfer_pipeline_to_shared_memory
+from flagmega.targets.ftt.options import FttTargetOptions
+from flagmega.targets.nvidia.launch import (
+    sm90_launch_parameters as _placeholder_launch_parameters,
 )
 from flagmega.targets.nvidia.memory import (
     sm90_bufferization_options as _placeholder_bufferization_options,
@@ -51,12 +43,9 @@ from flagmega.targets.nvidia.memory import (
 from flagmega.targets.nvidia.package import (
     sm90_codegen_package_plan as _placeholder_codegen_package_plan,
 )
-from flagmega.targets.nvidia.launch import (
-    sm90_launch_parameters as _placeholder_launch_parameters,
-)
+from flagmega.targets.nvidia.shared_layout import verify_shared_workspaces
 from flagmega.targets.nvidia.verifier import verify_sm90_module as _placeholder_verify_module
 from flagmega.targets.nvidia.workspaces import attach_workspace_requirements
-from flagmega.targets.nvidia.shared_layout import verify_shared_workspaces
 
 
 class _AmdRdnaMachine:
@@ -159,7 +148,7 @@ class _AmdRdnaMachine:
             if supplied is not None
             else self._implementation_model
             if self._implementation_model is not None
-            else _placeholder_implementation_model()
+            else default_tir_backend().portable_catalog()
         )
 
         def _cap_cooperative_warps(impl):
@@ -178,7 +167,9 @@ class _AmdRdnaMachine:
         return replace(
             model,
             implementations=tuple(
-                _cap_cooperative_warps(bound_transfer_pipeline_to_shared_memory(_rdna_parameters(impl), self.capability))
+                _cap_cooperative_warps(
+                    bound_transfer_pipeline_to_shared_memory(_rdna_parameters(impl), self.capability)
+                )
                 for impl in model.implementations
                 if impl.variant != "packed_k_major_threaded_fma"
             ),
@@ -280,12 +271,12 @@ class _AmdRdnaMachine:
 
 class AmdGfx1100Machine(_AmdRdnaMachine):
     def __init__(self, capability: AmdCapability | None = None, *, implementation_model=None) -> None:
-        super().__init__(capability or Gfx1100Capability(), implementation_model=implementation_model)
+        super().__init__(capability or gfx1100_capability(), implementation_model=implementation_model)
 
 
 class AmdGfx1201Machine(_AmdRdnaMachine):
     def __init__(self, capability: AmdCapability | None = None, *, implementation_model=None) -> None:
-        super().__init__(capability or Gfx1201Capability(), implementation_model=implementation_model)
+        super().__init__(capability or gfx1201_capability(), implementation_model=implementation_model)
 
 
 __all__ = ["AmdGfx1100Machine", "AmdGfx1201Machine"]

@@ -3,7 +3,7 @@
 
 import pytest
 
-import flagmega.runtime.prepared as prepared_runtime
+import flagmega.runtime.core.prepared as prepared_runtime
 from flagmega.errors import RuntimeContractError
 from flagmega.runtime import PreparedKernel, ResourceContract
 

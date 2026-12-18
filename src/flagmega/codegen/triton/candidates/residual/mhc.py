@@ -1,9 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from flagmega.codegen.triton.candidates.core import TritonCandidateProposal, _NamedFamilyCandidateProvider
 from flagmega.errors import CodegenError
-from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
-from flagmega.codegen.triton.candidates.core import _NamedFamilyCandidateProvider
 
 
 class MhcCandidateProvider(_NamedFamilyCandidateProvider):
@@ -30,4 +29,6 @@ class MhcCandidateProvider(_NamedFamilyCandidateProvider):
             return None
         variant = {"parallel": "local", "stream_fma_128": "stream_fma", "contiguous_tf32": "contiguous_tf32"}[reduction]
         fallback = f"tir.{family}.{variant}"
-        return TritonCandidateProposal(candidates, context.choose_default(family, candidates, node=node, portable_fallback=fallback))
+        return TritonCandidateProposal(
+            candidates, context.choose_default(family, candidates, node=node, portable_fallback=fallback)
+        )

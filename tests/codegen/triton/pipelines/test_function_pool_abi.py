@@ -100,7 +100,7 @@ def test_function_pool_record_executes_distinct_weights_and_frames_on_sm90(
 
 def test_function_offset_payload_must_match_generated_source():
     from flagmega.errors import ArtifactError
-    from flagmega.runtime.function_offsets import (
+    from flagmega.runtime.programs.function_offsets import (
         validate_function_offset_tables,
         verify_function_offset_source,
     )
@@ -121,7 +121,7 @@ def test_function_offset_payload_must_match_generated_source():
 @pytest.mark.parametrize("value", [True, 1.0, 2**63, -(2**63) - 1])
 def test_function_offsets_reject_non_i64_values(value):
     from flagmega.errors import ArtifactError
-    from flagmega.runtime.function_offsets import validate_function_offset_tables
+    from flagmega.runtime.programs.function_offsets import validate_function_offset_tables
 
     with pytest.raises(ArtifactError, match="signed-i64 payload"):
         validate_function_offset_tables(
@@ -138,7 +138,7 @@ def _row_strided_plan(row_stride_bytes):
 
 
 def test_non_loop_call_passes_the_bank_row_as_a_tl_value():
-    from flagmega.codegen.triton.abi.function_pool_abi import function_pool_actuals
+    from flagmega.abi.memory.function_pool_abi import function_pool_actuals
     caller = {"function": "caller", "pools": []}
     (row, ) = function_pool_actuals(caller, None, _row_strided_plan(128), {}, has_tables=False)
     # The callee folds this into ``(row).to(tl.int64) * stride``; a bare Python
@@ -150,7 +150,7 @@ def test_non_loop_call_passes_the_bank_row_as_a_tl_value():
 
 
 def test_loop_call_and_unstrided_plan_keep_their_row_actuals():
-    from flagmega.codegen.triton.abi.function_pool_abi import function_pool_actuals
+    from flagmega.abi.memory.function_pool_abi import function_pool_actuals
     caller = {"function": "caller", "pools": []}
     assert function_pool_actuals(caller, None, _row_strided_plan(128), {}, has_tables=False,
                                  row_index="layer") == ["layer"]

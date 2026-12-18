@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import prod
+
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
     emit_global_scalar_offset,
@@ -17,9 +19,9 @@ from flagmega.codegen.triton.renderers.common import (
     _bounded_vector_tile,
     _buffer,
     _checked_native_views,
-    _norm_apply_stats_offsets,
     _contiguous_local_offset_in_domain,
     _flatten_leading_logical_row,
+    _norm_apply_stats_offsets,
     _pointer,
     _same_axis_mapping,
     _scalar_local_domain,
@@ -41,7 +43,6 @@ from flagmega.codegen.triton.renderers.distributed.boxing import (
     _split_hierarchy_axes,
 )
 from flagmega.errors import CodegenError
-from math import prod
 
 
 def _rms_norm_call(raw) -> dict[str, object]:
@@ -1430,56 +1431,63 @@ def _canonical_norm_stats_execution_active(raw, call) -> str | None:
         return None
     placements = []
     for index, abi in enumerate(abis):
-        distributed = abi.get("distributed_type")
-        if distributed is None:
+        placement = _complete_norm_stats_placement(abi, index)
+        if placement is None:
             return None
-        if not isinstance(distributed, Mapping):
-            raise CodegenError("Complete NormStats requires a valid distributed ABI.")
-        placement = distributed.get("placement")
-        if not isinstance(placement, Mapping):
-            raise CodegenError("Complete NormStats has no placement ABI.")
-        hierarchy = placement.get("hierarchy")
-        if (not isinstance(hierarchy, (tuple, list)) or not hierarchy
-                or any(type(extent) is not int or extent <= 0 for extent in hierarchy)):
-            raise CodegenError("Complete NormStats placement extents must be positive integers.")
-        levels = placement.get("hierarchy_levels", "") or "b" * len(hierarchy)
-        if (not isinstance(levels, str) or len(levels) != len(hierarchy)
-                or any(level not in "bcd" for level in levels)):
-            raise CodegenError("Complete NormStats placement levels must match its rank.")
-        policies = distributed.get("axis_policies")
-        shape = _static_shape(abi, "local_capacity_shape")
-        if (not isinstance(policies, (tuple, list)) or len(policies) != len(shape)
-                or any(not isinstance(policy, Mapping)
-                       or policy.get("kind") not in {"broadcast", "split"} for policy in policies)):
-            raise CodegenError("Complete NormStats has invalid axis policies.")
-        if distributed.get("partial") is not None or any(
-                policy["kind"] != "broadcast" for policy in policies):
-            return None
-        if tuple(abi.get("logical_shape", ())) != shape:
-            return None
-        exclusive = distributed.get("exclusive")
-        if exclusive is not None:
-            if not isinstance(exclusive, Mapping):
-                raise CodegenError("Complete NormStats has an invalid E domain.")
-            axes = exclusive.get("axes", ())
-            owners = exclusive.get("owner_coordinates")
-            owners = (0,) * len(axes) if owners is None else owners
-            if (not isinstance(axes, (tuple, list)) or not isinstance(owners, (tuple, list))
-                    or not axes or len(axes) != len(owners)
-                    or any(type(axis) is not int or not 0 <= axis < len(hierarchy) for axis in axes)
-                    or len(set(axes)) != len(axes)
-                    or any(type(owner) is not int or not 0 <= owner < hierarchy[axis]
-                           for axis, owner in zip(axes, owners))):
-                raise CodegenError("Complete NormStats has invalid E owner coordinates.")
-            # The unchanged canonical writer elects block coordinate zero for
-            # complete B storage. An output domain excluding it proves no owner.
-            if index == 1 and any(levels[axis] == "b" and owner != 0
-                                  for axis, owner in zip(axes, owners)):
-                return None
         placements.append(placement)
     if placements[0] != placements[1]:
         return None
     return call["writer_active"]
+
+
+def _complete_norm_stats_placement(abi, index):
+    distributed = abi.get("distributed_type")
+    if distributed is None:
+        return None
+    if not isinstance(distributed, Mapping):
+        raise CodegenError("Complete NormStats requires a valid distributed ABI.")
+    placement = distributed.get("placement")
+    if not isinstance(placement, Mapping):
+        raise CodegenError("Complete NormStats has no placement ABI.")
+    hierarchy = placement.get("hierarchy")
+    if (not isinstance(hierarchy, (tuple, list)) or not hierarchy
+            or any(type(extent) is not int or extent <= 0 for extent in hierarchy)):
+        raise CodegenError("Complete NormStats placement extents must be positive integers.")
+    levels = placement.get("hierarchy_levels", "") or "b" * len(hierarchy)
+    if (not isinstance(levels, str) or len(levels) != len(hierarchy)
+            or any(level not in "bcd" for level in levels)):
+        raise CodegenError("Complete NormStats placement levels must match its rank.")
+    policies = distributed.get("axis_policies")
+    shape = _static_shape(abi, "local_capacity_shape")
+    if (not isinstance(policies, (tuple, list)) or len(policies) != len(shape)
+            or any(not isinstance(policy, Mapping)
+                   or policy.get("kind") not in {"broadcast", "split"} for policy in policies)):
+        raise CodegenError("Complete NormStats has invalid axis policies.")
+    if distributed.get("partial") is not None or any(
+            policy["kind"] != "broadcast" for policy in policies):
+        return None
+    if tuple(abi.get("logical_shape", ())) != shape:
+        return None
+    exclusive = distributed.get("exclusive")
+    if exclusive is not None:
+        if not isinstance(exclusive, Mapping):
+            raise CodegenError("Complete NormStats has an invalid E domain.")
+        axes = exclusive.get("axes", ())
+        owners = exclusive.get("owner_coordinates")
+        owners = (0,) * len(axes) if owners is None else owners
+        if (not isinstance(axes, (tuple, list)) or not isinstance(owners, (tuple, list))
+                or not axes or len(axes) != len(owners)
+                or any(type(axis) is not int or not 0 <= axis < len(hierarchy) for axis in axes)
+                or len(set(axes)) != len(axes)
+                or any(type(owner) is not int or not 0 <= owner < hierarchy[axis]
+                       for axis, owner in zip(axes, owners, strict=True))):
+            raise CodegenError("Complete NormStats has invalid E owner coordinates.")
+        # The unchanged canonical writer elects block coordinate zero for
+        # complete B storage. An output domain excluding it proves no owner.
+        if index == 1 and any(levels[axis] == "b" and owner != 0
+                              for axis, owner in zip(axes, owners, strict=True)):
+            return None
+    return placement
 
 
 def _norm_stats_call(raw) -> dict[str, object]:
@@ -1610,18 +1618,22 @@ def _norm_stats_call(raw) -> dict[str, object]:
 def _sm120_norm_q8_call(raw):
     from math import isfinite
 
-    from flagmega.ir import VectorType
-    from flagmega.ir.ops.nn.norm.add_rms_norm_q8_prepare import (
-        activation_types, q8_type, scale_types, stats_type,
+    from flagmega.dialects.quantized.iq4_xs_q8_1.ops.add_rms_norm_q8_prepare import (
+        activation_types,
+        q8_type,
+        scale_types,
+        stats_type,
     )
-
-    from flagmega.ir.ops.nn.norm.dual_rms_norm_q8_prepare import dual_q8_type
+    from flagmega.dialects.quantized.iq4_xs_q8_1.ops.dual_rms_norm_q8_prepare import dual_q8_type
+    from flagmega.ir import VectorType
 
     params = raw["parameters"]
     attrs = raw["semantic_attrs"]
     family = raw["family"]
     warps = params["num_warps"]
-    source_formal = {"add_rms_norm_q8": "source", "norm_apply_q8": "value", "dual_rms_norm_q8": "left"}.get(family, "input")
+    source_formal = {"add_rms_norm_q8": "source", "norm_apply_q8": "value", "dual_rms_norm_q8": "left"}.get(
+        family, "input"
+    )
     activation_shape = _static_shape(_buffer(raw, "inputs", source_formal)["abi"], "logical_shape")
     width = params["hidden_size"]
     if len(activation_shape) != 2 or activation_shape[0] < 1 or width <= 0 or width % 32:
@@ -1638,9 +1650,15 @@ def _sm120_norm_q8_call(raw):
     def view(group, formal, accepted):
         binding = _buffer(raw, group, formal)
         abi = binding["abi"]
-        spec = next((t for t in accepted if tuple(d.fixed_value for d in t.shape) == _static_shape(abi, "logical_shape")
-                     and (t.dtype.elem_type if isinstance(t.dtype, VectorType) else t.dtype).value == abi["scalar_dtype"]),
-                    None)
+        spec = next(
+            (
+                t
+                for t in accepted
+                if tuple(d.fixed_value for d in t.shape) == _static_shape(abi, "logical_shape")
+                and (t.dtype.elem_type if isinstance(t.dtype, VectorType) else t.dtype).value == abi["scalar_dtype"]
+            ),
+            None,
+        )
         if spec is None:
             raise CodegenError(f"SM120 norm kernel has an unsupported view for {formal!r}.")
         return binding, (spec.dtype, tuple(dim.fixed_value for dim in spec.shape))
@@ -1688,14 +1706,12 @@ def _sm120_norm_q8_call(raw):
             outputs["q8"] = view("outputs", "result_1", q8)
         else:
             outputs["stats"] = view("outputs", "result_1", stats)
-    if raw["variant"] == "sm120_fast":
-        if (warps not in (4, 8, 16, 32) or params["vec"] not in (2, 4, 8)
-                or params["tile"] != warps * 32 * params["vec"]
-                or attrs["use_mean"] or attrs["axis"] not in (1, -1) or attrs.get("round_before_scale")):
-            raise CodegenError("SM120 fast norms require full-row RMS semantics and a valid tile.")
-    if "q8" in outputs or family == "norm_apply":
-        if epsilon is None or not isfinite(epsilon) or epsilon <= 0:
-            raise CodegenError("SM120 norm apply requires finite positive epsilon.")
+    if raw["variant"] == "sm120_fast" and (warps not in (4, 8, 16, 32) or params["vec"] not in (2, 4, 8)
+            or params["tile"] != warps * 32 * params["vec"]
+            or attrs["use_mean"] or attrs["axis"] not in (1, -1) or attrs.get("round_before_scale")):
+        raise CodegenError("SM120 fast norms require full-row RMS semantics and a valid tile.")
+    if ("q8" in outputs or family == "norm_apply") and (epsilon is None or not isfinite(epsilon) or epsilon <= 0):
+        raise CodegenError("SM120 norm apply requires finite positive epsilon.")
     if "q8" in outputs:
         q8_abi = outputs["q8"][0]["abi"]
         if q8_abi["pool_byte_offset"] % 4 or q8_abi["alignment_bytes"] % 4:

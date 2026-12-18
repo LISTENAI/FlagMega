@@ -1,0 +1,10 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+{% for call in render_calls %}
+{% if call.family == "iq4_q8_projection" and call.variant == "sm120_mlp_down_v1" %}
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.mlp_down import {{ call.jit_entry }} as _sm120_mlp_down
+
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _sm120_mlp_down({{ call.pointers | join(', ') }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ value }}{% endfor %})
+{% endif %}
+{% endfor %}

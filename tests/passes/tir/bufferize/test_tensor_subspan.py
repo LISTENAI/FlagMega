@@ -77,7 +77,7 @@ def test_prefix_crop_is_not_a_copy():
 def test_subspan_representation_is_fixed_before_microkernel_proposal():
     result = Compiler().compile(slice_graph(), stop_after="propose-microkernels").module
     assert result.node_map["view"].op == "tir.buffer_subspan"
-    from flagmega.passes.pipeline import PIPELINE_GROUPS, expand_pipeline_passes
+    from flagmega.passes.core.pipeline import PIPELINE_GROUPS, expand_pipeline_passes
     group = next(group for group in PIPELINE_GROUPS if group.name == "TIRPass")
     stages = [item.stage for item in expand_pipeline_passes(group, Compiler().target)]
     assert stages.index("lower-tensor-subspans") < stages.index("propose-microkernels")
@@ -173,7 +173,7 @@ def test_shard_backing_promotion_rebases_subspan_coordinates():
 
 @pytest.mark.parametrize("alignment,expected", [(16, "tir.buffer_subspan"), (128, "tir.call")])
 def test_subspan_selection_obeys_the_declared_consumer_abi(alignment, expected):
-    from flagmega.passes.tir.lower_tensor_subspans import lower_tensor_subspans
+    from flagmega.passes.tir.lowering.lower_tensor_subspans import lower_tensor_subspans
     planned = Compiler().compile(slice_graph(), stop_after="plan-tir-alignments").module
     callee = planned.node_map["output"].attrs["callee"]
     planned = replace(
@@ -189,7 +189,7 @@ def test_subspan_selection_obeys_the_declared_consumer_abi(alignment, expected):
 
 def test_real_transfer_alignment_propagates_through_a_subspan():
     from tests.passes.tir.bufferize.test_shared_workspace import _selected_module
-    from flagmega.passes.tir.bufferize.alignment import transfer_source_alignment_requirements
+    from flagmega.passes.tir.bufferize.analysis.alignment import transfer_source_alignment_requirements
     source = _selected_module(source_alignment=128)
     weight = source.node_map["fused_weight"]
     parent = replace(weight, id="parent", type=fm.tensor_type("bfloat16", (2049, 4096)))

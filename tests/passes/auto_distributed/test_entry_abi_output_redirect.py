@@ -15,8 +15,8 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.ir.entry_abi import redirect_entry_abi
-from flagmega.passes.auto_distributed import AutoDistributedPass
+from flagmega.ir.schemas.entry_abi import redirect_entry_abi
+from flagmega.passes.distributed import AutoDistributedPass
 from flagmega.targets import NvidiaSm90Target
 
 from .helpers import packed_matmul_module

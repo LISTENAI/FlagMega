@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """A shared entry can increase compute warps without invalidating GEMV layouts."""
 
+from tests.compiler_host import compiler_for_target
+
 import pytest
 
 from flagmega.artifacts import write_artifact
@@ -22,8 +24,7 @@ def test_packed_pipeline_in_sixteen_warp_entry(tmp_path):
     target = NvidiaSm90Target()
     ordinary_launch = target.launch_planner
     target.launch_planner = lambda module, nodes: {**ordinary_launch(module, nodes), "num_warps": 16}
-    compiler = Compiler()
-    compiler.target = target
+    compiler = compiler_for_target(target)
     module = _packed_descriptor_pipeline_module(compiler=compiler)
     k = n = 2048
     weight = ((torch.arange(n)[:, None] + torch.arange(k)[None, :]) % 7 - 3).bfloat16()

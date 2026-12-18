@@ -8,7 +8,7 @@ from weakref import ref
 
 import pytest
 
-import flagmega.ir.python_ir as python_ir
+import flagmega.ir.serde.python_ir as python_ir
 from flagmega import ir as fm
 
 

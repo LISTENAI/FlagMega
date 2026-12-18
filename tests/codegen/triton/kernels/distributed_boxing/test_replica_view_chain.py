@@ -18,7 +18,7 @@ def test_private_concat_reshape_repartition_publishes_exact_bytes(tmp_path, lane
     from flagmega.artifacts import write_artifact
     from flagmega.compiler import Compiler
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 
     mesh = fm.Placement((8, 16), "yx", "bb")
     dtype = fm.vector_type("bfloat16", lanes) if lanes else "bfloat16"

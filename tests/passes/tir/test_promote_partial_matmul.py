@@ -5,7 +5,7 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.tir.promote_partial_matmul import promote_partial_matmul
+from flagmega.passes.tir.fusion.promote_partial_matmul import promote_partial_matmul
 from tests.codegen.triton.kernels.dense_matmul.test_partial_accumulator_precision import matmul_module
 
 

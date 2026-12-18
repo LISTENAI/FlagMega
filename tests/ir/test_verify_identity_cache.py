@@ -6,7 +6,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.ir import verify as verify_impl
+from flagmega.ir.core import verify as verify_impl
 
 
 def _module(*, stage: str = "imported") -> fm.IRModule:

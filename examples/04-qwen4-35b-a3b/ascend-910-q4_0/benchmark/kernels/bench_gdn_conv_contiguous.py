@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Check stateful convolution parity, then measure the verified Ascend artifacts."""
 
 import argparse
@@ -34,7 +35,7 @@ HERE = Path(__file__).resolve()
 
 def state_config():
     from flagmega import ir
-    from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
+    from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
 
     return GatedDeltaNetStateConfig(1, 16, 32, 128, 128, HISTORY + 1, 128, activation_dtype=ir.DType.FLOAT32)
 
@@ -118,7 +119,7 @@ def device_inputs():
 
 def prepare(artifact, qkv, weight, history):
     import torch
-    from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateKind
+    from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateKind
     from flagmega.runtime import load
 
     runtime = load(artifact, device=DEVICE)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from flagmega.abi.package.distribution import requires_distributed_grid
 from flagmega.codegen.triton.candidates import (
     TritonCandidateContext,
     TritonCandidateProposal,
@@ -13,16 +14,14 @@ from flagmega.codegen.triton.candidates import (
     default_triton_candidate_registry,
 )
 from flagmega.codegen.triton.cost_model import choose_best_launch_geometry, shared_memory_legal_candidates
-from flagmega.codegen.triton.abi.distribution import requires_distributed_grid
-from flagmega.ir import Candidate, IRModule, LaunchGeometry, SelectionPoint
+from flagmega.codegen.triton.implementation import implementation_catalog_for
 from flagmega.errors import CodegenError
-from flagmega.ir.ops._compute_profile import compute_profile_supports_target
-from flagmega.passes.tir import (
-    find_norm_consumer_matches,
-    find_projection_logits_argmax_matches,
-    find_projection_residual_norm_matches,
-)
-from flagmega.passes.functions import reusable_function_node_ids
+from flagmega.ir import Candidate, IRModule, LaunchGeometry, SelectionPoint
+from flagmega.ir.core.graph_walk import reusable_function_node_ids
+from flagmega.ir.fusion.norm_consumer import find_norm_consumer_matches
+from flagmega.ir.fusion.projection_logits_argmax import find_projection_logits_argmax_matches
+from flagmega.ir.fusion.projection_residual_norm import find_projection_residual_norm_matches
+from flagmega.ir.ops.compute_profile import compute_profile_supports_target
 
 WorkspaceAnnotator = Callable[..., tuple[Candidate, ...]]
 
@@ -36,12 +35,12 @@ def _admitted_implementation_model(target):
     after the target was built stays selectable. The check applies to every
     codegen backend: the C++ backend has no FP8 MMA template of its own.
     """
-    model = target.triton_implementation_model
+    model = implementation_catalog_for(target)
     platform = getattr(target, "codegen_platform", None)
     architecture = getattr(target, "codegen_architecture", None)
     if platform is None or architecture is None:
         return model
-    from flagmega.targets.portable_triton_implementations import without_untemplated_fp8_mma
+    from flagmega.codegen.triton.catalogs.core import without_untemplated_fp8_mma
 
     return without_untemplated_fp8_mma(model, platform, architecture)
 
@@ -98,7 +97,9 @@ class TritonTirSelectionPolicy:
                 continue
             provider = self.registry.provider_for(node.op)
             if provider is None:
-                from .renderers.quantized.iq4_q8_warp_row_renderer import propose as propose_warp_row
+                from flagmega.codegen.triton.candidates.quantized.iq4_xs_q8_1_warp_row import (
+                    propose as propose_warp_row,
+                )
                 proposal = propose_warp_row(node, context)
             else:
                 proposal = provider.propose(node, context)
@@ -181,7 +182,7 @@ class TritonTirSelectionPolicy:
                 ))
         base = next(candidate for candidate in candidates if candidate.id == default_candidate)
         default_launch = "default"
-        if getattr(target.triton_implementation_model, "use_cost_model", False) and base.facts.get("launch_geometry"):
+        if getattr(implementation_catalog_for(target), "use_cost_model", False) and base.facts.get("launch_geometry"):
             default_launch = choose_best_launch_geometry(module, node, target, base, values)
         return SelectionPoint(
             f"launch.{node.id}",
@@ -193,3 +194,10 @@ class TritonTirSelectionPolicy:
 
 
 __all__ = ["TritonTirSelectionPolicy", "WorkspaceAnnotator"]
+
+
+
+def rebind_selection_policy(policy, previous_annotator, workspace_annotator):
+    if type(policy) is TritonTirSelectionPolicy and policy.workspace_annotator == previous_annotator:
+        return TritonTirSelectionPolicy(workspace_annotator, policy.registry)
+    return policy

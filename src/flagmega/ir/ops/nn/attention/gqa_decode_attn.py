@@ -5,15 +5,20 @@
 from math import isfinite
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, tensor_of
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import DType, DistributedType, TupleType, effect, tensor_type
-from flagmega.ir.ops.core import OpCost, OpDefinition, ParameterKind, attribute_parameter, input_parameter, op_definition
-from flagmega.ir.type_pattern import has_dtype, has_rank, is_ref, is_tensor
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import DistributedType, DType, TupleType, effect, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    ParameterKind,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+)
+from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
+from flagmega.ir.types.distributed_inference import all_broadcast, tensor_of
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
-from ._paged_attention_state import _scalar_bool, _scalar_int, paged_attention_state_config_from_type
-from .paged_attention import paged_attention_scalar_value
-from .rope import RoPE
 
 def operands_for_rows(rows, *, num_q_heads=24, num_kv_heads=4, head_dim=256, rotary_dim=64):
     return {
@@ -109,30 +114,6 @@ class GqaDecodeAttention(OpDefinition):
     @classmethod
     def infer_effect(cls, inputs, attrs):
         return effect("read_write", "paged_attention_kv_cache")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        query, gate, key, value, q_weight, k_weight, cosine, sine, state, layer, advance = arguments
-
-        epsilon = node.attrs.get("epsilon", 1e-6)
-        scale = node.attrs.get("scale") or query.shape[-1] ** -0.5
-        rotary_dim = cosine.shape[-1]
-
-        def norm_rope(x, weight):
-            wide = x.float()
-            norm = (wide * context.torch.rsqrt(wide.square().mean(-1, keepdim=True) + epsilon)
-                    * weight).to(x.dtype)
-            return RoPE.apply_rotary(norm, cosine, sine, rotary_dim, context.torch)
-
-        query = norm_rope(query, q_weight)
-        state.append(norm_rope(key, k_weight), value, layer_id=_scalar_int(layer), advance_sequence=_scalar_bool(advance))
-        # Decode-1 keeps its legacy evaluator rounding. Multi-row decode uses FP32 online softmax and PV.
-        attended = paged_attention_scalar_value(
-            query, tensor_type(DType.BFLOAT16, tuple(query.shape)), state, layer,
-            scale=scale, layout=("seq", "head", "dim"), context=context,
-            probability_rounding="normalized" if query.shape[0] == 1 else "none",
-        )
-        return (attended.to(gate.dtype) * gate.float().sigmoid().to(gate.dtype)), state
 
     @classmethod
     def cost(cls, node):

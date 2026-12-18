@@ -14,7 +14,7 @@ from flagmega.options import CompileOptions
 from tests.codegen.triton.kernels.block_fp8.test_hc_epilogue_fusion import _hc_graph
 from tests.codegen.triton.kernels.block_fp8.test_iq4_xs_dp4a import _projection as gated_projection
 from tests.codegen.triton.kernels.gdn_recurrent.test_whole_head_sm90 import ATTRS, CONFIG, SPECS
-from tests.gdn.recurrent_helpers import recurrent_module
+from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_module
 from tests.codegen.triton.kernels.block_fp8.test_q6_k_dp4a_q8 import projection
 from tests.compiler.test_routed_bank_down import _module as routed_down
 from tests.passes.test_execution_domain_generalization import _projection as row_projection

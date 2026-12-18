@@ -15,10 +15,9 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
+from flagmega.dialects.ftt.ops.matmul_norm_stats import MatMulNormStats
 from flagmega.passes.tir import materialize_kernel_prim_functions
-from flagmega.passes.tir.bufferize.alignment import (
-    transfer_source_alignment_requirements, )
+from flagmega.passes.tir.bufferize.analysis.alignment import transfer_source_alignment_requirements
 
 PLACEMENT = fm.Placement((2, 2), "yx", "bb")
 

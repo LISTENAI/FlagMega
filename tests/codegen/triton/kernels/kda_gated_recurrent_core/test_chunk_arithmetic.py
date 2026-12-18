@@ -8,7 +8,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 
 from tests.codegen.triton.kernels.kda_gated_recurrent_core.test_kda_gated_recurrent_runtime import (
     _module,

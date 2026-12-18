@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Produced tuple fields and their returned views use one device allocation."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -31,8 +33,7 @@ def compile_alias_results(*, program_dag, view_first):
                 ))
             return replace(module, metadata={**module.metadata, "kernel_program_partition": programs})
 
-    compiler = Compiler()
-    compiler.target = Target()
+    compiler = compiler_for_target(Target())
     return compiler.compile(result_alias_graph(
         dialect="ftt",
         stage="frozen_constants",

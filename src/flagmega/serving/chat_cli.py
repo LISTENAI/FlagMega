@@ -8,11 +8,11 @@ used: prefill is an explicit causal scan of the compiled single-token entry.
 """
 
 import argparse
-from dataclasses import asdict
 import json
-from pathlib import Path
 import sys
 import time
+from dataclasses import asdict
+from pathlib import Path
 
 from .chat import ChatSession, TextStream, load_tokenizer
 from .engine import TextGenerationEngine
@@ -22,7 +22,9 @@ from .sampling import SamplingConfig
 def create_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path, required=True, help="Local tokenizer/config checkpoint; weights come from artifact")
+    parser.add_argument(
+        "--checkpoint", type=Path, required=True, help="Local tokenizer/config checkpoint; weights come from artifact"
+    )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("-c", "--ctx-size", type=int)
     parser.add_argument("-n", "--n-predict", type=int, default=128)
@@ -35,17 +37,23 @@ def create_parser():
     mode.add_argument("-i", "--interactive", action="store_true", help="Continue chatting after an initial prompt")
     mode.add_argument("--single-turn", action="store_true", help="Stop after the first interactive response")
     parser.add_argument("-sys", "--system-prompt")
-    parser.add_argument("--chat-template-kwargs", default="{}", help="JSON object forwarded to the checkpoint's chat template")
+    parser.add_argument(
+        "--chat-template-kwargs", default="{}", help="JSON object forwarded to the checkpoint's chat template"
+    )
     parser.add_argument("--temp", type=float, default=0.0, help="Zero selects greedy decoding")
     parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--ignore-eos", action="store_true", help="Raw completion only, useful for fixed-length measurements")
+    parser.add_argument(
+        "--ignore-eos", action="store_true", help="Raw completion only, useful for fixed-length measurements"
+    )
     parser.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--show-timings", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--metrics-file", type=Path, help="New JSONL file containing load information and per-turn metrics/tokens")
+    parser.add_argument(
+        "--metrics-file", type=Path, help="New JSONL file containing load information and per-turn metrics/tokens"
+    )
     return parser
 
 
@@ -70,6 +78,7 @@ def main(argv=None):
         parser.error("Choose a new metrics file; existing measurements are not overwritten")
 
     import torch
+
     from .backend import ArtifactBackend
     torch.set_num_threads(args.threads)
     backend = ArtifactBackend.load(args.artifact, device=args.device, sampling=sampling,
@@ -81,10 +90,15 @@ def main(argv=None):
         chat = ChatSession(engine, tokenizer, system_prompt=args.system_prompt, template_kwargs=kwargs)
         if not raw and not tokenizer.chat_template:
             parser.error("Checkpoint has no chat template; provide a template in its tokenizer config or use --raw")
-        info = {**backend.info(), "sampling": asdict(sampling), "context_size": engine.capacity,
-                "checkpoint": str(args.checkpoint.resolve()),
-                "timing_boundary": "synchronous token generation, sampling, host delivery and text callback; no human input wait",
-                "schema": "flagmega.chat/v1"}
+        info = {
+            **backend.info(),
+            "sampling": asdict(sampling),
+            "context_size": engine.capacity,
+            "checkpoint": str(args.checkpoint.resolve()),
+            "timing_boundary": "synchronous token generation, sampling, host delivery and text callback; no human "
+            "input wait",
+            "schema": "flagmega.chat/v1",
+        }
         if args.metrics_file:
             args.metrics_file.parent.mkdir(parents=True, exist_ok=True)
             output = args.metrics_file.open("x")
@@ -129,40 +143,47 @@ def main(argv=None):
                 return 0
         print("Commands: /reset, /stats, /help, /exit. End a line with \\ for multiline input.",
               file=sys.stderr)
-        while True:
-            try:
-                text = input("\n> ")
-                while text.endswith("\\"):
-                    text = text[:-1] + "\n" + input("... ")
-                if text in {"/exit", "/quit"}:
-                    break
-                if text in {"/reset", "/clear"}:
-                    chat.reset()
-                    print("Conversation and KV cache reset.", file=sys.stderr)
-                    continue
-                if text == "/stats":
-                    print(last.format() if last else "No completed turns.", file=sys.stderr)
-                    continue
-                if text == "/help":
-                    print("/reset clears history; /stats shows the last turn; /exit quits. Ctrl-C cancels a turn.", file=sys.stderr)
-                    continue
-                if not text.strip():
-                    continue
-                result, answer = chat.chat(text, max_new_tokens=args.n_predict, write=write)
-                record(result, answer)
-                if args.single_turn:
-                    break
-            except EOFError:
-                break
-            except KeyboardInterrupt:
-                print("\nInterrupted; unfinished turn was not committed.", file=sys.stderr)
-            except ValueError as error:
-                print(f"Request rejected: {error}", file=sys.stderr)
+        _run_interactive_session(chat, last, args, write, record)
         return 0
     finally:
         if output is not None:
             output.close()
         backend.close()
+
+
+def _run_interactive_session(chat, last, args, write, record):
+    while True:
+        try:
+            text = input("\n> ")
+            while text.endswith("\\"):
+                text = text[:-1] + "\n" + input("... ")
+            if text in {"/exit", "/quit"}:
+                break
+            if text in {"/reset", "/clear"}:
+                chat.reset()
+                print("Conversation and KV cache reset.", file=sys.stderr)
+                continue
+            if text == "/stats":
+                print(last.format() if last else "No completed turns.", file=sys.stderr)
+                continue
+            if text == "/help":
+                print(
+                    "/reset clears history; /stats shows the last turn; /exit quits. Ctrl-C cancels a turn.",
+                    file=sys.stderr,
+                )
+                continue
+            if not text.strip():
+                continue
+            result, answer = chat.chat(text, max_new_tokens=args.n_predict, write=write)
+            record(result, answer)
+            if args.single_turn:
+                break
+        except EOFError:
+            break
+        except KeyboardInterrupt:
+            print("\nInterrupted; unfinished turn was not committed.", file=sys.stderr)
+        except ValueError as error:
+            print(f"Request rejected: {error}", file=sys.stderr)
 
 
 if __name__ == "__main__":

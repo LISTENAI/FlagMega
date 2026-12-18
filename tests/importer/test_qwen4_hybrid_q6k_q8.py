@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import pytest
 
-from flagmega.ir.ops.nn.quantized.pack_int8_weight import quantize_int8_blocks
+from flagmega.evaluator.providers.nn.quantized import quantize_int8_blocks
 
 
 @pytest.mark.parametrize("rounding, expected", [("hc8", 0), ("ggml_q8_0", 1)])
@@ -25,8 +25,8 @@ def test_hc8_rounds_using_stored_scale():
 
 
 def test_hybrid_q6k_q8_projection_formats_and_lowering():
-    from flagmega.importer.qwen4_moe.decoder import linear
-    from flagmega.importer.qwen4_moe.importer import Qwen4MoeImporter
+    from flagmega.importer.models.qwen4_moe.decoder import linear
+    from flagmega.importer.models.qwen4_moe.importer import Qwen4MoeImporter
     from flagmega.ir import Module, tensor_type
 
     importer = Qwen4MoeImporter.__new__(Qwen4MoeImporter)
@@ -70,7 +70,7 @@ def test_q8_0_host_cache_and_runtime(tmp_path, monkeypatch):
     from flagmega.artifacts.host_q8_0 import snapshot_q8_0_table
     from flagmega.artifacts.host_staging import HOST_STAGING_SCHEMA, _validate_descriptor
     from flagmega.errors import ArtifactError
-    from flagmega.runtime.host_staging import ArtifactHostLookupTable, ArtifactHostTokenEmbedding
+    from flagmega.runtime.memory.host_staging import ArtifactHostLookupTable, ArtifactHostTokenEmbedding
 
     torch = pytest.importorskip("torch")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)

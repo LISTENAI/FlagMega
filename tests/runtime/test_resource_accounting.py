@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from flagmega.errors import RuntimeContractError
-from flagmega.runtime.prepared import PreparedKernel, ResourceContract, _validate_resources
+from flagmega.runtime.core.prepared import PreparedKernel, ResourceContract, _validate_resources
 
 
 def _compiled(*, local_words=10, stack=40, stores=0, loads=0):

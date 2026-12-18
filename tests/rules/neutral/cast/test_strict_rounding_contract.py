@@ -7,7 +7,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.target_independent import decompose_complex_ops
+from flagmega.passes.core.target_independent import decompose_complex_ops
 
 
 @pytest.mark.parametrize("kind", ["round_trip", "matmul"])

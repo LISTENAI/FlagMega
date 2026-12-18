@@ -4,11 +4,11 @@
 {% endif %}
 {% if gdn_dense_rows | default(true) %}
 {% if platform | default("") == "ascend" %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import ascend_q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import ascend_q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
 {% else %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import q8_1_dequantize as _flagmega_ggml_q8_1_dequantize
 {% endif %}
-from flagmega.codegen.triton.renderers.quantized.ggml_quantization import decode_small_block_k_tile as _flagmega_decode_small_block_k_tile
+from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import decode_small_block_k_tile as _flagmega_decode_small_block_k_tile
 
 @triton.jit
 def _flagmega_dense_rows(

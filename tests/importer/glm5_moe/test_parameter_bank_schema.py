@@ -4,7 +4,7 @@
 
 import pytest
 from flagmega.errors import ImporterError
-from flagmega.importer.glm5_moe import Glm5MoeModelImporter
+from flagmega.importer.models.glm5_moe import Glm5MoeModelImporter
 
 from tests.importer.glm5_moe.helpers import REDUCED, checkpoint
 

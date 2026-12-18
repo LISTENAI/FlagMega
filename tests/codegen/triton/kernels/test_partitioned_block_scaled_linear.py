@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run rounded FP8 partition projections through normal Compiler/codegen/runtime."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 from math import prod
 
@@ -12,7 +14,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
 from flagmega.targets import NvidiaSm90Target
 
 from tests.codegen.triton.kernels.block_fp8.test_block_fp8_cooperative_wgmma import projection_target
@@ -43,9 +45,8 @@ def test_device_matches_explicit_parts_with_mutations_and_guards(tmp_path, token
     stream = torch.cuda.Stream()
     try:
         for explicit in (True, False):
-            compiler = Compiler(CompileOptions(placement=placement))
-            compiler.target = (projection_target(cooperative=False, warps=8)
-                               if quantization == "dynamic_fp8_sm90" else NvidiaSm90Target())
+            compiler = compiler_for_target((projection_target(cooperative=False, warps=8)
+                               if quantization == "dynamic_fp8_sm90" else NvidiaSm90Target()), CompileOptions(placement=placement))
             if not explicit:
                 base = compiler.target.triton_implementation_model
                 compiler.target.triton_implementation_model = replace(

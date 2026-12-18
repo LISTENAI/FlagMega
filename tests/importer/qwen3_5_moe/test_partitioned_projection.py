@@ -9,7 +9,7 @@ from flagmega.importer.numerics.partitioned_projection import (
     ordered_projection_parts,
     qwen35_native_projection_parts,
 )
-from flagmega.rules.neutral._utility import make_node
+from flagmega.rules.neutral.helpers.utility import make_node
 from tests.devices import is_nvidia_sm90
 
 

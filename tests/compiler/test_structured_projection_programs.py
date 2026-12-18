@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """A recurrent projection preserves TP partitions across independent entries."""
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -48,12 +50,11 @@ def structured_projection_loop(*, trips=3, kind='ordinary', second_trips=None, s
 
 def compile_structured_projection_loop(**options):
     from flagmega.targets import NvidiaSm90Target
-    from flagmega.passes.auto_distributed import solve_search_graph
-    from flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
-    from flagmega.passes.auto_distributed.materializer import distribution_selection_state
+    from flagmega.passes.distributed import solve_search_graph
+    from flagmega.passes.distributed.pass_driver import AutoDistributedPass
+    from flagmega.passes.distributed.materialize.materializer import distribution_selection_state
     from flagmega.selection import override_plan
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target().with_placement(fm.Placement((4, 8, 16), 'cyx', 'cbb'))
+    compiler = compiler_for_target(NvidiaSm90Target().with_placement(fm.Placement((4, 8, 16), 'cyx', 'cbb')))
     proposal = compiler.compile(structured_projection_loop(**options), stop_after='propose-distribution').module
     search = AutoDistributedPass._build_graph(proposal, compiler.target)
     bucket, = (b for b in search.buckets if b.node_id == 'projection')
@@ -130,7 +131,7 @@ def test_dynamic_algorithm_internal_grid_wait_is_still_rejected():
 
 def test_peer_consumer_requires_a_device_barrier_after_the_producer():
     from flagmega.errors import IRVerificationError
-    from flagmega.passes.tir.transfer_pipeline_regions import (
+    from flagmega.passes.tir.lowering.lower_transfer_pipeline_regions import (
         program_host_functions,
         verify_program_publication,
     )

@@ -7,14 +7,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from flagmega.egraph.graph import EGraph, ENode
-from flagmega.ir.model import IRModule, Node
+from flagmega.ir.core.model import IRModule, Node
 from flagmega.ir.ops.core import get_definition
 from flagmega.pattern_match.call_pattern import CallPattern
 from flagmega.pattern_match.or_pattern import OrPattern
 from flagmega.pattern_match.pattern import Pattern
 from flagmega.pattern_match.result import MatchResult
-from flagmega.pattern_match.vargs_pattern import VArgsPattern
 from flagmega.pattern_match.unary_chain_pattern import UnaryChainPattern
+from flagmega.pattern_match.vargs_pattern import VArgsPattern
 
 
 @dataclass
@@ -146,14 +146,14 @@ def _match_call(
     node_map = module.node_map
     operands = tuple(
         node_map.get(input_id, graph.class_view(child).nodes[0].node)
-        for input_id, child in zip(node.inputs, enode.children)
+        for input_id, child in zip(node.inputs, enode.children, strict=True)
     )
     operand_patterns = pattern.arguments.patterns_for(operands)
     if operand_patterns is None:
         return []
 
     scopes = _match_enode(graph, enode, pattern.target, scope.clone(), module)
-    for child, operand_pattern in zip(enode.children, operand_patterns):
+    for child, operand_pattern in zip(enode.children, operand_patterns, strict=True):
         next_scopes: list[_Scope] = []
         for candidate in scopes:
             next_scopes.extend(_match_class(graph, child, operand_pattern, candidate, module))
@@ -177,7 +177,7 @@ def _same_identity(lhs: object, rhs: object) -> bool:
         return lhs is rhs
     if isinstance(lhs, tuple) and isinstance(rhs, tuple):
         return len(lhs) == len(rhs) and all(
-            _same_identity(left, right) for left, right in zip(lhs, rhs)
+            _same_identity(left, right) for left, right in zip(lhs, rhs, strict=True)
         )
     return lhs is rhs or lhs == rhs
 

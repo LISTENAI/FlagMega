@@ -5,8 +5,7 @@
 from math import isfinite
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import SBP, DistributedType, DType
+from flagmega.ir.core.model import SBP, DistributedType, DType
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -15,7 +14,7 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn.moe._sparse_experts import (
+from flagmega.ir.ops.nn.moe.sparse_experts_common import (
     EXPERT_SCALE,
     ROUTER_IDS,
     check_routes,
@@ -41,11 +40,20 @@ from flagmega.ir.ops.nn.moe._sparse_experts import (
     validate_projection_order,
     verify_sparse_quantization,
 )
+from flagmega.ir.types.distributed_inference import tensor_of
 
 
 @op_definition("nn.sparse_experts_gate_up", namespace="nn", functional_name="sparse_experts_gate_up",
                display_name="NN.SparseExpertsGateUp")
 class SparseExpertsGateUp(OpDefinition):
+    @classmethod
+    def normalize_pattern_attr(cls, name, value):
+        if name in {"output_dtype", "intermediate_dtype"}:
+            from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
+
+            return SparseExperts.normalize_attrs({"output_dtype": value})["output_dtype"]
+        return value
+
     supports_broadcast_lifting = False
     dispatched = input_parameter(floating_tensor(3, packed=True))
     router_expert_ids = input_parameter(ROUTER_IDS)
@@ -129,11 +137,6 @@ class SparseExpertsGateUp(OpDefinition):
             })
         role_axes(token, route, intermediate_policy)
         return DistributedType(output, (token, route, intermediate_policy), placement)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        values = {parameter.name: parameter.read(arguments) for parameter in cls.input_parameters}
-        return evaluate_gate_up(values, context.types[cls.dispatched.read(node.inputs)], node.type, node.attrs, context)
 
     @classmethod
     def cost(cls, node):

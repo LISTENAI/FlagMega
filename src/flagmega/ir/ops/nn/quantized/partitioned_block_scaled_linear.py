@@ -6,14 +6,8 @@ from itertools import combinations
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import (
-    SBP,
-    SBPSplit,
-    local_tensor_type,
-    scale_split_units,
-)
-from flagmega.ir.model import DistributedType, TensorType, tensor_type
+from flagmega.ir.core.model import DistributedType, TensorType, tensor_type
+from flagmega.ir.formats.block_scaled import normalize_output_lanes, reciprocal_fp8_quantization_modes
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -23,10 +17,11 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.math._block_scaled import block_scaled_linear, normalize_output_lanes
 from flagmega.ir.ops.nn.matmul.partitioned_linear import _chip_policy
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBP, SBPSplit, local_tensor_type, scale_split_units
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("nn.partitioned_block_scaled_linear", namespace="nn",
@@ -39,7 +34,7 @@ class PartitionedBlockScaledLinear(OpDefinition):
     accumulates its block-scaled dot in FP32, and rounds to BF16. No reduction
     over P occurs: consumers may combine other rounded branches before summing.
     As with BlockScaledMatMul, FP32 dot association is implementation dependent.
-    SM90 quantization uses ordered combined-scale FP32 FMA. The ordinary dynamic
+    Reciprocal-scale quantization uses ordered combined-scale FP32 FMA. The ordinary dynamic
     mode retains separately rounded scale multiplies and compensated addition.
 
     Final input lanes address K; final output lanes address N. N can be owned
@@ -65,8 +60,10 @@ class PartitionedBlockScaledLinear(OpDefinition):
             if type(attrs[name]) is not int or attrs[name] <= 0:
                 raise IRSchemaError(f"PartitionedBlockScaledLinear {name} must be a positive integer.")
         if (not isinstance(attrs["activation_quantization"], str)
-                or attrs["activation_quantization"] not in {"dynamic_fp8", "dynamic_fp8_sm90"}):
-            raise IRSchemaError("PartitionedBlockScaledLinear requires dynamic_fp8 or dynamic_fp8_sm90 quantization.")
+                or attrs["activation_quantization"] not in {"dynamic_fp8"} | reciprocal_fp8_quantization_modes()):
+            raise IRSchemaError(
+                "PartitionedBlockScaledLinear requires dynamic_fp8 or a registered reciprocal mode."
+            )
         attrs["output_lanes"] = normalize_output_lanes(attrs["output_lanes"], "PartitionedBlockScaledLinear")
         return attrs
 
@@ -79,15 +76,25 @@ class PartitionedBlockScaledLinear(OpDefinition):
         kinds = tuple(parameter.type_of(inputs) for parameter in cls.input_parameters)
         x, w, scale = map(tensor_of, kinds)
         scalar = x.dtype.elem_type if isinstance(x.dtype, VectorType) else x.dtype
-        if (x.rank != 2 or w.rank != 2 or scale.rank != 2 or scalar != DType.BFLOAT16
-                or w.dtype != DType.FLOAT8_E4M3FN or scale.dtype != DType.FLOAT32
-                or any(not d.is_fixed or d.fixed_value <= 0 for t in (x, w, scale) for d in t.shape)):
-            raise IRSchemaError("PartitionedBlockScaledLinear requires fixed positive BF16 [T,K], scalar E4M3FN [N,K] and FP32 scales.")
+        if (
+            x.rank != 2
+            or w.rank != 2
+            or scale.rank != 2
+            or scalar != DType.BFLOAT16
+            or w.dtype != DType.FLOAT8_E4M3FN
+            or scale.dtype != DType.FLOAT32
+            or any(not d.is_fixed or d.fixed_value <= 0 for t in (x, w, scale) for d in t.shape)
+        ):
+            raise IRSchemaError(
+                "PartitionedBlockScaledLinear requires fixed positive BF16 [T,K], scalar E4M3FN [N,K] and FP32 scales."
+            )
         t, n, k = x.shape[0].fixed_value, w.shape[0].fixed_value, w.shape[1].fixed_value
         parts, bn, bk = (attrs[name] for name in ("partitions", "weight_block_n", "weight_block_k"))
         in_width, out_width = getattr(x.dtype, "lane_count", 1), prod(attrs.get("output_lanes", ()))
         if x.shape[1].fixed_value * in_width != k or k % (parts * bk) or n % out_width:
-            raise IRSchemaError("PartitionedBlockScaledLinear K must match complete block-aligned parts and N complete output lanes.")
+            raise IRSchemaError(
+                "PartitionedBlockScaledLinear K must match complete block-aligned parts and N complete output lanes."
+            )
         if tuple(d.fixed_value for d in scale.shape) != ((n + bn - 1) // bn, k // bk):
             raise IRSchemaError("PartitionedBlockScaledLinear scales must cover the original global N/K blocks.")
         lanes = attrs.get("output_lanes", ())
@@ -101,18 +108,25 @@ class PartitionedBlockScaledLinear(OpDefinition):
         placement = x_kind.placement
         n_policy, k_policy = w_kind.axis_policies
         b = SBP.broadcast()
-        if (any(kind.placement != placement or kind.partial is not None or kind.exclusive is not None for kind in kinds)
-                or x_kind.axis_policies[0] != b or any(policy != b for policy in s_kind.axis_policies)
-                or not all(_chip_policy(policy, placement) for policy in (n_policy, k_policy))
-                or set(getattr(n_policy, "hierarchy_axes", ())) & set(getattr(k_policy, "hierarchy_axes", ()))):
-            raise IRSchemaError("PartitionedBlockScaledLinear needs complete chip owners, broadcast scales and no input partials.")
+        if (
+            any(kind.placement != placement or kind.partial is not None or kind.exclusive is not None for kind in kinds)
+            or x_kind.axis_policies[0] != b
+            or any(policy != b for policy in s_kind.axis_policies)
+            or not all(_chip_policy(policy, placement) for policy in (n_policy, k_policy))
+            or set(getattr(n_policy, "hierarchy_axes", ())) & set(getattr(k_policy, "hierarchy_axes", ()))
+        ):
+            raise IRSchemaError(
+                "PartitionedBlockScaledLinear needs complete chip owners, broadcast scales and no input partials."
+            )
         packed_k = scale_split_units(k_policy, 1, in_width) if isinstance(k_policy, SBPSplit) else k_policy
         if packed_k is None or x_kind.axis_policies[1] != packed_k:
             raise IRSchemaError("PartitionedBlockScaledLinear input and weight must have matching scalar K ownership.")
         if isinstance(k_policy, SBPSplit) and (
-                prod(placement.hierarchy[axis] for axis in k_policy.hierarchy_axes) != parts
-                or (k // parts) % in_width):
-            raise IRSchemaError("PartitionedBlockScaledLinear K owners must each hold one complete partition and lane group.")
+            prod(placement.hierarchy[axis] for axis in k_policy.hierarchy_axes) != parts or (k // parts) % in_width
+        ):
+            raise IRSchemaError(
+                "PartitionedBlockScaledLinear K owners must each hold one complete partition and lane group."
+            )
         packed_n = scale_split_units(n_policy, 1, out_width) if isinstance(n_policy, SBPSplit) else n_policy
         owners_n = prod(placement.hierarchy[axis] for axis in getattr(n_policy, "hierarchy_axes", ()))
         if packed_n is None or n % (owners_n * out_width):
@@ -128,8 +142,16 @@ class PartitionedBlockScaledLinear(OpDefinition):
         x, w, scale = logical_input_types
         p_policy, _, n_policy = output_type.axis_policies
         b, placement = SBP.broadcast(), output_type.placement
-        k_policy = scale_split_units(p_policy, 1, getattr(x.dtype, "lane_count", 1)) if isinstance(p_policy, SBPSplit) else p_policy
-        n_policy = scale_split_units(n_policy, prod(attrs.get("output_lanes", ())), 1) if isinstance(n_policy, SBPSplit) else n_policy
+        k_policy = (
+            scale_split_units(p_policy, 1, getattr(x.dtype, "lane_count", 1))
+            if isinstance(p_policy, SBPSplit)
+            else p_policy
+        )
+        n_policy = (
+            scale_split_units(n_policy, prod(attrs.get("output_lanes", ())), 1)
+            if isinstance(n_policy, SBPSplit)
+            else n_policy
+        )
         if k_policy is None or n_policy is None:
             return ()
         return ((DistributedType(x, (b, k_policy), placement),
@@ -177,27 +199,15 @@ class PartitionedBlockScaledLinear(OpDefinition):
         return tuple(results)
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        value, weight, scales = arguments
-        value = value.reshape(value.shape[0], -1)
-        parts, bk = node.attrs["partitions"], node.attrs["weight_block_k"]
-        span = weight.shape[1] // parts
-        values = [block_scaled_linear(value[:, p * span:(p + 1) * span], weight[:, p * span:(p + 1) * span],
-                    scales[:, p * span // bk:(p + 1) * span // bk], block_n=node.attrs["weight_block_n"], block_k=bk,
-                    output_dtype=context.torch.bfloat16, activation_quantization=node.attrs["activation_quantization"])
-                  for p in range(parts)]
-        result = context.torch.stack(values)
-        kind = tensor_of(node.type)
-        return result.reshape(*(d.fixed_value for d in kind.shape), *getattr(kind.dtype, "lanes", ()))
-
-    @classmethod
     def cost(cls, node):
         return OpCost(bytes_written=tensor_nbytes(node.type), notes=("block-fp8-rounded-k-partitions",))
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):
         del attrs
-        x, weight, scale = (local_tensor_type(v.type) if isinstance(v.type, DistributedType) else v.type for v in inputs)
+        x, weight, scale = (
+            local_tensor_type(v.type) if isinstance(v.type, DistributedType) else v.type for v in inputs
+        )
         output = local_tensor_type(return_type) if isinstance(return_type, DistributedType) else return_type
         m = x.shape[0].fixed_value
         macs = m * prod(d.fixed_value for d in weight.shape)

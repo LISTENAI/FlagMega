@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """Normal compilation must preserve execution domains through optimization."""
+from tests.compiler_host import compiler_for_target
+
 import ast
 import importlib.util
 from dataclasses import replace
@@ -36,10 +38,9 @@ def split_glu_graph():
 
 
 def test_normal_split_glu_exports_real_two_dimensional_grid_and_independent_options(tmp_path):
-    from flagmega.passes.tir.split_k_dense_glu import split_k_dense_glu_policy
+    from flagmega.targets.nvidia.sm90.passes.split_k_dense_glu import split_k_dense_glu_policy
     from flagmega.artifacts import write_artifact
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target()
+    compiler = compiler_for_target(NvidiaSm90Target())
     compiler.target.distribution_policy = split_k_dense_glu_policy(compiler.target)
     module = compiler.compile(split_glu_graph()).module
     artifact = write_artifact(module, tmp_path / 'island', target=compiler.target.name, emit_executable=True,
@@ -57,10 +58,9 @@ def test_normal_split_glu_exports_real_two_dimensional_grid_and_independent_opti
 
 
 def test_independent_mesh_program_does_not_inherit_unused_parent_barrier_groups():
-    from flagmega.passes.tir.split_k_dense_glu import split_k_dense_glu_policy
+    from flagmega.targets.nvidia.sm90.passes.split_k_dense_glu import split_k_dense_glu_policy
     from flagmega.codegen.triton.programs.kernel_programs import describe_kernel_programs
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target()
+    compiler = compiler_for_target(NvidiaSm90Target())
     compiler.target.distribution_policy = split_k_dense_glu_policy(compiler.target)
     module = compiler.compile(split_glu_graph()).module
     descriptor = describe_tir_package(module)
@@ -106,8 +106,7 @@ def graph(*, dynamic_kind='persistent', dynamic_warps=None, dynamic_max_ctas=Non
 
 
 def compile_graph(**options):
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target()
+    compiler = compiler_for_target(NvidiaSm90Target())
     return compiler.compile(graph(**options)).module
 
 
@@ -140,7 +139,7 @@ def test_ragged_mesh_chain_owns_its_load_and_store_tail_contracts(boundary):
 
 
 def test_agent_edits_a_uniform_search_ir_then_reproposes_and_resumes(tmp_path):
-    from flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+    from flagmega.passes.distributed.pass_driver import AutoDistributedPass
     compiler = Compiler()
     proposal = compiler.compile(graph(annotate=False), stop_after='propose-distribution').module
     assert not any(fm.node_execution_mesh(n) for n in proposal.nodes)
@@ -182,7 +181,7 @@ def test_adjacent_dynamic_calls_never_fuse(kind):
 
 def test_render_and_reload_use_each_programs_actual_mesh(tmp_path):
     from flagmega.codegen.triton.renderer import render_triton_package
-    from flagmega.runtime.kernel_programs import verified_kernel_programs
+    from flagmega.runtime.programs.kernel_programs import verified_kernel_programs
     module = compile_graph(dynamic_warps=2)
     package = render_triton_package(module, tmp_path)
     spec = importlib.util.spec_from_file_location('_mesh_program_test', tmp_path / 'generated_kernels.py')
@@ -244,7 +243,7 @@ def test_same_block_product_different_mapping_stays_separate():
 
 
 def test_cannot_forge_a_different_task_count_with_the_same_public_pointers():
-    from flagmega.codegen.triton.package_plan import plain_package_value
+    from flagmega.abi.package.package_plan import plain_package_value
     from flagmega.errors import CodegenError
     module = compile_graph()
     plan = plain_package_value(module.metadata['codegen_package_plan'])
@@ -286,7 +285,7 @@ def test_device_uniform_fixed_loop_preserves_recurrence(tmp_path, stop):
     from tests.ir.ops.test_for import loop_module
     from flagmega.artifacts import write_artifact
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
     module = Compiler().compile(fm.with_execution_mesh(loop_module(stop=stop), (8, 16))).module
     runtime = load(write_artifact(module, tmp_path / 'artifact', target='nvidia-sm90', emit_executable=True),
                    device='cuda:0')
@@ -313,7 +312,7 @@ def test_device_mesh_cuts_preserve_values_rebinding_and_graph(tmp_path, kind, wo
         pytest.skip('requires SM90')
     from flagmega.artifacts import write_artifact
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule as Runtime
     module = compile_graph(dynamic_kind=kind, dynamic_warps=2, dynamic_max_ctas=cap, dynamic_maxnreg=64,
                            work_size=work_size)
     runtime = load(write_artifact(module, tmp_path / 'artifact', target='nvidia-sm90', emit_executable=True),
@@ -329,7 +328,7 @@ def test_device_mesh_cuts_preserve_values_rebinding_and_graph(tmp_path, kind, wo
 
     try:
         Runtime.prepare(runtime, *arguments())
-        from flagmega.ir.launch_recipe import TaskLaunchRecipe
+        from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
         recipe = TaskLaunchRecipe.from_data(runtime.codegen['kernels'][1]['launch_recipe'])
         expected_grid = recipe.resolve(sm_count=int(torch.cuda.get_device_properties(0).multi_processor_count))
         assert tuple(runtime._prepared[1].grid) == expected_grid

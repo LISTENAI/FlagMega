@@ -5,9 +5,9 @@
 import pytest
 from flagmega import ir as fm
 from flagmega.compiler import Compiler, CompileOptions
-from flagmega.importer.glm5_moe import Glm5MoeImporter
-from flagmega.passes.auto_distributed import AutoDistributedPass, solve_search_graph
-from flagmega.passes.auto_distributed.materializer import distribution_selection_state
+from flagmega.importer.models.glm5_moe import Glm5MoeImporter
+from flagmega.passes.distributed import AutoDistributedPass, solve_search_graph
+from flagmega.passes.distributed.materialize.materializer import distribution_selection_state
 from flagmega.selection import override_plan
 
 from tests.importer.glm5_moe.helpers import REDUCED, checkpoint

@@ -3,9 +3,14 @@
 """builtin.weight definition and its local behaviors."""
 
 from flagmega.errors import IRVerificationError
-from flagmega.ir.model import IRModule, Node
+from flagmega.ir.core.model import IRModule, Node
 from flagmega.ir.ops.core import (
-    OpCost, OpDefinition, attribute_parameter, context_independent_verifier, op_definition, tensor_nbytes,
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    context_independent_verifier,
+    op_definition,
+    tensor_nbytes,
 )
 
 
@@ -25,12 +30,6 @@ class Weight(OpDefinition):
         required = {"name", "source", "key"}
         if not required.issubset(node.attrs) or any(not str(node.attrs[key]) for key in required):
             raise IRVerificationError("builtin.weight requires non-empty name/source/key attributes.", node_id=node.id)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = context.weight_value(node)
-        context.validate_value(node, value)
-        return value
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

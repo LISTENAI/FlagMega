@@ -1,7 +1,7 @@
 # flagmega-kernel: hc_pre_collapse/local platform=generic
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% if render_calls | selectattr("q8_result", "defined") | list %}
-from flagmega.codegen.triton.renderers.residual.hc_collapse_q8 import collapse_q8 as _flagmega_collapse_q8
+from flagmega.runtime.backends.triton.kernels.portable.hc_collapse_q8 import collapse_q8 as _flagmega_collapse_q8
 {% endif %}
 {% macro collapse_tile(call) %}
 {% if call.q8_result is defined %}

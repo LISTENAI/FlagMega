@@ -9,7 +9,7 @@ from flagmega import ir as fm
 from flagmega.ir.bufferization import MemorySynchronizationPlan, SynchronizationEvent
 from flagmega.ir.ops.core import construction_scope
 from flagmega.passes.tir.bufferize import synchronization
-from flagmega.passes.tir.bufferize.reuse_preferences import dominates_memory_schedule
+from flagmega.passes.tir.bufferize.allocators.reuse_preferences import dominates_memory_schedule
 
 
 def _call_module(edges, *, entry="main"):

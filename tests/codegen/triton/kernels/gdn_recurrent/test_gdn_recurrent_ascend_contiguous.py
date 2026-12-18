@@ -7,7 +7,7 @@ import pytest
 
 from flagmega import ir
 from flagmega.cli import main
-from tests.gdn.recurrent_helpers import recurrent_case
+from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_case
 
 
 @pytest.mark.parametrize("tokens", [1, 3])
@@ -40,13 +40,11 @@ def test_ascend_contiguous_recurrence_has_affine_state_and_no_core_workspace(tmp
 
 def test_ascend_checked_compile_options_validate_pipeline_depth():
     from flagmega.errors import ArtifactError
-    from flagmega.runtime._legacy_residency import apply_program_compile_options
+    from flagmega.runtime.hal.ascend.hal import verify_ascend_compile_options
 
-    spec = {"compile_options": {"num_stages": 2}}
-    apply_program_compile_options(None, spec, "ascend-910", {"num_stages": 2})
+    declared = {"num_stages": 2}
+    verify_ascend_compile_options(declared, {"num_stages": 2})
     with pytest.raises(ArtifactError, match="conflict"):
-        apply_program_compile_options(None, spec, "ascend-910", {"num_stages": 1})
+        verify_ascend_compile_options(declared, {"num_stages": 1})
     with pytest.raises(ArtifactError, match="Invalid Ascend launch option"):
-        apply_program_compile_options(
-            None, {"compile_options": {"num_stages": True}}, "ascend-910", {"num_stages": 1},
-        )
+        verify_ascend_compile_options({"num_stages": True}, {"num_stages": 1})

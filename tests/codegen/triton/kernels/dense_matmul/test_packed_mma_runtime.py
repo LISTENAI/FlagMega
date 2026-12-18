@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed BF16 operands retain Tensor Core accumulation through codegen."""
 
+from tests.compiler_host import compiler_for_target
+
 import ast
 from dataclasses import replace
 
@@ -11,11 +13,11 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.importer import DirectoryCheckpoint
-from flagmega.passes.auto_distributed import AutoDistributedPass, solve_search_graph
-from flagmega.passes.auto_distributed.materializer import distribution_selection_state
-from flagmega.passes.auto_distributed.proposal_analysis import remember_proposal
+from flagmega.passes.distributed import AutoDistributedPass, solve_search_graph
+from flagmega.passes.distributed.materialize.materializer import distribution_selection_state
+from flagmega.passes.distributed.search.proposal_analysis import remember_proposal
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 from flagmega.selection import apply_plan, override_plan
 from flagmega.targets import NvidiaSm90Target
 from tests.devices import is_nvidia_sm90
@@ -88,8 +90,7 @@ def test_packed_bf16_mma_matches_cuda_projection(tmp_path, m, k, n, large):
     assert identity in {i.id for i in base.implementations}
     defaults = tuple(value for value in base.preferences["dense_matmul"] if value != identity)
     model = replace(base, preferences={**base.preferences, "dense_matmul": (identity, *defaults)})
-    compiler = Compiler()
-    compiler.target = CanonicalTarget(triton_implementation_model=model)
+    compiler = compiler_for_target(CanonicalTarget(triton_implementation_model=model))
     result = compile_packed_projection(compiler, Graph(dialect="high_level", stage="imported", entry="main").build())
     artifact = write_artifact(result, tmp_path / "artifact", target="nvidia-sm90",
                               checkpoint=DirectoryCheckpoint(checkpoint), emit_executable=True)

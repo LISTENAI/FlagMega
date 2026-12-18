@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.functions import form_add_norm_stats
+from flagmega.passes.functions.form_function_add_norm_stats import form_add_norm_stats
 
 
 @pytest.mark.parametrize("attrs", [{"reduction_order": "tree"}, {"reduction_group_size": 2}])

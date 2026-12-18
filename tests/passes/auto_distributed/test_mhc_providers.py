@@ -18,11 +18,8 @@ have to come with a kernel that reduces across owners.
 
 import pytest
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import (
-    DistributedCandidateProviderRegistry,
-    build_search_graph,
-)
-from flagmega.passes.auto_distributed.providers import BroadcastCandidateProvider
+from flagmega.passes.distributed import DistributedCandidateProviderRegistry, build_search_graph
+from flagmega.passes.distributed.providers.registry import BroadcastCandidateProvider
 from flagmega.targets import NvidiaSm90Target
 
 TOKENS, HC, HIDDEN = 3, 4, 16

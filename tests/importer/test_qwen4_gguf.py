@@ -1,4 +1,6 @@
 # Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
 """Qwen4 split GGUF, sidecar binding, and native packed artifact ABI."""
 
@@ -11,19 +13,19 @@ from flagmega import cli
 from flagmega.artifacts import load_artifact
 from flagmega.errors import ImporterError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.importer.checkpoint import GGUFCheckpoint
-from flagmega.importer.model import import_model
-from flagmega.importer.qwen4_moe.config import Qwen4MoeConfig
-from flagmega.importer.qwen4_moe.importer import Qwen4MoeImporter
-from flagmega.importer.qwen4_moe.ple_staging import PleHostTable
+from flagmega.importer.core.checkpoint import GGUFCheckpoint
+from flagmega.importer.core.model import import_model
+from flagmega.importer.models.qwen4_moe.config import Qwen4MoeConfig
+from flagmega.importer.models.qwen4_moe.importer import Qwen4MoeImporter
+from flagmega.importer.models.qwen4_moe.ple_staging import PleHostTable
 from flagmega.ir import DType, load_module
-from flagmega.ir.ops.math._quantized import decode_native_rows
-from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
-from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
+from flagmega.ir.formats.quantized import decode_native_rows
+from flagmega.runtime.states.gdn import create_gdn_state
+from flagmega.runtime.states.paged_attention import create_paged_attention_state
 
 gguf = pytest.importorskip("gguf")
 
-from tests.qwen4.gguf_fixture import build_split_checkpoint, write_shard
+from tests.integration.qwen4.gguf_fixture import build_split_checkpoint, write_shard
 
 PREFIX = "model.language_model."
 
@@ -256,3 +258,55 @@ def test_qwen4_gguf_preserves_reference_activation_types(split_checkpoint):
     assert convolution.dtype.elem_type == DType.FLOAT32
     kv_cache = dict(graph.node_map["paged_state"].type.fields)["kv_caches"]
     assert kv_cache.dtype.elem_type == DType.FLOAT16
+
+
+def test_imported_host_staging_matches_gguf_lookup(split_checkpoint):
+    from flagmega.artifacts.host_staging import verify_host_staging_abi
+
+    shards, sidecar, _ = split_checkpoint
+    checkpoint = GGUFCheckpoint(shards[0])
+    graph = import_model(checkpoint)
+    staging = graph.metadata["host_staging_tables"]
+    assert graph.metadata["ple_layer_ids"] == (1,)
+    assert graph.metadata["model_prefix"] == PREFIX
+    verify_host_staging_abi(graph, staging)
+    assert [dict(source) for source in staging["sources"]] == [{"path": str(sidecar)}]
+    [table] = staging["tables"]
+    [shard] = table["shards"]
+    key = f"{PREFIX}layers.0.ple.ple_embedding.weight"
+    span = checkpoint.tensor_byte_range(key)
+    assert shard["source"] == 0
+    assert (shard["offset"], shard["nbytes"], shard["row_end"]) == (span.offset, span.nbytes, 8)
+    assert (table["multipliers"], table["sizes"], table["offsets"]) == ((3, 5, 7), (4, 4), (0, 4))
+    assert table["host_dtype"] == "uint8"
+    assert table["host_shape"] == (2, 72)
+    assert table["row_bytes"] == 72
+
+
+def test_qwen4_cli_stops_and_resumes_with_host_staging(split_checkpoint, tmp_path, capsys):
+    shards, _, _ = split_checkpoint
+    target = "nvidia-sm90"
+    stopped = tmp_path / "stopped"
+    stopped_ir = stopped / "ir" / "final.py"
+    resumed = tmp_path / "resumed"
+
+    def command(*args):
+        assert cli.main([*map(str, args), "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["schema"] == "flagmega.cli/v1" and report["ok"]
+        return report
+
+    report = command("compile", "--model", shards[0], "--full-model", "--mode", "decode-1",
+                     "--target", target, "--stop-after", "propose-distribution", "--output", stopped)
+    boundary = report["module"]
+    assert boundary["stage"] == "distribution_candidates"
+    assert command("artifact", "verify", stopped)["artifact"]["rdata"] is None
+    with stopped_ir.open("a", encoding="utf-8") as stream:
+        stream.write("\n# Reviewed distribution candidates.\n")
+    command("verify", stopped_ir, "--expect-stage", boundary["stage"], "--expect-dialect", boundary["dialect"])
+    command("resume", "--input", stopped_ir, "--checkpoint", shards[0], "--target", target,
+            "--emit-executable", "--no-rdata-cache", "--output", resumed)
+    command("verify", resumed / "ir" / "final.py", "--expect-stage", "bufferized_tir", "--expect-dialect", "bufferized_tir")
+    artifact = command("artifact", "verify", resumed)["artifact"]
+    assert artifact["status"] == "executable"
+    assert artifact["host_staging"]["schema"] == "flagmega.host-staging/v1"

@@ -10,8 +10,7 @@ from flagmega.codegen.triton import (
 )
 from flagmega.codegen.triton.kernel_call_renderers import (
     _dense_matmul_norm_stats_call, )
-from flagmega.codegen.triton.abi.runtime_binding import (
-    describe_function_runtime_binding, )
+from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
 
 
 def test_packed_norm_stats_pipeline_has_explicit_results_and_no_private_partials(

@@ -7,8 +7,8 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
-from flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.passes.tir.fusion.fuse_distributed_ops import fuse_distributed_ops
 
 
 def qkv_statistics_graph(*, shared_stats=False, narrowing=False, use_mean=False, head_dim=64, rotary_dim=None,

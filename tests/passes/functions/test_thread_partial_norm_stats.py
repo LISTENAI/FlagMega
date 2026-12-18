@@ -149,7 +149,7 @@ def test_unselected_tuple_fields_unchanged_with_28_calls():
 
 @pytest.mark.parametrize('name', ['raw_return', 'stats_out', 'p1', 'norm'])
 def test_fused_numeric_views_and_stats_channel_are_not_storage_aliases(name):
-    from flagmega.ir.fusion import Fusion
+    from flagmega.ir.fusion.model import Fusion
     m = fixture()
     n = m.node_map[name]
     arg = fm.Node('value', 'builtin.var', (), n.type, attrs={'name': 'value'})
@@ -162,7 +162,7 @@ def test_fused_numeric_views_and_stats_channel_are_not_storage_aliases(name):
 
 
 def test_preops_on_broadcast_view_is_real_arithmetic():
-    from flagmega.ir.fusion import Fusion
+    from flagmega.ir.fusion.model import Fusion
     m = fixture()
     view = m.node_map['raw_return']
     source = m.node_map[view.inputs[0]]
@@ -176,7 +176,7 @@ def test_preops_on_broadcast_view_is_real_arithmetic():
 
 @pytest.mark.parametrize('numeric', [False, True])
 def test_identity_statistics_view_requires_no_numeric_fusion(numeric):
-    from flagmega.ir.fusion import Fusion
+    from flagmega.ir.fusion.model import Fusion
     m = fixture()
     source = m.node_map['p1']
     arg = fm.Node('value', 'builtin.var', (), source.type, attrs={'name': 'value'})

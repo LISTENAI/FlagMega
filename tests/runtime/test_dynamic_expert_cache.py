@@ -9,7 +9,7 @@ import pytest
 from flagmega.artifacts.source_layout import nvfp4_bank_tables
 from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout
 from flagmega.errors import ArtifactError
-from flagmega.runtime.expert_cache import CACHE_HEADER, HAND, MAX_SLOTS, cache_tables, extend_resident_experts
+from flagmega.runtime.memory.expert_cache import CACHE_HEADER, HAND, MAX_SLOTS, cache_tables, extend_resident_experts
 
 
 def test_cache_shadows_preserve_verified_bank_and_skip_small_layers():
@@ -86,7 +86,7 @@ def test_cache_graph_copies_duplicates_and_evicts_only_unselected_slots(
 ):
     import torch
     import triton
-    from flagmega.codegen.triton.renderers.moe.routed_kernels import gather_mapped_experts, plan_expert_cache
+    from flagmega.runtime.backends.triton.kernels.portable.routed_experts import gather_mapped_experts, plan_expert_cache
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires NVIDIA SM120")
@@ -138,7 +138,7 @@ def test_cache_graph_copies_duplicates_and_evicts_only_unselected_slots(
 @pytest.mark.gpu
 def test_expanded_clock_preserves_referenced_slots_above_127():
     import torch
-    from flagmega.codegen.triton.renderers.moe.routed_kernels import plan_expert_cache
+    from flagmega.runtime.backends.triton.kernels.portable.routed_experts import plan_expert_cache
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires NVIDIA SM120")
@@ -161,7 +161,7 @@ def test_expanded_clock_preserves_referenced_slots_above_127():
 @pytest.mark.gpu
 def test_pinned_cache_planner_matches_clock_with_empty_ring():
     import torch
-    from flagmega.codegen.triton.renderers.moe.routed_kernels import plan_expert_cache
+    from flagmega.runtime.backends.triton.kernels.portable.routed_experts import plan_expert_cache
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires NVIDIA SM120")
@@ -183,7 +183,7 @@ def test_pinned_cache_planner_matches_clock_with_empty_ring():
 @pytest.mark.gpu
 def test_ranked_clock_preserves_referenced_and_pinned_experts():
     import torch
-    from flagmega.codegen.triton.renderers.moe.routed_kernels import plan_expert_cache
+    from flagmega.runtime.backends.triton.kernels.portable.routed_experts import plan_expert_cache
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires NVIDIA SM120")

@@ -1,91 +1,99 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
+"""Bind one replicated gate dot and disjoint stream output tiles."""
 
-import triton
-import triton.language as tl
-import triton.experimental.tle.language as tle
+from math import ceil
 
-from flagmega.codegen.triton.renderers.elementwise.rounded_arithmetic import mul_rn
-
-
-@triton.jit
-def _add_rn(lhs, rhs):
-    return tl.inline_asm_elementwise(
-        "add.rn.f32 $0, $1, $2;", "=f,f,f", [lhs, rhs], tl.float32, is_pure=True, pack=1,
-    )
+from flagmega.codegen.triton.renderers.common import dense_row_abi
+from flagmega.errors import CodegenError
 
 
-@triton.jit
-def _bf16_gate_logit(activation, gate_weight, K: tl.constexpr, WARPS: tl.constexpr):
-    layout: tl.constexpr = tle.gpu.BlockEncoding(
-        [1, 1, 1, 1, 2], [1, 1, 1, 32, 1], [WARPS // 4, 2, 2, 1, 1], [4, 3, 2, 1, 0],
-    )
-    replicas: tl.constexpr = tle.gpu.SlicedEncoding(1, tle.gpu.SlicedEncoding(
-        1, tle.gpu.SlicedEncoding(3, tle.gpu.SlicedEncoding(4, layout)),
-    ))
-    tile = (128 * tl.arange(0, 2)[:, None, None, None]
-            + 64 * tl.arange(0, 2)[None, :, None, None]
-            + 2 * tl.arange(0, 32)[None, None, :, None]
-            + tl.arange(0, 2)[None, None, None, :])
-    tile = tle.gpu.set_layout(tl.broadcast_to(tile[None, :, :, :, :], (WARPS // 4, 2, 2, 32, 2)), layout)
-    logit = tle.gpu.set_layout(tl.full((WARPS // 4,), 0.0, tl.float32), replicas)
-    for start in tl.range(0, K, 256):
-        k = start + tile
-        act = tl.load(activation + k)
-        weight = tl.load(gate_weight + k).to(tl.float32)
-        chunks = tl.sum(tl.sum(mul_rn(act, weight), 4), 3)
-        # Match the scalar router's cross-warp association of four K64 chunks.
-        logit += tl.sum(tl.sum(chunks, 1), 1)
-    return tl.max(logit, 0)
+def gated_residual_inject_call(raw):
+    from flagmega.codegen.triton.renderers.common import _buffer, _next_power_of_two, _pointer
 
-
-@triton.jit
-def gated_residual_inject(
-    streams, activation, gate_weight, shared_down, routed_out, inject_gate, result,
-    K: tl.constexpr, D: tl.constexpr, FULL: tl.constexpr, CHUNK: tl.constexpr,
-    WARPS: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_D: tl.constexpr, OFFSET: tl.constexpr,
-    APPLY_SCALE: tl.constexpr, PRE_SCALE: tl.constexpr, POST_SCALE: tl.constexpr,
-    VECTOR_DOT: tl.constexpr = False, VECTOR_OUTPUT: tl.constexpr = False,
-    ROUND_OUTPUT_BF16: tl.constexpr = False,
-    route_scores=None, ROUTES: tl.constexpr = 0,
-):
-    DOT_WIDTH: tl.constexpr = 4 if VECTOR_DOT else 1
-    OUTPUT_WIDTH: tl.constexpr = 4 if VECTOR_OUTPUT else 1
-    output_layout: tl.constexpr = tle.gpu.BlockEncoding([OUTPUT_WIDTH], [32], [WARPS], [0])
-    if gate_weight.dtype.element_ty == tl.bfloat16 and K % 256 == 0 and VECTOR_DOT and WARPS >= 4:
-        logit = _bf16_gate_logit(activation, gate_weight, K, WARPS)
+    names = ("streams", "activation", "gate_weight", "shared_down", "routed_out", "inject_gate")
+    inputs = tuple(_buffer(raw, "inputs", name) for name in names)
+    routed_abi = inputs[4]["abi"]
+    routes, rw = routed_abi["local_capacity_shape"]
+    route_fields = {}
+    attrs = raw["semantic_attrs"]
+    score_formal = next((binding["formal"] for binding in raw["inputs"]
+                         if binding["formal"] in ("route_scores", "down_projection")
+                         and binding.get("buffers")), None)
+    if not attrs.get("down_activation_quantization") and score_formal:
+        scores = _buffer(raw, "inputs", score_formal)
+        if dense_row_abi(scores["abi"], "float32")[1] != routes:
+            raise CodegenError("Invalid gated residual route scores.")
+        shape = tuple(routed_abi["local_capacity_shape"])
+        if (routed_abi["scalar_dtype"] != "float32" or tuple(routed_abi["logical_shape"]) != shape
+                or tuple(routed_abi["scalar_storage_strides"]) != (rw, 1)):
+            raise CodegenError("Invalid gated residual route parts.")
+        route_fields = {"route_scores": _pointer(scores), "routes": routes}
     else:
-        dot_layout: tl.constexpr = tle.gpu.BlockEncoding([DOT_WIDTH], [32], [WARPS], [0])
-        reduction = tle.gpu.set_layout(tl.arange(0, BLOCK_K), dot_layout)
-        logit = 0.0
-        for start in tl.range(0, K, BLOCK_K):
-            k = start + reduction
-            act = tl.load(activation + k, k < K, 0.0)
-            weight = tl.load(gate_weight + k, k < K, 0.0).to(tl.float32)
-            logit += tl.sum(mul_rn(act, weight), 0)
-    shared_scale = tl.sigmoid(logit)
-
-    lanes = tle.gpu.set_layout(tl.arange(0, BLOCK_D), output_layout)
-    for start in tl.range(0, CHUNK, BLOCK_D):
-        local = start + lanes
-        index = tl.program_id(0) * CHUNK + local
-        active = (local < CHUNK) & (index < FULL)
-        d = index % D
-        if VECTOR_OUTPUT:
-            d = tl.max_contiguous(tl.multiple_of(d, 4), 4)
-        down = tl.load(shared_down + d, active, 0.0)
-        routed = tl.load(routed_out + d, active, 0.0)
-        if ROUTES:
-            routed = mul_rn(routed, tl.load(route_scores))
-            for rank in tl.static_range(1, ROUTES):
-                part = tl.load(routed_out + rank * D + d, active, 0.0)
-                routed = _add_rn(routed, mul_rn(part, tl.load(route_scores + rank)))
-        gate = tl.load(inject_gate + OFFSET + index // D, active, 0.0)
-        if APPLY_SCALE:
-            gate = mul_rn(tl.sigmoid(mul_rn(gate, PRE_SCALE)), POST_SCALE)
-        stream = tl.load(streams + index, active, 0.0)
-        merged = _add_rn(routed, mul_rn(down, shared_scale))
-        out = _add_rn(stream, mul_rn(merged, gate))
-        if ROUND_OUTPUT_BF16:
-            out = out.to(tl.bfloat16).to(tl.float32)
-        tl.store(result + index, out, active)
+        dense_row_abi(routed_abi, "float32")
+    result = _buffer(raw, "outputs", "result")
+    full, k, hidden, gates, output = (dense_row_abi(binding["abi"], "float32")[1]
+                                 for binding in (inputs[0], inputs[1], inputs[3], inputs[5], result))
+    weight_abi = inputs[2]["abi"]
+    weight_dtype = weight_abi["scalar_dtype"]
+    if weight_dtype not in ("float32", "bfloat16"):
+        raise CodegenError("Gated residual injection requires FP32 or BF16 gate weights.")
+    _, kw = dense_row_abi(weight_abi, weight_dtype)
+    d = rw
+    params = raw["parameters"]
+    planar = raw["variant"] == "q4_0_planar"
+    if k != kw or output != full or full % d or attrs["inject_offset"] + full // d > gates:
+        raise CodegenError("Invalid gated residual injection buffer dimensions.")
+    tasks = params["inject_ctas"]
+    if planar:
+        weight = _buffer(raw, "inputs", "down_projection")
+        layout = params.get("planar_q4_0_layout", "matrix")
+        tile_n = params.get("planar_q4_0_tile_n")
+        tiled = layout != "matrix"
+        fp16_codes = layout == "tiled_transposed_f16_codes"
+        if (dense_row_abi(weight["abi"], "uint8") != (d, hidden // 32 * (34 if fp16_codes else 18))
+                or (tiled and (not tile_n or d % tile_n))):
+            raise CodegenError("Gated residual injection requires a dense planar Q4_0 down projection.")
+        extent = ceil(d / tasks)
+        compact_wave = (tiled and not fp16_codes and d // tile_n > tasks
+                        and hidden & (hidden - 1) == 0 and hidden * tile_n <= 16384)
+        block_k_limit = (16384 if fp16_codes or compact_wave else 8192) // tile_n if tiled else 128
+        stream_count = full // d
+        return {
+            **dict(zip((*names, "result"), map(_pointer, (*inputs, result)), strict=True)),
+            "down_weight": _pointer(weight), "tasks": tasks, "chunk": extent,
+            "k": k, "d": d, "hidden": hidden, "stream_count": stream_count,
+            "stream_tile": _next_power_of_two(stream_count)
+            if (fp16_codes or compact_wave) and stream_count <= 8 else None,
+            "compact_wave": compact_wave,
+            "tile_n": tile_n if tiled else min(64, _next_power_of_two(extent)),
+            "tiled": tiled, "fp16_codes": fp16_codes, "block_k": min(hidden & -hidden, block_k_limit),
+            "gate_block_k": min(2048, _next_power_of_two(k)),
+            "inject_offset": attrs["inject_offset"], "apply_inject_scale": attrs["apply_inject_scale"],
+            "inject_pre_scale": attrs["inject_pre_scale"], "inject_post_scale": attrs["inject_post_scale"],
+            "task_partition": {"tasks_per_owner": tasks, "disjoint_writes": True,
+                               "owner_extent": tasks * extent, "task_extent": extent},
+        }
+    if hidden != d:
+        raise CodegenError("Shared and routed projection widths must match.")
+    extent = ceil(full / tasks)
+    streams, activation, gate_weight, shared_down, routed_out, _ = inputs
+    vector_dot = k % 4 == 0 and all(
+        binding["abi"]["alignment_bytes"] % 16 == 0 for binding in (activation, gate_weight)
+    )
+    vector_output = d % 4 == 0 and extent % 4 == 0 and all(
+        binding["abi"]["alignment_bytes"] % 16 == 0
+        for binding in (streams, shared_down, routed_out, result)
+    )
+    return {
+        **route_fields,
+        **dict(zip((*names, "result"), map(_pointer, (*inputs, result)), strict=True)),
+        "k": k, "d": d, "full": full, "chunk": extent, "warps": params["compute_num_warps"],
+        "block_k": min(2048, _next_power_of_two(k)), "block_d": min(512, _next_power_of_two(extent)),
+        "inject_offset": attrs["inject_offset"], "apply_inject_scale": attrs["apply_inject_scale"],
+        "inject_pre_scale": attrs["inject_pre_scale"], "inject_post_scale": attrs["inject_post_scale"],
+        "vector_dot": vector_dot, "vector_output": vector_output,
+        "round_output_bf16": attrs.get("round_output_bf16", False),
+        "task_partition": {"tasks_per_owner": tasks, "disjoint_writes": True, "owner_extent": tasks * extent,
+                           "task_extent": extent},
+    }

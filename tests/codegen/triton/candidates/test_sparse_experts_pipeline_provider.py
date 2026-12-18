@@ -12,7 +12,7 @@ from tests.codegen.triton.kernels.sparse_experts.helpers import stage_module
 
 
 def test_pipeline_catalog_declares_shared_alignment_before_injection():
-    from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+    from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
     from flagmega.targets.nvidia.shared_layout import verify_shared_workspaces
     model = portable_triton_implementation_model()
     verify_shared_workspaces(model)

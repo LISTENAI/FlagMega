@@ -29,7 +29,6 @@ from collections.abc import Mapping
 
 from flagmega.errors import CodegenError
 
-
 # Scalar dtype spellings. Only the types the generated kernels actually load
 # are listed; an unlisted dtype must raise rather than guess a C++ name.
 _CPP_SCALAR_TYPES: Mapping[str, str] = {

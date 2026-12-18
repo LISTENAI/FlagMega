@@ -8,7 +8,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.rules.ftt.vectorize import VectorizeRMSNorm
+from flagmega.dialects.ftt.rules.vectorize import VectorizeRMSNorm
 
 
 def _norm_module(make_op_module, shape, *, dtype="bfloat16", epsilon=1e-6, weight_bias=1.0):

@@ -1,6 +1,6 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% if render_calls | selectattr("screened_candidates", "defined") | list %}
-from flagmega.codegen.triton.microkernels.quantized.sm120_int8_head import screened_argmax
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.int8_head import screened_argmax
 {% endif %}
 {% for call in render_calls %}
 {% if call.family == "greedy_sample" and call.variant == "distributed_argmax" %}

@@ -9,7 +9,7 @@ from flagmega.compiler import Compiler
 from flagmega.importer import MemoryCheckpoint, TensorInfo
 from flagmega.ir import DType
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 from flagmega.selection import apply_plan, override_plan
 
 from tests.ir.ops.nn.test_requantize_block_scaled_fp8 import Requantized, _simple_weights

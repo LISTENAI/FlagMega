@@ -1,0 +1,12 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.norm_q8 import norm_apply_q8_sm120 as _norm_apply_q8
+
+{% for call in render_calls if call.family == "norm_apply_q8" and call.variant == "sm120_fused" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _norm_apply_q8({{ call.value }}, {{ call.stats }}, {{ call.scale }}, {{ call.q8 }},
+                   {{ call.bf16 if call.dual_output else call.value }},
+                   {{ call.parameters.hidden_size }}, {{ call.epsilon }}, {{ call.dual_output }},
+                   {{ call.parameters.num_warps }}, {{ call.rows }}, {{ call.groups_per_warp }}, {{ call.col_share }})
+
+{% endfor %}

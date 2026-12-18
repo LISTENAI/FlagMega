@@ -6,11 +6,11 @@ from collections import Counter
 from dataclasses import replace
 
 from flagmega.ir import DType, IRModule, logical_type, verify_module
-from flagmega.ir.ops.nn.attention._paged_attention_state import paged_attention_state_config_from_type
-from flagmega.ir.ops.tensors.slice import Slice
-from flagmega.ir.ops.nn.norm._norm import scalar_dtype
 from flagmega.ir.ops.nn.attention.rms_norm_rope import scalar_tensor
-from flagmega.rules.neutral._utility import make_node
+from flagmega.ir.ops.nn.norm.norm_common import scalar_dtype
+from flagmega.ir.ops.tensors.slice import Slice
+from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
+from flagmega.rules.neutral.helpers.utility import make_node
 
 _ATTENTION = "nn.dsa_paged_attention"
 _GATED = "nn.dsa_paged_attention_gated"
@@ -130,24 +130,7 @@ def form_dsa_attention_blocks(module: IRModule, *, extended=False) -> IRModule:
     uses.update(value for function in module.functions for value in (*function.parameters, *function.outputs))
     removed, rewritten = set(), set()
 
-    for consumer in module.nodes:
-        standard = _decode_attention(consumer, nodes)
-        indexer = extended and consumer.op == "nn.qsa_indexer"
-        update = extended and consumer.op == "nn.update_paged_attention_kv_cache"
-        if not (standard or indexer or update):
-            continue
-        query = nodes[consumer.inputs[0]]
-        fusion = _query_fusion(query, nodes, uses, extended=extended)
-        if fusion is not None:
-            fused, dead = fusion
-            nodes[fused.id] = fused
-            rewritten.add(fused.id)
-            removed.update(dead)
-        elif update and (absorbed := _cache_slots(consumer, nodes, uses)) is not None:
-            value, dead = absorbed
-            nodes[consumer.id] = replace(consumer, inputs=(value.id, *consumer.inputs[1:]))
-            rewritten.add(consumer.id)
-            removed.update(dead)
+    _find_dsa_scaled_score_users(module, nodes, extended, uses, rewritten, removed)
 
     for output in module.nodes:
         if (output.op != "math.mul"
@@ -189,6 +172,40 @@ def form_dsa_attention_blocks(module: IRModule, *, extended=False) -> IRModule:
             removed.update((attention.id, candidate.id, sigmoid.id))
             break
 
+    _extend_dsa_attention_matches(extended, module, nodes, removed, rewritten, uses)
+
+    if not rewritten:
+        return module
+    invalid = {point.id for point in module.selection_points if point.owner in removed | rewritten}
+    return verify_module(replace(
+        module, nodes=tuple(nodes[node.id] for node in module.nodes if node.id not in removed),
+        selection_points=tuple(point for point in module.selection_points if point.id not in invalid),
+        selections=tuple(value for value in module.selections if value.point_id not in invalid),
+    ))
+
+
+def _find_dsa_scaled_score_users(module, nodes, extended, uses, rewritten, removed):
+    for consumer in module.nodes:
+        standard = _decode_attention(consumer, nodes)
+        indexer = extended and consumer.op == "nn.qsa_indexer"
+        update = extended and consumer.op == "nn.update_paged_attention_kv_cache"
+        if not (standard or indexer or update):
+            continue
+        query = nodes[consumer.inputs[0]]
+        fusion = _query_fusion(query, nodes, uses, extended=extended)
+        if fusion is not None:
+            fused, dead = fusion
+            nodes[fused.id] = fused
+            rewritten.add(fused.id)
+            removed.update(dead)
+        elif update and (absorbed := _cache_slots(consumer, nodes, uses)) is not None:
+            value, dead = absorbed
+            nodes[consumer.id] = replace(consumer, inputs=(value.id, *consumer.inputs[1:]))
+            rewritten.add(consumer.id)
+            removed.update(dead)
+
+
+def _extend_dsa_attention_matches(extended, module, nodes, removed, rewritten, uses):
     if extended:
         for attention in module.nodes:
             if (_decode_attention(attention, nodes) and attention.id not in removed
@@ -207,12 +224,3 @@ def form_dsa_attention_blocks(module: IRModule, *, extended=False) -> IRModule:
                     and node.attrs.get("index_traversal", "slots") == "slots" for node in consumers)):
                 nodes[indexer.id] = replace(indexer, attrs={**indexer.attrs, "selection_order": "index"})
                 rewritten.add(indexer.id)
-
-    if not rewritten:
-        return module
-    invalid = {point.id for point in module.selection_points if point.owner in removed | rewritten}
-    return verify_module(replace(
-        module, nodes=tuple(nodes[node.id] for node in module.nodes if node.id not in removed),
-        selection_points=tuple(point for point in module.selection_points if point.id not in invalid),
-        selections=tuple(value for value in module.selections if value.point_id not in invalid),
-    ))

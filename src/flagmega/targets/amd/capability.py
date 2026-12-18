@@ -10,8 +10,8 @@ descriptor surface (``features`` / ``missing`` / ``supports`` / ``to_data`` /
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Iterable, Mapping
 
 from flagmega.errors import IRSchemaError
 
@@ -119,8 +119,11 @@ class AmdCapability:
             "supports_mma_v3": self.supports_mma_v3,
         }
 
+    def to_snapshot(self) -> dict[str, object]:
+        return self.to_data()
+
     @classmethod
-    def from_data(cls, data: Mapping[str, object]) -> "AmdCapability":
+    def from_data(cls, data: Mapping[str, object]) -> AmdCapability:
         if data.get("schema") != "flagmega.amd-rdna-capability/v1":
             raise IRSchemaError(
                 f"Unsupported AMD capability schema {data.get('schema')!r}."
@@ -129,14 +132,14 @@ class AmdCapability:
         return cls(**fields)
 
 
-def Gfx1100Capability() -> AmdCapability:
+def gfx1100_capability() -> AmdCapability:
     """Radeon PRO W7900 — RDNA3, wave32, 64 KB LDS, WMMA (no FP8 matrix)."""
     return AmdCapability(gfx_arch="gfx1100")
 
 
-def Gfx1201Capability() -> AmdCapability:
+def gfx1201_capability() -> AmdCapability:
     """Radeon AI PRO R9700 — RDNA4, wave32, 64 KB LDS, WMMA + FP8."""
     return AmdCapability(gfx_arch="gfx1201", supports_fp8=True, supports_fp8_mma=True)
 
 
-__all__ = ["AmdCapability", "Gfx1100Capability", "Gfx1201Capability"]
+__all__ = ["AmdCapability", "gfx1100_capability", "gfx1201_capability"]

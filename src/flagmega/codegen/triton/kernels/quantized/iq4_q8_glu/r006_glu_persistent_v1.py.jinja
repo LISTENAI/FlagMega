@@ -1,7 +1,7 @@
 {# Static persistent GLU; token rows share each decoded weight packet. #}
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_kernels import E,packets,packets_cached_tables
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_persistent_reduce import persistent_typed_reduce as typed_reduce
-from flagmega.codegen.triton.renderers.quantized.iq4_q8_batch_reduce import batch_partial_store,batch_typed_reduce
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.common import E,packets,packets_cached_tables
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.persistent_reduce import persistent_typed_reduce as typed_reduce
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.iq4_xs_q8_1.batch_reduce import batch_partial_store,batch_typed_reduce
 import triton.experimental.tle.language.gpu as gpu
 {% for call in render_calls %}
 {% if call.variant == 'r006_glu_persistent_v1' and call.family == 'iq4_q8_glu' %}

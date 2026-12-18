@@ -4,28 +4,30 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from math import prod
 
-from flagmega.ir.ops.core import OpCostFactors, _local_cost_type
-from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import SBPBroadCast, SBPPartial
-from flagmega.ir.model import DistributedType, IRType, Node, TensorType, tensor_type
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.model import DistributedType, IRType, Node, TensorType, tensor_type
+from flagmega.ir.formats.block_scaled import normalize_output_lanes
+from flagmega.ir.formats.quantized import matrix_width
 from flagmega.ir.ops.core import (
     OpCost,
+    OpCostFactors,
     OpDefinition,
+    _local_cost_type,
     attribute_parameter,
+    get_evaluation_helper,
     input_parameter,
     op_definition,
     tensor_elements,
     tensor_nbytes,
 )
-from flagmega.ir.type_pattern import has_dtype, has_rank, is_tensor
 from flagmega.ir.types import DType, VectorType
-from flagmega.ir.dim_expr import try_div_exactly
-from flagmega.ir.ops.math._block_scaled import normalize_output_lanes
-from flagmega.ir.ops.math._quantized import matrix_width
+from flagmega.ir.types.dim_expr import try_div_exactly
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPBroadCast, SBPPartial
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_tensor
 
 
 @op_definition("nn.embedding", namespace="nn", functional_name="embedding", display_name="NN.Embedding")
@@ -80,7 +82,9 @@ class Embedding(OpDefinition):
             output_dtype = DType(attrs["output_data_type"])
         lanes = tuple(attrs.get("output_lanes", ()))
         if lanes and attrs.get("weight_encoding") is None:
-            raise IRSchemaError("Embedding output_lanes requires native decoded weights; scalar tables use table packing.")
+            raise IRSchemaError(
+                "Embedding output_lanes requires native decoded weights; scalar tables use table packing."
+            )
         hidden = try_div_exactly(matrix_width(weight, attrs.get("weight_encoding")), prod(lanes))
         if hidden is None:
             raise IRSchemaError("Embedding hidden features must be divisible by output_lanes.")
@@ -111,16 +115,6 @@ class Embedding(OpDefinition):
             output,
             (*indices_type.axis_policies, weight_type.axis_policies[1]),
             indices_type.placement,
-        )
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return embedding(
-            cls.indices.read(arguments),
-            cls.weight.read(arguments),
-            padding_idx=cls.padding_idx.read(arguments, node.attrs),
-            weight_encoding=node.attrs.get("weight_encoding"), output_lanes=node.attrs.get("output_lanes", ()),
-            output_data_type=node.attrs.get("output_data_type"),
         )
 
     @classmethod
@@ -166,7 +160,7 @@ def embedding(indices, weight, *, padding_idx: int | None = None, weight_encodin
     # Gathering rows preserves them, just as it preserves scalar features.
     rows = weight.index_select(0, flat_indices)
     if weight_encoding is not None:
-        from flagmega.ir.ops.math._quantized import decode_native_rows
+        from flagmega.ir.formats.quantized import decode_native_rows
         dtype = getattr(_torch(), DType(output_data_type or DType.BFLOAT16).value)
         rows = decode_native_rows(rows, weight_encoding).to(dtype)
     result = rows.reshape((*indices.shape, *rows.shape[1:]))
@@ -180,11 +174,7 @@ def embedding(indices, weight, *, padding_idx: int | None = None, weight_encodin
 
 
 def _torch():
-    try:
-        import torch
-    except ImportError as error:
-        raise EvaluationError("Embedding evaluation requires PyTorch.") from error
-    return torch
+    return get_evaluation_helper("reference_torch")("Embedding evaluation requires PyTorch.")
 
 
 __all__ = ["Embedding", "embedding"]

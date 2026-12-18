@@ -13,21 +13,16 @@ import hashlib
 import json
 import os
 import socket
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from flagmega.errors import ArtifactError
+from flagmega.io.file_integrity import FileIdentity, file_identity, write_text_atomic
 
 _SCHEMA = "flagmega.verified-source-file/v2"
 # Linux uses this clock for inode updates on kernels with coarse timestamps.
 _CLOCK_REALTIME_COARSE = 5
-
-
-def file_identity(path: Path) -> tuple[int, ...]:
-    stat = path.stat()
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 @contextmanager
@@ -54,15 +49,7 @@ def _proof(identity, digest):
 
 
 def _write_receipt(path, proof):
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}.", delete=False) as out:
-            temporary = Path(out.name)
-            json.dump(proof, out, separators=(",", ":"))
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_text_atomic(path, json.dumps(proof, separators=(",", ":")))
 
 
 def _require_unchanged(path, identity):
@@ -80,7 +67,7 @@ def _wait_past_ctime(ctime_ns: int) -> bool:
     return True
 
 
-def remember_snapshot_digest(path: Path, digest: str, identity: tuple[int, ...]) -> None:
+def remember_snapshot_digest(path: Path, digest: str, identity: FileIdentity) -> None:
     """Register the publisher's copy proof, bound to its observed file version.
 
     Call only after a byte-preserving copy from a validated, unchanged source.

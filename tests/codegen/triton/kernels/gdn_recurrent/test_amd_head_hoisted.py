@@ -9,8 +9,8 @@ import importlib.util
 import pytest
 
 from flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
-from flagmega.targets.amd_gfx1201 import AmdGfx1201Target
-from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagmega.targets.amd.gfx1201.target import AmdGfx1201Target
+from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 
 torch = pytest.importorskip("torch")
 
@@ -168,7 +168,7 @@ def test_amd_core_and_norm_columns_match_the_generic_tiles(tmp_path, tiled, tile
 def test_amd_gdn_call_follows_the_requested_math_modes(tmp_path, target, gate_mode, norm_mode):
     # The AMD body calls the shared gate helper and its own norm tile; both must
     # receive the call's math modes, as the generic body passes them.
-    from tests.gdn.recurrent_helpers import recurrent_case, recurrent_module
+    from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_case, recurrent_module
     from flagmega.artifacts import write_artifact
     from flagmega.compiler import Compiler
     from flagmega.options import CompileOptions

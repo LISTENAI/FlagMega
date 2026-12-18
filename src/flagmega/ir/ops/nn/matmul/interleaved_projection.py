@@ -4,14 +4,24 @@
 
 from itertools import combinations
 from math import prod
+
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of, all_broadcast, broadcast_type
-from flagmega.ir.distributed_type import SBP, SBPBroadCast, SBPSplit, scale_split_units
-from flagmega.ir.model import DistributedType, DType, TupleType, VectorType, tensor_type
-from flagmega.ir.ops.core import OpDefinition, OpCost, OpCostFactors, input_parameter, attribute_parameter, op_definition, tensor_elements, tensor_nbytes
-from flagmega.ir.ops.math._quantized import matrix_width
-from flagmega.ir.ops.math._block_scaled import normalize_output_lanes, block_scaled_linear
-from flagmega.ir.type_pattern import is_tensor, has_rank
+from flagmega.ir.core.model import DistributedType, DType, TupleType, VectorType, tensor_type
+from flagmega.ir.formats.block_scaled import normalize_output_lanes
+from flagmega.ir.formats.quantized import matrix_width
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpCostFactors,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_elements,
+    tensor_nbytes,
+)
+from flagmega.ir.types.distributed_inference import all_broadcast, broadcast_type, tensor_of
+from flagmega.ir.types.distributed_type import SBP, SBPBroadCast, SBPSplit, scale_split_units
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 def _output(tensor, placement, head):
@@ -67,7 +77,14 @@ class InterleavedProjection(OpDefinition):
 
     @classmethod
     def ir_attrs(cls, attrs):
-        return {k: v for k, v in attrs.items() if not (k == "output_lanes" and v == ((), ())) and k != "field_count" and not (k == "activation_quantization" and v == "none") and not (k == "output_data_type" and v == "bfloat16")}
+        return {
+            k: v
+            for k, v in attrs.items()
+            if not (k == "output_lanes" and v == ((), ()))
+            and k != "field_count"
+            and not (k == "activation_quantization" and v == "none")
+            and not (k == "output_data_type" and v == "bfloat16")
+        }
 
     @classmethod
     def infer_type(cls, inputs, attrs):
@@ -84,8 +101,12 @@ class InterleavedProjection(OpDefinition):
             raise IRSchemaError("InterleavedProjection native rows must equal heads*fields*width.")
         bn, bk = attrs["weight_block_n"], attrs["weight_block_k"]
         k = value.shape[1]
-        if (scale.dtype != DType.FLOAT32 or not k.is_fixed
-                or scale.shape != tensor_type(DType.FLOAT32, ((heads * 2 * width + bn - 1)//bn, (k.fixed_value+bk-1)//bk)).shape):
+        if (
+            scale.dtype != DType.FLOAT32
+            or not k.is_fixed
+            or scale.shape
+            != tensor_type(DType.FLOAT32, ((heads * 2 * width + bn - 1) // bn, (k.fixed_value + bk - 1) // bk)).shape
+        ):
             raise IRSchemaError("InterleavedProjection requires logical-N/K FP32 placeholder scales.")
         if attrs.get("activation_quantization") == "ggml_q8_1_fp32" and value.dtype != DType.FLOAT32:
             raise IRSchemaError("FP32 Q8_1 InterleavedProjection requires FP32 activations.")
@@ -139,26 +160,20 @@ class InterleavedProjection(OpDefinition):
     def distributed_output_type_candidates(cls, choices, output_type, attrs):
         del attrs
         results = []
-        for placement in dict.fromkeys(t.placement for options in choices for t in options if isinstance(t, DistributedType)):
+        for placement in dict.fromkeys(
+            t.placement for options in choices for t in options if isinstance(t, DistributedType)
+        ):
             axes = tuple(range(placement.rank))
             for count in range(0, len(axes) + 1):
                 for selected in combinations(axes, count):
                     head = SBP.split_contiguous(selected) if selected else SBP.broadcast()
                     try:
-                        results.append(TupleType(tuple(_output(tensor_of(f), placement, head) for f in output_type.fields)))
+                        results.append(
+                            TupleType(tuple(_output(tensor_of(f), placement, head) for f in output_type.fields))
+                        )
                     except IRSchemaError:
                         continue
         return tuple(results)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        projected = block_scaled_linear(*arguments, block_n=node.attrs["weight_block_n"],
-            block_k=node.attrs["weight_block_k"], weight_encoding=node.attrs["weight_encoding"], activation_quantization=node.attrs.get("activation_quantization", "none"),
-            output_dtype=context.torch.float32 if node.attrs.get("output_data_type") == "float32" else context.torch.bfloat16)
-        heads, width = node.attrs["feature_shape"]
-        projected = projected.reshape(projected.shape[0], heads, 2, width)
-        return tuple(projected[:, :, index, :].contiguous().reshape(projected.shape[0], heads,
-                    width//prod(lanes), *lanes) for index, lanes in enumerate(node.attrs.get("output_lanes", ((), ()))))
 
     @classmethod
     def cost(cls, node):
@@ -167,9 +182,11 @@ class InterleavedProjection(OpDefinition):
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):
-        from flagmega.ir.distributed_type import local_tensor_type
+        from flagmega.ir.types.distributed_type import local_tensor_type
         fields = tuple(local_tensor_type(t) if isinstance(t, DistributedType) else t for t in return_type.fields)
-        tensors = tuple(local_tensor_type(n.type) if isinstance(n.type, DistributedType) else tensor_of(n.type) for n in inputs)
+        tensors = tuple(
+            local_tensor_type(n.type) if isinstance(n.type, DistributedType) else tensor_of(n.type) for n in inputs
+        )
         k = tensor_of(inputs[0].type).shape[1]
         if not k.is_fixed or any(not d.is_fixed for t in fields for d in t.shape):
             return None

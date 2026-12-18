@@ -4,9 +4,8 @@
 
 from __future__ import annotations
 
-from flagmega.ir import Candidate, Node, TupleType
-
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
+from flagmega.ir import Candidate, Node, TupleType
 
 
 class PackedQKVSemanticTIRCandidateProvider:

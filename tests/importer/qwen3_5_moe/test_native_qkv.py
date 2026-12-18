@@ -7,9 +7,9 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
 from flagmega.importer import Qwen35MoeImporter
-from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
-from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state
-from flagmega.ir.print_weights import WeightPrintAnalysis
+from flagmega.runtime.states.gdn import create_gdn_state
+from flagmega.runtime.states.paged_attention import create_paged_attention_state
+from flagmega.ir.serde.print_weights import WeightPrintAnalysis
 from tests.importer.qwen3_5_moe.helpers import checkpoint
 from tests.devices import is_nvidia_sm90
 
@@ -53,7 +53,7 @@ def test_query_gate_weight_deinterleave_preserves_values_and_state():
 
 @pytest.mark.parametrize("profile", ["default", "vllm-ae10e855a-inductor-level3"])
 def test_native_projection_matches_four_way_reference_across_state_updates(profile):
-    from flagmega.importer.model import apply_numerical_profile
+    from flagmega.importer.core.model import apply_numerical_profile
 
     source = checkpoint(with_values=True)
     importers = [

@@ -8,10 +8,7 @@ from math import prod
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.ir.ops.ftt.add_norm_stats import (
-    AddNormStats,
-    can_materialize_sum_partial,
-)
+from flagmega.dialects.ftt.ops.add_norm_stats import AddNormStats, can_materialize_sum_partial
 
 
 def _node(name, value_type):

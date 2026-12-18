@@ -6,7 +6,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import RuntimeContractError
-from flagmega.runtime.module import _allocate_tensor, _validate_ir_tensor
+from flagmega.runtime.core.module import _allocate_tensor, _validate_ir_tensor
 
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])

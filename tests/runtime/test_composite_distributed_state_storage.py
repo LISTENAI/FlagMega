@@ -12,12 +12,12 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.errors import RuntimeContractError
-from flagmega.ir.distributed_storage import DistributedBufferStorageKind
-from flagmega.ir.ops.nn.recurrent._kda_state import create_kda_state
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.types.distributed_storage import DistributedBufferStorageKind
+from flagmega.runtime.states.kda import create_kda_state
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 from flagmega.options import CompileOptions
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule, GeneratedTirCompositeModelModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule, GeneratedTirCompositeModelModule
 from tests.devices import is_nvidia_sm90
 
 

@@ -6,8 +6,8 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.execution_mesh import placement_for_execution_mesh
-from flagmega.ir.distributed_type import (
+from flagmega.ir.schemas.execution_mesh import placement_for_execution_mesh
+from flagmega.ir.types.distributed_type import (
     chip_data_type,
     chip_shared_backing_type,
     chip_view_error,

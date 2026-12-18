@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Typed equality saturation for pure FlagMega IR islands."""
 
+from flagmega.egraph.extractor import EGraphExtractor, ExtractionResult, ForcedChoice
 from flagmega.egraph.graph import EClassView, EGraph, ENode
 from flagmega.egraph.matcher import find_egraph_matches
-from flagmega.egraph.extractor import EGraphExtractor, ExtractionResult, ForcedChoice
 from flagmega.egraph.rewriter import (
     AlternativeSelector,
     EGraphAlternative,

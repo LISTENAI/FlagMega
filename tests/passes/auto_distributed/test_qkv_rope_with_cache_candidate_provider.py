@@ -7,15 +7,13 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.nn.attention._paged_attention_state import (
-    PagedAttentionStateConfig, )
-from flagmega.passes.auto_distributed import (
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.passes.distributed import (
     DistributedCandidateContext,
     DistributedCandidateProviderRegistry,
     build_search_graph,
 )
-from flagmega.passes.auto_distributed.qkv_rope_with_cache_provider import (
-    QKVRoPEWithCacheCandidateProvider, )
+from flagmega.passes.distributed.providers.attention import QKVRoPEWithCacheCandidateProvider
 from flagmega.targets import NvidiaSm90Target
 
 PLACEMENT = fm.Placement((8, 16), "yx", "bb")

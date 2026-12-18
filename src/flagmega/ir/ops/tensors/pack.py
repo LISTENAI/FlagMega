@@ -4,18 +4,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import (
-    SBPSplit,
-    local_shape,
-    scale_split_units,
-)
-from flagmega.ir.dim_expr import try_div_exactly
-from flagmega.ir.model import DistributedType, IRType, Node, TensorType, tensor_type
+from flagmega.ir.core.model import DistributedType, IRType, Node, TensorType, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -24,8 +16,13 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.dim_expr import try_div_exactly
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit, local_shape, scale_split_units
+from flagmega.ir.types.tensor_geometry import normalize_axes as normalize_axes
+from flagmega.ir.types.tensor_geometry import pack_physical as pack_physical
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("tensors.pack", namespace="tensors", functional_name="pack", display_name="Tensors.Pack")
@@ -40,7 +37,7 @@ class Pack(OpDefinition):
     """
 
     value = input_parameter(is_tensor())
-    lanes = attribute_parameter()
+    lanes = attribute_parameter(positional=True)
     axes = attribute_parameter(default=None)
     axis = attribute_parameter(default=None)
 
@@ -119,15 +116,6 @@ class Pack(OpDefinition):
         )
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        input_type = tensor_of(context.types[cls.value.read(node.inputs)])
-        lanes = tuple(int(item) for item in node.attrs["lanes"])
-        axes = _pack_axes(node.attrs, len(lanes), input_type.rank)
-        old_lanes = input_type.dtype.lanes if isinstance(input_type.dtype, VectorType) else ()
-        return pack_physical(value, input_type.rank, lanes, axes, old_lanes)
-
-    @classmethod
     def materialize_numpy(cls, node, arguments, context):
         value = cls.value.read(arguments)
         input_type = tensor_of(context.types[cls.value.read(node.inputs)])
@@ -142,67 +130,24 @@ class Pack(OpDefinition):
         return OpCost(bytes_read=size, bytes_written=size, notes=("vector-pack",))
 
 
-def pack_physical(value, outer_rank: int, lanes: tuple[int, ...], axes: tuple[int, ...], old_lanes=()):
-    """Reference physical reshape used by Pack and vectorized evaluators."""
-
-    normalized = normalize_axes(axes, outer_rank)
-    by_axis: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for lane_index, (axis, lane) in enumerate(zip(normalized, lanes)):
-        by_axis[axis].append((lane_index, lane))
-
-    split_shape: list[int] = []
-    outer_positions: list[int] = []
-    lane_positions: dict[int, int] = {}
-    cursor = 0
-    for axis in range(outer_rank):
-        factors = by_axis.get(axis, ())
-        product = _product(lane for _, lane in factors)
-        extent = int(value.shape[axis])
-        if extent % product:
-            raise IRSchemaError(f"Pack physical axis {axis} extent {extent} is not divisible by {product}.")
-        split_shape.append(extent // product)
-        outer_positions.append(cursor)
-        cursor += 1
-        for lane_index, lane in factors:
-            split_shape.append(lane)
-            lane_positions[lane_index] = cursor
-            cursor += 1
-    old_positions = tuple(range(cursor, cursor + len(old_lanes)))
-    split_shape.extend(int(lane) for lane in old_lanes)
-    split = value.reshape(tuple(split_shape))
-    permutation = (*outer_positions, *(lane_positions[index] for index in range(len(lanes))), *old_positions)
-    return split.permute(*permutation).contiguous()
-
-
-def normalize_axes(axes: Sequence[int], rank: int) -> tuple[int, ...]:
-    normalized: list[int] = []
-    for axis in axes:
-        value = axis + rank if axis < 0 else axis
-        if value < 0 or value >= rank:
-            raise IRSchemaError(f"Tensor axis {axis} is out of range for rank {rank}.")
-        normalized.append(value)
-    return tuple(normalized)
-
-
 def axis_lane_products(lanes: Sequence[int], axes: Sequence[int]) -> dict[int, int]:
     products: dict[int, int] = {}
-    for lane, axis in zip(lanes, axes):
+    for lane, axis in zip(lanes, axes, strict=True):
         products[axis] = products.get(axis, 1) * lane
     return products
 
 
 def _pack_axes(attrs: Mapping[str, object], lane_count: int, rank: int) -> tuple[int, ...]:
-    if "axes" in attrs:
-        values = tuple(int(value) for value in attrs["axes"])
-    else:
-        values = (int(attrs["axis"]),) * lane_count
+    values = tuple(int(value) for value in attrs["axes"]) if "axes" in attrs else (int(attrs["axis"]),) * lane_count
     return normalize_axes(values, rank)
 
 
 def _ints(value: object, name: str) -> tuple[int, ...]:
     if isinstance(value, int) and not isinstance(value, bool):
         return (value,)
-    if not isinstance(value, (tuple, list)) or any(isinstance(item, bool) or not isinstance(item, int) for item in value):
+    if not isinstance(value, (tuple, list)) or any(
+        isinstance(item, bool) or not isinstance(item, int) for item in value
+    ):
         raise IRSchemaError(f"F.tensors.pack {name} must be an integer sequence.")
     return tuple(value)
 

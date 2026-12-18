@@ -6,7 +6,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
-from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
 from flagmega.passes.functions import FunctionStage, outline_function_stages
 from flagmega.passes.functions import function_nodes
 from tests.devices import is_nvidia_sm90
@@ -82,9 +82,9 @@ def test_device_state_views_preserve_ordered_updates(tmp_path, single_effect):
     if not is_nvidia_sm90():
         pytest.skip("requires SM90")
     from flagmega.artifacts import write_artifact
-    from flagmega.ir.ops.nn.recurrent._gdn_state import create_gdn_state
+    from flagmega.runtime.states.gdn import create_gdn_state
     from flagmega.runtime import load
-    from flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagmega.runtime.core.module import GeneratedTirCallGraphModule
     module = outlined_reference_view_module(single_effect=single_effect)
     artifact = write_artifact(module, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)
     runtime = load(artifact, device="cuda:0")
@@ -129,7 +129,7 @@ def test_device_state_views_preserve_ordered_updates(tmp_path, single_effect):
 def test_reference_view_contract_cannot_hide_data_access_or_foreign_operands(invalid):
     from flagmega.ir.ops.core import OpDefinition, input_parameter, op_definition
     from flagmega.ir.ops.nn.recurrent.gdn_state_slice import GatedDeltaNetStateSlice
-    from flagmega.ir.type_pattern import is_ref
+    from flagmega.ir.types.type_pattern import is_ref
 
     class Bad(OpDefinition):
         source = input_parameter(is_ref(), memory_effect="read" if invalid == "data_access" else "none")

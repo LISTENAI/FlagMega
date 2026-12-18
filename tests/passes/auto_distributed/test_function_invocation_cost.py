@@ -7,11 +7,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.passes.auto_distributed import (
-    DistributedCandidateProviderRegistry,
-    build_search_graph,
-    solve_search_graph,
-)
+from flagmega.passes.distributed import DistributedCandidateProviderRegistry, build_search_graph, solve_search_graph
 from flagmega.passes.functions import (
     static_function_invocation_counts,
     static_node_invocation_counts,

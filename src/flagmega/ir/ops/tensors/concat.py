@@ -4,13 +4,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from itertools import product
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import DistributedType, IRType, Node, SBP, tensor_type
-from flagmega.ir.distributed_inference import placement_of, tensor_of
-from flagmega.ir.axis import normalize_axis
+from flagmega.ir.core.model import SBP, DistributedType, IRType, Node, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -19,7 +17,9 @@ from flagmega.ir.ops.core import (
     tensor_nbytes,
     variadic_input_parameter,
 )
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types.axis import normalize_axis
+from flagmega.ir.types.distributed_inference import placement_of, tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("tensors.concat", namespace="tensors", functional_name="concat", display_name="Tensors.Concat")
@@ -55,7 +55,7 @@ class Concat(OpDefinition):
         for value in tensors:
             if value.rank != reference.rank or value.dtype != reference.dtype or value.layout != reference.layout:
                 raise IRSchemaError("F.tensors.concat inputs must have identical rank, dtype and layout.")
-            for index, (lhs, rhs) in enumerate(zip(reference.shape, value.shape)):
+            for index, (lhs, rhs) in enumerate(zip(reference.shape, value.shape, strict=True)):
                 if index != axis and lhs != rhs:
                     raise IRSchemaError("F.tensors.concat non-concatenated dimensions must match.")
             if not value.shape[axis].is_fixed:
@@ -99,14 +99,11 @@ class Concat(OpDefinition):
                     yield from product(*(operand[key] for operand in layouts))
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        axis = normalize_axis(node.attrs["axis"], tensor_of(node.type).rank)
-        return context.torch.cat(tuple(arguments), dim=axis).contiguous()
-
-    @classmethod
     def materialize_numpy(cls, node, arguments, context):
         return context.as_contiguous(
-            context.numpy.concatenate(tuple(arguments), axis=normalize_axis(node.attrs["axis"], tensor_of(node.type).rank))
+            context.numpy.concatenate(
+                tuple(arguments), axis=normalize_axis(node.attrs["axis"], tensor_of(node.type).rank)
+            )
         )
 
     @classmethod

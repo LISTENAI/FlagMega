@@ -22,9 +22,10 @@ import math
 import os
 import re
 import tempfile
+from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, MutableMapping, cast
+from typing import Any, cast
 
 from flagmega.optimize import clock, evidence, gates, hook
 from flagmega.optimize import kernel_trace as kernel_trace_mod
@@ -172,23 +173,11 @@ def lock_path(work_dir: str | Path) -> Path:
 
 @contextmanager
 def _locked(work_dir: str | Path) -> Iterator[None]:
-    while True:
-        path = lock_path(work_dir)
-        try:
-            # Never recreate a legacy run that has just been moved.
-            legacy = Path(work_dir) / hook.WORK_DIR_NAME
-            path.parent.mkdir(parents=path.parent.parent != legacy, exist_ok=True)
-            handle = path.open("a", encoding="utf-8")
-        except FileNotFoundError:
-            if path != lock_path(work_dir):
-                continue
-            raise
-        with handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            # A waiter may have opened the same lock before migrate-layout moved it.
-            if path == lock_path(work_dir):
-                yield
-                return
+    path = lock_path(work_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +365,7 @@ def _job_evidence(
         f"{runs_path}: the job recorded {len(raw)} run(s); "
         f"the measurement has {len(measurement['runs'])}",
     )
-    for index, (recorded, claimed) in enumerate(zip(raw, measurement["runs"])):
+    for index, (recorded, claimed) in enumerate(zip(raw, measurement["runs"], strict=True)):
         _require(
             gates.same_value(_number(recorded, f"{runs_path}:runs[{index}]"), claimed),
             f"{runs_path}: run {index + 1} is {recorded}, not {claimed:g}",
@@ -592,6 +581,11 @@ def normalize_measurement(
 
     if measurement["status"] == "disputed":
         _require("note" in measurement, "a disputed measurement needs a note explaining the dispute")
+    _verify_measurement_job_evidence(measurement, kind, state)
+    return measurement
+
+
+def _verify_measurement_job_evidence(measurement, kind, state):
     if measurement["status"] == "verified":
         loop_id = None
         if kind in ("candidate", "kernel_result", "sota_per_op"):
@@ -614,7 +608,6 @@ def normalize_measurement(
             measurement["job"] in (state.get("jobs") or {}),
             f"measurement cites job {measurement['job']!r}, which was never recorded",
         )
-    return measurement
 
 
 def _beats(direction: str, candidate: Mapping[str, Any], current: Mapping[str, Any] | None) -> bool:
@@ -1604,7 +1597,7 @@ def _start_attempt(state: dict[str, Any], event: Mapping[str, Any], now: str) ->
 
 
 def _advance_stage(state: dict[str, Any], event: Mapping[str, Any], now: str) -> None:
-    loop = _require_loop(state)
+    _require_loop(state)
     current = str(state.get("stage") or "")
     _require(current in STAGES, f"no active stage to advance from ({current!r})")
     target = _nonempty(event.get("to"), "to")
@@ -2042,11 +2035,12 @@ def _record_artifact(state: dict[str, Any], event: Mapping[str, Any], now: str) 
         "loop": loop["id"],
         "at": now,
     }
-    if "generalization" in event:
-        evidence = event["generalization"]
-        _require(isinstance(evidence, Mapping), "generalization evidence must be an object")
-        _flag(evidence.get("ok"), "generalization.ok")
-        record["generalization"] = copy.deepcopy(dict(evidence))
+    for check in ("generalization", "architecture"):
+        if check in event:
+            evidence = event[check]
+            _require(isinstance(evidence, Mapping), f"{check} evidence must be an object")
+            _flag(evidence.get("ok"), f"{check}.ok")
+            record[check] = copy.deepcopy(dict(evidence))
     state["artifacts"]["loops"][loop["id"]] = record
 
 
@@ -2354,16 +2348,19 @@ def _write_project_pointer(work_dir: str | Path) -> None:
         pointer.parent.mkdir(parents=True, exist_ok=True)
         payload = {"schema": hook.POINTER_SCHEMA, "work_dir": str(work)}
         # Different runs in one project hold different state locks.
-        temporary = tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=pointer.parent, prefix=f".{pointer.name}.", delete=False,
-        )
+        temporary = None
         try:
-            with temporary:
-                json.dump(payload, temporary)
-                temporary.write("\n")
-            os.replace(temporary.name, pointer)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=pointer.parent, prefix=f".{pointer.name}.",
+                suffix=".tmp", delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                json.dump(payload, stream)
+                stream.write("\n")
+            os.replace(temporary, pointer)
         finally:
-            Path(temporary.name).unlink(missing_ok=True)
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
     except OSError as error:
         _LOG.warning("cannot publish the project pointer for %s: %s", work_dir, error)
 

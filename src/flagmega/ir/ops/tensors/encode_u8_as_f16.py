@@ -5,11 +5,11 @@
 from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType
+from flagmega.ir.core.model import DistributedType
 from flagmega.ir.ops.core import OpDefinition, input_parameter, op_definition
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("tensors.encode_u8_as_f16", namespace="tensors", functional_name="encode_u8_as_f16")
@@ -28,10 +28,6 @@ class EncodeU8AsF16(OpDefinition):
             raise IRSchemaError("FP16 byte encoding requires materialized scalar UINT8 values.")
         result = replace(tensor, dtype=DType.FLOAT16)
         return replace(source, tensor=result) if isinstance(source, DistributedType) else result
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return cls.value.read(arguments).to(context.torch_dtype(DType.FLOAT16)).add_(256)
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

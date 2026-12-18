@@ -5,13 +5,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import prod
+
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
-    simplify_active_predicate,
     emit_global_scalar_offset,
     emit_local_scalar_offset,
     emit_logical_coordinate,
     emit_triton_scalar_type,
+    simplify_active_predicate,
 )
 from flagmega.codegen.triton.renderers.common import (
     _access_in_result_domain,
@@ -25,7 +27,6 @@ from flagmega.codegen.triton.renderers.common import (
 )
 from flagmega.codegen.triton.renderers.distributed.boxing import _canonical_writer_active
 from flagmega.errors import CodegenError
-from math import prod
 
 
 def _elementwise_call(raw) -> dict[str, object]:
@@ -62,17 +63,26 @@ def _elementwise_call(raw) -> dict[str, object]:
         f"({value})" for value in (domain["active"], *read_predicates, _canonical_writer_active(result_abi))
     ), bounded_vars=domain["bounded_vars"], _truncating=True)
     from flagmega.codegen.triton.layout.fusion import elementwise_program
-    from flagmega.ir.op_fusion import has_ops
+    from flagmega.ir.fusion.op_fusion import has_ops
     fusion_lines, fusion_value = elementwise_program(raw) if has_ops(raw.get("semantic_attrs", {})) else ((), "")
     task_mapping = raw['parameters'].get('task_mapping')
     recipe = None
     if task_mapping is not None:
-        from flagmega.ir.launch_recipe import TaskLaunchRecipe, TASK_LAUNCH_SCHEMA
-        if (not isinstance(task_mapping, Mapping) or set(task_mapping) != {'schema', 'program_kind', 'max_ctas', 'ctas_per_sm'}
-                or task_mapping.get('schema') != TASK_LAUNCH_SCHEMA):
-            raise CodegenError('Elementwise dynamic task mapping is invalid.')
-        recipe = TaskLaunchRecipe(domain['capacity'], int(physical['elements_per_program']),
-                                  task_mapping['program_kind'], task_mapping['max_ctas'], task_mapping['ctas_per_sm'])
+        from flagmega.ir.schemas.launch_recipe import TASK_LAUNCH_SCHEMA, TaskLaunchRecipe
+
+        if (
+            not isinstance(task_mapping, Mapping)
+            or set(task_mapping) != {"schema", "program_kind", "max_ctas", "ctas_per_sm"}
+            or task_mapping.get("schema") != TASK_LAUNCH_SCHEMA
+        ):
+            raise CodegenError("Elementwise dynamic task mapping is invalid.")
+        recipe = TaskLaunchRecipe(
+            domain["capacity"],
+            int(physical["elements_per_program"]),
+            task_mapping["program_kind"],
+            task_mapping["max_ctas"],
+            task_mapping["ctas_per_sm"],
+        )
     fixed_tile = raw["parameters"].get("fixed_tensor_tile")
     return {
         **({"task_partition": fixed_tensor_partition(domain["capacity"], fixed_tile)} if fixed_tile else {}),
@@ -235,7 +245,7 @@ def _elementwise_operand_access(
     variant = str(raw.get("variant", raw.get("parameters", {}).get("variant", "")))
     attrs = raw.get("semantic_attrs", {})
     from flagmega.codegen.triton.layout.fusion import decode_fusion_attrs, vector_axes
-    from flagmega.ir.op_fusion import has_ops
+    from flagmega.ir.fusion.op_fusion import has_ops
     if (variant != "cast" and not has_ops(attrs)) or not isinstance(attrs, Mapping):
         raise CodegenError(
             "Elementwise operands with different VectorType lanes require an "
@@ -311,7 +321,7 @@ def _packed_operand_access(operand_abi, result_abi, domain, packing):
     if (len(operand_shape) != len(result_shape) or result_lanes != (*lanes, *operand_lanes)
             or len(pads) != len(result_shape)
             or any(not source <= target * products.get(axis, 1) <= source + pads[axis]
-                   for axis, (source, target) in enumerate(zip(operand_shape, result_shape)))):
+                   for axis, (source, target) in enumerate(zip(operand_shape, result_shape, strict=True)))):
         raise CodegenError('Vectorized binary operand packing disagrees with its physical ABI.')
     flat_lane = domain.get('lane_coordinate')
     if not isinstance(flat_lane, str):
@@ -320,7 +330,7 @@ def _packed_operand_access(operand_abi, result_abi, domain, packing):
 
     def expand(coordinates):
         coordinates = list(coordinates)
-        for axis, lane, component in zip(axes, lanes, components):
+        for axis, lane, component in zip(axes, lanes, components, strict=True):
             coordinates[axis] = f'(({coordinates[axis]}) * {lane} + ({component}))'
         return tuple(coordinates)
 
@@ -412,7 +422,7 @@ def _repack_vector_coordinates(
     output_components: tuple[str, ...],
 ) -> tuple[tuple[str, ...], list[str]]:
     coordinates = list(base_coordinates)
-    from flagmega.ir.ops.ftt.vectorized_cast import cast_vector_axes
+    from flagmega.dialects.ftt.ops.vectorized_cast import cast_vector_axes
     input_axes, output_axes = cast_vector_axes(input_lanes, output_lanes, axes, len(base_coordinates))
     components: list[str] = [""] * len(input_lanes)
     # Pack permits multiple lane groups on the same logical axis. Recover

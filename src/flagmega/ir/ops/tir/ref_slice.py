@@ -2,12 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Non-owning leading-axis slices of a reference's tensor fields."""
 
-from collections.abc import Mapping
 
-from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.model import DType, RefType, TensorType, tensor_type
-from flagmega.ir.ops.core import OpCost, OpDefinition, ParameterKind, attribute_parameter, input_parameter, op_definition
-from flagmega.ir.type_pattern import has_dtype, has_rank, is_ref, is_tensor
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.model import DType, RefType, TensorType, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    ParameterKind,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+)
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
 
 @op_definition("tir.ref_slice", namespace="tir", functional_name="ref_slice", display_name="T.RefSlice")
@@ -51,20 +57,6 @@ class RefSlice(OpDefinition):
                         } and not 0 <= index.attrs["value"] <= extent - length:
             raise IRSchemaError("RefSlice index is outside the reference extent.")
         return RefType(source.name, tuple(fields))
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        index = int(cls.index.read(arguments).item())
-        length = int(node.attrs["length"])
-        method = getattr(value, "__flagmega_ref_slice__", None)
-        if method is not None:
-            return method(index, length)
-        if isinstance(value, Mapping):
-            if any(not 0 <= index <= field.shape[0] - length for field in value.values()):
-                raise EvaluationError("RefSlice index is outside the reference extent.")
-            return {name: field[index:index + length] for name, field in value.items()}
-        raise EvaluationError("Reference backing must implement __flagmega_ref_slice__ or expose a field mapping.")
 
     @classmethod
     def cost(cls, node):

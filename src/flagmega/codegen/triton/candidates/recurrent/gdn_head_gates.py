@@ -1,60 +1,22 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """Admission for a nondefault scalar-ordered, per-invocation CTA gate cache."""
-from math import prod
+from math import prod as prod
 
+from flagmega.codegen.gdn_head_gates import IMPLEMENTATION as IMPLEMENTATION
+from flagmega.codegen.gdn_head_gates import _dense, _shape, dense_value_geometry
+from flagmega.codegen.gdn_head_gates import dense_head_geometry as dense_head_geometry
 from flagmega.ir import (
-    DType, DistributedType, RefType, SBPBroadCast, SBPSplit, VectorType,
+    DistributedType,
+    DType,
+    RefType,
+    SBPBroadCast,
+    VectorType,
 )
-from flagmega.ir.execution_mesh import effective_execution_mesh, ExecutionMeshKind
-
-IMPLEMENTATION = "tir.gdn_recurrent.persistent_scalar_head_gates_v1"
-
-
-def dense_head_geometry(hierarchy, heads, dim):
-    """Prove complete dense CTA intervals fit the two-cell head cache."""
-    hierarchy = tuple(hierarchy)
-    if (not hierarchy or any(type(n) is not int or n <= 0 for n in hierarchy)
-            or type(heads) is not int or heads <= 0 or type(dim) is not int or dim <= 0):
-        return None
-    size = prod(hierarchy)
-    if heads * dim % size:
-        return None
-    capacity = heads * dim // size
-    if capacity <= 0:
-        return None
-    bounds = []
-    for shard in range(size):
-        first = shard * capacity // dim
-        last = (shard * capacity + capacity - 1) // dim
-        if not 1 <= last - first + 1 <= 2 or last >= heads:
-            return None
-        bounds.append((first, last - first + 1))
-    return capacity, tuple(bounds)
-
-
-def dense_value_geometry(out, heads, dim):
-    """One scalar contiguous split across all physical block axes."""
-    if (not isinstance(out, DistributedType) or out.partial is not None or out.exclusive is not None
-            or out.placement.hierarchy_levels != "b" * len(out.placement.hierarchy)
-            or out.tensor.dtype != DType.BFLOAT16 or _shape(out.tensor) != (1, heads * dim)
-            or not _dense(out.tensor) or not isinstance(out.axis_policies[0], SBPBroadCast)):
-        return None
-    split = out.axis_policies[1]
-    if (not isinstance(split, SBPSplit) or not split.is_contiguous or len(split.stages) != 1
-            or split.hierarchy_axes != tuple(range(len(out.placement.hierarchy)))
-            or split.stages[0].distribution.granularity is not None):
-        return None
-    return dense_head_geometry(out.placement.hierarchy, heads, dim)
-
-
-def _shape(tensor):
-    return tuple(d.fixed_value for d in tensor.shape) if all(d.is_fixed for d in tensor.shape) else None
-
-
-def _dense(tensor):
-    layout = tensor.layout
-    return not layout.order and not layout.strides and not layout.vector_lanes and layout.tag == "dense"
+from flagmega.ir import (
+    SBPSplit as SBPSplit,
+)
+from flagmega.ir.schemas.execution_mesh import ExecutionMeshKind, effective_execution_mesh
 
 
 def _broadcast(value, placement, shape, dtype):
@@ -86,7 +48,7 @@ def applicable(node, context):
             or getattr(context.target, "codegen_platform", None) != "nvidia"
             or getattr(context.target, "codegen_architecture", None) != "sm120"):
         return False
-    from flagmega.codegen.cpp import CppCodegenConfig
+    from flagmega.abi.native.config import CppCodegenConfig
 
     cpp_config = getattr(context.target, "cpp_codegen_config", None) or CppCodegenConfig.from_env_or_defaults()
     if cpp_config.block_threads not in (None, 128):

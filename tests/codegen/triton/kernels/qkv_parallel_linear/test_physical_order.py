@@ -85,7 +85,7 @@ def test_packed_qkv_physical_order_and_active_tails(tmp_path, template_spec, k, 
     ("amd", "gfx1100", "kernels/matmul/qkv_parallel_linear/platforms/amd/packed_fused_gemv.py.jinja"),
     ("amd", "gfx1201", "kernels/matmul/qkv_parallel_linear/platforms/amd/gfx1201/packed_fused_gemv.py.jinja"),
     ("nvidia", "sm90", "kernels/matmul/qkv_parallel_linear/packed_fused_gemv.py.jinja"),
-    ("corex", "bi_v150", "kernels/matmul/qkv_parallel_linear/platforms/corex/bi_v150/packed_fused_gemv.py.jinja"),
+    ("iluvatar", "bi_v150", "kernels/matmul/qkv_parallel_linear/platforms/iluvatar/bi_v150/packed_fused_gemv.py.jinja"),
     (None, None, "kernels/matmul/qkv_parallel_linear/packed_fused_gemv.py.jinja"),
 ])
 def test_packed_qkv_rdna_template_is_amd_only(platform, architecture, expected):

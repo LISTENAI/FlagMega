@@ -5,10 +5,11 @@ import pytest
 import torch
 
 from flagmega import ir as fm
-from flagmega.ir.ops.nn.recurrent._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
+from flagmega.runtime.states.gdn import create_gdn_state
 from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import gated_delta_net_recurrent_core
 from tests.codegen.triton.ttgir_checks import assert_no_layout_changes
-from tests.gdn.recurrent_helpers import recurrent_module
+from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_module
 
 CONFIG = GatedDeltaNetStateConfig(1, 16, 32, 128, 128, 4, 2048, activation_dtype=fm.DType.FLOAT32)
 ATTRS = dict(num_key_heads=16, num_value_heads=32, key_head_dim=128, value_head_dim=128,
@@ -28,7 +29,7 @@ SPECS = {
 def test_qwen4_one_owner_distribution():
     from dataclasses import replace
 
-    from flagmega.ir.execution_mesh import node_execution_mesh
+    from flagmega.ir.schemas.execution_mesh import node_execution_mesh
     from flagmega.stages import _prepare_distribution
     from flagmega.targets import NvidiaSm90Target
 
@@ -72,9 +73,7 @@ def test_sm90_direct_recurrence(tasks, warps, maxnreg):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Requires an SM90 GPU")
 
-    from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_direct import (
-        direct32, direct128,
-    )
+    from flagmega.runtime.backends.triton.kernels.nvidia.sm90.gdn_whole_head_direct import direct32, direct128
 
     split = tasks == 128
     recurrent = direct128 if split else direct32
@@ -122,7 +121,7 @@ def test_sm90_direct_v3(tasks, warps):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Requires an SM90 GPU")
 
-    from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_direct import direct_v3
+    from flagmega.runtime.backends.triton.kernels.nvidia.sm90.gdn_whole_head_direct import direct_v3
     result = torch.empty((1, 4096), device="cuda")
     arrival = torch.zeros((32,), device="cuda", dtype=torch.int32)
     workspaces = torch.empty_like(result), torch.empty((32, tasks // 32 * warps), device="cuda"), arrival
@@ -156,7 +155,7 @@ def test_sm90_phased_implementation(version, prep_grid, grid, warps, maxnreg):
     from flagmega.compiler import Compiler
     from flagmega.selection import override_plan
     from flagmega.options import CompileOptions
-    from flagmega.targets.nvidia.ops.recurrent.gdn import SM90_PHASED_V4, SM90_PHASED_V5
+    from flagmega.codegen.triton.catalogs.recurrent.gdn import SM90_PHASED_V4, SM90_PHASED_V5
 
     implementation = SM90_PHASED_V4 if version == 4 else SM90_PHASED_V5
 
@@ -217,9 +216,7 @@ def test_sm90_phased_v4_recurrence():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Requires an SM90 GPU")
 
-    from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_phased import (
-        core_v4, norm_v4, prep_v4,
-    )
+    from flagmega.runtime.backends.triton.kernels.nvidia.sm90.gdn_whole_head_phased import core_v4, norm_v4, prep_v4
     import re
 
     options = dict(enable_fp_fusion=False)
@@ -259,7 +256,7 @@ def test_sm90_phased_v4_prep_matches_device_helpers(tmp_path):
     import importlib.util
     from itertools import product
 
-    from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_phased import prep_v4
+    from flagmega.runtime.backends.triton.kernels.nvidia.sm90.gdn_whole_head_phased import prep_v4
     from flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
     source = TritonTemplateRegistry().render_kernel(
@@ -312,9 +309,7 @@ def test_sm90_phased_v5_prep(grid, warps):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Requires an SM90 GPU")
 
-    from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_phased import (
-        core_v4, norm_v4, prep_v4, prep_v5,
-    )
+    from flagmega.runtime.backends.triton.kernels.nvidia.sm90.gdn_whole_head_phased import core_v4, norm_v4, prep_v4, prep_v5
 
     qk, expected_qk = torch.empty((2, 32, 128), device="cuda").unbind()
     gates, expected_gates = torch.empty((2, 2, 32), device="cuda").unbind()
@@ -368,9 +363,7 @@ def test_sm90_phased_v5_core_vectors_through_indirect_workspace(grid, warps):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Requires an SM90 GPU")
 
-    from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_phased import (
-        core_v4, core_v5, prep_v4,
-    )
+    from flagmega.runtime.backends.triton.kernels.nvidia.sm90.gdn_whole_head_phased import core_v4, core_v5, prep_v4
 
     inputs, oracle = gpu_case(41)
     qkv, _, projection, b, a, a_log, bias, _ = inputs.values()
@@ -415,7 +408,7 @@ def test_sm90_phased_v5_norm(core_modifier, z_modifier):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Requires an SM90 GPU")
 
-    from flagmega.codegen.triton.kernels.recurrent.gdn_recurrent.whole_head_sm90_phased import norm_v4, norm_v5
+    from flagmega.runtime.backends.triton.kernels.nvidia.sm90.gdn_whole_head_phased import norm_v4, norm_v5
 
     generator = torch.Generator(device="cuda").manual_seed(41)
     core = torch.randn((32, 128), generator=generator, device="cuda")

@@ -1,10 +1,12 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.nvidia.ops.residual.mhc import (
+from flagmega.codegen.triton.catalogs.residual.mhc import (
     mhc_cooperative_stream_fma_implementations,
     mhc_cooperative_contiguous_tf32_implementations,
 )
@@ -35,6 +37,5 @@ def compile_graph(graph, independent=None, *, declared=None):
         implementations=(*base.implementations, *extra),
         preferences={**base.preferences, "mhc_pre": tuple(i.id for i in extra)},
     )
-    c = Compiler(CompileOptions(placement=placement))
-    c.target = target
+    c = compiler_for_target(target, CompileOptions(placement=placement))
     return c.compile(graph).module

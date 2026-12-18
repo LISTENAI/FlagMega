@@ -4,13 +4,12 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
-from itertools import product
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from itertools import product
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType, IRType, Node, tensor_type
+from flagmega.ir.core.model import DistributedType, IRType, Node, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -21,12 +20,13 @@ from flagmega.ir.ops.core import (
     tensor_nbytes,
 )
 from flagmega.ir.ops.pointwise import SameTypePointwiseOp
-from flagmega.ir.type_pattern import is_tensor
-from flagmega.ir.types import VectorType
-from flagmega.ir.ops.tensors.pack import Pack, axis_lane_products, normalize_axes, pack_physical
+from flagmega.ir.ops.tensors.pack import Pack, axis_lane_products, normalize_axes
 from flagmega.ir.ops.tensors.pad import Pad
 from flagmega.ir.ops.tensors.slice_to_shape import SliceToShape
-from flagmega.ir.ops.tensors.unpack import Unpack, unpack_physical
+from flagmega.ir.ops.tensors.unpack import Unpack
+from flagmega.ir.types import VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition(
@@ -89,7 +89,7 @@ class VectorizedBinary(SameTypePointwiseOp):
             products = axis_lane_products(packing['lanes'], operand_pack_axes(packing, source.rank))
             if (len(pads) != source.rank or any(pad < 0 or pad >= products.get(axis, 1)
                     or (pad and (not dim.is_fixed or (dim.fixed_value + pad) % products.get(axis, 1)))
-                    for axis, (pad, dim) in enumerate(zip(pads, source.shape)))):
+                    for axis, (pad, dim) in enumerate(zip(pads, source.shape, strict=True)))):
                 raise IRSchemaError('Operand padding must be the minimum tail needed to align its lane groups.')
             padded = Pad.infer_type((_type_node(source),), packing['padding'])
             if isinstance(value, DistributedType):
@@ -126,10 +126,12 @@ class VectorizedBinary(SameTypePointwiseOp):
             source = tensor_of(result)
             shape = tuple(output['shape'])
             products = axis_lane_products(lanes, axes)
-            if (len(shape) != source.rank or any(not dim.is_fixed or not 0 <= dim.fixed_value - size
-                    < products.get(axis, 1) for axis, (dim, size) in enumerate(zip(source.shape, shape)))):
-                raise IRSchemaError('VectorizedBinary result shape must trim only its minimum lane tail.')
-            trimmed = SliceToShape.infer_type((_type_node(source),), {'shape': shape})
+            if len(shape) != source.rank or any(
+                not dim.is_fixed or not 0 <= dim.fixed_value - size < products.get(axis, 1)
+                for axis, (dim, size) in enumerate(zip(source.shape, shape, strict=True))
+            ):
+                raise IRSchemaError("VectorizedBinary result shape must trim only its minimum lane tail.")
+            trimmed = SliceToShape.infer_type((_type_node(source),), {"shape": shape})
             # Complete lane groups keep the same owner origin and grain after
             # trimming their last partial group. Generic Slice cannot prove it.
             result = replace(result, tensor=trimmed) if isinstance(result, DistributedType) else trimmed
@@ -223,33 +225,6 @@ class VectorizedBinary(SameTypePointwiseOp):
         return (tuple(values),)
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        values = list(arguments)
-        for index, name in enumerate(('lhs_pack', 'rhs_pack')):
-            packing = node.attrs.get(name)
-            if packing is not None:
-                source = tensor_of(context.types[node.inputs[index]])
-                if 'padding' in packing:
-                    shape = list(values[index].shape)
-                    for axis, pad in enumerate(packing['padding']['pad_end']):
-                        shape[axis] += pad
-                    padded = values[index].new_full(shape, packing['padding']['pad_value'])
-                    padded[tuple(slice(0, extent) for extent in values[index].shape)] = values[index]
-                    values[index] = padded
-                values[index] = pack_physical(values[index], source.rank, tuple(packing['lanes']),
-                                              operand_pack_axes(packing, source.rank),
-                                              source.dtype.lanes if isinstance(source.dtype, VectorType) else ())
-        lhs, rhs = values
-        value = lhs + rhs if node.attrs["binary_op"] == "add" else lhs * rhs
-        output = node.attrs.get('result_unpack')
-        if output is not None:
-            working = tensor_of(cls.operand_representation(context.types[node.inputs[0]], 0, node.attrs))
-            value = unpack_physical(value, working.rank, working.dtype.lanes, operand_pack_axes(output, working.rank))
-            if 'shape' in output:
-                value = value[tuple(slice(0, size) for size in output['shape'])].contiguous()
-        return value
-
-    @classmethod
     def cost(cls, node: Node) -> OpCost:
         tensor = tensor_of(cls.working_representation(node.type, node.attrs))
         elements = tensor_elements(tensor)
@@ -259,7 +234,7 @@ class VectorizedBinary(SameTypePointwiseOp):
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):
-        from flagmega.ir.distributed_type import local_tensor_type
+        from flagmega.ir.types.distributed_type import local_tensor_type
         def local(value):
             return local_tensor_type(value) if isinstance(value, DistributedType) else tensor_of(value)
         # Invert lane mappings on the global typed operands before measuring

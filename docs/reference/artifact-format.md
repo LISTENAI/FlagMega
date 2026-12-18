@@ -10,6 +10,8 @@ backend and the model.
 ```text
 artifact/
 ├── artifact.json
+├── package_abi.json              # executable package ABI
+├── program_abi.json              # executable launch ABI
 ├── ir/
 │   ├── final.py
 │   └── final.script
@@ -38,13 +40,14 @@ artifact contains the C++ source and a compiled shared library, both recorded as
 | `stage` | Final IR stage. |
 | `semantic_hash` | Hash of the final module. |
 | `abi` | The module's ABI descriptor. |
+| `package_abi` | Required `abi.package` section reference for built-in Triton and C++ executables. |
 | `sections` | Every runtime-readable file with name, kind, size, and digest. |
 | `final_ir` | Relative path to the Python checkpoint. |
 | `final_text` | Relative path to the text companion. |
 | `selections` | Chosen candidates and rationales. |
 | `metadata` | Import mode, token extent, numerical contract, and stage metadata. |
 | `rdata` | Packed image descriptor: index, image, size, digest kind. |
-| `host_staging` | Optional `flagmega.host-staging/v1` descriptor for host n-gram lookups. |
+| `host_staging` | `flagmega.host-staging/v1` descriptor required for host-staged decode. |
 | `codegen` | Backend descriptor: source, program sources, library, optional trace. |
 | `codegen_backend` | `triton` or `cpp`, stated even for `compiler_ir`. |
 | `expert_bank` | Optional SM120 expert-bank descriptor. |
@@ -55,6 +58,8 @@ artifact contains the C++ source and a compiled shared library, both recorded as
 | --- | --- |
 | `ir.python/v1` | `ir/final.py`, the executable checkpoint. |
 | `ir.text/v1` | `ir/final.script`, the readable companion. |
+| `abi.package/v1` | `package_abi.json`, the shared execution package descriptor. |
+| `abi.programs/v1` | `program_abi.json`, the backend launch facts and final IR semantic hash. |
 | `codegen.triton-python/v1` | `generated_kernels.py`. |
 | `codegen.cpp-source/v1` | C++ source. |
 | `codegen.cpp-library/v1` | The compiled shared library. |
@@ -68,6 +73,18 @@ artifact contains the C++ source and a compiled shared library, both recorded as
 
 A section is anything the runtime may read, so verification covers all of them. A stale or
 hand-edited generated source, library, or data image is rejected rather than used.
+
+Every v2 artifact declares a nonempty `codegen_backend`. Built-in Triton and C++
+executables require `package_abi: "abi.package"`, an `abi.package/v1` section, an
+`abi.programs/v1` section, and `codegen.launch_contract_sha256`. External backends
+declare their own required sections.
+
+The reader derives the execution package descriptor from `ir/final.py` and
+checks it against the persisted copy. The launch digest identifies the canonical
+backend launch facts together with the final IR semantic hash. The reader checks
+launch geometry, runtime bindings, and program scheduling against the final IR.
+Triton also verifies the launch declarations in the generated source. Split
+Triton sources use `flagmega.triton-program-sources/v2`.
 
 ## Read-only data
 
@@ -90,8 +107,8 @@ expressed as byte-address maps use v5.
 The `host_staging` descriptor records the token hashing parameters, row storage types,
 table shard byte ranges, and entry ABI positions for lookup rows and history. Source paths
 are relative to the artifact and must agree with the source sections in the manifest.
-Artifact verification and runtime loading check the source digests. Older host-staged
-artifacts without this descriptor still require their original checkpoint at runtime.
+Artifact verification and runtime loading check the source digests. The artifact
+contains the source snapshots needed at runtime.
 
 ## Verification behavior
 
@@ -100,10 +117,11 @@ artifacts without this descriptor still require their original checkpoint at run
 1. Reads and schema-checks `artifact.json`.
 2. Loads `final_ir` and verifies the module at its stage/dialect.
 3. Checks every section's existence, size, and digest.
-4. Reports the manifest and module summary.
+4. Cross-checks the executable ABI and runs the registered backend's verification hooks.
+5. Reports the manifest and module summary.
 
-It does not re-run codegen or re-pack weights. If it fails, regenerate; do not edit the
-manifest or a section.
+The Triton hook re-renders the Q8_0 program sources in memory when a Q8_0 schedule is
+present. Verification reads the artifact in place.
 
 ## What is not in the manifest
 

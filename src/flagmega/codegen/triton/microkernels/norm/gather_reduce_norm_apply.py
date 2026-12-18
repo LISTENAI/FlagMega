@@ -4,10 +4,9 @@
 
 from __future__ import annotations
 
+from flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext, TIRMicroKernelProposal
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, ReduceOp, SBPBroadCast, type_from_data
-
-from flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext, TIRMicroKernelProposal
 
 
 class GatherReduceNormApplyMicroKernelProvider:

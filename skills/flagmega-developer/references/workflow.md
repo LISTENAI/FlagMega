@@ -29,7 +29,7 @@ not charged to the stage budget.
 | `PROFILE` | `opt profile capture` in a `--kind command` job, then `opt profile --file <profile.json> --job <job>` | a succeeded job recorded a valid `flagmega.profile/v1` |
 | `GRAPH_PLAN` | `opt plan --file plan.json` | every hotspot is planned or has an `unplanned` reason |
 | `KERNEL_LOOPS` | `opt loop attempt --kernel X`, then `opt measure --kind kernel_result` (including for `no_sota` kernels); for each accepted kernel, run `opt kernel trace --kernel X` in a `--kind command` job, then `opt kernel record --file <trace> --job <job>` | every kernel is qualified, `no_sota`, or replanned/waived, and every accepted kernel pins its swimlane (or the user waives it) |
-| `INTEGRATE` | `opt loop artifact --path <artifact dir>` | the artifact verified (the CLI runs `flagmega artifact verify`) |
+| `INTEGRATE` | `opt loop artifact --path <artifact dir>` | artifact verification, generalization, and architecture lint pass |
 | `VERIFY_MEASURE` | `opt measure --kind candidate ...` | at least one verified candidate for this loop |
 | `DECIDE` | `opt loop close` | the outcome matches what `opt decide` reports |
 
@@ -150,8 +150,12 @@ To prevent multi-hour single-kernel turns while keeping every verification gate
 `opt gate --stage s0|s1|s2|done` evaluates a stage without changing anything;
 `--record` stores the evaluation as a diagnostic. `opt gate --json` lists every
 check by id with its detail — typically `profile`, `baseline`, `best`,
-`e2e_ratio`, `kernels`, `plan`, `artifact`, `hardware`, `target`. `best`,
-`artifact`, `hardware`, and `completion` can never be waived.
+`e2e_ratio`, `kernels`, `plan`, `artifact`, `hardware`, `target`, and
+`architecture`. The `best`, `artifact`, `hardware`, `generalization`,
+`architecture`, and `completion` checks are unwaivable.
+
+Run `flagmega lint --json` from the edited checkout before a full-model build.
+The loop artifact receipt records architecture evidence alongside generalization.
 
 A waiver is granted only while the run is blocked, only for the gate of the
 paused phase, and only for named checks that are failing *now*:
@@ -169,6 +173,27 @@ A missing kernel swimlane is not a gate check: it is waived only by the user's
 answer at KERNEL_LOOPS, `opt unblock --answer ... --waive-trace K`, which is
 scoped to the loop and to the accepted kernels that were missing a trace then.
 See [kernel traces](kernel-trace-method.md).
+
+## Source placement and verification
+
+| Layer | Placement |
+| --- | --- |
+| L0 | Storage and file integrity in `io/`. |
+| L1 | Typed IR and generic patterns in `ir/` and `pattern_match/`. Extension protocols in `contracts/`. |
+| L2 | Execution ABI in `abi/`. Reference implementations in `evaluator/providers/` and rewrite engines in `rules/` and `egraph/`. |
+| L3 | Shared passes in `passes/` and stage contracts in `stages.py`. |
+| L4 | Custom operators in `dialects/` (`dialects/hardware/<vendor>/<arch>/`). Target policies and passes in `targets/<vendor>/<arch>/` and `targets/<vendor>/passes/` registered via `TargetPipelineExtension`. Backend emission in `codegen/<backend>/` (platform templates under `platforms/<vendor>/<arch>/`, quantized renderers under `renderers/quantized/<format>/`, native CUDA assets under `codegen/triton/assets/cuda/<vendor>/<arch>/`). |
+| L5 | Runtime adapters in `runtime/backends/` (Triton runtime kernels under `runtime/backends/triton/kernels/{portable,<vendor>/<arch>}/`). Device launch knobs in `runtime/hal/<vendor>/`. |
+| L6 | Host composition in `hosting/`. Application entry points and gates in `compiler.py`, `cli.py`, `optimize/`, and `lint/`. |
+
+Keep hardware and backend dispatch out of core operators and generic stages.
+Follow the 5-axis taxonomy (`Layer × Role × Platform × OpCategory × DataType/Format`):
+no deprecated `corex`/`ascend_910` paths, no redundant role/platform affixes, verb-first
+pass/rule filenames, and at most 20 direct `.py` files per non-op-enum directory.
+Write one Python statement per line. Run `flagmega lint --json` (all 16 rules across
+`arch`, `taxonomy`, `static`, and `style`) from the updated checkout before a full-model
+build, and regenerate stubs with `python scripts/generate_op_stubs.py --write` after
+changing operator definitions.
 
 ## Stopping and `DONE` closure
 

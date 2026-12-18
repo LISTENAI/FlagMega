@@ -7,13 +7,13 @@ from flagmega.pattern_match.const_pattern import ConstPattern, is_const
 from flagmega.pattern_match.functional import F
 from flagmega.pattern_match.matcher import find_matches, try_match, try_match_root
 from flagmega.pattern_match.op_pattern import OpPattern, is_op
-from flagmega.pattern_match.or_pattern import OrPattern, is_alt
 from flagmega.pattern_match.options import MatchOptions
+from flagmega.pattern_match.or_pattern import OrPattern, is_alt
 from flagmega.pattern_match.pattern import ExprPattern, Pattern, wildcard
 from flagmega.pattern_match.result import MatchResult
-from flagmega.pattern_match.vargs_pattern import VArgsPattern, is_vargs, is_vargs_repeat
-from flagmega.pattern_match.var_pattern import VarPattern, is_var
 from flagmega.pattern_match.unary_chain_pattern import UnaryChainPattern, is_unary_chain
+from flagmega.pattern_match.var_pattern import VarPattern, is_var
+from flagmega.pattern_match.vargs_pattern import VArgsPattern, is_vargs, is_vargs_repeat
 
 __all__ = [
     "CallPattern",

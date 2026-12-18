@@ -7,8 +7,8 @@ import pytest
 from ortools.sat.python import cp_model
 
 from flagmega.errors import IRVerificationError
-from flagmega.passes.auto_distributed import AutoDistributedPass, solve_search_graph
-from flagmega.passes.auto_distributed.search_domains import propagate_domains
+from flagmega.passes.distributed import AutoDistributedPass, solve_search_graph
+from flagmega.passes.distributed.search.search_domains import propagate_domains
 from flagmega.targets import NvidiaSm90Target
 
 from .helpers import packed_matmul_module
@@ -44,7 +44,7 @@ def test_fixed_choices_prune_model_without_changing_search_surface(monkeypatch):
 
 
 def test_propagation_matches_unpruned_cp_sat_for_every_editable_candidate(monkeypatch):
-    from flagmega.passes.auto_distributed import search_domains
+    from flagmega.passes.distributed.search import search_domains
     graph = AutoDistributedPass._build_graph(packed_matmul_module(), NvidiaSm90Target())
 
     def unpruned(graph, fixed, sites):

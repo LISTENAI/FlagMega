@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
-from flagmega.codegen.triton.abi.vectorization import configured_vector_schedule, vectorization_contract
+
+from flagmega.abi.package.vectorization import configured_vector_schedule, vectorization_contract
+from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal, _default_proposal
 from flagmega.ir import Node
-from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
-from flagmega.codegen.triton.candidates.core import _default_proposal
 
 
 class RmsNormCandidateProvider:

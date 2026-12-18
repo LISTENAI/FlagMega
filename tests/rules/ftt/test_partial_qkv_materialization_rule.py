@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+from flagmega.passes.tir.fusion.fuse_distributed_ops import fuse_distributed_ops
 from tests.passes.tir.test_explicit_qkv_materialization import _graph
 
 

@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 from flagmega import ir as fm
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 
 SINGLE = "tir.dense_matmul_glu.packed_tensor_descriptor_paired_smem_pipeline_inline_gemv"
 TABLE = "tir.dense_matmul_glu.packed_tensor_descriptor_table_paired_smem_pipeline_inline_gemv"

@@ -8,7 +8,7 @@ import pytest
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.options import CompileOptions
-from flagmega.passes.auto_distributed import AutoDistributedPass
+from flagmega.passes.distributed import AutoDistributedPass
 from flagmega.stages import get_stage
 from flagmega.targets import NvidiaSm90Target
 

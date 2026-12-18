@@ -9,7 +9,7 @@ from dataclasses import replace
 import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRVerificationError
-from flagmega.ir import verify as verifier
+from flagmega.ir.core import verify as verifier
 from flagmega.ir.ops.math.silu import Silu
 
 

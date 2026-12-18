@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.passes.tir.bufferize.barrier_coverage import BarrierCoverage
+from flagmega.passes.tir.bufferize.analysis.barrier_coverage import BarrierCoverage
 
 
 def test_block_coverage_does_not_cover_chip_or_axis_group_hazards():

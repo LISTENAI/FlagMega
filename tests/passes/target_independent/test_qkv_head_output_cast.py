@@ -5,7 +5,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.rules.neutral._qkv_head import qkv_head_pattern, qkv_head_from_match
+from flagmega.rules.neutral.helpers.qkv_head import qkv_head_pattern, qkv_head_from_match
 from flagmega.pattern_match import try_match_root
 
 

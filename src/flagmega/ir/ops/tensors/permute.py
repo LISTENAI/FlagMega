@@ -4,14 +4,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType, IRType, Node, TensorType, tensor_type
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.core.model import DistributedType, IRType, Node, TensorType, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("tensors.permute", namespace="tensors", functional_name="permute", display_name="Tensors.Permute")
@@ -19,7 +26,7 @@ class Permute(OpDefinition):
     const_evaluable = True
     numpy_materializable = True
     value = input_parameter(is_tensor())
-    axes = attribute_parameter()
+    axes = attribute_parameter(positional=True)
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
@@ -55,16 +62,6 @@ class Permute(OpDefinition):
             output_type, tensor=tensor_of(input_types[0]),
             axis_policies=tuple(output_type.axis_policies[axis] for axis in inverse),
         ),),)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        outer_axes = tuple(int(axis) for axis in node.attrs["axes"])
-        # VectorType lanes are physical trailing dimensions, not logical
-        # tensor axes named by this op.  Preserve them after permuting only the
-        # outer tensor rank.
-        lane_axes = tuple(range(len(outer_axes), value.ndim))
-        return value.permute(*outer_axes, *lane_axes).contiguous()
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

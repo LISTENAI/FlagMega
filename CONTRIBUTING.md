@@ -10,6 +10,8 @@ By contributing, you agree that your contribution is licensed under
 
 - Read [`AGENTS.md`](AGENTS.md) if you use a coding agent; it is the short contract for
   working in this repository.
+- Read [`docs/concepts/architecture.md`](docs/concepts/architecture.md) for the L0–L6
+  layer DAG, zero-legacy boundary contracts, 5-axis directory taxonomy, and lint rules.
 - Read [`docs/README.md`](docs/README.md) for the documentation map.
 - For a substantial change, open an issue first and describe the use case, the target, and
   the acceptance criterion. A failed experiment is easier to accept than a surprise refactor.
@@ -88,20 +90,54 @@ Do not weaken a verification or delete a failing test to make a change pass.
 
 ## Code layout
 
-| Path | Responsibility |
-| --- | --- |
-| `src/flagmega/importer/` | Checkpoint readers and family importers. |
-| `src/flagmega/ir/` | Types, operations, builders, verification, text dumps. |
-| `src/flagmega/passes/`, `src/flagmega/rules/`, `src/flagmega/egraph/` | Rewrites and optimization. |
-| `src/flagmega/stages.py` | The stage registry and pipeline order. |
-| `src/flagmega/targets/` | Machines and target policies. |
-| `src/flagmega/codegen/` | Triton and C++/FTT emission. |
-| `src/flagmega/artifacts/` | Manifest, rdata, verification, module I/O. |
-| `src/flagmega/runtime/`, `src/flagmega/serving/` | Execution and the chat CLI. |
+| Layer | Path | Responsibility |
+| --- | --- | --- |
+| L0 | `src/flagmega/io/` | Checkpoint storage and file integrity. |
+| L1 | `src/flagmega/ir/`, `contracts/` | Typed IR, builders, verification, and extension protocols. |
+| L2 | `src/flagmega/abi/`, `evaluator/`, `rules/`, `egraph/` | Execution package ABI, numerical materialization contracts, evaluation, and rewrite engines. |
+| L3 | `src/flagmega/passes/`, `stages.py` | Common passes and named stage contracts. |
+| L4 | `src/flagmega/dialects/`, `importer/`, `targets/`, `codegen/`, `artifacts/` | Operator and target plugins, backend emission, and artifact codecs. |
+| L5 | `src/flagmega/runtime/` | `BaseCallGraphRuntime`, peer backend adapters, and device HALs. |
+| L6 | `src/flagmega/hosting/`, `compiler.py`, `cli.py`, `serving/` | Host composition, per-compile sessions, and application entry points. |
+
+Use `CompilerHost` to register compiler plugins and `RuntimeHost` to register
+package adapters and HALs. Keep runtime verification on the typed ABI and
+artifact reader paths. Architecture tests check the layer dependencies and
+exercise artifact loading with compiler imports blocked.
+
+Files follow the 5-axis orthogonal taxonomy (`Layer × Role × Platform (<vendor>/<arch>) ×
+OpCategory × DataType/Format`) documented in
+[`docs/concepts/architecture.md`](docs/concepts/architecture.md):
+
+- Use canonical `<vendor>/<arch>/` directories (`nvidia/{sm89,sm90,sm120,common}`,
+  `amd/{gfx1100,gfx1201,common}`, `ascend/{c220,common}`, `iluvatar/{bi_v150,common}`) — no
+  `corex`/`ascend_910` source paths and no `sys.meta_path` import-hook shims.
+- Omit redundant role/platform affixes (`_renderer`, `_provider`, `_implementations`, chip
+  prefixes inside `<vendor>/<arch>/`), start pass/rule modules with an action verb, and keep
+  non-op-enum directories to at most 20 direct `.py` files.
+- Keep native `.cu`/`.cpp`/`.h` sources in asset/FTT directories, and reserve leading
+  underscores for Jinja partials (`kernels/_shared/`), `__init__.py`, `__main__.py`, and
+  `_version.py`.
 
 The long-form engineering reference is
 [`docs/internals/compiler-contracts.md`](docs/internals/compiler-contracts.md). It describes
 the contracts a change must preserve; read the section you are touching before editing it.
+
+Before opening a PR, run the 16-rule architecture, taxonomy, static, and style gate
+(including zero-baseline Ruff with `C901 <= 18` and `E501 <= 120`, no `# noqa: C901`/`E501`
+escapes):
+
+```sh
+flagmega lint --json
+ruff check src/flagmega
+python scripts/generate_op_stubs.py --check
+python scripts/check_docs_links.py
+```
+
+When you add or change an `@op_definition`, run `python scripts/generate_op_stubs.py --write`
+to refresh the constructor and pattern signatures. Built-in dialect definitions live under
+`src/flagmega/dialects/`, and reference evaluation handlers live under
+`src/flagmega/evaluator/providers/`.
 
 ## Documentation rules
 
@@ -146,6 +182,7 @@ mkdocs serve   # or: mkdocs build --strict
 ### Review checklist
 
 - [ ] The change has a test or a documented reason it cannot.
+- [ ] `flagmega lint --json` reports 0 findings across all 16 rules (`arch`, `taxonomy`, `static`, `style`).
 - [ ] CPU tests pass; GPU claims name the hardware and revision.
 - [ ] No verification was weakened, skipped, or made optional to pass.
 - [ ] Public behavior changes are documented and, if breaking, called out.

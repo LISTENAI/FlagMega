@@ -65,7 +65,7 @@ def test_vectorized_cast_rejects_a_split_that_cuts_output_lane_groups():
 
 
 def test_repeated_axis_scales_by_complete_lane_product_not_intermediate_factors():
-    from flagmega.ir.ops.ftt.vectorized_cast import VectorizedCast
+    from flagmega.dialects.ftt.ops.vectorized_cast import VectorizedCast
 
     source = fm.Node(
         "value", "builtin.var", (),

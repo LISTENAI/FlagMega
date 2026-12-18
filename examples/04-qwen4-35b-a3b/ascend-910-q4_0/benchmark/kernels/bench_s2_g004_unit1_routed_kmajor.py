@@ -250,7 +250,7 @@ def schedules():
 
 def direct_launch(schedule, label, banks, inputs, result, weight_cache):
     import triton
-    from flagmega.codegen.triton import ascend_q4_0_routed as routed
+    from flagmega.runtime.backends.triton.kernels.ascend.c220 import q4_0_routed as routed
 
     part, kind = label.split("/")
     tile_n, tile_k, stages, splits, groups, encoding = schedule

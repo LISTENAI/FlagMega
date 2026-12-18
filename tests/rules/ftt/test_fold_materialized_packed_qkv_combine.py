@@ -4,11 +4,9 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.graph.matmul.packed_qkv_combine import (
-    fold_materialized_packed_qkv_parallel_linear_combine, )
-from flagmega.passes.rewriter import DataflowPass
-from flagmega.rules.ftt import (
-    fold_materialized_packed_qkv_parallel_linear_combine_rule, )
+from flagmega.passes.graph.matmul.combine_packed_qkv import fold_materialized_packed_qkv_parallel_linear_combine
+from flagmega.passes.core.rewriter import DataflowPass
+from flagmega.dialects.ftt.rules import fold_materialized_packed_qkv_parallel_linear_combine_rule
 
 
 def _materialized_module():

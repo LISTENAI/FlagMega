@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rank-zero values used for imported function arguments."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.ir.model import IRModule, IRType, Node, TensorType
+from flagmega.ir.core.model import IRModule, IRType, Node, TensorType
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -22,6 +22,8 @@ from flagmega.ir.ops.core import (
     display_name="ScalarConst",
 )
 class ScalarConst(OpDefinition):
+    pattern_type_parameter = "result_type"
+
     result_type = attribute_parameter(positional=True)
     value = attribute_parameter(positional=True)
 
@@ -56,13 +58,6 @@ class ScalarConst(OpDefinition):
                 "builtin.scalar_const requires one value and a rank-zero tensor type.",
                 node_id=node.id,
             )
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return context.torch.tensor(
-            node.attrs["value"], dtype=context.torch_dtype(node.type.dtype),
-            device=getattr(context, "device", None),
-        )
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

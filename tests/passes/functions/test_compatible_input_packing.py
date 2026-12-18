@@ -6,8 +6,8 @@ import pytest
 import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.functions.function_boundary_layout import propagate_function_boundary_layouts
-from flagmega.passes.functions.graph import function_nodes
+from flagmega.passes.functions.propagate_function_boundary_layout import propagate_function_boundary_layouts
+from flagmega.passes.functions.analysis.graph import function_nodes
 from tests.devices import requires_nvidia_sm90
 
 
@@ -86,7 +86,7 @@ def test_conflicting_physical_result_bindings_are_rejected():
     from types import SimpleNamespace
 
     from flagmega.errors import IRVerificationError
-    from flagmega.passes.tir.execution_functions import _nested_call
+    from flagmega.passes.tir.lowering.materialize_execution_functions import _nested_call
 
     record = SimpleNamespace(arguments=(), results=(("result", "first"), ("result", "second")))
     with pytest.raises(IRVerificationError, match="binds physical result.*different caller buffers"):

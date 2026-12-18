@@ -1,25 +1,11 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Shared-memory transport phase and progress-slot contracts."""
 
-from enum import IntEnum
 from math import gcd
 
-
-class PrefetchSlot(IntEnum):
-    NEXT_ROW = 0
-    ISSUED_ROW = 1
-    AVAILABLE_ROWS = 2
-    RELEASED_ROW = 3
-    RESERVED = 4
-    OBSERVED_ROW = 5
-    COMPLETED_ROWS = 6
-    WORKSPACE_ADDRESS = 8
-    CROSS_LAYER = 10
-    LOOKAHEAD_ROWS = 11
-    STREAM_ROW = 12
-    STREAM_EPOCH = 13
-
-
-PREFETCH_PROGRESS_SLOTS = {slot.name.lower(): int(slot) for slot in PrefetchSlot}
+from flagmega.abi.programs.prefetch import PREFETCH_PROGRESS_SLOTS as PREFETCH_PROGRESS_SLOTS
+from flagmega.abi.programs.prefetch import PrefetchSlot as PrefetchSlot
 
 
 def phase_alignment(row_stride_bytes: int) -> dict[str, int]:

@@ -4,23 +4,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from math import prod
-from typing import Any, Mapping
+from typing import Any
 
 from flagmega.ir.bufferization.alias import AliasInfo, AliasKind
 from flagmega.ir.bufferization.mem_span import MemSpan
 from flagmega.ir.bufferization.physical_buffer import PhysicalAllocation, PhysicalBuffer
-from flagmega.ir.dim_expr import DimensionLike
-from flagmega.ir.distributed_storage import DistributedBufferStorageKind
-from flagmega.ir.distributed_type import (
+from flagmega.ir.core.model import DistributedType, type_from_data
+from flagmega.ir.types import DataType, data_type_from_data, data_type_to_data
+from flagmega.ir.types.dim_expr import DimensionLike
+from flagmega.ir.types.distributed_storage import DistributedBufferStorageKind
+from flagmega.ir.types.distributed_type import (
     block_owner_count,
     is_component_shard_subview,
     local_shape,
     placement_owner_count,
 )
-from flagmega.ir.model import DistributedType, type_from_data
-from flagmega.ir.types import DataType, data_type_from_data, data_type_to_data
 
 
 @dataclass(frozen=True)
@@ -115,12 +116,17 @@ class BufferDescriptor:
             raise ValueError(
                 "Replicated-local storage requires a non-partial distributed tensor."
             )
-        if self.distributed_storage_kind is DistributedBufferStorageKind.EXCLUSIVE_LOCAL:
-            if self.distributed_type.exclusive is None or any(
-                not self.distributed_type.placement.is_physical_block_axis(axis)
-                for axis in self.distributed_type.exclusive.axes
-            ):
-                raise ValueError("Exclusive-local storage requires physical block E axes.")
+        if (
+            (self.distributed_storage_kind is DistributedBufferStorageKind.EXCLUSIVE_LOCAL)
+            and (
+                self.distributed_type.exclusive is None
+                or any(
+                    not self.distributed_type.placement.is_physical_block_axis(axis)
+                    for axis in self.distributed_type.exclusive.axes
+                )
+            )
+        ):
+            raise ValueError("Exclusive-local storage requires physical block E axes.")
         if self.distributed_backing_type is not None:
             backing = self.distributed_backing_type
             if self.distributed_storage_kind not in {

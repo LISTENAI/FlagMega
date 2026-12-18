@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Compile, verify, and profile the batch-one Q4_0 output projection."""
 
 import argparse
@@ -23,7 +25,7 @@ import torch
 import torch_npu
 
 from flagmega import ir
-from flagmega.ir.ops.math._quantized import native_linear
+from flagmega.ir.formats.quantized import native_linear
 from flagmega.runtime import load
 
 N, K = 248320, 2048
@@ -36,7 +38,7 @@ TARGET_LATENCY_MS = 0.6386
 SOTA_LATENCY_MS = 0.606681
 FILES = [
     "docs/reference/stages.md",
-    "src/flagmega/passes/tir/canonicalize_planar_q4_weights.py",
+    "src/flagmega/passes/tir/lowering/canonicalize_planar_q4_weights.py",
     "src/flagmega/targets/ascend/machine.py",
     "src/flagmega/codegen/triton/candidates/quantized/block_scaled.py",
     "src/flagmega/codegen/triton/implementation.py",

@@ -1,12 +1,14 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from tests.compiler_host import compiler_for_target
+
 import pytest
 
 from flagmega import ir
 from flagmega.compiler import Compiler
 from flagmega.evaluator import PagedAttentionStateConfig
-from flagmega.ir.execution_mesh import ExecutionMesh, node_execution_mesh
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, node_execution_mesh
 from flagmega.stages import _prepare_distribution
 from flagmega.targets import H800_SXM_132SM, RTX_5060TI_36SM, RTX_5090_170SM, NvidiaSm90Target
 
@@ -85,7 +87,7 @@ def test_shared_rope_stays_unfused():
 
 
 def test_single_owner_and_split_count_from_topology():
-    from flagmega.targets.nvidia.ops.attention.dsa_paged_attention import dsa_gqa_split_kv_geometry
+    from flagmega.codegen.triton.catalogs.attention.dsa_paged_attention import dsa_gqa_split_kv_geometry
 
     counts = []
     for topology in (RTX_5060TI_36SM, H800_SXM_132SM, RTX_5090_170SM):
@@ -99,8 +101,7 @@ def test_single_owner_and_split_count_from_topology():
         assert node_execution_mesh(_prepare_distribution(plain, target).node_map["attention"]) == (
             ExecutionMesh.fixed((1,), axes=("b",))
         )
-        compiler = Compiler()
-        compiler.target = target
+        compiler = compiler_for_target(target)
         definitions = compiler.compile(module).module.kernel_definitions
         definition = next(item for item in definitions if item.dispatch.semantic_op == "nn.dsa_paged_attention_gated")
         geometry = dsa_gqa_split_kv_geometry(
@@ -112,7 +113,7 @@ def test_single_owner_and_split_count_from_topology():
 
 
 def test_split_kv_respects_sm120_shared_memory():
-    from flagmega.targets.nvidia.ops.attention.dsa_paged_attention import dsa_gqa_split_kv_geometry
+    from flagmega.codegen.triton.catalogs.attention.dsa_paged_attention import dsa_gqa_split_kv_geometry
 
     geometry = dict(num_query_heads=16, num_kv_heads=2, head_dim=256, topk_width=2051, sm_count=36)
     assert dsa_gqa_split_kv_geometry(**geometry).tokens_per_split > 64

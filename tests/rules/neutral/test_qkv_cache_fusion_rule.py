@@ -7,7 +7,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.neutral.form_qkv_rope_with_cache import form_qkv_rope_with_cache_rule
+from flagmega.rules.neutral.fusion.form_qkv_rope_with_cache import form_qkv_rope_with_cache_rule
 from tests.passes.target_independent.test_form_qkv_rope_with_cache import QKVRoPERegion
 
 

@@ -5,7 +5,7 @@ import pytest
 
 from flagmega import ir
 from flagmega.evaluator import PagedAttentionStateConfig
-from flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+from flagmega.passes.tir.fusion.fuse_distributed_ops import fuse_distributed_ops
 
 
 class CacheFront(ir.Module):

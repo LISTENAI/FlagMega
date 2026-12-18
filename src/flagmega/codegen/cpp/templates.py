@@ -10,18 +10,18 @@ both trees. Only the file extension and template root differ.
 
 from __future__ import annotations
 
+import math
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-import re
-from typing import Mapping
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateError, pass_context
 
 from flagmega.codegen.categories import KERNEL_FAMILY_CATEGORIES
 from flagmega.codegen.cpp.expressions import cpp_scalar_type, translate
-from flagmega.errors import CodegenError
 from flagmega.codegen.cpp.fusion import elementwise_program, ordered_casts
-
+from flagmega.errors import CodegenError
 
 _SNAKE_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -164,7 +164,7 @@ def _float_literal(value: object) -> str:
     """
 
     number = float(value)
-    if number != number:
+    if math.isnan(number):
         return "__builtin_nanf(\"\")"
     if number == float("inf"):
         return "__builtin_inff()"

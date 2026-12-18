@@ -32,7 +32,7 @@ WARMUP = 30
 REPLAYS = 30
 DEVICE = "npu:0"
 BOUNDARY = "sum of SwiGLU and inject msprof task durations per batch-one NPUGraph replay"
-HELPER_MODULE = "flagmega.codegen.triton.renderers.quantized.ascend_shared_expert_planar"
+HELPER_MODULE = "flagmega.runtime.backends.triton.kernels.ascend.c220.shared_expert_planar"
 HELPER_FILE = "ascend_shared_expert_planar.py"
 OPS = {
     "swiglu_block_scaled_matmul": "swiglu_block_scaled_matmul",
@@ -345,7 +345,7 @@ def main():
     evidence = Path(mkdtemp(prefix="shared-router-", dir=job))
     weights = fixture(evidence)
     if args.build_baseline:
-        import flagmega.codegen.triton.renderers.quantized.ascend_shared_expert_planar as helper
+        import flagmega.runtime.backends.triton.kernels.ascend.c220.shared_expert_planar as helper
 
         artifact, _, _ = build(evidence, "baseline")
         copyfile(helper.__file__, evidence / HELPER_FILE)
@@ -426,11 +426,11 @@ def main():
         "inject_tile_n": inject_tile,
         "artifact": str(candidate), "baseline_artifact": str(artifacts["baseline"]),
         "files": [
-            "src/flagmega/passes/tir/canonicalize_planar_q4_weights.py",
-            "src/flagmega/codegen/triton/renderers/quantized/ascend_shared_expert_planar.py",
-            "src/flagmega/codegen/triton/renderers/quantized/swiglu_block_scaled_matmul_renderer.py",
+            "src/flagmega/passes/tir/lowering/canonicalize_planar_q4_weights.py",
+            "src/flagmega/runtime/backends/triton/kernels/ascend/c220/shared_expert_planar.py",
+            "src/flagmega/codegen/triton/renderers/quantized/block_fp8/swiglu.py",
             "src/flagmega/codegen/triton/kernels/quantized/swiglu_block_scaled_matmul/platforms/ascend/c220/q4_0_planar.py.jinja",
-            "src/flagmega/codegen/triton/renderers/residual/gated_residual_inject_renderer.py",
+            "src/flagmega/codegen/triton/renderers/residual/gated_residual_inject.py",
             "src/flagmega/codegen/triton/kernels/residual/gated_residual_inject/platforms/ascend/c220/q4_0_planar.py.jinja",
             "src/flagmega/codegen/triton/candidates/quantized/swiglu_block_scaled_matmul.py",
             "src/flagmega/codegen/triton/programs/kernel_programs.py",

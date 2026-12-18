@@ -255,7 +255,8 @@ verify_rdata(root, reuse_source_proofs=True)
 
 def test_runtime_maps_a_proven_source_and_still_audits_its_physical_chunks(tmp_path, monkeypatch):
     import torch
-    import flagmega.runtime.module as runtime
+    from flagmega.runtime.programs import call_graph_runtime
+    from flagmega.runtime.backends.triton.runtime import TritonCallGraphRuntime
     from flagmega.artifacts import rdata
 
     module, assets, index = snapshot(tmp_path, monkeypatch)
@@ -271,8 +272,9 @@ def test_runtime_maps_a_proven_source_and_still_audits_its_physical_chunks(tmp_p
 
     monkeypatch.setattr(source_layout, "hash_file", repeated_source_hash)
     monkeypatch.setattr(rdata, "_verify_chunk_hashes", fresh_chunks)
-    monkeypatch.setattr(runtime, "_runtime_chip_index", lambda _count: 0)
-    instance = SimpleNamespace(artifact=assets.parent, manifest={"rdata": index}, ir_module=module, codegen={})
-    result = runtime.GeneratedTirCallGraphModule._load_rdata(instance, torch, "cpu", index["segment_nbytes"])
+    monkeypatch.setattr(call_graph_runtime, "_runtime_chip_index", lambda _count: 0)
+    instance = TritonCallGraphRuntime.__new__(TritonCallGraphRuntime)
+    instance.artifact, instance.manifest, instance.ir_module, instance.codegen = assets.parent, {"rdata": index}, module, {}
+    result = instance._load_rdata(torch, "cpu", index["segment_nbytes"])
     assert result.numel() == index["segment_nbytes"]
     assert chunks == [0]

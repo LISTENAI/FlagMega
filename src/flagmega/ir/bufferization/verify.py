@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Mapping
+from collections.abc import Mapping
 from weakref import ReferenceType, ref
 
 from flagmega.errors import IRVerificationError
@@ -12,23 +12,14 @@ from flagmega.ir.bufferization.mem_span import MemSpan
 from flagmega.ir.bufferization.memory import AllocationStrategy, MemoryAllocationScope, MemorySharingScope, MemorySpace
 from flagmega.ir.bufferization.memory_pool import ExpertBank
 from flagmega.ir.bufferization.physical_buffer import PhysicalBuffer
-from flagmega.ir.distributed_storage import DistributedBufferStorageKind
-from flagmega.ir.dim_expr import DimExpr, DimVar
-from flagmega.ir.types import DType
 from flagmega.ir.bufferization.plan import (
     BUFFER_PLAN_SCHEMA,
-    LEGACY_BUFFER_PLAN_SCHEMA,
     BufferPlan,
 )
-from flagmega.ir.model import (
-    DistributedType,
-    IRModule,
-    NoneType,
-    RefType,
-    TensorType,
-    TupleType,
-)
-
+from flagmega.ir.core.model import DistributedType, IRModule, NoneType, RefType, TensorType, TupleType
+from flagmega.ir.types import DType
+from flagmega.ir.types.dim_expr import DimExpr, DimVar
+from flagmega.ir.types.distributed_storage import DistributedBufferStorageKind
 
 _MEMORY_SPACE_METADATA = "bufferization.memory_space"
 _VERIFIED_BUFFER_PLANS: dict[int, tuple[ReferenceType[IRModule], BufferPlan]] = {}
@@ -103,56 +94,178 @@ def verify_buffer_plan(module: IRModule) -> BufferPlan:
             f"bufferized TIR requires {BUFFER_PLAN_SCHEMA} metadata.",
             stage=module.stage,
         )
-    if data.get("schema") not in {BUFFER_PLAN_SCHEMA, LEGACY_BUFFER_PLAN_SCHEMA}:
+    if data.get("schema") != BUFFER_PLAN_SCHEMA:
         raise IRVerificationError(
-            f"bufferized TIR requires {BUFFER_PLAN_SCHEMA} metadata; "
-            f"{LEGACY_BUFFER_PLAN_SCHEMA} is accepted for resume.",
+            f"bufferized TIR requires {BUFFER_PLAN_SCHEMA} metadata.",
             stage=module.stage,
         )
     plan = _parse_buffer_plan(data)
     buffers = plan.buffer_map
     physical_buffers = plan.physical_buffer_map
     functions = plan.function_map
-    spaces = {value.name: value for value in plan.memory_spaces}
-    if len(spaces) != len(plan.memory_spaces):
-        raise IRVerificationError(
-            "Buffer plan memory-space identities must be unique.",
-            stage=module.stage,
-        )
-    workspace_space = plan.workspace_memory_space
-    if (
-        not workspace_space.supports_lifetime_reuse
-        or workspace_space.allocation_scope.value != "function"
-        or workspace_space.kind == "shared"
-    ):
-        raise IRVerificationError(
-            f"Default workspace {workspace_space.name!r} must be a non-shared "
-            "function-scoped lifetime-managed memory space."
-        )
-    if len(buffers) != len(plan.buffers):
-        raise IRVerificationError("Buffer plan logical ids must be unique.", stage=module.stage)
-    if len(physical_buffers) != len(plan.physical_buffers):
-        raise IRVerificationError("Buffer plan physical ids must be unique.", stage=module.stage)
-    if len(functions) != len(plan.functions) or set(functions) != set(module.function_map):
-        raise IRVerificationError(
-            "Buffer plan must contain exactly one ABI for every IR function.", stage=module.stage
-        )
-    call_ids = [call.call for function in plan.functions for call in function.calls]
-    if len(call_ids) != len(set(call_ids)):
-        raise IRVerificationError("Call buffer ABI ids must be unique.", stage=module.stage)
-    kernel_call_ids = [
-        call.call for function in plan.functions for call in function.kernel_calls
-    ]
-    if len(kernel_call_ids) != len(set(kernel_call_ids)):
-        raise IRVerificationError("Kernel-call workspace ABI ids must be unique.", stage=module.stage)
-    expected_allocator = {"optimized": "ortools-cp-sat/no-overlap-2d", "fast": "first-fit/lifetime"}
-    if plan.optimization_level not in expected_allocator:
-        raise IRVerificationError(f"Unsupported buffer optimization level {plan.optimization_level!r}.")
-    if plan.allocator != expected_allocator[plan.optimization_level]:
-        raise IRVerificationError(f"Unsupported buffer allocator {plan.allocator!r}.")
-    if any(record.allocator != plan.allocator for record in plan.allocation_records):
-        raise IRVerificationError("Buffer allocation records do not match the selected allocator.")
+    spaces = _verify_plan_metadata(module, plan, buffers, physical_buffers, functions)
 
+    _verify_physical_allocations(module, plan, spaces, functions)
+
+    _verify_buffer_descriptors(module, plan, spaces, buffers, functions, physical_buffers)
+
+    _verify_nonoverlap(plan)
+    _verify_function_abis(module, plan)
+    _verify_prim_function_abis(module, plan)
+    _verify_prim_function_shared_workspaces(module, plan)
+    _verify_entry_storage(module, plan, buffers, functions)
+
+    _verify_expert_bank(module, plan)
+    def discard(reference: ReferenceType[IRModule], *, key: int = identity) -> None:
+        current = _VERIFIED_BUFFER_PLANS.get(key)
+        if current is not None and current[0] is reference:
+            _VERIFIED_BUFFER_PLANS.pop(key, None)
+
+    _VERIFIED_BUFFER_PLANS[identity] = (ref(module, discard), plan)
+    return plan
+
+
+def _verify_entry_storage(module, plan, buffers, functions):
+    _verify_bindings(plan.entry_inputs, buffers, "entry input")
+    _verify_bindings(plan.entry_outputs, buffers, "entry output")
+    entry_pool = functions[module.entry].memory_pool_map.get(plan.default_workspace)
+    if entry_pool is None:
+        raise IRVerificationError(
+            f"Entry function has no default {plan.default_workspace!r} memory pool."
+        )
+    if plan.workspace_bytes != entry_pool.scope_bytes:
+        raise IRVerificationError("Module workspace size must equal the entry function workspace.")
+    if plan.alignment != entry_pool.alignment:
+        raise IRVerificationError("Module workspace alignment must equal the entry function ABI.")
+    rdata_end = max((
+        value.offset + value.nbytes for value in plan.physical_buffers
+        if value.memory_space == "rdata"
+    ), default=0)
+    if rdata_end > plan.rdata_bytes:
+        raise IRVerificationError("Readonly allocations exceed the declared rdata image.")
+
+
+def _verify_buffer_descriptors(module, plan, spaces, buffers, functions, physical_buffers):
+    scope_values = {}
+    for descriptor in plan.buffers:
+        span = descriptor.mem_span
+        _verify_offset_bindings(descriptor, buffers, functions, scope_values)
+        if span.start.minimum is None or span.start.minimum < 0:
+            raise IRVerificationError(f"Buffer {descriptor.id!r} has invalid physical bounds.")
+        if span.size.minimum is None or span.size.minimum < 0:
+            raise IRVerificationError(f"Buffer {descriptor.id!r} has invalid physical size.")
+        if descriptor.alignment <= 0:
+            raise IRVerificationError(f"Buffer {descriptor.id!r} is not aligned.")
+        allocation = physical_buffers.get(span.buffer.id)
+        if allocation is None:
+            raise IRVerificationError(
+                f"Buffer {descriptor.id!r} references missing PhysicalBuffer {span.buffer.id!r}."
+            )
+        if allocation != span.buffer:
+            raise IRVerificationError(
+                f"Buffer {descriptor.id!r} does not reference the canonical PhysicalBuffer object."
+            )
+        if span.absolute_start.is_fixed and span.absolute_start.fixed_value % descriptor.alignment:
+            raise IRVerificationError(f"Buffer {descriptor.id!r} is not aligned.")
+        if not span.is_within(MemSpan(allocation)):
+            raise IRVerificationError(
+                f"Buffer {descriptor.id!r} MemSpan exceeds PhysicalBuffer {allocation.id!r}."
+            )
+        _verify_buffer_placement(module, descriptor, allocation, spaces)
+
+        if descriptor.alias is not None:
+            try:
+                source = buffers[descriptor.alias.source]
+            except KeyError as error:
+                raise IRVerificationError(
+                    f"Buffer {descriptor.id!r} aliases missing {descriptor.alias.source!r}."
+                ) from error
+            if descriptor.alias.kind.value in {"identity", "inplace", "parameter", "result"}:
+                valid_alias = span.must_alias(source.mem_span)
+            else:
+                valid_alias = span.is_within(source.mem_span)
+            if not valid_alias:
+                raise IRVerificationError(
+                    f"Alias {descriptor.id!r} has an invalid MemSpan relative to {source.id!r}."
+                )
+            if (descriptor.distributed_storage_kind in {
+                        DistributedBufferStorageKind.COMPACT_PER_OWNER,
+                        DistributedBufferStorageKind.COMPACT_PER_CHIP,
+                    }
+                    and source.distributed_storage_kind in {
+                        DistributedBufferStorageKind.COMPACT_PER_OWNER,
+                        DistributedBufferStorageKind.COMPACT_PER_CHIP,
+                    }
+                    and descriptor.component_stride_bytes != source.component_stride_bytes):
+                raise IRVerificationError(f"Alias {descriptor.id!r} changes its source owner stride.")
+        group = (descriptor.rdata_group, descriptor.group_index, descriptor.group_count)
+        if any(value is not None for value in group) and not (
+            descriptor.storage == "rdata"
+            and descriptor.rdata_group is not None
+            and descriptor.group_index is not None
+            and descriptor.group_count is not None
+            and 0 <= descriptor.group_index < descriptor.group_count
+        ):
+            raise IRVerificationError(f"Buffer {descriptor.id!r} has an invalid rdata group.")
+
+
+def _verify_buffer_placement(module, descriptor, allocation, spaces):
+    if (
+        descriptor.distributed_storage_kind
+        is DistributedBufferStorageKind.REPLICATED_LOCAL
+    ):
+        space = spaces.get(allocation.memory_space)
+        if (
+            space is None
+            or space.sharing_scope is not MemorySharingScope.BLOCK
+            or space.allocation_scope.value != "function"
+            or space.kind == "shared"
+        ):
+            raise IRVerificationError(
+                f"Replicated-local buffer {descriptor.id!r} requires a "
+                "non-shared function-scoped block pool."
+            )
+    if descriptor.distributed_storage_kind is DistributedBufferStorageKind.EXCLUSIVE_LOCAL:
+        space = spaces.get(allocation.memory_space)
+        if (
+            space is None
+            or space.sharing_scope is not MemorySharingScope.BLOCK
+            or space.allocation_scope.value != "function"
+            or space.kind == "shared"
+        ):
+            raise IRVerificationError(
+                f"Exclusive-local buffer {descriptor.id!r} requires a "
+                "non-shared function-scoped block pool."
+            )
+    if (
+        descriptor.storage in spaces
+        and spaces[descriptor.storage].allocation_scope.value != "external"
+    ):
+        expected = descriptor.storage
+        if allocation.memory_space != expected:
+            raise IRVerificationError(
+                f"Buffer {descriptor.id!r} uses {allocation.memory_space!r}, expected {expected!r}."
+            )
+    elif (allocation.memory_space not in spaces or
+          spaces[allocation.memory_space].allocation_scope.value != "external"):
+        raise IRVerificationError(
+            f"External buffer {descriptor.id!r} uses non-external PhysicalBuffer {allocation.id!r}."
+        )
+    source = module.node_map.get(descriptor.source_node)
+    requested = None if source is None else source.metadata.get("bufferization.external_memory_space")
+    if (
+        spaces[allocation.memory_space].allocation_scope.value == "external"
+        and allocation.memory_space != "external"
+        and descriptor.alias is None
+        and requested != allocation.memory_space
+    ):
+        raise IRVerificationError("A distinct external parameter space requires an explicit source contract.")
+    if requested is not None and (allocation.memory_space != requested or
+                                 spaces[allocation.memory_space].allocation_scope.value != "external"):
+        raise IRVerificationError("External parameter memory space differs from its source contract.")
+
+
+def _verify_physical_allocations(module, plan, spaces, functions):
     for allocation in plan.physical_buffers:
         try:
             space = spaces[allocation.memory_space]
@@ -198,144 +311,48 @@ def verify_buffer_plan(module: IRModule) -> BufferPlan:
                 f"Shared allocation {allocation.id!r} has no valid PrimFunction lifetime."
             )
 
-    scope_values = {}
-    for descriptor in plan.buffers:
-        span = descriptor.mem_span
-        _verify_offset_bindings(descriptor, buffers, functions, scope_values)
-        if span.start.minimum is None or span.start.minimum < 0:
-            raise IRVerificationError(f"Buffer {descriptor.id!r} has invalid physical bounds.")
-        if span.size.minimum is None or span.size.minimum < 0:
-            raise IRVerificationError(f"Buffer {descriptor.id!r} has invalid physical size.")
-        if descriptor.alignment <= 0:
-            raise IRVerificationError(f"Buffer {descriptor.id!r} is not aligned.")
-        allocation = physical_buffers.get(span.buffer.id)
-        if allocation is None:
-            raise IRVerificationError(
-                f"Buffer {descriptor.id!r} references missing PhysicalBuffer {span.buffer.id!r}."
-            )
-        if allocation != span.buffer:
-            raise IRVerificationError(
-                f"Buffer {descriptor.id!r} does not reference the canonical PhysicalBuffer object."
-            )
-        if span.absolute_start.is_fixed and span.absolute_start.fixed_value % descriptor.alignment:
-            raise IRVerificationError(f"Buffer {descriptor.id!r} is not aligned.")
-        if not span.is_within(MemSpan(allocation)):
-            raise IRVerificationError(
-                f"Buffer {descriptor.id!r} MemSpan exceeds PhysicalBuffer {allocation.id!r}."
-            )
-        if (
-            descriptor.distributed_storage_kind
-            is DistributedBufferStorageKind.REPLICATED_LOCAL
-        ):
-            space = spaces.get(allocation.memory_space)
-            if (
-                space is None
-                or space.sharing_scope is not MemorySharingScope.BLOCK
-                or space.allocation_scope.value != "function"
-                or space.kind == "shared"
-            ):
-                raise IRVerificationError(
-                    f"Replicated-local buffer {descriptor.id!r} requires a "
-                    "non-shared function-scoped block pool."
-                )
-        if descriptor.distributed_storage_kind is DistributedBufferStorageKind.EXCLUSIVE_LOCAL:
-            space = spaces.get(allocation.memory_space)
-            if (
-                space is None
-                or space.sharing_scope is not MemorySharingScope.BLOCK
-                or space.allocation_scope.value != "function"
-                or space.kind == "shared"
-            ):
-                raise IRVerificationError(
-                    f"Exclusive-local buffer {descriptor.id!r} requires a "
-                    "non-shared function-scoped block pool."
-                )
-        if (
-            descriptor.storage in spaces
-            and spaces[descriptor.storage].allocation_scope.value != "external"
-        ):
-            expected = descriptor.storage
-            if allocation.memory_space != expected:
-                raise IRVerificationError(
-                    f"Buffer {descriptor.id!r} uses {allocation.memory_space!r}, expected {expected!r}."
-                )
-        elif (allocation.memory_space not in spaces or
-              spaces[allocation.memory_space].allocation_scope.value != "external"):
-            raise IRVerificationError(
-                f"External buffer {descriptor.id!r} uses non-external PhysicalBuffer {allocation.id!r}."
-            )
-        source = module.node_map.get(descriptor.source_node)
-        requested = None if source is None else source.metadata.get("bufferization.external_memory_space")
-        if (spaces[allocation.memory_space].allocation_scope.value == "external" and allocation.memory_space != "external"
-                and descriptor.alias is None and requested != allocation.memory_space):
-            raise IRVerificationError("A distinct external parameter space requires an explicit source contract.")
-        if requested is not None and (allocation.memory_space != requested or
-                                     spaces[allocation.memory_space].allocation_scope.value != "external"):
-            raise IRVerificationError("External parameter memory space differs from its source contract.")
-        if descriptor.alias is not None:
-            try:
-                source = buffers[descriptor.alias.source]
-            except KeyError as error:
-                raise IRVerificationError(
-                    f"Buffer {descriptor.id!r} aliases missing {descriptor.alias.source!r}."
-                ) from error
-            if descriptor.alias.kind.value in {"identity", "inplace", "parameter", "result"}:
-                valid_alias = span.must_alias(source.mem_span)
-            else:
-                valid_alias = span.is_within(source.mem_span)
-            if not valid_alias:
-                raise IRVerificationError(
-                    f"Alias {descriptor.id!r} has an invalid MemSpan relative to {source.id!r}."
-                )
-            if (descriptor.distributed_storage_kind in {
-                        DistributedBufferStorageKind.COMPACT_PER_OWNER,
-                        DistributedBufferStorageKind.COMPACT_PER_CHIP,
-                    }
-                    and source.distributed_storage_kind in {
-                        DistributedBufferStorageKind.COMPACT_PER_OWNER,
-                        DistributedBufferStorageKind.COMPACT_PER_CHIP,
-                    }
-                    and descriptor.component_stride_bytes != source.component_stride_bytes):
-                raise IRVerificationError(f"Alias {descriptor.id!r} changes its source owner stride.")
-        group = (descriptor.rdata_group, descriptor.group_index, descriptor.group_count)
-        if any(value is not None for value in group) and not (
-            descriptor.storage == "rdata"
-            and descriptor.rdata_group is not None
-            and descriptor.group_index is not None
-            and descriptor.group_count is not None
-            and 0 <= descriptor.group_index < descriptor.group_count
-        ):
-            raise IRVerificationError(f"Buffer {descriptor.id!r} has an invalid rdata group.")
 
-    _verify_nonoverlap(plan)
-    _verify_function_abis(module, plan)
-    _verify_prim_function_abis(module, plan)
-    _verify_prim_function_shared_workspaces(module, plan)
-    _verify_bindings(plan.entry_inputs, buffers, "entry input")
-    _verify_bindings(plan.entry_outputs, buffers, "entry output")
-    entry_pool = functions[module.entry].memory_pool_map.get(plan.default_workspace)
-    if entry_pool is None:
+def _verify_plan_metadata(module, plan, buffers, physical_buffers, functions):
+    spaces = {value.name: value for value in plan.memory_spaces}
+    if len(spaces) != len(plan.memory_spaces):
         raise IRVerificationError(
-            f"Entry function has no default {plan.default_workspace!r} memory pool."
+            "Buffer plan memory-space identities must be unique.",
+            stage=module.stage,
         )
-    if plan.workspace_bytes != entry_pool.scope_bytes:
-        raise IRVerificationError("Module workspace size must equal the entry function workspace.")
-    if plan.alignment != entry_pool.alignment:
-        raise IRVerificationError("Module workspace alignment must equal the entry function ABI.")
-    rdata_end = max((
-        value.offset + value.nbytes for value in plan.physical_buffers
-        if value.memory_space == "rdata"
-    ), default=0)
-    if rdata_end > plan.rdata_bytes:
-        raise IRVerificationError("Readonly allocations exceed the declared rdata image.")
-    _verify_expert_bank(module, plan)
-    def discard(reference: ReferenceType[IRModule], *, key: int = identity) -> None:
-        current = _VERIFIED_BUFFER_PLANS.get(key)
-        if current is not None and current[0] is reference:
-            _VERIFIED_BUFFER_PLANS.pop(key, None)
-
-    _VERIFIED_BUFFER_PLANS[identity] = (ref(module, discard), plan)
-    return plan
+    workspace_space = plan.workspace_memory_space
+    if (
+        not workspace_space.supports_lifetime_reuse
+        or workspace_space.allocation_scope.value != "function"
+        or workspace_space.kind == "shared"
+    ):
+        raise IRVerificationError(
+            f"Default workspace {workspace_space.name!r} must be a non-shared "
+            "function-scoped lifetime-managed memory space."
+        )
+    if len(buffers) != len(plan.buffers):
+        raise IRVerificationError("Buffer plan logical ids must be unique.", stage=module.stage)
+    if len(physical_buffers) != len(plan.physical_buffers):
+        raise IRVerificationError("Buffer plan physical ids must be unique.", stage=module.stage)
+    if len(functions) != len(plan.functions) or set(functions) != set(module.function_map):
+        raise IRVerificationError(
+            "Buffer plan must contain exactly one ABI for every IR function.", stage=module.stage
+        )
+    call_ids = [call.call for function in plan.functions for call in function.calls]
+    if len(call_ids) != len(set(call_ids)):
+        raise IRVerificationError("Call buffer ABI ids must be unique.", stage=module.stage)
+    kernel_call_ids = [
+        call.call for function in plan.functions for call in function.kernel_calls
+    ]
+    if len(kernel_call_ids) != len(set(kernel_call_ids)):
+        raise IRVerificationError("Kernel-call workspace ABI ids must be unique.", stage=module.stage)
+    expected_allocator = {"optimized": "ortools-cp-sat/no-overlap-2d", "fast": "first-fit/lifetime"}
+    if plan.optimization_level not in expected_allocator:
+        raise IRVerificationError(f"Unsupported buffer optimization level {plan.optimization_level!r}.")
+    if plan.allocator != expected_allocator[plan.optimization_level]:
+        raise IRVerificationError(f"Unsupported buffer allocator {plan.allocator!r}.")
+    if any(record.allocator != plan.allocator for record in plan.allocation_records):
+        raise IRVerificationError("Buffer allocation records do not match the selected allocator.")
+    return spaces
 
 
 def _verify_expert_bank(module, plan):
@@ -378,7 +395,7 @@ def _verify_expert_bank(module, plan):
                 or (buffer.alias is not None and (root.name == "stage_base"
                     or buffer.alias.kind.value != "view"))):
             raise IRVerificationError(f"Expert bank buffer {buffer.id!r} is not a full typed root.")
-    from flagmega.passes.tir.bufferize.completion_lifetimes import expert_bank_epochs
+    from flagmega.ir.bufferization.contracts import expert_bank_epochs
 
     epochs = expert_bank_epochs(module, plan)
     if epochs != plan.expert_bank_epochs:
@@ -440,37 +457,8 @@ def _verify_function_abis(module: IRModule, plan: BufferPlan) -> None:
         _verify_typed_bindings(module, abi.parameters, buffers, f"@{function.name} parameter")
         _verify_typed_bindings(module, abi.outputs, buffers, f"@{function.name} result")
         _verify_typed_bindings(module, abi.values, buffers, f"@{function.name} value")
-        values = dict(abi.values)
-        for node_id, buffer_ids in abi.values:
-            node = module.node_map[node_id]
-            if node.op != "tir.buffer_subspan":
-                continue
-            from flagmega.ir.ops.tir.buffer_subspan import dense_subspan_offset
+        _verify_function_subspans(module, function, abi, buffers)
 
-            [view_id] = buffer_ids
-            [parent_id] = values[node.inputs[0]]
-            view, parent = buffers[view_id], buffers[parent_id]
-            offset = dense_subspan_offset(parent.component_shape, view.component_shape, node.attrs["offsets"],
-                                           parent.dtype.itemsize)
-            if (view.alias_of != parent_id or view.physical_id != parent.physical_id
-                    or view.distributed_storage_kind != parent.distributed_storage_kind
-                    or not view.mem_span.start.equivalent(parent.mem_span.start + offset)
-                    or view.component_stride_bytes != parent.component_stride_bytes):
-                raise IRVerificationError(f"Tensor subspan {node_id!r} does not match its source storage interval.")
-        parameter_spans = {
-            buffers[value].physical_id: buffers[value].mem_span
-            for _, values in abi.parameters
-            for value in values
-        }
-        for node_id, values in abi.outputs:
-            for value, is_reference in zip(values, _reference_leaf_flags(module.node_map[node_id].type), strict=True):
-                span = buffers[value].mem_span
-                parent = parameter_spans.get(span.buffer.id)
-                if parent is not None and not span.must_alias(parent):
-                    raise IRVerificationError(
-                        f"@{function.name} {'reference' if is_reference else 'tensor'} subspan result {value!r} "
-                        "cannot be represented by the identity-only "
-                        "result alias ABI. Consume the view within its function or pass it as an argument.")
         _verify_explicit_memory_placements(module, plan, abi.values)
         _verify_inplace_memory_domains(module, plan, abi.values)
         if len(dict(abi.values)) != len(abi.values):
@@ -484,66 +472,8 @@ def _verify_function_abis(module: IRModule, plan: BufferPlan) -> None:
             raise IRVerificationError(
                 f"@{function.name} kernel-call workspace ABIs are missing or out of order."
             )
-        listed_allocations = tuple(
-            allocation
-            for pool in abi.memory_pools
-            for allocation in pool.allocations
-        )
-        if len(set(listed_allocations)) != len(listed_allocations):
-            raise IRVerificationError(
-                f"@{function.name} lists one PhysicalBuffer in multiple memory pools."
-            )
-        expected_allocations = {
-            allocation.id
-            for allocation in plan.physical_buffers
-            if allocation.function == function.name
-            and plan.memory_space_map[allocation.memory_space].allocation_scope.value
-            == "function"
-            and plan.memory_space_map[allocation.memory_space].kind != "shared"
-        }
-        if set(listed_allocations) != expected_allocations:
-            raise IRVerificationError(
-                f"@{function.name} memory-pool allocation closure differs from its "
-                "PhysicalBuffers."
-            )
-        for pool in abi.memory_pools:
-            space = plan.memory_space_map.get(pool.memory_space)
-            if (
-                space is None
-                or space.allocation_scope.value != "function"
-                or space.kind == "shared"
-            ):
-                raise IRVerificationError(
-                    f"@{function.name} pool {pool.memory_space!r} is not a "
-                    "function-scoped runtime memory space."
-                )
-            for allocation_id in pool.allocations:
-                allocation = allocations.get(allocation_id)
-                if (
-                    allocation is None
-                    or allocation.function != function.name
-                    or allocation.memory_space != pool.memory_space
-                ):
-                    raise IRVerificationError(
-                        f"@{function.name} pool {pool.memory_space!r} references "
-                        f"invalid allocation {allocation_id!r}."
-                    )
-                if allocation.offset + allocation.nbytes > pool.scope_bytes:
-                    raise IRVerificationError(
-                        f"@{function.name} allocation {allocation_id!r} exceeds "
-                        f"its {pool.memory_space!r} pool."
-                    )
-                if allocation.alignment > pool.alignment:
-                    raise IRVerificationError(
-                        f"@{function.name} allocation {allocation_id!r} exceeds "
-                        f"its {pool.memory_space!r} base alignment."
-                    )
-        for allocation_id in listed_allocations:
-            allocation = allocations.get(allocation_id)
-            if allocation is None or allocation.function != function.name:
-                raise IRVerificationError(
-                    f"@{function.name} references invalid allocation {allocation_id!r}."
-                )
+        _verify_function_pools(plan, function, abi, allocations)
+
         for result, parameter in abi.result_aliases:
             parameter_ids = {value for _, values in abi.parameters for value in values}
             result_ids = {value for _, values in abi.outputs for value in values}
@@ -551,103 +481,211 @@ def _verify_function_abis(module: IRModule, plan: BufferPlan) -> None:
                 raise IRVerificationError(f"@{function.name} result alias references a missing buffer.")
             if not buffers[result].mem_span.must_alias(buffers[parameter].mem_span):
                 raise IRVerificationError(f"@{function.name} result alias has a different MemSpan.")
-        for call in abi.calls:
-            if call.caller != function.name or call.callee not in plan.function_map:
-                raise IRVerificationError(f"Call ABI {call.call!r} has invalid ownership.")
-            callee = plan.function_map[call.callee]
-            expected_arguments = tuple(
-                value for _, values in callee.parameters for value in values
+        _verify_function_calls(module, plan, function, abi, buffers, allocations)
+
+
+def _verify_function_calls(module, plan, function, abi, buffers, allocations):
+    from flagmega.ir.tir import kernel_dispatch_for_call
+
+    for call in abi.calls:
+        if call.caller != function.name or call.callee not in plan.function_map:
+            raise IRVerificationError(f"Call ABI {call.call!r} has invalid ownership.")
+        callee = plan.function_map[call.callee]
+        expected_arguments = tuple(
+            value for _, values in callee.parameters for value in values
+        )
+        expected_results = tuple(
+            value for _, values in callee.outputs for value in values
+        )
+        if tuple(formal for formal, _ in call.arguments) != expected_arguments:
+            raise IRVerificationError(f"Call {call.call!r} formal argument ABI is out of order.")
+        if tuple(formal for formal, _ in call.results) != expected_results:
+            raise IRVerificationError(f"Call {call.call!r} formal result ABI is out of order.")
+        expected_pools = {
+            pool.memory_space: pool
+            for pool in callee.memory_pools
+            if pool.requires_binding
+        }
+        if set(call.memory_pool_map) != set(expected_pools):
+            raise IRVerificationError(
+                f"Call {call.call!r} memory-pool frame set differs from @{call.callee}."
             )
-            expected_results = tuple(
-                value for _, values in callee.outputs for value in values
+        _verify_call_frames(call, function, allocations, expected_pools)
+
+        bound_spans = {}
+        for formal, actual in (*call.arguments, *call.results):
+            if formal not in buffers or actual not in buffers:
+                raise IRVerificationError(f"Call {call.call!r} binding references a missing buffer.")
+            formal_span = buffers[formal].mem_span
+            actual_span = buffers[actual].mem_span
+            aliases = bound_spans.setdefault(formal_span.buffer.id, [])
+            for previous_formal, previous_actual in aliases:
+                if formal_span.must_alias(previous_formal) and not actual_span.must_alias(previous_actual):
+                    raise IRVerificationError(
+                        f"Call {call.call!r} binds aliased callee spans to different caller spans."
+                    )
+            aliases.append((formal_span, actual_span))
+    for call in abi.kernel_calls:
+        node = module.node_map[call.call]
+        dispatch = kernel_dispatch_for_call(module, node)
+        if (
+            call.caller != function.name
+            or dispatch is None
+            or call.callee != str(node.attrs.get("callee", ""))
+        ):
+            raise IRVerificationError(
+                f"Kernel call workspace ABI {call.call!r} has invalid ownership."
             )
-            if tuple(formal for formal, _ in call.arguments) != expected_arguments:
-                raise IRVerificationError(f"Call {call.call!r} formal argument ABI is out of order.")
-            if tuple(formal for formal, _ in call.results) != expected_results:
-                raise IRVerificationError(f"Call {call.call!r} formal result ABI is out of order.")
-            expected_pools = {
-                pool.memory_space: pool
-                for pool in callee.memory_pools
-                if pool.requires_binding
-            }
-            if set(call.memory_pool_map) != set(expected_pools):
-                raise IRVerificationError(
-                    f"Call {call.call!r} memory-pool frame set differs from @{call.callee}."
-                )
-            for memory_space, pool in call.memory_pool_map.items():
-                callee_pool = expected_pools[memory_space]
-                if pool.scope_bytes != callee_pool.scope_bytes:
-                    raise IRVerificationError(
-                        f"Call {call.call!r} has the wrong {memory_space!r} frame size."
-                    )
-                if pool.allocation is None:
-                    raise IRVerificationError(
-                        f"Call {call.call!r} is missing its {memory_space!r} frame."
-                    )
-                allocation = allocations.get(pool.allocation)
-                if (
-                    allocation is None
-                    or allocation.role not in {"call_workspace", "call_memory_pool"}
-                    or allocation.function != function.name
-                    or allocation.memory_space != memory_space
-                    or allocation.nbytes != pool.scope_bytes
-                ):
-                    raise IRVerificationError(
-                        f"Call {call.call!r} has an invalid {memory_space!r} frame."
-                    )
-                if pool.offset != allocation.offset:
-                    raise IRVerificationError(
-                        f"Call {call.call!r} {memory_space!r} frame offset is inconsistent."
-                    )
-            bound_spans = {}
-            for formal, actual in (*call.arguments, *call.results):
-                if formal not in buffers or actual not in buffers:
-                    raise IRVerificationError(f"Call {call.call!r} binding references a missing buffer.")
-                formal_span = buffers[formal].mem_span
-                actual_span = buffers[actual].mem_span
-                aliases = bound_spans.setdefault(formal_span.buffer.id, [])
-                for previous_formal, previous_actual in aliases:
-                    if formal_span.must_alias(previous_formal) and not actual_span.must_alias(previous_actual):
-                        raise IRVerificationError(
-                            f"Call {call.call!r} binds aliased callee spans to different caller spans."
-                        )
-                aliases.append((formal_span, actual_span))
-        for call in abi.kernel_calls:
-            node = module.node_map[call.call]
-            dispatch = kernel_dispatch_for_call(module, node)
+        primitive = module.kernel_callable_map[call.callee]
+        expected = tuple(value.name for value in primitive.workspaces)
+        if tuple(formal for formal, _ in call.workspaces) != expected:
+            raise IRVerificationError(
+                f"Kernel call {call.call!r} workspace ABI is out of order."
+            )
+        if len(dict(call.workspaces)) != len(call.workspaces):
+            raise IRVerificationError(
+                f"Kernel call {call.call!r} has duplicate workspace bindings."
+            )
+        workspace_roles = {req.name: req.lifetime.buffer_role for req in dispatch.workspaces}
+        for parameter, (formal, actual_id) in zip(primitive.workspaces, call.workspaces, strict=True):
+            actual = buffers.get(actual_id)
             if (
-                call.caller != function.name
-                or dispatch is None
-                or call.callee != str(node.attrs.get("callee", ""))
+                formal != parameter.name
+                or actual is None
+                or actual.function != function.name
+                or actual.source_node != call.call
+                or actual.storage != parameter.memory_space
+                or actual.role != workspace_roles.get(formal, "kernel_workspace")
+                or actual.mem_span.buffer.memory_space != parameter.memory_space
             ):
                 raise IRVerificationError(
-                    f"Kernel call workspace ABI {call.call!r} has invalid ownership."
+                    f"Kernel call {call.call!r} workspace {formal!r} has an invalid allocation."
                 )
-            primitive = module.kernel_callable_map[call.callee]
-            expected = tuple(value.name for value in primitive.workspaces)
-            if tuple(formal for formal, _ in call.workspaces) != expected:
+
+
+def _verify_call_frames(call, function, allocations, expected_pools):
+    for memory_space, pool in call.memory_pool_map.items():
+        callee_pool = expected_pools[memory_space]
+        if pool.scope_bytes != callee_pool.scope_bytes:
+            raise IRVerificationError(
+                f"Call {call.call!r} has the wrong {memory_space!r} frame size."
+            )
+        if pool.allocation is None:
+            raise IRVerificationError(
+                f"Call {call.call!r} is missing its {memory_space!r} frame."
+            )
+        allocation = allocations.get(pool.allocation)
+        if (
+            allocation is None
+            or allocation.role not in {"call_workspace", "call_memory_pool"}
+            or allocation.function != function.name
+            or allocation.memory_space != memory_space
+            or allocation.nbytes != pool.scope_bytes
+        ):
+            raise IRVerificationError(
+                f"Call {call.call!r} has an invalid {memory_space!r} frame."
+            )
+        if pool.offset != allocation.offset:
+            raise IRVerificationError(
+                f"Call {call.call!r} {memory_space!r} frame offset is inconsistent."
+            )
+
+
+def _verify_function_pools(plan, function, abi, allocations):
+    listed_allocations = tuple(
+        allocation
+        for pool in abi.memory_pools
+        for allocation in pool.allocations
+    )
+    if len(set(listed_allocations)) != len(listed_allocations):
+        raise IRVerificationError(
+            f"@{function.name} lists one PhysicalBuffer in multiple memory pools."
+        )
+    expected_allocations = {
+        allocation.id
+        for allocation in plan.physical_buffers
+        if allocation.function == function.name
+        and plan.memory_space_map[allocation.memory_space].allocation_scope.value
+        == "function"
+        and plan.memory_space_map[allocation.memory_space].kind != "shared"
+    }
+    if set(listed_allocations) != expected_allocations:
+        raise IRVerificationError(
+            f"@{function.name} memory-pool allocation closure differs from its "
+            "PhysicalBuffers."
+        )
+    for pool in abi.memory_pools:
+        space = plan.memory_space_map.get(pool.memory_space)
+        if (
+            space is None
+            or space.allocation_scope.value != "function"
+            or space.kind == "shared"
+        ):
+            raise IRVerificationError(
+                f"@{function.name} pool {pool.memory_space!r} is not a "
+                "function-scoped runtime memory space."
+            )
+        for allocation_id in pool.allocations:
+            allocation = allocations.get(allocation_id)
+            if (
+                allocation is None
+                or allocation.function != function.name
+                or allocation.memory_space != pool.memory_space
+            ):
                 raise IRVerificationError(
-                    f"Kernel call {call.call!r} workspace ABI is out of order."
+                    f"@{function.name} pool {pool.memory_space!r} references "
+                    f"invalid allocation {allocation_id!r}."
                 )
-            if len(dict(call.workspaces)) != len(call.workspaces):
+            if allocation.offset + allocation.nbytes > pool.scope_bytes:
                 raise IRVerificationError(
-                    f"Kernel call {call.call!r} has duplicate workspace bindings."
+                    f"@{function.name} allocation {allocation_id!r} exceeds "
+                    f"its {pool.memory_space!r} pool."
                 )
-            workspace_roles = {req.name: req.lifetime.buffer_role for req in dispatch.workspaces}
-            for parameter, (formal, actual_id) in zip(primitive.workspaces, call.workspaces):
-                actual = buffers.get(actual_id)
-                if (
-                    formal != parameter.name
-                    or actual is None
-                    or actual.function != function.name
-                    or actual.source_node != call.call
-                    or actual.storage != parameter.memory_space
-                    or actual.role != workspace_roles.get(formal, "kernel_workspace")
-                    or actual.mem_span.buffer.memory_space != parameter.memory_space
-                ):
-                    raise IRVerificationError(
-                        f"Kernel call {call.call!r} workspace {formal!r} has an invalid allocation."
-                    )
+            if allocation.alignment > pool.alignment:
+                raise IRVerificationError(
+                    f"@{function.name} allocation {allocation_id!r} exceeds "
+                    f"its {pool.memory_space!r} base alignment."
+                )
+    for allocation_id in listed_allocations:
+        allocation = allocations.get(allocation_id)
+        if allocation is None or allocation.function != function.name:
+            raise IRVerificationError(
+                f"@{function.name} references invalid allocation {allocation_id!r}."
+            )
+
+
+def _verify_function_subspans(module, function, abi, buffers):
+    values = dict(abi.values)
+    for node_id, buffer_ids in abi.values:
+        node = module.node_map[node_id]
+        if node.op != "tir.buffer_subspan":
+            continue
+        from flagmega.ir.ops.tir.buffer_subspan import dense_subspan_offset
+
+        [view_id] = buffer_ids
+        [parent_id] = values[node.inputs[0]]
+        view, parent = buffers[view_id], buffers[parent_id]
+        offset = dense_subspan_offset(parent.component_shape, view.component_shape, node.attrs["offsets"],
+                                       parent.dtype.itemsize)
+        if (view.alias_of != parent_id or view.physical_id != parent.physical_id
+                or view.distributed_storage_kind != parent.distributed_storage_kind
+                or not view.mem_span.start.equivalent(parent.mem_span.start + offset)
+                or view.component_stride_bytes != parent.component_stride_bytes):
+            raise IRVerificationError(f"Tensor subspan {node_id!r} does not match its source storage interval.")
+    parameter_spans = {
+        buffers[value].physical_id: buffers[value].mem_span
+        for _, values in abi.parameters
+        for value in values
+    }
+    for node_id, values in abi.outputs:
+        for value, is_reference in zip(values, _reference_leaf_flags(module.node_map[node_id].type), strict=True):
+            span = buffers[value].mem_span
+            parent = parameter_spans.get(span.buffer.id)
+            if parent is not None and not span.must_alias(parent):
+                raise IRVerificationError(
+                    f"@{function.name} {'reference' if is_reference else 'tensor'} subspan result {value!r} "
+                    "cannot be represented by the identity-only "
+                    "result alias ABI. Consume the view within its function or pass it as an argument.")
 
 
 def _verify_explicit_memory_placements(module, plan, values) -> None:
@@ -749,7 +787,7 @@ def _verify_typed_bindings(module, values, buffers, label) -> None:
             raise IRVerificationError(
                 f"{label} {node_id!r} type/buffer arity differs."
             )
-        for leaf, buffer_id in zip(leaves, binding):
+        for leaf, buffer_id in zip(leaves, binding, strict=True):
             descriptor = buffers[buffer_id]
             tensor = leaf.tensor if isinstance(leaf, DistributedType) else leaf
             shape = tuple(
@@ -798,8 +836,8 @@ def _buffer_leaf_types(value_type):
 
 
 def _verify_prim_function_abis(module: IRModule, plan: BufferPlan) -> None:
-    from flagmega.ir.tir.kernel_dispatch import kernel_dispatch_for_call
-    from flagmega.ir.tir.prim_function import PrimParameterRole
+    from flagmega.ir.tir.kernels.kernel_dispatch import kernel_dispatch_for_call
+    from flagmega.ir.tir.kernels.prim_function import PrimParameterRole
 
     descriptors = plan.buffer_map
     for graph_function in module.functions:
@@ -811,7 +849,7 @@ def _verify_prim_function_abis(module: IRModule, plan: BufferPlan) -> None:
             if kernel_dispatch_for_call(module, node) is None:
                 continue
             primitive = module.kernel_callable_map[str(node.attrs["callee"])]
-            for formal, actual_node in zip(primitive.runtime_parameters, node.inputs):
+            for formal, actual_node in zip(primitive.runtime_parameters, node.inputs, strict=True):
                 if formal.role is PrimParameterRole.METADATA:
                     if formal.buffers:
                         raise IRVerificationError(
@@ -848,7 +886,7 @@ def _verify_prim_function_abis(module: IRModule, plan: BufferPlan) -> None:
             workspace_record = kernel_calls[node.id]
             for parameter, (formal_name, actual_id) in zip(
                 primitive.workspaces,
-                workspace_record.workspaces,
+                workspace_record.workspaces, strict=True,
             ):
                 if parameter.name != formal_name:
                     raise IRVerificationError(
@@ -864,10 +902,10 @@ def _verify_prim_function_abis(module: IRModule, plan: BufferPlan) -> None:
 
 
 def _verify_prim_function_shared_workspaces(module: IRModule, plan: BufferPlan) -> None:
-    from flagmega.ir.tir import kernel_dispatch_of
-    from flagmega.passes.tir.shared_workspace import (
+    from flagmega.ir.bufferization.contracts import (
         shared_workspace_buffer_id,
     )
+    from flagmega.ir.tir import kernel_dispatch_of
 
     descriptors = plan.buffer_map
     physical_buffers = plan.physical_buffer_map
@@ -910,7 +948,7 @@ def _verify_formal_buffers(formals, actual_ids, descriptors, call_id, label) -> 
         raise IRVerificationError(
             f"Kernel call {call_id!r} {label} formal/actual buffer arity differs."
         )
-    for formal, actual_id in zip(formals, actual_ids):
+    for formal, actual_id in zip(formals, actual_ids, strict=True):
         actual = descriptors[actual_id]
         shape = tuple(
             value.fixed_value if value.is_fixed else value.maximum
@@ -938,7 +976,7 @@ __all__ = ["verify_buffer_plan"]
 
 def _is_parameter_bank_value(module: IRModule, value_id: str) -> bool:
     """Return whether a value denotes readonly parameter-bank storage."""
-    from flagmega.ir.model import RefType, logical_type
+    from flagmega.ir.core.model import RefType, logical_type
 
     node = module.node_map.get(value_id)
     if node is None:

@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -32,8 +34,7 @@ def test_static_tile_catalog_uses_scalar_owner_local_extents(n, k, distributed, 
         assert all(candidate.parameters[name] == value
                    for name, value in model.implementation(candidate.id).parameters.items())
     from flagmega.compiler import Compiler
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target(triton_implementation_model=model)
+    compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=model))
     assert compiler.compile(module).module.stage == "bufferized_tir"
 
 

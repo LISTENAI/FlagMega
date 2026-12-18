@@ -11,7 +11,7 @@ from flagmega.codegen.triton.microkernels import (
     TIRMicroKernelContext,
 )
 from flagmega.ir import kernel_dispatch_of
-from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 
 _CANDIDATE = "tir.qkv_parallel_linear.packed_partial_mma_smem_pipeline"
 _TABLE_CANDIDATE = ("tir.qkv_parallel_linear."

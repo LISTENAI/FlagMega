@@ -10,7 +10,7 @@ describe other 8.x parts such as A100 (sm_80), so the device check must match
 import pytest
 
 from flagmega.errors import RuntimeContractError
-from flagmega.runtime.module import _validate_artifact_device
+from flagmega.runtime.core.module import _validate_artifact_device
 
 
 class _FakeCuda:

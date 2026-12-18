@@ -54,6 +54,32 @@ def test_repository_registry_uses_categorized_paths():
     assert registry.resolve(spec) == "kernels/embedding/embedding/decode.py.jinja"
 
 
+@pytest.mark.parametrize(("variant", "platform", "architecture", "stems"), [
+    ("sm120_2launch_q8", "nvidia", "sm120", ("two_launch_q8", "sm120_2launch_q8")),
+    ("whole_head_sm90_phased_v5", "nvidia", "sm90", ("whole_head_phased_v5", "whole_head_sm90_phased_v5")),
+    ("sm90_pdl", "nvidia", "sm90", ("pdl", "sm90_pdl")),
+    ("ascend_tiles", "ascend", "c220", ("tiles", "ascend_tiles")),
+])
+def test_persisted_variant_prefers_canonical_architecture_stem(tmp_path, variant, platform, architecture, stems):
+    registry = TritonTemplateRegistry(tmp_path)
+    spec = KernelTemplateSpec("matmul", variant, platform, architecture)
+    base = "kernels/matmul"
+    platform_paths = tuple(f"{base}/platforms/{platform}/{stem}.py.jinja" for stem in (
+        ("tiles", variant) if platform == "ascend" else (variant,)
+    ))
+    assert registry.candidates(spec) == (
+        *(f"{base}/platforms/{platform}/{architecture}/{stem}.py.jinja" for stem in stems),
+        *platform_paths,
+        f"{base}/{variant}.py.jinja",
+    )
+
+
+@pytest.mark.parametrize("variant", ["fused", "sm120_fused"])
+def test_sm90_does_not_resolve_sm120_template(variant):
+    with pytest.raises(CodegenError, match="No Triton template"):
+        TritonTemplateRegistry().resolve(KernelTemplateSpec("gqa_decode_attn", variant, "nvidia", "sm90"))
+
+
 def test_custom_root_orders_candidates_by_specialization_before_layout(tmp_path):
     registry = TritonTemplateRegistry(tmp_path)
     spec = KernelTemplateSpec("embedding", "decode", "nvidia", "sm90")

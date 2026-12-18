@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Measure complete host-visible greedy NextN MTP decode after its numerical gate."""
 
 import argparse
@@ -99,13 +101,13 @@ def run(args):
     if baseline:
         files.extend(str(repo / name) for name in (
             "src/flagmega/codegen/triton/kernel_call_renderers.py",
-            "src/flagmega/codegen/triton/renderers/matmul/interleaved_projection_renderer.py",
-            "src/flagmega/runtime/speculative.py",
+            "src/flagmega/codegen/triton/renderers/matmul/interleaved_projection.py",
+            "src/flagmega/runtime/programs/speculative.py",
             "tests/codegen/triton/test_owner_local_rows_t6.py",
         ))
     else:
         files.extend(str(repo / name) for name in (
-            "src/flagmega/codegen/triton/renderers/recurrent/gdn_sm120_kernels.py",
+            "src/flagmega/runtime/backends/triton/kernels/nvidia/sm120/gdn_q8.py",
             "tests/codegen/triton/candidates/test_gdn_fused_2launch_q8.py",
         ))
     files.extend(map(str, (suite / "suite.json", args.runs_json, args.detail_json, result_path)))

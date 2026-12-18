@@ -63,16 +63,15 @@ class CompileOptions:
     topology: str | None = None
 
     def __post_init__(self) -> None:
-        if self.topology is not None:
-            from flagmega.targets.topology import topology_preset_names
-
-            presets = topology_preset_names()
-            if not isinstance(self.topology, str) or self.topology not in ("auto", *presets):
-                raise ValueError(f"topology must be 'auto' or a registered preset ({', '.join(presets)}).")
-        if self.heterogeneous_protocol is not None and (not isinstance(self.heterogeneous_protocol, str) or not self.heterogeneous_protocol.strip()):
+        if self.topology is not None and (not isinstance(self.topology, str) or not self.topology.strip()):
+            raise ValueError("topology must be 'auto' or a non-empty registered preset name.")
+        if self.heterogeneous_protocol is not None and (
+            not isinstance(self.heterogeneous_protocol, str) or not self.heterogeneous_protocol.strip()
+        ):
             raise ValueError("heterogeneous_protocol must be a non-empty protocol name.")
-        if self.codegen_backend not in (None, "cpp", "triton"):
-            raise ValueError("codegen_backend must be 'cpp' or 'triton'.")
+        if self.codegen_backend is not None and (
+                not isinstance(self.codegen_backend, str) or not self.codegen_backend.strip()):
+            raise ValueError("codegen_backend must be a non-empty registered backend name.")
         if self.bufferize_opt_level not in (None, "fast", "optimized"):
             raise ValueError("bufferize_opt_level must be 'fast' or 'optimized'.")
         if (self.shape_bucket_segment is not None

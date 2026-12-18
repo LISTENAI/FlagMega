@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """A packed FP32 projection preserves its declared per-lane FMA order."""
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -10,7 +12,7 @@ from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.importer import DirectoryCheckpoint
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 from flagmega.targets import NvidiaSm90Target
 
 from tests.codegen.triton.kernels.dense_matmul.test_packed_mma_runtime import CanonicalTarget, compile_packed_projection
@@ -63,8 +65,7 @@ def test_packed_threaded_fma_preserves_fp32_dot_order(tmp_path, m, k, n, warps):
             replace(i, parameters={**i.parameters, "compute_num_warps": warps}) if i.id == identity else i
             for i in base.implementations),
         preferences={**base.preferences, "dense_matmul": (identity, *base.preferences["dense_matmul"])})
-    compiler = Compiler()
-    compiler.target = CanonicalTarget(triton_implementation_model=model)
+    compiler = compiler_for_target(CanonicalTarget(triton_implementation_model=model))
     graph = Graph(dialect="high_level", stage="imported", entry="main",
                   metadata={"floating_point_contract": "strict"}).build()
     result = compile_packed_projection(compiler, graph)

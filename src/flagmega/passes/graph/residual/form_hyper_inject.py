@@ -5,10 +5,9 @@
 from collections import Counter, defaultdict
 from dataclasses import replace
 
-from flagmega.ir import DType, DimConst, TensorType, tensor_type, verify_module
+from flagmega.ir import DimConst, DType, TensorType, tensor_type, verify_module
 from flagmega.ir.ops.tensors.slice import Slice
-from flagmega.rules.neutral._utility import make_node
-
+from flagmega.rules.neutral.helpers.utility import make_node
 
 _GATE_CONSTANTS = {"builtin.const_asset", "builtin.scalar_const", "builtin.splat_const"}
 _GATE_PRODUCERS = _GATE_CONSTANTS | {
@@ -133,34 +132,7 @@ def form_hyper_inject(module):
         for source in node.inputs:
             users[source].append(node)
     replacements, removed, aliases = {}, set(), {}
-    for concat in module.nodes:
-        if concat.id in removed:
-            continue
-        matched = match_gated_segments(concat, nodes, uses)
-        if matched is None:
-            continue
-        value, gate, chain = matched
-        metadata = {"formed_by": "FormHyperInject"}
-        if (len(concat.inputs) == 4 and value.type.shape[0].fixed_value == 1
-                and _iq4_projection(value) and uses[value.id] == len(concat.inputs)):
-            projection = make_node(
-                "nn.gated_block_scaled_matmul", value.id, tuple(nodes[i] for i in value.inputs) + (gate,),
-                value.attrs, {**value.metadata, **metadata},
-            )
-            # The concat position follows the gate and all projection operands.
-            # A gate that depends on the projection would add another use.
-            replacements[concat.id] = (projection,)
-            aliases[concat.id] = value.id
-            removed.update((*chain, value.id))
-        elif uses[concat.id] == 1 and users[concat.id] and users[concat.id][0].op == "math.add":
-            add = users[concat.id][0]
-            streams = next((nodes[i] for i in add.inputs if i != concat.id), None)
-            if streams is None or streams.type != concat.type:
-                continue
-            replacements[add.id] = (make_node(
-                "nn.hyper_inject", add.id, (streams, value, gate), {}, {**add.metadata, **metadata},
-            ),)
-            removed.update((*chain, concat.id))
+    _match_hyper_inject_concats(module, removed, nodes, uses, replacements, aliases, users)
 
     for view in module.nodes:
         if view.op != "tensors.reshape" or view.id in removed:
@@ -197,3 +169,34 @@ def form_hyper_inject(module):
     functions = tuple(replace(fn, outputs=tuple(aliases.get(i, i) for i in fn.outputs)) for fn in module.functions)
     formed = verify_module(replace(module, nodes=tuple(rewritten), functions=functions))
     return hoist_gated_projection_gates(formed)
+
+
+def _match_hyper_inject_concats(module, removed, nodes, uses, replacements, aliases, users):
+    for concat in module.nodes:
+        if concat.id in removed:
+            continue
+        matched = match_gated_segments(concat, nodes, uses)
+        if matched is None:
+            continue
+        value, gate, chain = matched
+        metadata = {"formed_by": "FormHyperInject"}
+        if (len(concat.inputs) == 4 and value.type.shape[0].fixed_value == 1
+                and _iq4_projection(value) and uses[value.id] == len(concat.inputs)):
+            projection = make_node(
+                "nn.gated_block_scaled_matmul", value.id, tuple(nodes[i] for i in value.inputs) + (gate,),
+                value.attrs, {**value.metadata, **metadata},
+            )
+            # The concat position follows the gate and all projection operands.
+            # A gate that depends on the projection would add another use.
+            replacements[concat.id] = (projection,)
+            aliases[concat.id] = value.id
+            removed.update((*chain, value.id))
+        elif uses[concat.id] == 1 and users[concat.id] and users[concat.id][0].op == "math.add":
+            add = users[concat.id][0]
+            streams = next((nodes[i] for i in add.inputs if i != concat.id), None)
+            if streams is None or streams.type != concat.type:
+                continue
+            replacements[add.id] = (make_node(
+                "nn.hyper_inject", add.id, (streams, value, gate), {}, {**add.metadata, **metadata},
+            ),)
+            removed.update((*chain, concat.id))

@@ -3,12 +3,12 @@
 """Elementwise division; broadcasting is explicit IR."""
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType
+from flagmega.ir.core.model import DistributedType
 from flagmega.ir.ops.core import OpCost, input_parameter, op_definition, tensor_nbytes
 from flagmega.ir.ops.pointwise import SameTypePointwiseOp
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("math.div", namespace="math", functional_name="div", display_name="Math.Div")
@@ -25,10 +25,6 @@ class Div(SameTypePointwiseOp):
         if isinstance(lhs, DistributedType) and lhs.partial is not None:
             raise IRSchemaError("Div requires materialized input.")
         return lhs
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return cls.lhs.read(arguments) / cls.rhs.read(arguments)
 
     @classmethod
     def cost(cls, node):

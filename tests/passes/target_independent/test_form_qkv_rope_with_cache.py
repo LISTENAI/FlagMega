@@ -8,8 +8,7 @@ import pytest
 from flagmega import ir as fm
 from flagmega.passes.graph.attention.form_qkv_rope_with_cache import (
     form_qkv_rope_with_cache, )
-from flagmega.ir.ops.nn.attention._paged_attention_state import (
-    PagedAttentionStateConfig, )
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 
 
 class QKVRoPERegion(fm.Module):
@@ -253,7 +252,7 @@ def test_qkv_preserves_query_and_all_cache_bytes(round_before_scale, rotary_dim,
             "nn.norm_apply" else node for node in source.nodes))
     if relaxed:
         from flagmega.rules import DataflowRewriter
-        from flagmega.rules.neutral.fold_cast import fold_cast_rule
+        from flagmega.rules.neutral.algebraic.fold_cast import fold_cast_rule
         source = DataflowRewriter((fold_cast_rule(), )).rewrite(source)
     result = form_qkv_rope_with_cache(source)
     fused = next(node for node in result.nodes if node.op == "nn.qkv_rope_with_cache")
@@ -281,7 +280,7 @@ def test_qkv_preserves_query_and_all_cache_bytes(round_before_scale, rotary_dim,
 
 
 def test_qkv_table_equivalence_never_equates_distinct_variables():
-    from flagmega.rules.neutral._qkv_head import same_table
+    from flagmega.rules.neutral.helpers.qkv_head import same_table
 
     table = fm.Node("table", "builtin.var", (), fm.tensor_type("bfloat16", (1, 1, 64)), attrs={"name": "table"})
     assert same_table(table, table)

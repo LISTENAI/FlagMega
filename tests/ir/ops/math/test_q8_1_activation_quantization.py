@@ -62,7 +62,7 @@ def test_q8_1_rne_requires_bf16_activations():
 
 
 def test_fp8_weights_reject_q8_1_rne():
-    from flagmega.ir.ops.math._block_scaled import normalize_block_scaled_precision
+    from flagmega.ir.formats.block_scaled import normalize_block_scaled_precision
 
     with pytest.raises(IRSchemaError, match="requires native IQ4_XS"):
         normalize_block_scaled_precision({"activation_quantization": "q8_1_rne"}, "BlockScaledMatMul")
@@ -77,7 +77,7 @@ def _q8_1_reference(value):
 
 
 def test_q8_1_rne_reference_semantics_dot_the_round_tripped_activations():
-    from flagmega.ir.ops.math._block_scaled import block_scaled_linear
+    from flagmega.ir.formats.block_scaled import block_scaled_linear
     from tests.codegen.triton.test_gguf_native_quant import _packed_fixture
 
     packed, dequantized = _packed_fixture("IQ4_XS", rows=N, k=K)
@@ -105,7 +105,7 @@ def test_codegen_without_a_q8_template_rejects_a_q8_1_rne_call(tmp_path, build):
 
 def _q8_bytes(value):
     """The INT8 values the evaluator's round trip encodes, per element."""
-    from flagmega.ir.ops.math._block_scaled import q8_1_rne_quant_dequant
+    from flagmega.ir.formats.block_scaled import q8_1_rne_quant_dequant
 
     grouped = value.float().reshape(-1, 32)
     scale = (grouped.abs().amax(1, keepdim=True) / torch.full((grouped.shape[0], 1), 127.0)).half().float()

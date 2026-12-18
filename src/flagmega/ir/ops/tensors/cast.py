@@ -2,22 +2,38 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tensor element type conversion."""
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import DistributedType, IRType, Node, tensor_type
-from flagmega.ir.ops.core import OpCost, OpCostFactors, OpDefinition, _local_cost_type, tensor_elements, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.core.model import DistributedType, IRType, Node, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpCostFactors,
+    OpDefinition,
+    _local_cost_type,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_elements,
+    tensor_nbytes,
+)
 from flagmega.ir.types import data_type, data_type_from_data, data_type_to_data
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("tensors.cast", namespace="tensors", functional_name="cast", display_name="Tensors.Cast")
 class Cast(OpDefinition):
+    @classmethod
+    def normalize_pattern_attr(cls, name, value):
+        if name == "dtype":
+            return cls.normalize_attrs({name: value})[name]
+        return value
+
     const_evaluable = True
     value = input_parameter(is_tensor())
-    dtype = attribute_parameter()
+    dtype = attribute_parameter(positional=True)
     rounding_contract = attribute_parameter(default="relaxed")
 
     @classmethod
@@ -70,12 +86,6 @@ class Cast(OpDefinition):
         return OpCostFactors(
             elementwise_operations=operations, chip_global_memory_load_bytes=read,
             chip_global_memory_store_bytes=written,
-        )
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return cls.value.read(arguments).to(
-            dtype=context.torch_dtype(tensor_of(node.type).dtype)
         )
 
     @classmethod

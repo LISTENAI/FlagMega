@@ -5,7 +5,7 @@
 from flagmega import ir as fm
 from flagmega.ir.ops.core import construction_scope
 from flagmega.passes.functions.absorb_bank_transforms import absorb_bank_parameter_transforms
-from flagmega.passes.tir.bank_qkv_weights import fuse_bank_qkv_weights
+from flagmega.passes.tir.fusion.fuse_bank_qkv_weights import fuse_bank_qkv_weights
 
 
 def _module(*, dynamic_scale=False, shared=False, different_row=False):
@@ -100,7 +100,7 @@ def test_shared_intermediates_remain_live_without_duplicate_programs():
 def test_later_layout_program_composes_with_multisource_decode():
     from dataclasses import replace
 
-    from flagmega.rules.neutral._utility import make_node
+    from flagmega.rules.neutral.helpers.utility import make_node
 
     module = fuse_bank_qkv_weights(_module())
     field_value = module.node_map["restored.bank_field"]

@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from flagmega import cli, ir
-from flagmega.evaluator.torch_backend import DictWeightResolver, TorchEvaluator
+from flagmega.evaluator.backends.torch_backend import DictWeightResolver, TorchEvaluator
 
 
 def _attention(length, heads, kv_heads, width, prefix, causal, *, export_key=False):

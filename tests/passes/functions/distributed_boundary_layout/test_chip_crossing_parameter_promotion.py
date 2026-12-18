@@ -16,8 +16,7 @@ promotion, otherwise the module type-checks and only fails in codegen when
 """
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import (
-    PyFttDistributedReshardRealizationPolicy, )
+from flagmega.passes.distributed import PyFttDistributedReshardRealizationPolicy
 from flagmega.passes.functions import (
     propagate_post_auto_distributed_function_boundary_layouts, )
 

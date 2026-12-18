@@ -35,7 +35,7 @@ def npu():
 
 def test_host_lookup_eager_shards_bit_exact(benchmark, tmp_path):
     import torch
-    from flagmega.runtime.host_staging import ArtifactHostLookupTable
+    from flagmega.runtime.memory.host_staging import ArtifactHostLookupTable
     from flagmega.errors import RuntimeContractError
 
     paths, descriptor, values = benchmark.table_fixture(tmp_path)

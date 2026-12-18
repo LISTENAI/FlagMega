@@ -29,6 +29,10 @@ implements it. You do not report a performance number of your own.
 
 ## Rules
 
+- Place custom operators in `dialects/`, target passes in `targets/<vendor>/passes/`
+  with `TargetPipelineExtension`, backend implementations in `codegen/<backend>/`,
+  and device launch knobs in `runtime/hal/`. Keep `ir/ops/` and `stages.py`
+  generic. Write a single Python statement per line.
 - The bound is a hypothesis; state its basis and never present it as a measurement.
 - The measurement boundary must equal the SOTA's, so the two are comparable.
 - Per-kernel launch geometry is a kernel-level change: select a `launch.<node>`

@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Canonical operation categories for kernel template families."""
 
+from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Mapping
-
 
 OP_CATEGORIES: tuple[str, ...] = (
     "attention",

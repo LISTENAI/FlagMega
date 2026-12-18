@@ -168,7 +168,7 @@ def test_pre_does_not_claim_packed_input_support(index):
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])
 def test_pre_output_layout_round_trips_and_keeps_the_old_default_attrs(tmp_path, lanes):
-    from flagmega.ir.python_ir import emit_module, load_module
+    from flagmega.ir.serde.python_ir import emit_module, load_module
 
     module = _PreModule(lanes).build()
     path = emit_module(module, tmp_path / "pre.py")

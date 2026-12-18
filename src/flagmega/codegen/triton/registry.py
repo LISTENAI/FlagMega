@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from flagmega.errors import CodegenError
 from flagmega.ir import IRModule
 
-
 PackageMatcher = Callable[[IRModule], bool]
 DescriptorBuilder = Callable[[IRModule], dict[str, object]]
 SourceRenderer = Callable[[dict[str, object], str], str]

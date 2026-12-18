@@ -4,7 +4,7 @@
 import json
 from types import MappingProxyType
 
-from flagmega.codegen.triton.package_plan import plain_package_value
+from flagmega.abi.package.package_plan import plain_package_value
 from flagmega import ir as fm
 
 

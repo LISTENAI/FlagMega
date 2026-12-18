@@ -4,8 +4,8 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.constants import freeze_constant_islands
-from flagmega.passes.tir.bufferize.readonly_groups import ReadonlyGroupResolver
+from flagmega.passes.core.constants import freeze_constant_islands
+from flagmega.passes.tir.bufferize.analysis.readonly_groups import ReadonlyGroupResolver
 
 
 def _recipe(*, op="math.add", reverse_inputs=False, literal=1.0, other_key=None):

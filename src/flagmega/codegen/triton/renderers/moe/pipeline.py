@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owner-local tensor maps for indexed expert weight streams."""
 
-from flagmega.codegen.triton.layout.physical_access import emit_active_extent
 from flagmega.codegen.triton.descriptors.tensor_descriptor_planner import packed_distributed_tensor_map_table_request
+from flagmega.codegen.triton.layout.physical_access import emit_active_extent
 from flagmega.errors import CodegenError
 
 

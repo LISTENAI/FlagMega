@@ -3,10 +3,10 @@
 """Gate/up projection and SwiGLU over an owner's intermediate features."""
 
 from flagmega.codegen.triton.layout.physical_access import emit_local_scalar_offset
-from flagmega.codegen.triton.renderers.moe.sparse_common import last_axis_offset, stage_context
 from flagmega.codegen.triton.renderers.moe.pipeline import pipeline_context
+from flagmega.codegen.triton.renderers.moe.sparse_common import last_axis_offset, stage_context
+from flagmega.dialects.ftt.ops.sparse_experts import DispatchedExpertsGateUp
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
-from flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp
 
 
 def sparse_experts_gate_up_call(raw):

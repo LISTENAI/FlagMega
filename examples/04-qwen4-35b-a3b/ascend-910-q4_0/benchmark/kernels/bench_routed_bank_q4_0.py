@@ -23,7 +23,7 @@ from time import perf_counter
 
 from flagmega import ir
 from flagmega.ir.ops.core import construction_scope
-from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
+from flagmega.ir.formats.quantized import BLOCK_BYTES, block_elements
 
 
 PRIMARY = (256, 512, 2048, 8), (256, 2048, 512, 8)
@@ -301,7 +301,7 @@ def sweep(output):
     import torch
     import torch_npu  # Registers the NPU device.
     import triton
-    from flagmega.codegen.triton.renderers.moe.ascend_q4_0_routed import q4_0_down, q4_0_gate_up
+    from flagmega.runtime.backends.triton.kernels.ascend.c220.q4_0_routed import q4_0_down, q4_0_gate_up
     from flagmega.evaluator import DictWeightResolver, TorchEvaluator
     from flagmega.targets import Ascend910Target
 

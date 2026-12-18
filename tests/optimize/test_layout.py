@@ -11,16 +11,12 @@ import yaml
 
 import flagmega.cli as cli
 from flagmega.optimize import hook
-from flagmega.optimize import jobs
 from flagmega.optimize import state as state_mod
 from flagmega.optimize import task as task_mod
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["local", "legacy"])
-def test_init_ignores_only_generated_publication_files(tmp_path, legacy) -> None:
+def test_init_ignores_only_generated_publication_files(tmp_path) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    if legacy:
-        (tmp_path / "optimize" / "state").mkdir(parents=True)
     assert cli.main(["opt", "init", "--work-dir", str(tmp_path)]) == 0
 
     ignored = (
@@ -29,8 +25,6 @@ def test_init_ignores_only_generated_publication_files(tmp_path, legacy) -> None
         "figures/comparison.json",
         "figures/data/profile.json",
     )
-    if legacy:
-        ignored += ("optimize/figures/sources/history.json",)
     tracked = (
         "artifacts/published.json",
         "artifacts/ir/final.il",
@@ -79,78 +73,11 @@ def test_init_creates_ignored_trial_directories(tmp_path) -> None:
         assert (local / "cache" / name).is_dir()
 
 
-def test_migrate_layout_rewrites_snapshot_and_repairable_events(
-    harness, capsys, monkeypatch,
-) -> None:
-    work = harness().work
-    legacy = work / "optimize"
-    local = work / ".local" / "optimize"
-    for name in ("plans", "briefs", "artifacts"):
-        (work / name).mkdir()
-        (work / name / "keep.txt").write_text(name)
-    (work / ".gitignore").write_text("/keep")
-    job_id = jobs.prepare(
-        work, action="command", argv=["unused"], worktree=work / "plans",
-    )
-    snapshot = (legacy / "state" / "run.json").read_bytes()
-    job = jobs.job_dir(work, job_id)
-    result_path = job / "result.json"
-    result_path.write_text("{}")
-    state_mod.apply_event(work, {
-        "type": "job_finished", "job_id": job_id, "status": "succeeded",
-        "exit_code": 0, "result": str(result_path),
-    })
-    brief_job = jobs.prepare(
-        work, action="command", argv=["unused"], worktree=work / "briefs",
-    )
-    state_mod.apply_event(work, {
-        "type": "job_finished", "job_id": brief_job, "status": "succeeded",
-        "exit_code": 0,
-    })
-    (legacy / "state" / "run.json").write_bytes(snapshot)
-    monkeypatch.chdir(work.parent)
-    command = ["opt", "migrate-layout", "--work-dir", work.name, "--json"]
-
-    assert cli.main(command) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["already_local"] is False
-    assert not legacy.exists()
-    assert not (work / "plans").exists()
-    assert not (work / "briefs").exists()
-    for name in ("plans", "briefs"):
-        assert (local / name / "keep.txt").read_text() == name
-    assert (work / "artifacts" / "keep.txt").read_text() == "artifacts"
-    assert (work / ".gitignore").read_text().splitlines() == [
-        "/keep", "/.local", "/artifacts/**/*.py", "/figures/**/*.json",
-    ]
-    assert state_mod.ensure_state(work) == state_mod.load_state(work)
-    record = state_mod.load_state(work)["jobs"][job_id]
-    assert record["job_file"] == str(local / "jobs" / job_id)
-    assert record["log"] == str(local / "jobs" / job_id / "log.txt")
-    assert record["result"] == str(local / "jobs" / job_id / "result.json")
-    assert record["worktree"] == str(local / "plans")
-    assert state_mod.load_state(work)["jobs"][brief_job]["worktree"] == str(local / "briefs")
-    assert Path(record["result"]).is_file()
-    events = state_mod.read_events(work)
-    assert events[-4]["event"]["job_file"] == record["job_file"]
-    assert events[-3]["event"]["result"] == record["result"]
-    job_events = [item["event"] for item in events if item["event"]["type"] == "record_job"]
-    assert job_events[-2]["worktree"] == str(local / "plans")
-    assert job_events[-1]["worktree"] == str(local / "briefs")
-    assert record["status"] == "succeeded"
-    assert cli.main(command) == 0
-    assert json.loads(capsys.readouterr().out)["already_local"] is True
-
-
-def test_migrate_layout_refuses_a_running_job(harness, capsys) -> None:
-    work = harness().work
-    jobs.prepare(work, action="command", argv=["unused"])
-    assert cli.main(["opt", "migrate-layout", "--work-dir", str(work), "--json"]) == 1
-    error = json.loads(capsys.readouterr().out)["error"]
-    assert error["code"] == "optimize_state_error"
-    assert "cannot migrate layout while jobs are running" in error["message"]
-    assert (work / "optimize" / "state" / "run.json").is_file()
-    assert not (work / ".local").exists()
+def test_retired_migrate_layout_command_is_rejected(tmp_path, capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["opt", "migrate-layout", "--work-dir", str(tmp_path)])
+    assert error.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("original", [b"# existing\r\n/keep\r\n", b"/keep"])
@@ -167,43 +94,24 @@ def test_init_appends_the_gitignore_entries_once(tmp_path, original) -> None:
     assert ignore.read_bytes() == expected
 
 
-def test_init_keeps_a_legacy_run_and_prints_its_hint_once(tmp_path, manifest, capsys) -> None:
-    legacy = tmp_path / "optimize"
-    legacy.mkdir()
-    draft = legacy / "task.yaml"
-    original = yaml.safe_dump(manifest()).encode()
-    draft.write_bytes(original)
-    init = ["opt", "init", "--work-dir", str(tmp_path)]
-
-    assert task_mod.optimize_dir(tmp_path) == legacy
-    assert cli.main([*init, "--apply"]) == 0
-    assert sum(".local/" in line for line in capsys.readouterr().out.splitlines()) == 1
-    assert (legacy / "task.frozen.yaml").is_file()
-    state_mod.ensure_state(tmp_path)
-    snapshot = (legacy / "state" / "run.json").read_bytes()
-    frozen = (legacy / "task.frozen.yaml").read_bytes()
-
-    for command in ("init", "status", "brief", "status", "brief"):
-        assert cli.main(["opt", command, "--work-dir", str(tmp_path)]) == 0
-        assert ".local/" not in capsys.readouterr().out
-    assert draft.read_bytes() == original
-    assert (legacy / "task.frozen.yaml").read_bytes() == frozen
-    assert (legacy / "state" / "run.json").read_bytes() == snapshot
-    assert not (tmp_path / ".local").exists()
-
-
-def test_init_preserves_legacy_layout_when_only_its_state_exists(tmp_path, capsys) -> None:
+@pytest.mark.parametrize("has_draft", [False, True])
+def test_init_ignores_the_retired_run_directory(tmp_path, manifest, monkeypatch, has_draft):
     legacy = tmp_path / "optimize"
     (legacy / "state").mkdir(parents=True)
+    state = legacy / "state" / "run.json"
+    state.write_text("{}")
+    if has_draft:
+        (legacy / "task.yaml").write_text(yaml.safe_dump(manifest()))
+    monkeypatch.chdir(tmp_path)
+    assert not hook._has_task(tmp_path)
+    assert task_mod.optimize_dir(tmp_path) == tmp_path / ".local" / "optimize"
     assert cli.main(["opt", "init", "--work-dir", str(tmp_path)]) == 0
-    assert ".local/" in capsys.readouterr().out
-    assert task_mod.optimize_dir(tmp_path) == legacy
-    assert (legacy / "task.yaml").is_file()
-    assert not (tmp_path / ".local").exists()
+    assert (task_mod.optimize_dir(tmp_path) / "task.yaml").is_file()
+    assert state.read_text() == "{}"
 
 
-@pytest.mark.parametrize("layout", [Path("optimize"), Path(".local/optimize")])
-def test_discovery_from_a_nested_cwd(tmp_path, monkeypatch, capsys, layout) -> None:
+def test_discovery_from_a_nested_cwd(tmp_path, monkeypatch, capsys) -> None:
+    layout = Path(".local/optimize")
     run = tmp_path / layout
     run.mkdir(parents=True)
     (run / "task.yaml").touch()
@@ -233,18 +141,15 @@ def test_hook_refuses_writes_under_the_local_run(tmp_path, target) -> None:
         assert hook.guard(payload) == hook.STATE_REASON
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["local", "legacy"])
-def test_figures_publish_defaults_to_the_layouts_figure_directory(tmp_path, manifest, capsys, legacy) -> None:
-    if legacy:
-        (tmp_path / "optimize" / "state").mkdir(parents=True)
+def test_figures_publish_defaults_to_the_work_directory(tmp_path, manifest, capsys) -> None:
     assert cli.main([
         "opt", "init", "--work-dir", str(tmp_path), "--answers", json.dumps(manifest()), "--apply",
     ]) == 0
     capsys.readouterr()
     state_mod.ensure_state(tmp_path)
     publish = ["opt", "figures", "publish", "--work-dir", str(tmp_path), "--json"]
-    live = tmp_path / ("optimize" if legacy else ".local/optimize") / "figures"
-    expected = live if legacy else tmp_path / "figures"
+    live = tmp_path / ".local" / "optimize" / "figures"
+    expected = tmp_path / "figures"
 
     assert cli.main(publish) == 0
     result = json.loads(capsys.readouterr().out)

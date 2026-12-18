@@ -4,7 +4,7 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.tir import lower_transfer_pipeline_regions
+from flagmega.passes.tir.lowering.lower_transfer_pipeline_regions import lower_transfer_pipeline_regions
 
 from .helpers import module, pipeline_dispatch, prim_function
 

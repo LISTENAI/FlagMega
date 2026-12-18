@@ -5,7 +5,7 @@
 import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.passes.tir.split_k_dense_glu import rewrite_split_k_dense_glu, split_k_dense_glu_policy
+from flagmega.targets.nvidia.sm90.passes.split_k_dense_glu import rewrite_split_k_dense_glu, split_k_dense_glu_policy
 
 
 def packed_graph(calls=2, *, mutable_weight=False):

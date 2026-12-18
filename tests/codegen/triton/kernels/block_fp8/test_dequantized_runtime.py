@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Actual kernels preserve activation values and round decoded weights first."""
 
+from tests.compiler_host import compiler_for_target
+
 import json
 from dataclasses import replace
 from math import prod
@@ -11,7 +13,7 @@ import torch
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagmega.runtime.core.module import GeneratedTirCallGraphModule
 from flagmega.selection import apply_plan, override_plan
 
 from tests.ir.ops.math.test_dequantized_block_scaled_matmul import (
@@ -31,7 +33,7 @@ def _artifact(tmp_path, module, variant, *, options=None, checkpoint=None, dequa
             base, implementations=tuple(
                 replace(value, parameters={**value.parameters, "dequant_mma_splits": dequant_mma_splits}) if value.id ==
                 "tir.block_fp8.mma" else value for value in base.implementations))
-        compiler.target = NvidiaSm90Target(triton_implementation_model=catalog)
+        compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=catalog), compiler.options)
     proposed = compiler.compile(module, stop_after="propose-tir").module
     assert not any(node.op == "tensors.pack" for node in proposed.nodes)
     choices = [(point.id, variant) for point in proposed.selection_points if any(candidate.id == variant
@@ -260,7 +262,7 @@ def test_simt_preserves_independent_activation_and_weight_precision(tmp_path, qu
 def test_readonly_weight_artifact_keeps_fp8_bytes_and_rounds_only_in_the_consumer(tmp_path):
     from flagmega import ir as fm
     from flagmega.importer import MemoryCheckpoint, TensorInfo
-    from flagmega.ir.distributed_inference import tensor_of
+    from flagmega.ir.types.distributed_inference import tensor_of
     from flagmega.ir.ops.core import tensor_nbytes
 
     _require_sm90()

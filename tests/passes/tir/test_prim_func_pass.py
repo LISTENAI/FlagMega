@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from flagmega import ir as fm
 from flagmega.passes import PassManager, PrimFuncPass
-from flagmega.passes.context import current_pass_context
+from flagmega.passes.core.context import current_pass_context
 
 from .helpers import make_prim_module
 

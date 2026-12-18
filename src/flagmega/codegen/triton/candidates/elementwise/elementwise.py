@@ -2,15 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
-from flagmega.codegen.triton.abi.vectorization import (
-    ELEMENTWISE_OP_NAMES,
-    configured_vector_schedule,
-    vectorization_contract,
-)
+
+from flagmega.abi.package.vectorization import ELEMENTWISE_OP_NAMES, configured_vector_schedule, vectorization_contract
+from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal, _default_proposal
 from flagmega.codegen.triton.families.fixed_tensor_tiles import uses_fixed_tensor_tiles
 from flagmega.ir import Node
-from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
-from flagmega.codegen.triton.candidates.core import _default_proposal
 
 
 class ElementwiseCandidateProvider:
@@ -19,7 +15,7 @@ class ElementwiseCandidateProvider:
     def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
         contract = vectorization_contract(node)
         semantic_op = _elementwise_semantic_op(node)
-        from flagmega.ir.execution_mesh import effective_execution_mesh, ExecutionMeshKind
+        from flagmega.ir.schemas.execution_mesh import ExecutionMeshKind, effective_execution_mesh
         mesh = effective_execution_mesh(context.module, node)
         dynamic = mesh is not None and mesh.kind is ExecutionMeshKind.DYNAMIC
         fixed = uses_fixed_tensor_tiles(node, context)

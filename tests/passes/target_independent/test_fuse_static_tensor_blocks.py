@@ -5,10 +5,10 @@ import pytest
 import torch
 
 from flagmega import ir
-from flagmega.evaluator.torch_backend import DictWeightResolver, TorchEvaluator
+from flagmega.evaluator.backends.torch_backend import DictWeightResolver, TorchEvaluator
 from flagmega.ir import F
 from flagmega.ir.functional import construction_scope
-from flagmega.passes import target_independent
+from flagmega.passes.core import target_independent
 
 
 def test_static_tensor_block_fusions_preserve_bf16_boundaries():

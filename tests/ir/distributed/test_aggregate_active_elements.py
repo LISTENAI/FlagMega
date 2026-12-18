@@ -4,7 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.ir.local_shard import aggregate_active_elements
+from flagmega.ir.types.local_shard import aggregate_active_elements
 
 
 @pytest.mark.parametrize("mesh", [(3, ), (3, 2), (3, 2, 4)])

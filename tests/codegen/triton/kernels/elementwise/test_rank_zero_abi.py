@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rank-zero elementwise operations read the by-value entry ABI."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import pytest
@@ -10,7 +12,7 @@ from flagmega import ir as fm
 from flagmega.codegen.triton import describe_tir_package, render_tir_package
 from flagmega.compiler import Compiler
 from flagmega.targets import NvidiaSm90Target
-from flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
 
 
 @pytest.mark.parametrize("variant,tile", (("add", 256), ("mul", 1), ("silu", 1), ("cast", 256)))
@@ -32,8 +34,7 @@ def test_rank_zero_arithmetic_reads_by_value_parameters(tile, variant):
     implementations = tuple(
         replace(value, parameters={"elements_per_program": tile}) if value.id ==
         f"tir.elementwise.{variant}.scalar" else value for value in model.implementations)
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target(triton_implementation_model=replace(model, implementations=implementations))
+    compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=replace(model, implementations=implementations)))
     final = compiler.compile(Graph(dialect="nn", stage="frozen_constants", entry="main").build()).module
     package = describe_tir_package(final)
     call, = (value for value in package["render_calls"] if value["family"] == "elementwise")

@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import math
-from pathlib import Path
 import statistics as _statistics
-from typing import Any, Mapping, TypeGuard
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, TypeGuard
 
 from flagmega.optimize import clock
 from flagmega.optimize import kernel_trace as kernel_trace_mod
@@ -33,11 +34,11 @@ S1_OUTCOMES = ("s1_pass", "s1_blocked")
 S2_OUTCOMES = ("s2_done", "s2_stalled", "s2_budget", "continue")
 E2E_KINDS = ("baseline", "sota_e2e", "candidate")
 KERNEL_KINDS = ("sota_per_op", "kernel_result")
-INTEGRITY_CHECKS = ("best", "kernels", "artifact", "hardware", "generalization")
+INTEGRITY_CHECKS = ("best", "kernels", "artifact", "hardware", "generalization", "architecture")
 #: Checks no answer can waive: shipping needs a verified best, a verified
 #: artifact, and numbers from the task device; completion is decided by the
 #: target or a stop rule, never by a waiver.
-UNWAIVABLE_CHECKS = ("best", "artifact", "hardware", "generalization", "completion")
+UNWAIVABLE_CHECKS = ("best", "artifact", "hardware", "generalization", "architecture", "completion")
 
 
 # ---------------------------------------------------------------------------
@@ -421,10 +422,7 @@ def paused_hours(state: Mapping[str, Any], at: str, phase: str | None = None) ->
 
 def active_hours(state: Mapping[str, Any], at: str, phase: str | None = None) -> float:
     budget = state.get("budget") or {}
-    if phase is None:
-        start = state.get("created_at")
-    else:
-        start = budget.get(f"stage{phase[1]}_started_at")
+    start = state.get("created_at") if phase is None else budget.get(f"stage{phase[1]}_started_at")
     if not start:
         return 0.0
     return max(0.0, clock.hours_between(start, at) - paused_hours(state, at, phase))
@@ -614,11 +612,23 @@ def _generalization_check(state: Mapping[str, Any], checks: list[dict[str, Any]]
         record = artifact_latest(state)
     evidence = (record or {}).get("generalization", state.get("generalization"))
     if evidence is None:
-        _check(checks, "generalization", True, "legacy artifact has no generalization evidence")
+        _check(checks, "generalization", False, "artifact has no generalization evidence")
         return
-    ok = isinstance(evidence, Mapping) and bool(evidence.get("ok"))
+    ok = isinstance(evidence, Mapping) and evidence.get("ok") is True
     summary = evidence.get("summary") if isinstance(evidence, Mapping) else None
     _check(checks, "generalization", ok, str(summary or "generalization evidence is incomplete"))
+
+
+def _architecture_check(state: Mapping[str, Any], checks: list[dict[str, Any]]) -> None:
+    best = (state.get("measurements") or {}).get("best")
+    record = artifact_for(state, best) or artifact_latest(state) or {}
+    if "architecture" not in record and "architecture" not in state:
+        _check(checks, "architecture", False, "artifact has no architecture evidence")
+        return
+    evidence = record.get("architecture", state.get("architecture"))
+    ok = isinstance(evidence, Mapping) and evidence.get("ok") is True
+    summary = evidence.get("summary") if isinstance(evidence, Mapping) else None
+    _check(checks, "architecture", ok, str(summary or "architecture evidence is incomplete"))
 
 
 def _profile_digests(state: Mapping[str, Any]) -> set[str]:
@@ -752,6 +762,7 @@ def _s1_checks(state: Mapping[str, Any], policy: Mapping[str, Any], checks: list
     )
     _artifact_check(state, checks)
     _generalization_check(state, checks)
+    _architecture_check(state, checks)
 
     plan = state.get("plan") or {}
     kernels = state.get("kernels") or {}
@@ -794,6 +805,7 @@ def _s2_checks(
     )
     _artifact_check(state, checks)
     _generalization_check(state, checks)
+    _architecture_check(state, checks)
     _hardware_checks(state, policy, checks)
 
     target = policy.get("target")
@@ -865,7 +877,8 @@ def _done_checks(state: Mapping[str, Any], checks: list[dict[str, Any]]) -> None
                 f"final profile pins best artifact {best_digest[:12]}"
                 if prof_digest == best_digest
                 else f"recorded profile pins {prof_digest[:12] or 'none'}, not final best artifact {best_digest[:12]}; "
-                     "run `flagmega opt profile capture` on the final best artifact and record it with `flagmega opt profile`"
+                "run `flagmega opt profile capture` on the final best artifact and record it with `flagmega opt "
+                "profile`"
             ),
         )
 
@@ -891,7 +904,8 @@ def _done_checks(state: Mapping[str, Any], checks: list[dict[str, Any]]) -> None
             "report",
             False,
             f"report {report_path} changed since `flagmega opt report` "
-            f"(recorded {recorded_sha[:12]}, on disk {actual_sha[:12]}); re-run `flagmega opt report --file {report_path}`",
+            f"(recorded {recorded_sha[:12]}, on disk {actual_sha[:12]}); re-run `flagmega opt report --file "
+            f"{report_path}`",
         )
         return
 

@@ -6,7 +6,7 @@ from flagmega.codegen.triton.candidates import (
     PackedQKVSemanticTIRCandidateProvider, )
 from flagmega.targets import NvidiaSm90Target
 from flagmega.compiler import Compiler
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.passes.core.constants import freeze_constant_islands
 
 
 def _packed_qkv_graph() -> fm.IRModule:

@@ -6,14 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from flagmega.codegen.triton.counter_lifetime import counter_call_is_grid_fenced
-from flagmega.ir.dim_expr import DimVar, dim
-from flagmega.ir.tir.barrier import Barrier
-from flagmega.ir.tir.execution_function import ExecutionFunction
-from flagmega.ir.tir.for_loop import For, LoopMode
-from flagmega.ir.tir.kernel_invoke import KernelInvoke
-from flagmega.ir.tir.range import Range
-from flagmega.ir.tir.sequential import Sequential
+from flagmega.abi.programs.counter_lifetime import counter_call_is_grid_fenced
+from flagmega.ir.types.dim_expr import DimVar, dim
+from flagmega.ir.tir.nodes.barrier import Barrier
+from flagmega.ir.tir.execution.execution_function import ExecutionFunction
+from flagmega.ir.tir.nodes.for_loop import For, LoopMode
+from flagmega.ir.tir.kernels.kernel_invoke import KernelInvoke
+from flagmega.ir.tir.nodes.range import Range
+from flagmega.ir.tir.nodes.sequential import Sequential
 
 
 def _call(name):
@@ -89,7 +89,7 @@ def test_an_unknown_function_or_call_is_not_fenced():
 
 
 def _published(body, function="layer"):
-    from flagmega.codegen.triton.counter_lifetime import call_writes_published_before_next_statement
+    from flagmega.abi.programs.counter_lifetime import call_writes_published_before_next_statement
 
     return call_writes_published_before_next_statement(_module(body, function=function), function, "glu")
 

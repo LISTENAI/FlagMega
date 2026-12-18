@@ -6,8 +6,8 @@ from collections import defaultdict
 from dataclasses import replace
 
 from flagmega.ir import DType, IRModule, Node, TensorType, get_definition, verify_module
-from flagmega.ir.axis import normalize_axis
-from flagmega.passes.functions.graph import function_nodes
+from flagmega.ir.core.graph_walk import function_nodes
+from flagmega.ir.types.axis import normalize_axis
 from flagmega.rules.rewriter import DataflowRewriter
 
 

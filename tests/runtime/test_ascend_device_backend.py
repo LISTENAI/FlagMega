@@ -9,8 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from flagmega.runtime import graph_trace, host_staging
-from flagmega.runtime.nvidia_launch import compilation_options
+from flagmega.runtime.profiling import graph_trace
+from flagmega.runtime.memory import host_staging
+from flagmega.runtime.hal.nvidia.launch import compilation_options
 
 
 def test_ascend_launch_options_omit_ptx_options():
@@ -19,7 +20,7 @@ def test_ascend_launch_options_omit_ptx_options():
 
 
 def test_device_backend_loads_torch_npu_before_parsing_device(monkeypatch):
-    from flagmega.runtime import _device_backend
+    from flagmega.runtime.core import device_backend as _device_backend
 
     torch = SimpleNamespace()
     npu = SimpleNamespace()
@@ -177,8 +178,8 @@ def test_host_staging_npu_graph_or_eager(monkeypatch, mode):
 
 def test_ascend_compiled_metadata_does_not_require_gpu_resource_fields():
     from flagmega.errors import RuntimeContractError
-    from flagmega.runtime.module import _resource_contract
-    from flagmega.runtime.prepared import prepare_compiled_kernel
+    from flagmega.runtime.core.module import _resource_contract
+    from flagmega.runtime.core.prepared import prepare_compiled_kernel
 
     target = SimpleNamespace(backend="npu")
     metadata = SimpleNamespace(target=target, num_warps=None, shared=None, required_ub_bits=96)
@@ -194,8 +195,8 @@ def test_ascend_compiled_metadata_does_not_require_gpu_resource_fields():
 @pytest.mark.parametrize("barrier", [None, "", "{malformed", '{"schema":"tle.flags32/v1","domain":[1],"grid":[1,1,1]}'])
 def test_ascend_rejects_gpu_barrier_metadata_without_cooperative_flag(barrier):
     from flagmega.errors import RuntimeContractError
-    from flagmega.runtime.module import _resource_contract
-    from flagmega.runtime.prepared import prepare_compiled_kernel
+    from flagmega.runtime.core.module import _resource_contract
+    from flagmega.runtime.core.prepared import prepare_compiled_kernel
 
     metadata = SimpleNamespace(
         target=SimpleNamespace(backend="npu"), tle_flags_launch_contract=barrier,
@@ -222,7 +223,7 @@ def test_artifact_run_resolves_npu_local_rank(monkeypatch):
 
 def test_stream_resolution_handles_torch_npu_without_external_stream():
     from flagmega.errors import RuntimeContractError
-    from flagmega.runtime._device_backend import torch_stream
+    from flagmega.runtime.core.device_backend import torch_stream
 
     current = SimpleNamespace(npu_stream=17, record_event=object())
     default = SimpleNamespace(npu_stream=19, record_event=object())
@@ -245,8 +246,8 @@ def test_ascend_uses_single_stage_without_explicit_pipeline():
 
 @pytest.mark.parametrize("explicit", [{}, {"num_stages": 3}])
 def test_ascend_direct_jit_prepare_preserves_pipeline_override(explicit):
-    from flagmega.runtime.module import _resource_contract
-    from flagmega.runtime.prepared import prepare_jit_kernel
+    from flagmega.runtime.core.module import _resource_contract
+    from flagmega.runtime.core.prepared import prepare_jit_kernel
 
     calls = []
     compiled = SimpleNamespace(metadata=SimpleNamespace(target=SimpleNamespace(backend="npu")), run=object())

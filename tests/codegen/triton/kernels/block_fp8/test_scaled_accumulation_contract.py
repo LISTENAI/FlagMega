@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Selected scale promotion preserves SM90's combined-scale FMA rounding."""
 
+from tests.compiler_host import compiler_for_target
+
 from dataclasses import replace
 
 import numpy as np
@@ -51,7 +53,7 @@ def _compile(tmp_path, glu, mode):
             replace(value, parameters={**value.parameters, "scaled_accumulation": mode}) if value.id ==
             identity else value for value in base.implementations),
     )
-    compiler.target = NvidiaSm90Target(triton_implementation_model=catalog)
+    compiler = compiler_for_target(NvidiaSm90Target(triton_implementation_model=catalog), compiler.options)
     proposed = compiler.compile(Projection(glu).build(), stop_after="propose-tir").module
     choices = [(point.id, identity) for point in proposed.selection_points if any(candidate.id == identity
                                                                                   for candidate in point.candidates)]

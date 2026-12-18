@@ -4,34 +4,27 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from math import isfinite, prod
 
-from flagmega.ir.ops.core import OpCostFactors, _local_cost_type, tensor_elements, tensor_nbytes
-from flagmega.errors import EvaluationError, IRSchemaError
-from flagmega.ir.ops._compute_profile import require_host_reference
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.memory_effect import MemoryEffect
-from flagmega.ir.model import (
-    DType,
-    Effect,
-    IRType,
-    Node,
-    TupleType,
-    effect,
-    tensor_type,
-)
+from flagmega.errors import IRSchemaError
+from flagmega.ir.core.memory_effect import MemoryEffect
+from flagmega.ir.core.model import DType, Effect, IRType, Node, TupleType, effect, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
+    OpCostFactors,
     OpDefinition,
+    _local_cost_type,
     attribute_parameter,
     input_parameter,
     op_definition,
+    tensor_elements,
+    tensor_nbytes,
     variadic_input_parameter,
 )
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionState
-from flagmega.ir.type_pattern import has_rank, is_ref, is_tensor
 from flagmega.ir.types import VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
 
 
 @op_definition(
@@ -48,6 +41,10 @@ class RotaryEmbedding(OpDefinition):
     those general broadcasting primitives are present; RoPE itself remains a
     separate operation and the pair is editable in Python IR.
     """
+    @classmethod
+    def normalize_pattern_attr(cls, name, value):
+        return DType(value).value if name == "output_dtype" else value
+
 
     reference = input_parameter(
         is_tensor() & has_rank(2), memory_effect=MemoryEffect.NONE
@@ -144,59 +141,6 @@ class RotaryEmbedding(OpDefinition):
     @classmethod
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> Effect:
         return effect("read", "paged_attention_kv_cache")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        if node.attrs.get("math_mode") == "ggml":
-            require_host_reference(node, key="math_mode", default="fast")
-        reference = cls.reference.read(arguments)
-        state = cls.state.read(arguments)
-        if not isinstance(state, PagedAttentionState):
-            raise EvaluationError(
-                "RotaryEmbedding state must evaluate to PagedAttentionState.")
-        state.validate()
-        sequence = int(reference.shape[0])
-        if state.sequence_length + sequence > state.config.max_sequence_length:
-            raise EvaluationError("RotaryEmbedding query positions exceed the configured paged cache capacity.")
-        caches = cls.cache.read(arguments)
-        if caches:
-            cache = caches[0]
-            if state.sequence_length + sequence > cache.shape[0]:
-                raise EvaluationError("RotaryEmbedding query positions exceed its precomputed cache.")
-            selected = cache[state.sequence_length:state.sequence_length + sequence].to(reference.device)
-            head_dim = int(node.attrs["head_dim"])
-            lanes = tuple(node.attrs.get("output_lanes", ()))
-            shape = (sequence, 1, head_dim // prod(lanes), *lanes)
-            return selected[:, 0].reshape(shape), selected[:, 1].reshape(shape)
-        head_dim = int(node.attrs["head_dim"])
-        positions = context.torch.arange(
-            state.sequence_length,
-            state.sequence_length + sequence,
-            dtype=context.torch.float32,
-            device=reference.device,
-        )
-        indices = context.torch.arange(
-            0,
-            head_dim,
-            2,
-            dtype=context.torch.float32,
-            device=reference.device,
-        )
-        if node.attrs.get("inverse_frequencies"):
-            inverse_frequency = context.torch.tensor(node.attrs["inverse_frequencies"],
-                                                     dtype=context.torch.float32, device=reference.device)
-        elif node.attrs.get("math_mode", "fast") == "accurate":
-            inverse_frequency = 1.0 / (float(node.attrs["theta"]) ** (indices / head_dim))
-        else:
-            inverse_frequency = float(node.attrs["theta"]) ** (-indices / head_dim)
-        angles = context.torch.outer(positions, inverse_frequency)
-        frequency = context.torch.cat((angles, angles), dim=-1).unsqueeze(1)
-        scale = float(node.attrs["attention_scaling"])
-        lanes = tuple(node.attrs.get("output_lanes", ()))
-        shape = (sequence, 1, head_dim // prod(lanes), *lanes)
-        dtype = getattr(context.torch, node.attrs.get("output_dtype", "float32"))
-        return ((frequency.cos() * scale).to(dtype).reshape(shape),
-                (frequency.sin() * scale).to(dtype).reshape(shape))
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):

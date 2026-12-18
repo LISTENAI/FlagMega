@@ -5,10 +5,7 @@ import pytest
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import (
-    PackedQKVParallelLinearCombine,
-    can_materialize_packed_qkv,
-)
+from flagmega.dialects.ftt.ops.packed_qkv_parallel_linear_combine import PackedQKVParallelLinearCombine, can_materialize_packed_qkv
 
 
 def _node(name, value_type):

@@ -4,12 +4,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from math import prod
-from typing import Any, Mapping
+from typing import Any
 
 from flagmega.errors import IRSchemaError, IRVerificationError
-
 
 EXPERT_BANK_SCHEMA = "flagmega.expert-bank/v1"
 I64_MAX = (1 << 63) - 1
@@ -50,7 +50,7 @@ class NVFP4ExpertLayout:
             for row in rows:
                 if (not isinstance(row, (tuple, list))
                         or any(type(expert) is not int or not 0 <= expert < self.num_experts for expert in row)
-                        or any(left >= right for left, right in zip(row, row[1:]))):
+                        or any(left >= right for left, right in zip(row, row[1:], strict=False))):
                     raise IRVerificationError("NVFP4 resident IDs must be unique and sorted per layer.")
             object.__setattr__(self, "resident_ids", tuple(tuple(row) for row in rows))
 
@@ -254,3 +254,17 @@ class CallMemoryPoolBinding:
 
 
 __all__ = ["CallMemoryPoolBinding", "FunctionMemoryPool"]
+
+
+def nvfp4_bank(layout):
+    """Bind the IR to the deterministic placement and packed representation."""
+    import json
+    from hashlib import sha256
+
+    payload = json.dumps({"schema": NVFP4_PACK_SCHEMA, "layout": layout.to_data()},
+                         sort_keys=True, separators=(",", ":"), allow_nan=False)
+    digest = sha256(payload.encode()).hexdigest()
+    # Identity covers the layout, independent of where it is materialized.
+    resident = layout.total_resident_count
+    cold = layout.num_layers * layout.num_experts - resident
+    return ExpertBank(digest, resident * layout.slot_bytes, cold * layout.slot_bytes, layout)

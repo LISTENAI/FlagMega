@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """FP8 MMA variants are offered only where the active template resolver renders them."""
 
+from tests.compiler_host import compiler_for_target
+
 from math import ceil
 
 import pytest
@@ -123,8 +125,7 @@ def test_a_preference_left_without_a_renderable_id_does_not_reject_the_target(tm
     from flagmega.options import CompileOptions
 
     shared = get_target("nvidia-sm120").triton_implementation_model
-    compiler = Compiler(CompileOptions(target="nvidia-sm120"))
-    compiler.target = _mma_only_target()
+    compiler = compiler_for_target(_mma_only_target(), CompileOptions(target="nvidia-sm120"))
     assert get_target("nvidia-sm120").triton_implementation_model is shared
     lowered = compiler.compile(_add_only_module()).module
     path = write_artifact(lowered, tmp_path / "artifact", target="nvidia-sm120", emit_executable=True)
@@ -137,7 +138,6 @@ def test_a_used_family_without_a_renderable_default_is_reported():
     from flagmega.errors import CodegenError
     from flagmega.options import CompileOptions
 
-    compiler = Compiler(CompileOptions(target="nvidia-sm120"))
-    compiler.target = _mma_only_target()
+    compiler = compiler_for_target(_mma_only_target(), CompileOptions(target="nvidia-sm120"))
     with pytest.raises(CodegenError, match="no default for Triton family 'block_fp8'"):
         compiler.compile(_projection_module())

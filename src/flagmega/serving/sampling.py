@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit greedy or seeded temperature/top-k/top-p sampling."""
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)

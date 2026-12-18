@@ -9,7 +9,7 @@ import triton.language as tl
 
 @triton.jit
 def implicit_gemm_conv(
-    X, W, B, R, O, task, writer, H: tl.constexpr, WIDTH: tl.constexpr,
+    X, W, B, R, OUTPUT, task, writer, H: tl.constexpr, WIDTH: tl.constexpr,
     C: tl.constexpr, N: tl.constexpr, KH: tl.constexpr, KW: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, STAGES: tl.constexpr,
     GROUP_M: tl.constexpr, WM: tl.constexpr, WN: tl.constexpr, RESIDUAL: tl.constexpr,
@@ -21,10 +21,7 @@ def implicit_gemm_conv(
     K: tl.constexpr = KH * KW * C
     group = task // (GROUP_M * NT)
     first_m = group * GROUP_M
-    if MT % GROUP_M:
-        group_m = tl.minimum(MT - first_m, GROUP_M)
-    else:
-        group_m = GROUP_M
+    group_m = tl.minimum(MT - first_m, GROUP_M) if MT % GROUP_M else GROUP_M
     within = task % (GROUP_M * NT)
     mi = first_m + within % group_m
     ni = within // group_m
@@ -65,4 +62,4 @@ def implicit_gemm_conv(
     if RESIDUAL:
         skip = tl.load(R + offset, valid, 0.).to(tl.float32)
         value = value.to(tl.bfloat16).to(tl.float32) + skip
-    tl.store(O + offset, value, valid)
+    tl.store(OUTPUT + offset, value, valid)

@@ -7,7 +7,7 @@ from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.selection import apply_plan, override_plan
-from flagmega.rules.ftt.vectorize.policy import FttVectorizationPolicy
+from flagmega.dialects.ftt.rules.vectorize.policy import FttVectorizationPolicy
 from flagmega.targets import NvidiaSm90Target
 
 

@@ -7,7 +7,7 @@ from flagmega import ir as fm
 from flagmega.evaluator import (DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig,
                                          create_paged_attention_state)
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.ftt.vectorize.propagation.rotary_embedding import rotary_embedding_producer_rule
+from flagmega.dialects.ftt.rules.vectorize.propagation.rotary_embedding import rotary_embedding_producer_rule
 
 
 class StatefulTables(fm.Module):

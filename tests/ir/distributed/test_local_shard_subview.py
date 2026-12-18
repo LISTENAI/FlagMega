@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.ir import distributed_type as distributed_type_module
-from flagmega.ir import local_shard as local_shard_module
+from flagmega.ir.types import distributed_type as distributed_type_module
+from flagmega.ir.types import local_shard as local_shard_module
 
 
 def _types():

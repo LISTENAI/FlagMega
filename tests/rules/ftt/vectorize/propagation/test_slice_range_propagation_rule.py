@@ -7,7 +7,7 @@ import torch
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.rules import DataflowRewriter
-from flagmega.rules.ftt.vectorize.propagation import propagation_rules
+from flagmega.dialects.ftt.rules.vectorize.propagation import propagation_rules
 
 
 def graph(start, end, step=1, lanes=(2, 4), old_lanes=(), unpack=False, split=False):

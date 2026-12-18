@@ -6,16 +6,31 @@ from dataclasses import replace
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import DType, DistributedType, SBP, VectorType, tensor_type
-from flagmega.ir.distributed_type import ReduceOp
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import local_tensor_type
-from flagmega.ir.ops.core import OpDefinition, OpCost, OpCostFactors, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.ops.nn.moe._sparse_experts import (
-    element_type, floating_tensor, lanes, normalize_numerics, pack_result, python_dtype_call,
-    require_shape, role_axes, static_elements, unpack_value,
+from flagmega.ir.core.model import SBP, DistributedType, DType, VectorType, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpCostFactors,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
+from flagmega.ir.ops.nn.moe.sparse_experts_common import (
+    element_type,
+    floating_tensor,
+    lanes,
+    normalize_numerics,
+    pack_result,
+    python_dtype_call,
+    require_shape,
+    role_axes,
+    static_elements,
+    unpack_value,
 )
 from flagmega.ir.types import data_type
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import ReduceOp, local_tensor_type
 
 
 def combine_type(inputs, attrs, *, local=False):
@@ -26,7 +41,7 @@ def combine_type(inputs, attrs, *, local=False):
     if local:
         dtype = VectorType(DType.FLOAT32, dtype.lanes) if isinstance(dtype, VectorType) else DType.FLOAT32
     hidden = value.shape[2] * lanes(value.dtype)
-    from flagmega.ir.dim_expr import try_div_exactly
+    from flagmega.ir.types.dim_expr import try_div_exactly
     extent = try_div_exactly(hidden, lanes(dtype))
     if extent is None:
         raise IRSchemaError("SparseExpertsCombine output lanes must divide hidden size")
@@ -45,7 +60,7 @@ def combine_type(inputs, attrs, *, local=False):
         raise IRSchemaError("SparseExpertsCombine needs materialized input before per-route rounding")
     token, route, hidden_policy = values.axis_policies
     _, route_axes, _ = role_axes(token, route, hidden_policy)
-    from flagmega.ir.ops.nn.moe._sparse_experts import scale_policy
+    from flagmega.ir.ops.nn.moe.sparse_experts_common import scale_policy
     hidden_policy = scale_policy(hidden_policy, lanes(value.dtype), lanes(dtype))
     axes = tuple(sorted(set(route_axes) | set(values.partial.axes if values.partial else ())))
     return DistributedType(output, (token, hidden_policy), values.placement,
@@ -55,6 +70,14 @@ def combine_type(inputs, attrs, *, local=False):
 @op_definition("nn.sparse_experts_combine", namespace="nn", functional_name="sparse_experts_combine",
                display_name="NN.SparseExpertsCombine")
 class SparseExpertsCombine(OpDefinition):
+    @classmethod
+    def normalize_pattern_attr(cls, name, value):
+        if name in {"output_dtype", "intermediate_dtype"}:
+            from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
+
+            return SparseExperts.normalize_attrs({"output_dtype": value})["output_dtype"]
+        return value
+
     projections = input_parameter(floating_tensor(3, packed=True))
     router_expert_weights = input_parameter(floating_tensor(2))
     output_dtype = attribute_parameter(default=None)
@@ -74,17 +97,17 @@ class SparseExpertsCombine(OpDefinition):
         return combine_type(inputs, attrs)
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        return evaluate_combine(arguments[0], arguments[1], context.types[node.inputs[0]], node.type, node.attrs, context)
-
-    @classmethod
     def cost(cls, node):
         return OpCost(bytes_written=tensor_nbytes(node.type), notes=("route-weighted-combine",))
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):
         local_type = combine_type(inputs, attrs, local=True)
-        fan = prod(local_type.placement.hierarchy[axis] for axis in local_type.partial.axes) if isinstance(local_type, DistributedType) and local_type.partial else 1
+        fan = (
+            prod(local_type.placement.hierarchy[axis] for axis in local_type.partial.axes)
+            if isinstance(local_type, DistributedType) and local_type.partial
+            else 1
+        )
         # Complete sums round in their result store, with no separate FP32
         # materialization or conversion kernel. Partial sums still need FP32.
         factors = SparseExpertsWeightedSum.cost_factors(inputs, attrs, return_type if fan == 1 else local_type)
@@ -96,19 +119,31 @@ class SparseExpertsCombine(OpDefinition):
         result = local_tensor_type(return_type) if isinstance(return_type, DistributedType) else return_type
         size = tensor_nbytes(local)
         cast = local.dtype != result.dtype
-        return replace(factors,
-                       elementwise_operations=factors.elementwise_operations + static_elements(local.shape) * lanes(local.dtype) * (fan - 1),
-                       chip_global_memory_load_bytes=size * fan if fan > 1 else 0,
-                       chip_global_memory_store_bytes=size if fan > 1 else 0,
-                       block_local_memory_load_bytes=factors.block_local_memory_load_bytes + (size if cast else 0),
-                       block_local_memory_store_bytes=factors.block_local_memory_store_bytes + (tensor_nbytes(result) if cast else 0),
-                       grid_synchronizations=int(fan > 1))
+        return replace(
+            factors,
+            elementwise_operations=factors.elementwise_operations
+            + static_elements(local.shape) * lanes(local.dtype) * (fan - 1),
+            chip_global_memory_load_bytes=size * fan if fan > 1 else 0,
+            chip_global_memory_store_bytes=size if fan > 1 else 0,
+            block_local_memory_load_bytes=factors.block_local_memory_load_bytes + (size if cast else 0),
+            block_local_memory_store_bytes=factors.block_local_memory_store_bytes
+            + (tensor_nbytes(result) if cast else 0),
+            grid_synchronizations=int(fan > 1),
+        )
 
 
 @op_definition("nn.sparse_experts_weighted_sum", namespace="nn", functional_name="sparse_experts_weighted_sum",
                display_name="NN.SparseExpertsWeightedSum")
 class SparseExpertsWeightedSum(SparseExpertsCombine):
     """Only this owner's route slots; K/route owner sums remain Partial."""
+    @classmethod
+    def normalize_pattern_attr(cls, name, value):
+        if name in {"output_dtype", "intermediate_dtype"}:
+            from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
+
+            return SparseExperts.normalize_attrs({"output_dtype": value})["output_dtype"]
+        return value
+
 
     projections = input_parameter(floating_tensor(3, packed=True))
     router_expert_weights = input_parameter(floating_tensor(2))
@@ -145,7 +180,9 @@ class SparseExpertsWeightedSum(SparseExpertsCombine):
 
 def evaluate_combine(projections, coefficients, input_type, output_type, attrs, context):
     value = unpack_value(projections, input_type).float()
-    dtype = element_type(tensor_of(input_type).dtype if attrs["output_dtype"] is None else data_type(attrs["output_dtype"]))
+    dtype = element_type(
+        tensor_of(input_type).dtype if attrs["output_dtype"] is None else data_type(attrs["output_dtype"])
+    )
     result = value.new_zeros((value.shape[0], value.shape[2]))
     for route in range(value.shape[1]):
         weighted = value[:, route] * coefficients[:, route, None].float()

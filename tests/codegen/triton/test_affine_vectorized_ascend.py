@@ -9,8 +9,8 @@ import pytest
 
 from flagmega import ir
 from flagmega.codegen.triton import render_triton_package
-from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
-from flagmega.codegen.triton.abi.distributed_abi import distributed_buffer_abi
+from flagmega.abi.package.call_abi import describe_local_buffer_abi
+from flagmega.abi.package.distributed_abi import distributed_buffer_abi
 from flagmega.codegen.triton.kernel_call_renderers import _scalar_last_axis_domain, _scalar_local_domain
 from flagmega.codegen.triton.layout.physical_access import (
     emit_global_scalar_offset,

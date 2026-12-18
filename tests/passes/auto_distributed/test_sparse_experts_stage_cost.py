@@ -4,10 +4,10 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import DistributedCandidateProviderRegistry, build_search_graph
-from flagmega.passes.target_independent import decompose_complex_ops
+from flagmega.passes.distributed import DistributedCandidateProviderRegistry, build_search_graph
+from flagmega.passes.core.target_independent import decompose_complex_ops
 from flagmega.targets import NvidiaSm90Target
-from tests.sparse_experts.helpers import build_module, operand_types
+from tests.codegen.triton.kernels.sparse_experts.helpers import build_module, operand_types
 
 
 def search(*, exported=False):

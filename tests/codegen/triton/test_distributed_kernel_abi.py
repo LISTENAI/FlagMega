@@ -4,12 +4,8 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.abi.distributed_abi import (
-    KernelExecutionKind,
-    distributed_buffer_abi,
-    kernel_execution_kind,
-)
-from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+from flagmega.abi.package.distributed_abi import KernelExecutionKind, distributed_buffer_abi, kernel_execution_kind
+from flagmega.abi.package.call_abi import describe_local_buffer_abi
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
     emit_local_scalar_offset,

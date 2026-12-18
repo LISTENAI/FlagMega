@@ -29,7 +29,8 @@ def sm90_launch_parameters(module, kernel_nodes) -> dict[str, object]:
         required = node.attrs.get("parameters", {}).get("compute_num_warps", 1)
         if type(required) is not int or required not in (1, 2, 4, 8, 16, 32):
             raise IRVerificationError(
-                f"SM90 kernel {node.id!r} compute_num_warps must be an integer power of two from 1 to 32; got {required!r}."
+                f"SM90 kernel {node.id!r} compute_num_warps must be an integer power of two from 1 to 32; got "
+                f"{required!r}."
             )
         num_warps = max(num_warps, required)
     return {"num_warps": num_warps}

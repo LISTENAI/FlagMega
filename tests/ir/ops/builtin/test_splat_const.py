@@ -5,7 +5,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.constants import ConstnessAnalysis, freeze_constant_islands
+from flagmega.passes.core.constants import ConstnessAnalysis, freeze_constant_islands
 
 
 class _SplatModule(fm.Module):

@@ -10,6 +10,7 @@ from types import MappingProxyType
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir import IRModule, verify_module
+from flagmega.ir.core.model import remove_unused_nodes as _remove_unused
 from flagmega.pattern_match.call_pattern import CallPattern
 from flagmega.pattern_match.op_pattern import OpPattern
 from flagmega.pattern_match.or_pattern import OrPattern
@@ -46,10 +47,10 @@ class DataflowRewriter:
         self.rewrite_constants = rewrite_constants
 
     def rewrite(self, module: IRModule) -> IRModule:
-        from flagmega.passes.constants import require_constants_open
+        from flagmega.ir.schemas.constant_recipe import require_constants_open
 
         if self.rewrite_constants:
-            require_constants_open(module, "DataflowRewriter")
+            require_constants_open(module, context="DataflowRewriter")
         current = verify_module(module)
         for _ in range(self.max_iterations):
             result = self._rewrite_sweep(current)
@@ -104,7 +105,9 @@ class DataflowRewriter:
                     offset += delta
         return current if changed else None
 
-    def _rewrite_node(self, module: IRModule, index: int, positions, rules, users) -> tuple[IRModule, int | None] | None:
+    def _rewrite_node(
+        self, module: IRModule, index: int, positions, rules, users
+    ) -> tuple[IRModule, int | None] | None:
         node = module.nodes[index]
         rank = positions[node.id]
         if not self.rewrite_constants and node.op == "builtin.const_asset":
@@ -114,32 +117,7 @@ class DataflowRewriter:
             if rewritten is None:
                 continue
             if isinstance(rewritten, RewriteRedirect):
-                target = module.node_map.get(rewritten.target_id)
-                if target is None or target.type != node.type:
-                    raise IRVerificationError(
-                        f"Rewrite rule {rule.name!r} redirect must preserve root type.",
-                        stage=module.stage,
-                        node_id=node.id,
-                    )
-                if (
-                    not node.effect.is_pure
-                    and rule.effect_policy is not RewriteEffectPolicy.ALLOW
-                ):
-                    raise IRVerificationError(
-                        f"Rewrite rule {rule.name!r} cannot redirect effectful node without "
-                        "effect_policy=ALLOW.",
-                        stage=module.stage,
-                        node_id=node.id,
-                    )
-                if positions[rewritten.target_id] >= rank:
-                    raise IRVerificationError(
-                        f"Rewrite rule {rule.name!r} redirects to non-preceding node {rewritten.target_id!r}.",
-                        stage=module.stage,
-                        node_id=node.id,
-                    )
-                result = _redirect(module, node.id, rewritten.target_id, index, positions, users)
-                positions.pop(node.id)
-                return result, -1
+                return _validate_rewrite_redirect(module, rewritten, node, rule, positions, rank, index, users)
             result = rewritten if isinstance(rewritten, RewriteResult) else RewriteResult(rewritten)
             if result.replacement.id != node.id:
                 raise IRVerificationError(
@@ -148,7 +126,12 @@ class DataflowRewriter:
                     stage=module.stage,
                     node_id=node.id,
                 )
-            if not result.prefix_nodes and not result.removed_ids and not result.extra_replacements and result.replacement == node:
+            if (
+                not result.prefix_nodes
+                and not result.removed_ids
+                and not result.extra_replacements
+                and result.replacement == node
+            ):
                 continue
             if rule.effect_policy is RewriteEffectPolicy.PRESERVE:
                 if result.replacement.effect != node.effect:
@@ -216,17 +199,50 @@ class DataflowRewriter:
             node_map.update((value.id, value) for value in result.prefix_nodes)
             node_map[node.id] = result.replacement
             object.__setattr__(updated, "node_map", MappingProxyType(node_map))
-            if users[0] is not None:
-                for input_id in set(node.inputs):
-                    users[0][input_id].discard(node.id)
-                for value in (*result.prefix_nodes, result.replacement):
-                    for input_id in set(value.inputs):
-                        users[0].setdefault(input_id, set()).add(value.id)
+            _reject_unreplaced_region_users(users, node, result)
             # Helpers have an earlier order than their anchor. Their relative
             # order was checked above; later roots only need that relation.
             positions.update((value.id, (rank[0], -1)) for value in result.prefix_nodes)
             return updated, len(result.prefix_nodes)
         return None
+
+
+def _validate_rewrite_redirect(module, rewritten, node, rule, positions, rank, index, users):
+    target = module.node_map.get(rewritten.target_id)
+    if target is None or target.type != node.type:
+        raise IRVerificationError(
+            f"Rewrite rule {rule.name!r} redirect must preserve root type.",
+            stage=module.stage,
+            node_id=node.id,
+        )
+    if (
+        not node.effect.is_pure
+        and rule.effect_policy is not RewriteEffectPolicy.ALLOW
+    ):
+        raise IRVerificationError(
+            f"Rewrite rule {rule.name!r} cannot redirect effectful node without "
+            "effect_policy=ALLOW.",
+            stage=module.stage,
+            node_id=node.id,
+        )
+    if positions[rewritten.target_id] >= rank:
+        raise IRVerificationError(
+            f"Rewrite rule {rule.name!r} redirects to non-preceding node {rewritten.target_id!r}.",
+            stage=module.stage,
+            node_id=node.id,
+        )
+    result = _redirect(module, node.id, rewritten.target_id, index, positions, users)
+    positions.pop(node.id)
+    return result, -1
+
+
+def _reject_unreplaced_region_users(users, node, result):
+    if users[0] is not None:
+        for input_id in set(node.inputs):
+            users[0][input_id].discard(node.id)
+        for value in (*result.prefix_nodes, result.replacement):
+            for input_id in set(value.inputs):
+                users[0].setdefault(input_id, set()).add(value.id)
 
 
 def _root_operators(pattern):
@@ -282,54 +298,12 @@ def _redirect(module: IRModule, source: str, target: str, index=None, positions=
         else function
         for function in module.functions
     )
-    points = tuple(replace(point, owner=target) if point.owner == source else point for point in module.selection_points)
+    points = tuple(
+        replace(point, owner=target) if point.owner == source else point for point in module.selection_points
+    )
     result = replace(module, nodes=tuple(nodes), functions=functions, selection_points=points)
     object.__setattr__(result, "node_map", MappingProxyType(node_map))
     return result
-
-
-def _remove_unused(module: IRModule) -> IRModule:
-    required = {
-        node_id
-        for function in module.functions
-        for node_id in (*function.parameters, *function.outputs)
-    }
-    required.update(node.id for node in module.nodes if not node.effect.is_pure)
-    node_map = module.node_map
-    pending = list(required)
-    while pending:
-        node_id = pending.pop()
-        for input_id in node_map[node_id].inputs:
-            if input_id not in required:
-                required.add(input_id)
-                pending.append(input_id)
-    if len(required) == len(module.nodes):
-        return module
-    representatives: dict[str, str] = {}
-    for node in module.nodes:
-        if node.id not in required:
-            continue
-        for key in ("selection_owner_for", "vectorization_root"):
-            if key in node.metadata:
-                # The last surviving node is the outermost representative in
-                # topological order.  This preserves the pre-existing
-                # vectorization-owner contract when a rewrite introduces
-                # several helpers for the same logical root.
-                representatives[str(node.metadata[key])] = node.id
-    points = tuple(
-        replace(point, owner=representatives[point.owner])
-        if point.owner is not None and point.owner not in required and point.owner in representatives
-        else point
-        for point in module.selection_points
-        if point.owner is None or point.owner in required or point.owner in representatives
-    )
-    point_ids = {point.id for point in points}
-    return replace(
-        module,
-        nodes=tuple(node for node in module.nodes if node.id in required),
-        selection_points=points,
-        selections=tuple(record for record in module.selections if record.point_id in point_ids),
-    )
 
 
 __all__ = ["DataflowRewriter"]

@@ -3,17 +3,15 @@
 """Two packed projections sharing one activation row."""
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import all_broadcast, tensor_of
-from flagmega.ir.model import SBP, DistributedType
-from flagmega.ir.distributed_type import SBPSplit
-from flagmega.ir.ops.core import _local_cost_type
-from flagmega.ir.ops.math._matmul_cost import projection_cost_factors
-from flagmega.ir.ops.core import OpDefinition, attribute_parameter, input_parameter, op_definition
+from flagmega.ir.core.model import SBP, DistributedType
+from flagmega.ir.ops.core import OpDefinition, _local_cost_type, attribute_parameter, input_parameter, op_definition
 from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
+from flagmega.ir.ops.math.matmul_cost import projection_cost_factors
 from flagmega.ir.ops.nn.quantized.gated_block_scaled_matmul import project_iq4_xs_q8_1_numpy
-from flagmega.ir.type_pattern import has_rank, is_tensor
 from flagmega.ir.types import DType
-
+from flagmega.ir.types.distributed_inference import all_broadcast, tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 PROJECTION_MODES = {
     "IQ4_XS": (256, ("ggml_q8_1_fp32",)),
@@ -67,11 +65,19 @@ class SwigluBlockScaledMatMul(OpDefinition):
         activation = tensor_of(types[0])
         rows, k = activation.shape
         _, n = tensor_of(gate).shape
-        if (gate != up or activation.dtype != DType.FLOAT32
-                or not all(dim.is_fixed for dim in (rows, n, k))
-                or rows.fixed_value != 1 or n.fixed_value < 4 or n.fixed_value % 4
-                or k.fixed_value < attrs["weight_block_k"] or k.fixed_value % attrs["weight_block_k"]):
-            raise IRSchemaError("SwiGLU requires one FP32 activation row, K aligned to the weight block and N divisible by four.")
+        if (
+            gate != up
+            or activation.dtype != DType.FLOAT32
+            or not all(dim.is_fixed for dim in (rows, n, k))
+            or rows.fixed_value != 1
+            or n.fixed_value < 4
+            or n.fixed_value % 4
+            or k.fixed_value < attrs["weight_block_k"]
+            or k.fixed_value % attrs["weight_block_k"]
+        ):
+            raise IRSchemaError(
+                "SwiGLU requires one FP32 activation row, K aligned to the weight block and N divisible by four."
+            )
         if isinstance(gate, DistributedType) and not all(map(all_broadcast, types)):
             gate_weight, up_weight = types[1], types[3]
             n_policy = gate.axis_policies[1]
@@ -91,14 +97,6 @@ class SwigluBlockScaledMatMul(OpDefinition):
             inputs, return_type, weight_indexes=(1, 3), scale_indexes=(2, 4),
             projections=2, epilogue_ops=5, is_dp4a=True,
         )
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        gate = BlockScaledMatMul.evaluate(node, arguments[:3], context)
-        up = BlockScaledMatMul.evaluate(node, (arguments[0], *arguments[3:]), context)
-        activated = (gate * gate.sigmoid() if node.attrs["explicit_sigmoid"]
-                     else context.torch.nn.functional.silu(gate))
-        return activated * up
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

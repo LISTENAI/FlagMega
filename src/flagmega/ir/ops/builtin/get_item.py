@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tuple GetItem definition and its local behaviors."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import IRType, Node
+from flagmega.ir.core.model import IRType, Node
 from flagmega.ir.ops.core import (
     NodeRef,
     OpCost,
@@ -15,7 +15,7 @@ from flagmega.ir.ops.core import (
     input_parameter,
     op_definition,
 )
-from flagmega.ir.type_pattern import is_tuple
+from flagmega.ir.types.type_pattern import is_tuple
 
 
 @op_definition(
@@ -51,10 +51,6 @@ class GetItem(OpDefinition):
         if index < 0 or index >= len(value_type.fields):
             raise IRSchemaError(f"Tuple index {index!r} is out of range.")
         return value_type.fields[index]
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return cls.value.read(arguments)[int(cls.index.read(arguments, node.attrs))]
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

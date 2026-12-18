@@ -4,14 +4,13 @@
 from dataclasses import replace
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed import DistributedCandidateContext
-from flagmega.passes.auto_distributed.providers import (
-    PackedQKVParallelLinearCandidateProvider, )
-from flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagmega.passes.distributed import DistributedCandidateContext
+from flagmega.passes.distributed.providers.registry import PackedQKVParallelLinearCandidateProvider
+from flagmega.targets.ftt.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 
 def _compute_cost_model():
-    from flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
+    from flagmega.passes.distributed.cost.operation_cost import DistributedOperationCostModel
 
     return DistributedOperationCostModel(
         block_local_read_bytes_per_cycle=1 << 40,
@@ -197,7 +196,7 @@ def test_packed_qkv_cost_factors_account_for_hybrid_compute_geometry():
 
 
 def test_packed_qkv_cost_uses_target_throughput_instead_of_raw_macs():
-    from flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
+    from flagmega.passes.distributed.cost.operation_cost import DistributedOperationCostModel
 
     module = PackedQKVModule().build()
     node = module.node_map["qkv"]

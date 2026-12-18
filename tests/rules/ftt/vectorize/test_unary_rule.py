@@ -6,7 +6,7 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.rules.ftt.vectorize import VectorizeUnary
+from flagmega.dialects.ftt.rules.vectorize import VectorizeUnary
 
 
 @pytest.mark.parametrize("dtype,lane", [("bfloat16", 8), ("float32", 4)])

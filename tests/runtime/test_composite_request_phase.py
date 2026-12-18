@@ -10,9 +10,9 @@ from flagmega import ir as fm
 from flagmega.artifacts import write_artifact
 from flagmega.compiler import Compiler
 from flagmega.errors import ArtifactError, RuntimeContractError
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 from flagmega.runtime import load
-from flagmega.runtime.module import GeneratedTirCompositeModelModule
+from flagmega.runtime.core.module import GeneratedTirCompositeModelModule
 from tests.devices import requires_nvidia_sm90
 
 

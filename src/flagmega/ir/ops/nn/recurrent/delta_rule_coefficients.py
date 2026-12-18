@@ -11,12 +11,19 @@ state updates are separate consumers; no runtime/model identity is encoded.
 """
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import placement_of, tensor_of
-from flagmega.ir.model import DistributedType, SBP, tensor_type
-from flagmega.ir.distributed_type import SBPSplit, scale_split_units
-from flagmega.ir.ops.core import OpCost, OpDefinition, attribute_parameter, input_parameter, op_definition, tensor_nbytes
-from flagmega.ir.type_pattern import has_rank, is_tensor
+from flagmega.ir.core.model import SBP, DistributedType, tensor_type
+from flagmega.ir.ops.core import (
+    OpCost,
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    tensor_nbytes,
+)
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import placement_of, tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit, scale_split_units
+from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
 
 @op_definition("nn.delta_rule_coefficients", namespace="nn", functional_name="delta_rule_coefficients",
@@ -66,11 +73,6 @@ class DeltaRuleCoefficients(OpDefinition):
             raise IRSchemaError(
                 "DeltaRuleCoefficients requires group-aligned head ownership and broadcast token/key axes.")
         return DistributedType(output, (broadcast, head, broadcast, broadcast), placement)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        return delta_rule_coefficients(cls.key.read(arguments), cls.beta.read(arguments), node.attrs["block_size"],
-                                       torch=context.torch)
 
     @classmethod
     def cost(cls, node):

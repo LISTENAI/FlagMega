@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Caller-owned storage implementing one tensor leaf of an SSA loop phi."""
 from dataclasses import dataclass
+
 from flagmega.errors import IRSchemaError
 
 

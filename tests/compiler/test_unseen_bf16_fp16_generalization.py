@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-token ordinary execution and Tensor Cores for unseen dense shapes."""
 
+from tests.compiler_host import compiler_for_target
+
 import pytest
 
 from flagmega import ir
 from flagmega.codegen.triton import render_triton_package
 from flagmega.compiler import Compiler
-from flagmega.ir.distributed_type import SBPSplit
-from flagmega.ir.ops.nn.attention._paged_attention_state import PagedAttentionStateConfig
+from flagmega.ir.types.distributed_type import SBPSplit
+from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 from flagmega.targets import NvidiaSm89Target, NvidiaSm90Target, NvidiaSm120Target
 
 
@@ -138,8 +140,7 @@ def test_sm90_split_kv_rejects_incompatible_geometry(query_shape):
 
     source = Decode(dialect="high_level", stage="imported", entry="main",
                     metadata={"scope": "text-decoder", "mode": "decode-1", "tokens_per_call": 1}).build()
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target().with_placement(ir.Placement((1,), "x", "b"))
+    compiler = compiler_for_target(NvidiaSm90Target().with_placement(ir.Placement((1,), "x", "b")))
     proposed = compiler.compile(source, stop_after="propose-vectorization").module
     ir.verify_module(proposed)
     assert not proposed.metadata.get("single_gpu_ordinary_decode")
@@ -164,8 +165,7 @@ def test_sm90_short_qkv_reduction_keeps_cooperative_decode(tmp_path):
 
     source = Decode(dialect="high_level", stage="imported", entry="main",
                     metadata={"scope": "text-decoder", "mode": "decode-1", "tokens_per_call": 1}).build()
-    compiler = Compiler()
-    compiler.target = NvidiaSm90Target().with_placement(ir.Placement((1,), "x", "b"))
+    compiler = compiler_for_target(NvidiaSm90Target().with_placement(ir.Placement((1,), "x", "b")))
     module = compiler.compile(source).module
     ir.verify_module(module)
     assert not module.metadata.get("single_gpu_ordinary_decode")
@@ -179,7 +179,7 @@ def test_sm90_short_qkv_reduction_keeps_cooperative_decode(tmp_path):
 def test_single_token_dense_decode_is_ordinary(tmp_path, target_type, dtype, width):
     compiler = Compiler()
     target = target_type()
-    compiler.target = target.with_placement(ir.Placement((1,), "x", "b")) if target_type is NvidiaSm120Target else target
+    compiler = compiler_for_target((target.with_placement(ir.Placement((1,), "x", "b")) if target_type is NvidiaSm120Target else target), compiler.options)
     module = compiler.compile(_decode(dtype, width)).module
     ir.verify_module(module)
     assert module.metadata["single_gpu_ordinary_decode"]
@@ -199,8 +199,7 @@ def test_single_token_dense_decode_is_ordinary(tmp_path, target_type, dtype, wid
 @pytest.mark.parametrize("width", WIDTHS)
 @pytest.mark.parametrize("tokens", (4, 16, 64))
 def test_dense_prefill_uses_tensor_cores_and_shards_output_n(tmp_path, target_type, dtype, width, tokens):
-    compiler = Compiler()
-    compiler.target = target_type()
+    compiler = compiler_for_target(target_type())
     module = compiler.compile(_prefill(dtype, width, tokens)).module
     ir.verify_module(module)
     assert any(selection.candidate_id == "tir.dense_matmul.mma" for selection in module.selections)
@@ -266,7 +265,8 @@ def test_sm90_float16_decode_replays_a_numerically_valid_graph(tmp_path):
     from flagmega.artifacts import write_artifact
     from flagmega.evaluator import DictWeightResolver, TorchEvaluator
     from flagmega.importer import MemoryCheckpoint
-    from flagmega.ir.ops.nn.attention._paged_attention_state import create_paged_attention_state, paged_attention_state_config_from_type
+    from flagmega.runtime.states.paged_attention import create_paged_attention_state
+    from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
     from flagmega.runtime import GeneratedTirCallGraphModule, load
     from tests.devices import is_nvidia_sm90
 

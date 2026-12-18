@@ -11,14 +11,7 @@ derived identity live here rather than in each consumer.
 from __future__ import annotations
 
 from flagmega.errors import IRVerificationError
-from flagmega.ir.model import (
-    DistributedType,
-    IRType,
-    NoneType,
-    RefType,
-    TensorType,
-    TupleType,
-)
+from flagmega.ir.core.model import DistributedType, IRType, NoneType, RefType, TensorType, TupleType
 
 
 def buffer_leaf_names(prefix: str, value_type: IRType) -> tuple[str, ...]:

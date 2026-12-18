@@ -4,16 +4,16 @@
 import pytest
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed.candidates import (
+from flagmega.passes.distributed.search.candidates import (
     DistributedCandidate,
     DistributedCandidateProviderBase,
     DistributedCandidateProviderRegistry,
 )
-from flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
-from flagmega.passes.auto_distributed.providers import PackedQKVParallelLinearCombineCandidateProvider
-from flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
-from flagmega.passes.auto_distributed.search import build_search_graph, solve_search_graph
-from flagmega.passes.auto_distributed.materializer import DistributedMaterializer
+from flagmega.passes.distributed.providers.core import TypeInferenceCandidateProvider
+from flagmega.passes.distributed.providers.registry import PackedQKVParallelLinearCombineCandidateProvider
+from flagmega.passes.distributed.materialize.realization import FttDistributedReshardRealizationPolicy
+from flagmega.passes.distributed.search.search import build_search_graph, solve_search_graph
+from flagmega.passes.distributed.materialize.materializer import DistributedMaterializer
 from flagmega.targets.nvidia.machine import NvidiaSm90Machine
 
 

@@ -8,7 +8,7 @@ import json
 import pytest
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.execution_mesh import effective_execution_mesh
+from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
 
 
 def test_dynamic_metadata_is_canonical_execution_contract():

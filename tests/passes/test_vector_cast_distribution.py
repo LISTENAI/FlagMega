@@ -7,9 +7,9 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.errors import IRSchemaError
-from flagmega.ir.fusion import Fusion
+from flagmega.ir.fusion.model import Fusion
 from flagmega.ir.ops.core import get_definition
-from flagmega.passes.vector_cast_distribution import commute_vectorized_widening_before_broadcast as commute
+from flagmega.passes.vectorize.cast_distribution import commute_vectorized_widening_before_broadcast as commute
 
 
 def fixture(*, input_dtype='bfloat16', output_dtype='float32', output_lanes=(4, )):

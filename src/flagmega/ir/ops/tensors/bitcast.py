@@ -4,13 +4,10 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.dim_expr import try_div_exactly
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import SBPSplit, scale_split_units
-from flagmega.ir.model import DistributedType, IRType, Node, TensorLayout, TensorType, tensor_type
+from flagmega.ir.core.model import DistributedType, IRType, Node, TensorLayout, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -18,13 +15,16 @@ from flagmega.ir.ops.core import (
     input_parameter,
     op_definition,
 )
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import (
     VectorType,
     data_type,
     data_type_from_data,
     data_type_to_data,
 )
+from flagmega.ir.types.dim_expr import try_div_exactly
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit, scale_split_units
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition(
@@ -35,12 +35,18 @@ from flagmega.ir.types import (
 )
 class Bitcast(OpDefinition):
     """Reinterpret bytes as ``dtype`` without numeric conversion."""
+    @classmethod
+    def normalize_pattern_attr(cls, name, value):
+        if name == "dtype":
+            return cls.normalize_attrs({name: value})[name]
+        return value
+
 
     const_evaluable = True
     numpy_materializable = True
     value = input_parameter(is_tensor())
     byte_preserving_input_parameters = (value,)
-    dtype = attribute_parameter()
+    dtype = attribute_parameter(positional=True)
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
@@ -97,30 +103,6 @@ class Bitcast(OpDefinition):
                     )
                 policies[last] = scaled
         return DistributedType(result, tuple(policies), source_type.placement, exclusive=source_type.exclusive)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments).contiguous()
-        source = tensor_of(context.types[cls.value.read(node.inputs)])
-        target = tensor_of(node.type)
-        target_dtype = context.torch_dtype(target.dtype)
-        reinterpreted = value.view(target_dtype)
-
-        source_outer = tuple(int(value.shape[index]) for index in range(source.rank))
-        if source.rank == 0:
-            target_outer = () if target.rank == 0 else (
-                source.dtype.itemsize // target.dtype.itemsize,
-            )
-        else:
-            target_outer = list(source_outer)
-            target_outer[-1] = (
-                target_outer[-1]
-                * source.dtype.itemsize
-                // target.dtype.itemsize
-            )
-            target_outer = tuple(target_outer)
-        lanes = target.dtype.lanes if isinstance(target.dtype, VectorType) else ()
-        return reinterpreted.reshape((*target_outer, *lanes))
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):

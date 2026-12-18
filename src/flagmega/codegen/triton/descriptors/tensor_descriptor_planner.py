@@ -7,30 +7,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from math import prod
 
+from flagmega.abi.memory.descriptor_resources import _DTYPE_ITEM_SIZES
 from flagmega.errors import CodegenError, IRSchemaError
-from flagmega.ir.distributed_type import placement_from_data, sbp_from_data
-from flagmega.ir.local_shard import local_shard_descriptor
-from flagmega.ir.model import DistributedType, tensor_type
-
-
-_DTYPE_ITEM_SIZES = {
-    "uint8": 1,
-    "int8": 1,
-    "float8_e4m3fn": 1,
-    "float8e4m3fn": 1,
-    "float8_e5m2": 1,
-    "float8e5m2": 1,
-    "uint16": 2,
-    "int16": 2,
-    "float16": 2,
-    "bfloat16": 2,
-    "uint32": 4,
-    "int32": 4,
-    "float32": 4,
-    "uint64": 8,
-    "int64": 8,
-    "float64": 8,
-}
+from flagmega.ir.core.model import DistributedType, tensor_type
+from flagmega.ir.types.distributed_type import placement_from_data, sbp_from_data
+from flagmega.ir.types.local_shard import local_shard_descriptor
 
 
 def packed_distributed_tensor_map_table_request(

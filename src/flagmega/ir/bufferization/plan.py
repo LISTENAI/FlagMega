@@ -4,23 +4,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import cached_property
-from typing import Any, Mapping
+from typing import Any
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir.bufferization.alias import AliasInfo, AliasKind
+from flagmega.ir.bufferization.allocation_record import AllocationRecord
 from flagmega.ir.bufferization.descriptor import BufferDescriptor
 from flagmega.ir.bufferization.function_plan import FunctionBufferPlan
 from flagmega.ir.bufferization.mem_span import MemSpan
 from flagmega.ir.bufferization.memory import MemorySpace
 from flagmega.ir.bufferization.memory_pool import ExpertBank
 from flagmega.ir.bufferization.physical_buffer import PhysicalBuffer
-from flagmega.ir.bufferization.allocation_record import AllocationRecord
-
 
 BUFFER_PLAN_SCHEMA = "flagmega.buffer-plan/v6"
-LEGACY_BUFFER_PLAN_SCHEMA = "flagmega.buffer-plan/v5"
 
 
 @dataclass(frozen=True)
@@ -247,14 +246,15 @@ class BufferPlan:
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any]) -> BufferPlan:
-        if data.get("schema") not in {BUFFER_PLAN_SCHEMA, LEGACY_BUFFER_PLAN_SCHEMA}:
+        if data.get("schema") != BUFFER_PLAN_SCHEMA:
             raise IRVerificationError(
                 f"Unsupported buffer-plan schema {data.get('schema')!r}; expected {BUFFER_PLAN_SCHEMA}."
             )
-        bindings = lambda values: tuple(
-            (str(value["node"]), tuple(str(item) for item in value.get("buffers", ())))
-            for value in values
-        )
+        def bindings(values):
+            return tuple(
+                    (str(value["node"]), tuple(str(item) for item in value.get("buffers", ())))
+                    for value in values
+                )
         physical_buffers = tuple(
             PhysicalBuffer.from_data(value) for value in data.get("physical_buffers", ())
         )
@@ -262,27 +262,6 @@ class BufferPlan:
         memory_spaces = tuple(
             MemorySpace.from_data(value) for value in data.get("memory_spaces", ())
         )
-        schema = str(data.get("schema"))
-        if schema == LEGACY_BUFFER_PLAN_SCHEMA:
-            candidates = tuple(
-                value
-                for value in memory_spaces
-                if value.supports_lifetime_reuse
-                and value.allocation_scope.value == "function"
-                and value.kind != "shared"
-            )
-            named = tuple(value for value in candidates if value.name == "workspace")
-            if len(named) == 1:
-                default_workspace = named[0].name
-            elif len(candidates) == 1:
-                default_workspace = candidates[0].name
-            else:
-                raise IRVerificationError(
-                    "Legacy buffer-plan/v5 requires exactly one function SAT "
-                    "workspace memory space."
-                )
-        else:
-            default_workspace = str(data.get("default_workspace", ""))
         bank_data = data.get("expert_bank")
         bank = None
         epochs = ()
@@ -304,9 +283,7 @@ class BufferPlan:
             physical_buffers=physical_buffers,
             memory_spaces=memory_spaces,
             functions=tuple(
-                FunctionBufferPlan.from_data(
-                    value, legacy_memory_space=default_workspace
-                )
+                FunctionBufferPlan.from_data(value)
                 for value in data.get("functions", ())
             ),
             workspace_bytes=int(data.get("workspace_bytes", -1)),
@@ -315,7 +292,7 @@ class BufferPlan:
             entry_inputs=bindings(data.get("entry_inputs", ())),
             entry_outputs=bindings(data.get("entry_outputs", ())),
             allocator=str(data.get("allocator", "")),
-            default_workspace=default_workspace,
+            default_workspace=str(data.get("default_workspace", "")),
             optimization_level=str(data.get("optimization_level", "optimized")),
             allocation_records=tuple(AllocationRecord.from_data(value) for value in data.get("allocation_records", ())),
             expert_bank=bank,
@@ -323,4 +300,4 @@ class BufferPlan:
         )
 
 
-__all__ = ["BUFFER_PLAN_SCHEMA", "LEGACY_BUFFER_PLAN_SCHEMA", "BufferPlan"]
+__all__ = ["BUFFER_PLAN_SCHEMA", "BufferPlan"]

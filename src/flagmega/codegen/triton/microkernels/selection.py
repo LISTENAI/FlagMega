@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from flagmega.codegen.triton.cost_model import shared_memory_legal_candidates
+from flagmega.codegen.triton.implementation import implementation_catalog_for
 from flagmega.errors import CodegenError, IRVerificationError
 from flagmega.ir import (
     IRModule,
@@ -14,8 +15,8 @@ from flagmega.ir import (
     TIRMicroKernelSelection,
     kernel_dispatch_of,
 )
-from flagmega.ir.memory_effect import implementation_memory_effect
-from flagmega.ir.tir.kernel_definition import replace_kernel_callables, replace_kernel_dispatch
+from flagmega.ir.core.memory_effect import implementation_memory_effect
+from flagmega.ir.tir.kernels.kernel_definition import replace_kernel_callables, replace_kernel_dispatch
 
 from .core import TIRMicroKernelContext, TIRMicroKernelProviderRegistry
 from .materialization import (
@@ -31,11 +32,12 @@ class TritonMicroKernelSelectionPolicy:
         self.registry = registry
 
     def propose(self, module: IRModule, target) -> IRModule:
-        from flagmega.passes.tir.bufferize.alignment import validate_storage_alignments
-        from flagmega.passes.tir.plan_storage_alignments import satisfies_alignment_contract
+        from flagmega.ir.bufferization.storage_alignment import validate_storage_alignments
+        from flagmega.ir.tir.kernels.implementation_alignment import satisfies_alignment_contract
 
         # Selection consumes the storage ABI; it never plans or strengthens it.
         validate_storage_alignments(module)
+        model = implementation_catalog_for(target)
         existing = {point.id for point in module.selection_points}
         points: list[SelectionPoint] = []
         for function in module.kernel_callable_map.values():
@@ -52,7 +54,7 @@ class TritonMicroKernelSelectionPolicy:
                 module,
                 function,
                 dispatch,
-                target.triton_implementation_model,
+                model,
                 target,
             )
             proposal = provider.propose(context)
@@ -60,7 +62,7 @@ class TritonMicroKernelSelectionPolicy:
                 continue
             candidates = []
             for candidate in proposal.candidates:
-                implementation = target.triton_implementation_model.implementation(candidate.id)
+                implementation = model.implementation(candidate.id)
                 if implementation is None:
                     raise IRVerificationError(f"Unknown microkernel candidate {candidate.id!r}.", stage=module.stage)
                 if satisfies_alignment_contract(function, implementation):
@@ -71,7 +73,7 @@ class TritonMicroKernelSelectionPolicy:
             candidates = shared_memory_legal_candidates(target, candidates)
             default = proposal.default_candidate
             if default not in {candidate.id for candidate in candidates}:
-                family = target.triton_implementation_model.implementation(candidates[0].id).family
+                family = model.implementation(candidates[0].id).family
                 default = context.choose_default(family, candidates, function=function)
             points.append(SelectionPoint(
                 point_id,
@@ -88,9 +90,10 @@ class TritonMicroKernelSelectionPolicy:
         )
 
     def apply(self, module: IRModule, target) -> IRModule:
-        from flagmega.passes.tir.bufferize.alignment import validate_storage_alignments
+        from flagmega.ir.bufferization.storage_alignment import validate_storage_alignments
 
         validate_storage_alignments(module)
+        model = implementation_catalog_for(target)
         point_map = {point.id: point for point in module.selection_points}
         selection_map = module.selection_map
         functions = []
@@ -117,7 +120,7 @@ class TritonMicroKernelSelectionPolicy:
                 value for value in point.candidates
                 if value.id == record.candidate_id
             )
-            implementation = target.triton_implementation_model.implementation(
+            implementation = model.implementation(
                 candidate.id
             )
             if implementation is None:

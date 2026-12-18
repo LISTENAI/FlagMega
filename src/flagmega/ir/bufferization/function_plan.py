@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, Mapping
+from typing import Any
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.bufferization.loop_carry import LoopCarryBinding
@@ -14,7 +15,6 @@ from flagmega.ir.bufferization.memory_pool import (
     CallMemoryPoolBinding,
     FunctionMemoryPool,
 )
-
 
 BufferBinding = tuple[tuple[str, tuple[str, ...]], ...]
 
@@ -30,7 +30,7 @@ def _bindings_from_data(values) -> BufferBinding:
     )
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True)
 class CallBufferBinding:
     call: str
     caller: str
@@ -38,56 +38,16 @@ class CallBufferBinding:
     arguments: tuple[tuple[str, str], ...]
     results: tuple[tuple[str, str], ...]
     memory_pools: tuple[CallMemoryPoolBinding, ...]
-    loop_carries: tuple[LoopCarryBinding, ...]
+    loop_carries: tuple[LoopCarryBinding, ...] = ()
 
-    def __init__(
-        self,
-        call: str,
-        caller: str,
-        callee: str,
-        arguments: tuple[tuple[str, str], ...],
-        results: tuple[tuple[str, str], ...],
-        workspace_allocation: str | None = None,
-        workspace_offset: int = 0,
-        workspace_bytes: int = 0,
-        *,
-        memory_pools: tuple[CallMemoryPoolBinding, ...] | None = None,
-        loop_carries: tuple[LoopCarryBinding, ...] = (),
-    ) -> None:
-        if memory_pools is not None and (
-            workspace_allocation is not None or workspace_offset or workspace_bytes
-        ):
-            raise IRSchemaError(
-                "Call memory_pools cannot be combined with legacy workspace fields."
-            )
-        pools = (
-            tuple(memory_pools)
-            if memory_pools is not None
-            else (
-                CallMemoryPoolBinding(
-                    "workspace",
-                    workspace_allocation,
-                    workspace_offset,
-                    workspace_bytes,
-                ),
-            )
-            if workspace_allocation is not None or workspace_offset or workspace_bytes
-            else ()
-        )
-        if len({value.memory_space for value in pools}) != len(pools):
+    def __post_init__(self) -> None:
+        for field in ("memory_pools", "arguments", "results", "loop_carries"):
+            object.__setattr__(self, field, tuple(getattr(self, field)))
+        if len({value.memory_space for value in self.memory_pools}) != len(self.memory_pools):
             raise IRSchemaError("Call memory-pool identities must be unique.")
-        for name, value in (
-            ("call", call), ("caller", caller), ("callee", callee)
-        ):
-            if not value:
+        for name in ("call", "caller", "callee"):
+            if not getattr(self, name):
                 raise IRSchemaError(f"Call buffer binding requires non-empty {name}.")
-        object.__setattr__(self, "call", call)
-        object.__setattr__(self, "caller", caller)
-        object.__setattr__(self, "callee", callee)
-        object.__setattr__(self, "arguments", tuple(arguments))
-        object.__setattr__(self, "results", tuple(results))
-        object.__setattr__(self, "memory_pools", pools)
-        object.__setattr__(self, "loop_carries", tuple(loop_carries))
 
     @cached_property
     def memory_pool_map(self) -> Mapping[str, CallMemoryPoolBinding]:
@@ -130,13 +90,11 @@ class CallBufferBinding:
         }
 
     @classmethod
-    def from_data(
-        cls,
-        data: Mapping[str, Any],
-        *,
-        legacy_memory_space: str = "workspace",
-    ) -> CallBufferBinding:
-        common = dict(
+    def from_data(cls, data: Mapping[str, Any]) -> CallBufferBinding:
+        if "memory_pools" not in data:
+            raise IRSchemaError("CallBufferBinding requires memory_pools.")
+        return cls(
+            memory_pools=tuple(CallMemoryPoolBinding.from_data(value) for value in data["memory_pools"]),
             call=str(data["call"]),
             caller=str(data["caller"]),
             callee=str(data["callee"]),
@@ -150,35 +108,7 @@ class CallBufferBinding:
                 for value in data.get("results", ())
             ),
         )
-        if "memory_pools" in data:
-            return cls(
-                **common,
-                memory_pools=tuple(
-                    CallMemoryPoolBinding.from_data(value)
-                    for value in data.get("memory_pools", ())
-                ),
-            )
-        return cls(
-            **common,
-            memory_pools=(
-                CallMemoryPoolBinding(
-                    legacy_memory_space,
-                    (
-                        None
-                        if data.get("workspace_allocation") is None
-                        else str(data["workspace_allocation"])
-                    ),
-                    int(data.get("workspace_offset", 0)),
-                    int(data.get("workspace_bytes", 0)),
-                ),
-            )
-            if (
-                data.get("workspace_allocation") is not None
-                or int(data.get("workspace_offset", 0))
-                or int(data.get("workspace_bytes", 0))
-            )
-            else (),
-        )
+
 
 
 @dataclass(frozen=True)
@@ -214,7 +144,7 @@ class KernelCallBufferBinding:
         )
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True)
 class FunctionBufferPlan:
     name: str
     parameters: BufferBinding
@@ -225,48 +155,13 @@ class FunctionBufferPlan:
     result_aliases: tuple[tuple[str, str], ...] = ()
     values: BufferBinding = ()
 
-    def __init__(
-        self,
-        name: str,
-        parameters: BufferBinding,
-        outputs: BufferBinding,
-        workspace_bytes: int = 0,
-        workspace_alignment: int = 1,
-        allocations: tuple[str, ...] = (),
-        calls: tuple[CallBufferBinding, ...] = (),
-        kernel_calls: tuple[KernelCallBufferBinding, ...] = (),
-        result_aliases: tuple[tuple[str, str], ...] = (),
-        values: BufferBinding = (),
-        *,
-        memory_pools: tuple[FunctionMemoryPool, ...] | None = None,
-    ) -> None:
-        if memory_pools is not None and (
-            workspace_bytes or workspace_alignment != 1 or allocations
-        ):
-            raise IRSchemaError(
-                "Function memory_pools cannot be combined with legacy workspace fields."
-            )
-        pools = (
-            tuple(memory_pools)
-            if memory_pools is not None
-            else (
-                FunctionMemoryPool(
-                    "workspace", workspace_bytes, workspace_alignment, tuple(allocations)
-                ),
-            )
-        )
-        if len({value.memory_space for value in pools}) != len(pools):
+    def __post_init__(self) -> None:
+        for field in ("memory_pools", "parameters", "outputs", "calls", "kernel_calls", "result_aliases", "values"):
+            object.__setattr__(self, field, tuple(getattr(self, field)))
+        if len({value.memory_space for value in self.memory_pools}) != len(self.memory_pools):
             raise IRSchemaError("Function memory-pool identities must be unique.")
-        if not name:
+        if not self.name:
             raise IRSchemaError("Function buffer plan requires a non-empty name.")
-        object.__setattr__(self, "name", name)
-        object.__setattr__(self, "parameters", tuple(parameters))
-        object.__setattr__(self, "outputs", tuple(outputs))
-        object.__setattr__(self, "memory_pools", pools)
-        object.__setattr__(self, "calls", tuple(calls))
-        object.__setattr__(self, "kernel_calls", tuple(kernel_calls))
-        object.__setattr__(self, "result_aliases", tuple(result_aliases))
-        object.__setattr__(self, "values", tuple(values))
 
     @cached_property
     def memory_pool_map(self) -> Mapping[str, FunctionMemoryPool]:
@@ -279,7 +174,7 @@ class FunctionBufferPlan:
             return pool
         if len(self.memory_pools) != 1:
             raise IRSchemaError(
-                f"@{self.name} has multiple pools and no legacy 'workspace' pool."
+                f"@{self.name} has multiple pools and no 'workspace' pool."
             )
         return self.memory_pools[0]
 
@@ -315,20 +210,16 @@ class FunctionBufferPlan:
         }
 
     @classmethod
-    def from_data(
-        cls,
-        data: Mapping[str, Any],
-        *,
-        legacy_memory_space: str = "workspace",
-    ) -> FunctionBufferPlan:
-        common = dict(
+    def from_data(cls, data: Mapping[str, Any]) -> FunctionBufferPlan:
+        if "memory_pools" not in data:
+            raise IRSchemaError("FunctionBufferPlan requires memory_pools.")
+        return cls(
+            memory_pools=tuple(FunctionMemoryPool.from_data(value) for value in data["memory_pools"]),
             name=str(data["name"]),
             parameters=_bindings_from_data(data.get("parameters", ())),
             outputs=_bindings_from_data(data.get("outputs", ())),
             calls=tuple(
-                CallBufferBinding.from_data(
-                    value, legacy_memory_space=legacy_memory_space
-                )
+                CallBufferBinding.from_data(value)
                 for value in data.get("calls", ())
             ),
             kernel_calls=tuple(
@@ -341,25 +232,7 @@ class FunctionBufferPlan:
             ),
             values=_bindings_from_data(data.get("values", ())),
         )
-        if "memory_pools" in data:
-            return cls(
-                **common,
-                memory_pools=tuple(
-                    FunctionMemoryPool.from_data(value)
-                    for value in data.get("memory_pools", ())
-                ),
-            )
-        return cls(
-            **common,
-            memory_pools=(
-                FunctionMemoryPool(
-                    legacy_memory_space,
-                    int(data.get("workspace_bytes", 0)),
-                    int(data.get("workspace_alignment", 1)),
-                    tuple(str(value) for value in data.get("allocations", ())),
-                ),
-            ),
-        )
+
 
 
 __all__ = [

@@ -5,7 +5,7 @@
 import pytest
 
 from flagmega.errors import IRVerificationError
-from flagmega.ir.program_order import program_ancestors, program_stream_indices
+from flagmega.ir.schemas.program_order import program_ancestors, program_stream_indices
 
 
 def asymmetric_forks(count=2):

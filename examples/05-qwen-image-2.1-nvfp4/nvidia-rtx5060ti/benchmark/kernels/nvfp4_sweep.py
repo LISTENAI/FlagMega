@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Offline compile and GPU measurement of the same SM120 specializations."""
 
 from itertools import product
@@ -7,12 +8,12 @@ import os
 
 import triton
 
-from flagmega.codegen.triton.microkernels.quantized.sm120_nvfp4_amax_partials import nvfp4_amax_partials
-from flagmega.codegen.triton.microkernels.matmul.sm120_dense_projection import dense_projection_sm120
-from flagmega.codegen.triton.microkernels.quantized.sm120_nvfp4_dot_scaled_matmul import nvfp4_dot_scaled_matmul
-from flagmega.codegen.triton.microkernels.quantized.sm120_nvfp4_quantize_activation import nvfp4_quantize_activation
-from flagmega.codegen.triton.families.sm120_projection import mma_warps
-from flagmega.ir.ops.nn.quantized.nvfp4 import AMAX_TILE, decode_operands, quantize_activation
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.nvfp4_amax_partials import nvfp4_amax_partials
+from flagmega.codegen.triton.microkernels.matmul.platforms.nvidia.sm120.dense_projection import dense_projection_sm120
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.nvfp4_dot_scaled_matmul import nvfp4_dot_scaled_matmul
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.nvfp4_quantize_activation import nvfp4_quantize_activation
+from flagmega.codegen.triton.families.platforms.nvidia.sm120.projection import mma_warps
+from flagmega.dialects.quantized.nvfp4.ops.ops import AMAX_TILE, decode_operands, quantize_activation
 
 GEMM_MMA = "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3"
 DENSE_MMA = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"

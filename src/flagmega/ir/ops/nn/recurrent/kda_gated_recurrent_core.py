@@ -27,9 +27,8 @@ from collections.abc import Mapping, Sequence
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.model import Node, tensor_type
-from flagmega.ir.model import effect as ir_effect
+from flagmega.ir.core.model import Node, tensor_type
+from flagmega.ir.core.model import effect as ir_effect
 from flagmega.ir.ops.core import (
     OpCost,
     OpDefinition,
@@ -48,8 +47,9 @@ from flagmega.ir.ops.nn.recurrent.kda import (
     _normalize_query_scale,
     _recurrent_output_type,
 )
-from flagmega.ir.type_pattern import is_tensor
 from flagmega.ir.types import DType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("nn.kda_gated_recurrent_core", namespace="nn",
@@ -199,34 +199,6 @@ class KdaGatedRecurrentCore(OpDefinition):
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> None:
         del inputs, attrs
         return ir_effect("read_write", "kda_recurrent_state")
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        if node.attrs.get("arithmetic", "recurrent") == "chunk_bf16":
-            return cls._evaluate_chunk(node, arguments, context)
-        q = cls.query.read(arguments).float()
-        k = cls.key.read(arguments).float()
-        v = cls.value.read(arguments).float()
-        state = cls.state.read(arguments).float()
-        epsilon = float(node.attrs["epsilon"])
-        # naive_kda_lowerbound_gate: the raw projection widens first, then the
-        # bias add, the exp(A_log) product and the sigmoid all stay FP32.
-        gate = cls.gate.read(arguments).float() + cls.gate_bias.read(arguments).float()
-        decay = float(node.attrs["lower_bound"]) * context.torch.sigmoid(
-            cls._decay_rate_value(node, arguments) * gate)
-        beta = context.torch.sigmoid(cls.beta_logits.read(arguments).float())
-        if node.attrs["l2norm_in_kernel"]:
-            q = q / context.torch.sqrt(q.pow(2).sum(-1, keepdim=True) + epsilon)
-            k = k / context.torch.sqrt(k.pow(2).sum(-1, keepdim=True) + epsilon)
-        q = q * float(node.attrs.get("query_scale", 1.0))
-        state = state * decay.exp().unsqueeze(-1)
-        correction = (state * k.unsqueeze(-1)).sum(-2)
-        value = (v - correction) * beta.unsqueeze(-1)
-        state = state + k.unsqueeze(-1) * value.unsqueeze(-2)
-        out = (state * q.unsqueeze(-1)).sum(-2)
-        lanes = tuple(node.attrs.get("output_lanes", ()))
-        out = out.to(context.torch.bfloat16)
-        return out.reshape(1, out.shape[1], out.shape[2] // prod(lanes), *lanes), state
 
     @classmethod
     def _decay_rate_value(cls, node, arguments):

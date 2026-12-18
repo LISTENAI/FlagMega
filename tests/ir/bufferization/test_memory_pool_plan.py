@@ -6,10 +6,9 @@ from dataclasses import replace
 import pytest
 
 from flagmega import ir as fm
-from flagmega.errors import IRSchemaError
+from flagmega.errors import IRSchemaError, IRVerificationError
 from flagmega.ir.bufferization import (
     BUFFER_PLAN_SCHEMA,
-    LEGACY_BUFFER_PLAN_SCHEMA,
     BufferPlan,
     CallBufferBinding,
     CallMemoryPoolBinding,
@@ -52,7 +51,7 @@ def test_function_and_call_memory_pools_round_trip_without_workspace_projection(
         _ = function.workspace_bytes
 
 
-def test_legacy_v5_custom_workspace_identity_resumes_and_reemits_v6():
+def test_legacy_v5_custom_workspace_is_rejected():
     generic = BufferizationOptions.generic()
     spaces = tuple(
         replace(space, name="data") if space.name == "workspace" else space for space in generic.memory_spaces)
@@ -60,12 +59,13 @@ def test_legacy_v5_custom_workspace_identity_resumes_and_reemits_v6():
     source = builder.var("source", fm.tensor_type("float32", (16, )), id="source")
     output = builder.call("test.unary", (source, ), source.type, id="output")
     builder.function("main", (source, ), (output, ))
+    module = builder.build(entry="main")
     plan = fm.make_buffer_plan(
-        builder.build(entry="main"),
+        module,
         options=BufferizationOptions(spaces, workspace="data"),
     )
     legacy = plan.to_data()
-    legacy["schema"] = LEGACY_BUFFER_PLAN_SCHEMA
+    legacy["schema"] = "flagmega.buffer-plan/v5"
     legacy.pop("default_workspace")
     for function in legacy["functions"]:
         pool = function.pop("memory_pools")[0]
@@ -83,14 +83,14 @@ def test_legacy_v5_custom_workspace_identity_resumes_and_reemits_v6():
                 "workspace_bytes": 0 if pool is None else pool["scope_bytes"],
             })
 
-    resumed = BufferPlan.from_data(legacy)
-    encoded = resumed.to_data()
+    with pytest.raises(IRVerificationError, match="Unsupported buffer-plan schema"):
+        BufferPlan.from_data(legacy)
+    with pytest.raises(IRVerificationError, match=BUFFER_PLAN_SCHEMA):
+        fm.verify_buffer_plan(replace(module, metadata={"buffer_plan": legacy}))
 
+    resumed = BufferPlan.from_data(plan.to_data())
     assert resumed.default_workspace == "data"
     assert resumed.function_map["main"].memory_pools[0].memory_space == "data"
-    assert encoded["schema"] == BUFFER_PLAN_SCHEMA
-    assert encoded["default_workspace"] == "data"
-    assert "workspace_bytes" not in encoded["functions"][0]
 
 
 def test_nonempty_call_pool_requires_a_physical_frame():

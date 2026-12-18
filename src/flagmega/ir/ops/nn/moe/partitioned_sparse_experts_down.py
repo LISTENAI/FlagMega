@@ -5,10 +5,8 @@
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import local_tensor_type
-from flagmega.ir.local_shard import max_chip_active_elements
-from flagmega.ir.model import SBP, DistributedType, tensor_type
+from flagmega.ir.core.model import SBP, DistributedType, tensor_type
+from flagmega.ir.formats.block_scaled import normalize_output_lanes
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -18,8 +16,7 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.ops.math._block_scaled import normalize_output_lanes
-from flagmega.ir.ops.nn.moe._sparse_experts import (
+from flagmega.ir.ops.nn.moe.sparse_experts_common import (
     EXPERT_SCALE,
     ROUTER_IDS,
     check_routes,
@@ -28,18 +25,17 @@ from flagmega.ir.ops.nn.moe._sparse_experts import (
     floating_tensor,
     lanes,
     normalize_sparse_quantization,
-    pack_result,
     require_policies,
     require_shape,
     role_axes,
     scale_policy,
-    scaled_projection,
     static_elements,
-    unpack_value,
-    validate_expert_ids,
 )
-from flagmega.ir.type_pattern import TypePattern, has_rank, is_tensor
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import local_tensor_type
+from flagmega.ir.types.local_shard import max_chip_active_elements
+from flagmega.ir.types.type_pattern import TypePattern, has_rank, is_tensor
 
 
 @op_definition("nn.partitioned_sparse_experts_down", namespace="nn",
@@ -107,7 +103,11 @@ class PartitionedSparseExpertsDown(OpDefinition):
         width = prod(attrs.get("output_lanes", ()))
         if hidden.fixed_value % width:
             raise IRSchemaError("PartitionedSparseExpertsDown output lanes must divide H.")
-        dtype = VectorType(DType.FLOAT32, attrs["output_lanes"]) if width != 1 or attrs.get("output_lanes") else DType.FLOAT32
+        dtype = (
+            VectorType(DType.FLOAT32, attrs["output_lanes"])
+            if width != 1 or attrs.get("output_lanes")
+            else DType.FLOAT32
+        )
         output = tensor_type(dtype, (partitions, *activation.shape[:2], hidden.fixed_value // width))
         placement = distributed_inputs(types)
         if placement is None:
@@ -115,7 +115,9 @@ class PartitionedSparseExpertsDown(OpDefinition):
         b = SBP.broadcast()
         token, route, partition, k = types["activations"].axis_policies
         if k != b or types["down_weight"].axis_policies[3] != b:
-            raise IRSchemaError("PartitionedSparseExpertsDown requires complete K inside each partition; split P instead.")
+            raise IRSchemaError(
+                "PartitionedSparseExpertsDown requires complete K inside each partition; split P instead."
+            )
         scalar_hidden = types["down_weight"].axis_policies[2]
         output_hidden = scale_policy(scalar_hidden, 1, width)
         role_axes(partition, token, route, output_hidden)
@@ -127,30 +129,10 @@ class PartitionedSparseExpertsDown(OpDefinition):
         return DistributedType(output, (partition, token, route, output_hidden), placement)
 
     @classmethod
-    def evaluate(cls, node, arguments, context):
-        values = {parameter.name: parameter.read(arguments) for parameter in cls.input_parameters}
-        activation = unpack_value(values["activations"], context.types[node.inputs[0]])
-        ids, weights = values["router_expert_ids"], values["down_weight"]
-        validate_expert_ids(ids, weights.shape[0])
-        p, t, r, h = weights.shape[1], activation.shape[0], activation.shape[1], weights.shape[2]
-        result = activation.new_empty((p, t, r, h), dtype=context.torch.float32)
-        dtype = context.torch_dtype(element_type(tensor_of(context.types[node.inputs[0]]).dtype))
-        for partition in range(p):
-            for token in range(t):
-                for route in range(r):
-                    expert = int(ids[token, route])
-                    projected = scaled_projection(activation[token, route, partition], weights[expert, partition],
-                        values["down_input_scale"][expert], values["down_proj_scale"][expert, partition],
-                        block_n=node.attrs["weight_block_n"], block_k=node.attrs["weight_block_k"],
-                        activation_quantization=node.attrs.get("activation_quantization", "dynamic_fp8"))
-                    if node.attrs["round_projection"]:
-                        projected = projected.to(dtype).float()
-                    result[partition, token, route] = projected
-        return pack_result(result, node.type, context)
-
-    @classmethod
     def cost(cls, node):
-        return OpCost(bytes_written=tensor_nbytes(tensor_of(node.type)), notes=("partitioned-selected-expert-projection",))
+        return OpCost(
+            bytes_written=tensor_nbytes(tensor_of(node.type)), notes=("partitioned-selected-expert-projection",)
+        )
 
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):
@@ -160,7 +142,9 @@ class PartitionedSparseExpertsDown(OpDefinition):
         domain = tensor_type(weight.dtype, (weight.shape[1], *ids.shape, *weight.shape[2:]))
         if isinstance(return_type, DistributedType):
             hidden = kinds["down_weight"].axis_policies[2]
-            domain = DistributedType(domain, (*return_type.axis_policies[:3], hidden, SBP.broadcast()), return_type.placement)
+            domain = DistributedType(
+                domain, (*return_type.axis_policies[:3], hidden, SBP.broadcast()), return_type.placement
+            )
             selected = max_chip_active_elements(domain)
         else:
             selected = static_elements(domain.shape)

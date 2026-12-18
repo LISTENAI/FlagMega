@@ -2,15 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """TIR buffer/weight reference definition and its local behaviors."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.ir.model import IRModule, IRType, Node
+from flagmega.ir.core.model import IRModule, IRType, Node
 from flagmega.ir.ops.core import OpCost, OpDefinition, PythonCall, attribute_parameter, op_definition, tensor_nbytes
 
 
 @op_definition("tir.buffer", namespace="tir", functional_name="buffer", display_name="T.Buffer")
 class Buffer(OpDefinition):
+    pattern_type_parameter = "result_type"
+    @classmethod
+    def pattern_attributes(cls, attrs):
+        attrs["name"] = attrs.pop("weight_name", None)
+        return attrs
+
     result_type = attribute_parameter(positional=True)
     weight_name = attribute_parameter()
     source = attribute_parameter()

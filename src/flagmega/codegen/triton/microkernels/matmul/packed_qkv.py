@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
+from flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext, TIRMicroKernelProposal
 from flagmega.errors import CodegenError
 from flagmega.ir import (
-    DType,
     DistributedType,
+    DType,
     NoneType,
     ReduceOp,
     SBPSplit,
@@ -15,13 +16,7 @@ from flagmega.ir import (
     VectorType,
     logical_type,
 )
-from flagmega.ir.distributed_type import local_shape
-from flagmega.ir.distributed_type import (
-    is_fully_sharded_across_placement,
-    placement_owner_count,
-)
-
-from flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext, TIRMicroKernelProposal
+from flagmega.ir.types.distributed_type import is_fully_sharded_across_placement, local_shape, placement_owner_count
 
 
 class PackedQKVMicroKernelProvider:
@@ -67,9 +62,12 @@ class PackedQKVMicroKernelProvider:
                 input_kind="fused_rhs",
                 rhs_layout=rhs_layout,
             )
-            if (dispatch.semantic_attrs.get("reduction_order", "relaxed") != "mma_k16"
-                or implementation.facts.get("ordered_mma_accumulation", False))
-            if bool(implementation.parameters.get("stage_rms")) == (dispatch.semantic_op == "ftt.rms_packed_qkv_parallel_linear_fused_rhs")
+            if (
+                dispatch.semantic_attrs.get("reduction_order", "relaxed") != "mma_k16"
+                or implementation.facts.get("ordered_mma_accumulation", False)
+            )
+            if bool(implementation.parameters.get("stage_rms"))
+            == (dispatch.semantic_op == "ftt.rms_packed_qkv_parallel_linear_fused_rhs")
             if _applicable(context, implementation.contract)
         )
         if not implementations:
@@ -141,6 +139,75 @@ def _applicable(context: TIRMicroKernelContext, contract) -> bool:
         or observed["required_local_output_extent"] > max_output
     ):
         return False
+    outputs_match = _matches_packed_qkv_outputs(contract, outputs, output_lanes, output_types, weight_type)
+
+    if not outputs_match:
+        return False
+    required_partial_reduce_op = contract.get(
+        "required_output_partial_reduce_op"
+    )
+    if required_partial_reduce_op is not None and any(
+        not isinstance(value, DistributedType)
+        or value.partial is None
+        or value.partial.reduce_op.value != required_partial_reduce_op
+        for value in output_types
+    ):
+        return False
+    if contract.get("requires_partial_axes_match_input_reduction_ownership", False):
+        if not isinstance(source_type, DistributedType):
+            return False
+        reduction_policy = source_type.axis_policies[-1]
+        if not isinstance(reduction_policy, SBPSplit):
+            return False
+        reduction_axes = frozenset(reduction_policy.hierarchy_axes)
+        if any(
+            not isinstance(value, DistributedType)
+            or value.partial is None
+            or value.partial.reduce_op is not ReduceOp.SUM
+            or frozenset(value.partial.axes) != reduction_axes
+            for value in output_types
+        ):
+            return False
+    if contract.get("requires_matching_packed_extents", False) and (
+        weight_type.rank != 3 or len(weight_lanes) != 3
+        or any(not value.is_fixed for value in weight_type.shape)
+        or source_shape[-1] <= 0
+        or weight_type.shape[1].fixed_value * weight_lanes[1] * weight_lanes[2]
+        != observed["required_local_reduction_extent"]
+        or weight_type.shape[2].fixed_value * weight_lanes[0]
+        != observed["required_local_output_extent"]
+    ):
+        return False
+    return _matches_uniform_qkv_reduction(contract, source_type, source, source_shape, parameters, dispatch)
+
+
+def _matches_uniform_qkv_reduction(contract, source_type, source, source_shape, parameters, dispatch):
+    if contract.get("requires_uniform_full_input_reduction_tiles", False):
+        if not isinstance(source_type, DistributedType):
+            return False
+        reduction_policy = source_type.axis_policies[-1]
+        if (
+            not isinstance(reduction_policy, SBPSplit)
+            or not source.shape[-1].is_fixed
+        ):
+            return False
+        reduction_owner_count = 1
+        for axis in reduction_policy.hierarchy_axes:
+            reduction_owner_count *= source_type.placement.hierarchy[axis]
+        if (
+            source.shape[-1].fixed_value * _lane_count(source.dtype)
+            != source_shape[-1]
+            * _lane_count(source.dtype)
+            * reduction_owner_count
+        ):
+            return False
+    return not (
+        contract.get("requires_none_optional_inputs", False)
+        and any(not isinstance(parameters[name].type, NoneType) for name in dispatch.arguments[2:11])
+    )
+
+
+def _matches_packed_qkv_outputs(contract, outputs, output_lanes, output_types, weight_type):
     required_output_dtype = contract.get("required_output_dtype")
     if required_output_dtype is not None and any(
         _scalar_dtype(value.dtype).value != required_output_dtype
@@ -163,77 +230,15 @@ def _applicable(context: TIRMicroKernelContext, contract) -> bool:
         for value in output_types
     ):
         return False
-    if contract.get("requires_weight_owner_count_match", False):
-        if (
+    return not (
+        contract.get("requires_weight_owner_count_match", False)
+        and (
             any(not isinstance(value, DistributedType) for value in output_types)
             or len({placement_owner_count(value) for value in output_types}) != 1
             or not weight_type.shape[0].is_fixed
-            or weight_type.shape[0].fixed_value
-            != placement_owner_count(output_types[0])
-        ):
-            return False
-    required_partial_reduce_op = contract.get(
-        "required_output_partial_reduce_op"
+            or weight_type.shape[0].fixed_value != placement_owner_count(output_types[0])
+        )
     )
-    if required_partial_reduce_op is not None:
-        if any(
-            not isinstance(value, DistributedType)
-            or value.partial is None
-            or value.partial.reduce_op.value != required_partial_reduce_op
-            for value in output_types
-        ):
-            return False
-    if contract.get("requires_partial_axes_match_input_reduction_ownership", False):
-        if not isinstance(source_type, DistributedType):
-            return False
-        reduction_policy = source_type.axis_policies[-1]
-        if not isinstance(reduction_policy, SBPSplit):
-            return False
-        reduction_axes = frozenset(reduction_policy.hierarchy_axes)
-        if any(
-            not isinstance(value, DistributedType)
-            or value.partial is None
-            or value.partial.reduce_op is not ReduceOp.SUM
-            or frozenset(value.partial.axes) != reduction_axes
-            for value in output_types
-        ):
-            return False
-    if contract.get("requires_matching_packed_extents", False):
-        if (
-            weight_type.rank != 3 or len(weight_lanes) != 3
-            or any(not value.is_fixed for value in weight_type.shape)
-            or source_shape[-1] <= 0
-            or weight_type.shape[1].fixed_value * weight_lanes[1] * weight_lanes[2]
-            != observed["required_local_reduction_extent"]
-            or weight_type.shape[2].fixed_value * weight_lanes[0]
-            != observed["required_local_output_extent"]
-        ):
-            return False
-    if contract.get("requires_uniform_full_input_reduction_tiles", False):
-        if not isinstance(source_type, DistributedType):
-            return False
-        reduction_policy = source_type.axis_policies[-1]
-        if (
-            not isinstance(reduction_policy, SBPSplit)
-            or not source.shape[-1].is_fixed
-        ):
-            return False
-        reduction_owner_count = 1
-        for axis in reduction_policy.hierarchy_axes:
-            reduction_owner_count *= source_type.placement.hierarchy[axis]
-        if (
-            source.shape[-1].fixed_value * _lane_count(source.dtype)
-            != source_shape[-1]
-            * _lane_count(source.dtype)
-            * reduction_owner_count
-        ):
-            return False
-    if contract.get("requires_none_optional_inputs", False) and any(
-        not isinstance(parameters[name].type, NoneType)
-        for name in dispatch.arguments[2:11]
-    ):
-        return False
-    return True
 
 
 def _local_fixed_shape(value) -> tuple[int, ...] | None:

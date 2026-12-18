@@ -9,9 +9,9 @@ import pytest
 from flagmega import ir as fm
 from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
-from flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
+from flagmega.passes.distributed.cost.operation_cost import DistributedOperationCostModel
 
-from tests.sparse_experts.helpers import operand_types, operands
+from tests.codegen.triton.kernels.sparse_experts.helpers import operand_types, operands
 
 
 @pytest.mark.parametrize("definition", [SparseExpertsGateUp, SparseExpertsDown])
@@ -70,7 +70,7 @@ def test_chip_aggregate_factors_are_not_multiplied_by_owner_count():
 
 
 def test_down_split_k_fusion_preserves_aggregate_traffic_and_owner_reduction():
-    from flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
+    from flagmega.dialects.ftt.ops.sparse_experts import SparseExpertsDownCombine
     b = fm.SBP.broadcast()
     t, r, n, k = (fm.SBP.split_block_cyclic((axis, ), 2) for axis in range(4))
     mesh = fm.Placement((2, 2, 2, 2), "abcd", "bbbb")

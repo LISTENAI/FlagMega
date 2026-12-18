@@ -10,9 +10,8 @@ from flagmega.evaluator import (
     TorchEvaluator,
     materialize_constant_assets,
 )
-from flagmega.ir.ops.tensors._k_major import (
-    unpack_k_major_n8_k16_weight, )
-from flagmega.passes.constants import FreezeConstantIslandsPass
+from flagmega.ir.ops.tensors.k_major import unpack_k_major_n8_k16_weight
+from flagmega.passes.core.constants import FreezeConstantIslandsPass
 
 
 def _dense_projection_module(*, n: int, k: int = 2048, with_logits: bool = False):

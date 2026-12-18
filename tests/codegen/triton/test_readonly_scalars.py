@@ -8,8 +8,8 @@ import struct
 import pytest
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.layout.readonly_scalars import ReadonlyScalarAnalysis
-from flagmega.passes.constants import freeze_constant_islands
+from flagmega.abi.memory.readonly_scalars import ReadonlyScalarAnalysis
+from flagmega.passes.core.constants import freeze_constant_islands
 
 
 def case(transform=lambda value: value, *, value=1.0, dtype="float32", weight=False):

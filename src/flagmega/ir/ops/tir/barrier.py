@@ -2,15 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """TIR barrier definition and its local behaviors."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError, IRVerificationError
-from flagmega.ir.model import IRModule, IRType, Node
+from flagmega.ir.core.model import IRModule, IRType, Node
 from flagmega.ir.ops.core import OpCost, OpDefinition, PythonCall, attribute_parameter, op_definition
 
 
 @op_definition("tir.barrier", namespace="tir", functional_name="barrier", display_name="T.Barrier")
 class Barrier(OpDefinition):
+    pattern_type_parameter = "result_type"
+
+    @classmethod
+    def pattern_attributes(cls, attrs):
+        return attrs.get("attrs") or {}
+
     result_type = attribute_parameter(positional=True)
     attrs = attribute_parameter()
 

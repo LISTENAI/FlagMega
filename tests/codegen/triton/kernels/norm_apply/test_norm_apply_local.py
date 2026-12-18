@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.codegen.triton.abi.call_abi import describe_local_buffer_abi
+from flagmega.abi.package.call_abi import describe_local_buffer_abi
 from flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
 
 

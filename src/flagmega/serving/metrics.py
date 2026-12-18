@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-visible generation measurements with explicit token denominators."""
 
-from dataclasses import asdict, dataclass
 import math
 import statistics
+from dataclasses import asdict, dataclass
 
 
 def summarize(values):

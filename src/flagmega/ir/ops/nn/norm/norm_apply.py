@@ -9,10 +9,8 @@ from dataclasses import replace
 from math import prod
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.ops._compute_profile import normalize_compute_profile, require_host_reference, verify_complete_f32
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import SBPBroadCast, SBPPartial
-from flagmega.ir.model import DistributedType, IRType, Node, TensorType
+from flagmega.ir.core.model import DistributedType, IRType, Node, TensorType
+from flagmega.ir.ops.compute_profile import normalize_compute_profile, verify_complete_f32
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -23,16 +21,11 @@ from flagmega.ir.ops.core import (
     tensor_elements,
     tensor_nbytes,
 )
-from flagmega.ir.ops.nn.norm._norm import (
-    is_float_dtype,
-    norm_apply_value,
-    normalize_axis,
-    repack_default_vector,
-    stats_tensor_type,
-    unpack_default_vector,
-)
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.ops.nn.norm.norm_common import is_float_dtype, normalize_axis, stats_tensor_type
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPBroadCast, SBPPartial
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition(
@@ -93,13 +86,23 @@ class NormApply(OpDefinition):
             if dtype not in {DType.BFLOAT16, DType.FLOAT32}:
                 raise IRSchemaError(f"NormApply {name} must be bfloat16 or float32.")
             optional_dtypes[name] = dtype.value
-        if profile and (attrs["use_mean"] or attrs["math_mode"] != "fast"
-                        or any(dtype != "float32" for dtype in optional_dtypes.values())):
-            raise IRSchemaError("NormApply ggml_f32_v1 requires F32 RMS mean-square statistics without precision overrides.")
-        return {**optional_dtypes, **profile,
-                **({"math_mode": attrs["math_mode"]} if attrs["math_mode"] != "fast" else {}),
-                "axis": axis, "epsilon": epsilon, "use_mean": bool(attrs["use_mean"]),
-                "round_before_scale": attrs["round_before_scale"]}
+        if profile and (
+            attrs["use_mean"]
+            or attrs["math_mode"] != "fast"
+            or any(dtype != "float32" for dtype in optional_dtypes.values())
+        ):
+            raise IRSchemaError(
+                "NormApply ggml_f32_v1 requires F32 RMS mean-square statistics without precision overrides."
+            )
+        return {
+            **optional_dtypes,
+            **profile,
+            **({"math_mode": attrs["math_mode"]} if attrs["math_mode"] != "fast" else {}),
+            "axis": axis,
+            "epsilon": epsilon,
+            "use_mean": bool(attrs["use_mean"]),
+            "round_before_scale": attrs["round_before_scale"],
+        }
 
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
@@ -160,15 +163,7 @@ class NormApply(OpDefinition):
             stats_type.axis_policies[0], SBPBroadCast
         ):
             raise IRSchemaError("NormApply stats policies must match NormStats output rank.")
-        for index, input_policy in enumerate(value_type.axis_policies):
-            stats_policy = stats_type.axis_policies[index + 1]
-            if index < axis:
-                if input_policy != stats_policy:
-                    raise IRSchemaError(
-                        f"NormApply stats policy on outer axis {index} must match the input.")
-            elif not isinstance(stats_policy, SBPBroadCast):
-                raise IRSchemaError(
-                    f"NormApply stats policy on normalized axis {index} must be broadcast.")
+        _verify_norm_axis_policies(value_type, stats_type, axis)
         parameter_rank = value.rank - axis
         if scale.rank != parameter_rank or bias.rank != parameter_rank:
             raise IRSchemaError("Distributed NormApply parameters must have normalized-suffix rank.")
@@ -179,34 +174,6 @@ class NormApply(OpDefinition):
             if bias_type.axis_policies[index] != input_policy:
                 raise IRSchemaError(f"NormApply bias policy {index} must match the input suffix.")
         return replace(value_type, tensor=output, partial=None)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        require_host_reference(node)
-        input_type = tensor_of(context.types[cls.value.read(node.inputs)])
-        scale_type = tensor_of(context.types[cls.scale.read(node.inputs)])
-        bias_type = tensor_of(context.types[cls.bias.read(node.inputs)])
-        value = unpack_default_vector(cls.value.read(arguments), input_type)
-        if node.attrs.get("input_dtype") is not None:
-            value = value.to(dtype=context.torch_dtype(node.attrs["input_dtype"]))
-        scale = unpack_default_vector(cls.scale.read(arguments), scale_type)
-        bias = unpack_default_vector(cls.bias.read(arguments), bias_type)
-        output = norm_apply_value(
-            value,
-            cls.stats.read(arguments),
-            scale,
-            bias,
-            axis=int(node.attrs["axis"]),
-            epsilon=float(node.attrs["epsilon"]),
-            use_mean=bool(node.attrs["use_mean"]),
-            round_before_scale=bool(node.attrs.get("round_before_scale", False)),
-        )
-        output_type = tensor_of(node.type)
-        dtype = output_type.dtype.elem_type if isinstance(output_type.dtype, VectorType) else output_type.dtype
-        # norm_apply_value has already rounded to the input scalar dtype.
-        # A final conversion must not remove that earlier semantic boundary.
-        output = output.to(dtype=context.torch_dtype(dtype))
-        return repack_default_vector(output, output_type)
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:
@@ -254,17 +221,29 @@ class NormApply(OpDefinition):
         )
 
 
+def _verify_norm_axis_policies(value_type, stats_type, axis):
+    for index, input_policy in enumerate(value_type.axis_policies):
+        stats_policy = stats_type.axis_policies[index + 1]
+        if index < axis:
+            if input_policy != stats_policy:
+                raise IRSchemaError(
+                    f"NormApply stats policy on outer axis {index} must match the input.")
+        elif not isinstance(stats_policy, SBPBroadCast):
+            raise IRSchemaError(
+                f"NormApply stats policy on normalized axis {index} must be broadcast.")
+
+
 def _require_suffix_parameter(value: TensorType, parameter: TensorType, axis: int, name: str) -> None:
     suffix = value.shape[axis:]
     if parameter.rank != len(suffix):
         raise IRSchemaError(f"NormApply {name} rank must equal the normalized suffix rank.")
-    for expected, actual in zip(suffix, parameter.shape):
+    for expected, actual in zip(suffix, parameter.shape, strict=True):
         if actual != expected and not (actual.is_fixed and actual.fixed_value == 1):
             raise IRSchemaError(f"NormApply {name} is not broadcastable to the normalized suffix.")
 
 
 def _local_cost_tensor(value: IRType) -> TensorType:
-    from flagmega.ir.distributed_type import local_tensor_type
+    from flagmega.ir.types.distributed_type import local_tensor_type
 
     return local_tensor_type(value) if isinstance(value, DistributedType) else tensor_of(value)
 

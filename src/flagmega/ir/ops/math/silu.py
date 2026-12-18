@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Math.Silu definition and its local behaviors."""
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.model import IRType, Node
+from flagmega.ir.core.model import IRType, Node
 from flagmega.ir.ops.core import (
     OpCost,
     attribute_parameter,
@@ -15,7 +15,7 @@ from flagmega.ir.ops.core import (
     tensor_nbytes,
 )
 from flagmega.ir.ops.pointwise import SameTypePointwiseOp
-from flagmega.ir.type_pattern import is_tensor
+from flagmega.ir.types.type_pattern import is_tensor
 
 
 @op_definition("math.silu", namespace="math", functional_name="silu", display_name="Math.Silu")
@@ -37,14 +37,6 @@ class Silu(SameTypePointwiseOp):
         if set(attrs) - {"math_mode"}:
             raise IRSchemaError("F.math.silu only accepts math_mode.")
         return cls.value.type_of(inputs)
-
-    @classmethod
-    def evaluate(cls, node, arguments, context):
-        value = cls.value.read(arguments)
-        if value.is_cuda and context.torch.version.hip is None and node.attrs.get("math_mode") == "accurate":
-            from flagmega.evaluator.cuda_activation_math import accurate_silu
-            return accurate_silu(value)
-        return context.torch.nn.functional.silu(value)
 
     @classmethod
     def cost(cls, node: Node) -> OpCost:

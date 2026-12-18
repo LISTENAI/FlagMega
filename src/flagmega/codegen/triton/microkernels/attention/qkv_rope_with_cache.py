@@ -7,9 +7,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from numbers import Real
 
-from flagmega.errors import CodegenError
-
 from flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext, TIRMicroKernelProposal
+from flagmega.errors import CodegenError
 
 
 class QKVRoPEWithCacheMicroKernelProvider:

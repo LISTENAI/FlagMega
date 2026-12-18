@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
-from flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagmega.passes.distributed.policy import lower_vectorization_contracts
 
 
 def test_scalar_slice_bitcast_remains_a_boundary_before_packed_matmul():

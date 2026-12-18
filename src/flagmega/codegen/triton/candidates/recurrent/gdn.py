@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 from math import prod
+
+from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal, _proposal
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, DType, Node, RefType, TensorType, VectorType
-from flagmega.ir.distributed_inference import tensor_of
-from flagmega.ir.distributed_type import SBPSplit, is_fully_sharded_across_placement
-from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
-from flagmega.codegen.triton.candidates.core import _proposal
+from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import SBPSplit, is_fully_sharded_across_placement
 
 
 class GdnCandidateProvider:
@@ -52,7 +52,7 @@ class GdnCandidateProvider:
         candidates = tuple(candidates)
         default = context.choose_default(family, candidates, node=node)
         if node.attrs.get("preprojected_gates"):
-            from flagmega.targets.nvidia.ops.recurrent.gdn import SM90_PHASED_V5
+            from flagmega.codegen.triton.catalogs.recurrent.gdn import SM90_PHASED_V5
 
             if any(candidate.id == SM90_PHASED_V5.id for candidate in candidates):
                 default = SM90_PHASED_V5.id
@@ -81,7 +81,7 @@ def _gdn_split_v_parameters(node, context, implementation):
     return {"gdn_v_splits": splits, "gdn_split_tile": tile, "gdn_vector_cores": cores}
 
 def _configure_gdn(implementation, node, context):
-    from flagmega.targets.nvidia.ops.recurrent.gdn import SM90_WHOLE_HEAD_IMPLEMENTATIONS, sm90_value_tile
+    from flagmega.codegen.triton.catalogs.recurrent.gdn import SM90_WHOLE_HEAD_IMPLEMENTATIONS, sm90_value_tile
 
     if implementation not in SM90_WHOLE_HEAD_IMPLEMENTATIONS:
         return context.configure_implementation(implementation)
@@ -97,15 +97,18 @@ def _configure_gdn(implementation, node, context):
 
 
 def _gdn_applicable(node, context, implementation):
-    from . import gdn_sm120
-    from flagmega.targets.nvidia.ops.recurrent.gdn import (
-        SM90_PHASED_V5, SM90_WHOLE_HEAD_IMPLEMENTATIONS, matches_sm90_direct_kernel,
+    from flagmega.codegen.triton.candidates.recurrent.platforms.nvidia.sm120 import gdn as gdn_sm120
+    from flagmega.codegen.triton.catalogs.recurrent.gdn import (
+        SM90_PHASED_V5,
+        SM90_WHOLE_HEAD_IMPLEMENTATIONS,
+        matches_sm90_direct_kernel,
     )
 
     if (node.attrs.get("preprojected_gates")
             and implementation.id != SM90_PHASED_V5.id
             and (implementation.variant != "persistent" or implementation.contract.get("scalar_head_gates"))):
         return False
+
     if implementation.variant in gdn_sm120.VARIANTS:
         return gdn_sm120.applicable(node, context, implementation.variant)
 
@@ -145,9 +148,11 @@ def _gdn_applicable(node, context, implementation):
             # CANN's automatic multibuffering is opt-in for this recurrence.
             and (stages == 1 or context.module.metadata.get("gdn_recurrent_autobuffer") is True)
         )
-    if node.op == "nn.gdn_recurrent_core" and node.attrs.get("b_weight_encoding") is not None:
-        if implementation.variant not in ("persistent", "contiguous"):
-            return False
+    if (
+        (node.op == "nn.gdn_recurrent_core" and node.attrs.get("b_weight_encoding") is not None)
+        and (implementation.variant not in ("persistent", "contiguous"))
+    ):
+        return False
     if (node.op == "nn.gdn_recurrent_core"
             and int(node.attrs["key_head_dim"]) > implementation.parameters["tile_state"][0]):
         return False

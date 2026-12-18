@@ -5,9 +5,9 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 
-import flagmega.runtime.module as runtime_module
-from flagmega.runtime.module import GeneratedTirPagedAttentionLayerModule
-from flagmega.runtime.lifecycle import RuntimeModule
+import flagmega.runtime.entries.paged_entries as runtime_module
+from flagmega.runtime.core.module import GeneratedTirPagedAttentionLayerModule
+from flagmega.runtime.core.lifecycle import RuntimeModule
 
 
 def _runtime(validation_calls):

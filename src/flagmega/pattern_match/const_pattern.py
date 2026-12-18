@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 from flagmega.ir import Node
-from flagmega.ir.type_pattern import TypePattern
+from flagmega.ir.types.type_pattern import TypePattern
 from flagmega.pattern_match.pattern import Pattern
 
 

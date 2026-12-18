@@ -5,9 +5,9 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from flagmega.passes.rewriter import EGraphRulesPass
+from flagmega.passes.core.rewriter import EGraphRulesPass
 from flagmega.rules.neutral import decompose_sparse_experts_rule
-from tests.sparse_experts.helpers import build_module, values_for
+from tests.codegen.triton.kernels.sparse_experts.helpers import build_module, values_for
 
 
 def test_egraph_can_extract_sparse_expert_stages_with_shared_outputs():

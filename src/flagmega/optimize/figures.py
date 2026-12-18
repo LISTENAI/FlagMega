@@ -21,17 +21,18 @@ Outputs live in ``figures/`` under the run directory:
 
 from __future__ import annotations
 
-from html import escape
 import hashlib
 import json
 import math
 import os
 import re
 import tempfile
+from collections.abc import Mapping, Sequence
+from itertools import pairwise
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
-from flagmega.optimize import gates, hook
+from flagmega.optimize import gates
 from flagmega.optimize import kernel_trace as kernel_trace_mod
 from flagmega.optimize import profile as profile_mod
 from flagmega.optimize import state as state_mod
@@ -66,10 +67,13 @@ def _protected_output(target: Path) -> bool:
 
     for candidate in (target.absolute(), target.resolve()):
         parts = candidate.parts
-        pairs = set(zip(parts, parts[1:]))
+        pairs = set(pairwise(parts))
         if ("optimize", "state") in pairs or ("optimize", "jobs") in pairs:
             return True
-        if candidate.name in ("task.yaml", "task.frozen.yaml", "task.frozen.sha256") and candidate.parent.name == "optimize":
+        if (
+            candidate.name in ("task.yaml", "task.frozen.yaml", "task.frozen.sha256")
+            and candidate.parent.name == "optimize"
+        ):
             return True
     return False
 
@@ -182,7 +186,7 @@ def _check_derivation(
         raise FigureError(
             f"{source}: the derivation for measurement {measurement_id!r} must copy its per-run times"
         )
-    for index, (left, right) in enumerate(zip(copied, recorded), start=1):
+    for index, (left, right) in enumerate(zip(copied, recorded, strict=True), start=1):
         if (
             type(left) not in (int, float)
             or type(right) not in (int, float)
@@ -213,7 +217,9 @@ def _check_derivation(
             raise FigureError(f"{source}: scenario throughput needs exactly one pinned scenario breakdown")
         scenario = derivation.get("scenario")
         if not isinstance(scenario, str) or scenario != row.get("scenario"):
-            raise FigureError(f"{source}: derivation scenario {scenario!r} disagrees with row scenario {row.get('scenario')!r}")
+            raise FigureError(
+                f"{source}: derivation scenario {scenario!r} disagrees with row scenario {row.get('scenario')!r}"
+            )
         entry = (breakdowns[0].get("measurements") or {}).get(measurement_id) or {}
         cell = ((entry.get("scenarios") or {}).get(scenario)) or {}
         expected_timings = cell.get("runs_ms")
@@ -226,7 +232,7 @@ def _check_derivation(
             raise FigureError(
                 f"{source}: scenario {scenario!r} for {measurement_id!r} must copy its pinned scenario_runs_ms"
             )
-        for index, (left, right) in enumerate(zip(scenario_copied, expected_timings), start=1):
+        for index, (left, right) in enumerate(zip(scenario_copied, expected_timings, strict=True), start=1):
             if (
                 type(left) not in (int, float)
                 or type(right) not in (int, float)
@@ -249,9 +255,19 @@ def _check_derivation(
 def _check_pinned_rows(data: Mapping[str, Any], source: Path) -> None:
     """Recompute figure values from their pinned measurements or operator profile."""
 
-    indexes = []
-    profiles = []
-    breakdowns = []
+    indexes, profiles, breakdowns = _load_figure_evidence(data, source)
+
+    if profiles and data.get("chart_role") == "graph_operator_latency":
+        if len(profiles) != 1 or len(indexes) != 1:
+            raise FigureError(f"{source}: operator latency needs one profile and one state snapshot")
+        _check_profile_rows(data, source, profiles[0], indexes[0])
+        return
+
+    _verify_pinned_baseline_rows(indexes, breakdowns, source, data)
+
+
+def _load_figure_evidence(data, source):
+    indexes, profiles, breakdowns = [], [], []
     for pin in data.get("provenance") or []:
         if not isinstance(pin, Mapping):
             continue
@@ -270,13 +286,10 @@ def _check_pinned_rows(data: Mapping[str, Any], source: Path) -> None:
             profiles.append(document)
         if document.get("schema") == SCENARIO_BREAKDOWN_SCHEMA:
             breakdowns.append(document)
+    return indexes, profiles, breakdowns
 
-    if profiles and data.get("chart_role") == "graph_operator_latency":
-        if len(profiles) != 1 or len(indexes) != 1:
-            raise FigureError(f"{source}: operator latency needs one profile and one state snapshot")
-        _check_profile_rows(data, source, profiles[0], indexes[0])
-        return
 
+def _verify_pinned_baseline_rows(indexes, breakdowns, source, data):
     for index in indexes:
         for breakdown in breakdowns:
             _validate_scenario_breakdown(breakdown, index, source)
@@ -404,21 +417,18 @@ def render_source(source: str | Path, output: str | Path | None = None) -> Path:
         raise FigureError("the output would write the run state; figures belong under optimize/figures")
     svg = _validated_svg(source)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        delete=False,
-    )
+    temporary = None
     try:
-        with temporary:
-            temporary.write(svg)
-        os.replace(temporary.name, target)
-    except BaseException:
-        Path(temporary.name).unlink(missing_ok=True)
-        raise
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.",
+            suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(svg)
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return target
 
 
@@ -478,7 +488,10 @@ def _base(state: Mapping[str, Any], template_id: str, snapshot: Path, sources: P
         "synthetic": False,
         "cohort": cohort,
         "provenance": [
-            {"path": Path("..", snapshot.relative_to(sources.parent)).as_posix(), "sha256": _sha256(snapshot.read_bytes())}
+            {
+                "path": Path("..", snapshot.relative_to(sources.parent)).as_posix(),
+                "sha256": _sha256(snapshot.read_bytes()),
+            }
         ],
         **values,
         "kind": definition["kind"],
@@ -818,29 +831,7 @@ def _natural_scenario_key(raw: Any) -> tuple[int, int | str]:
 def _extract_scenario_timings_from_doc(doc: Mapping[str, Any]) -> list[tuple[str, list[float]]] | None:
     per_k = doc.get("per_k")
     if isinstance(per_k, Mapping) and len(per_k) >= 2:
-        groups: list[tuple[str, list[float]]] = []
-        for raw_key in sorted(per_k.keys(), key=_natural_scenario_key):
-            records = per_k.get(raw_key)
-            if not isinstance(records, list) or len(records) < 2:
-                return None
-            ordered = sorted(
-                (r for r in records if isinstance(r, Mapping)),
-                key=lambda r: int(r["run_idx"]) if isinstance(r.get("run_idx"), int) else (
-                    int(r["run"]) if isinstance(r.get("run"), int) else 0
-                ),
-            )
-            if len(ordered) != len(records):
-                return None
-            timings: list[float] = []
-            for item in ordered:
-                ms = item.get("ms_per_token")
-                if type(ms) not in (int, float) or not math.isfinite(ms) or ms <= 0:
-                    return None
-                timings.append(float(ms))
-            key_text = str(raw_key).strip()
-            label = f"mtp={int(key_text)}" if key_text.isdigit() else key_text
-            groups.append((label, timings))
-        return groups
+        return _scenario_timings_from_per_k(per_k)
 
     records = doc.get("measurements")
     if isinstance(records, list) and len(records) >= 4:
@@ -887,6 +878,32 @@ def _extract_scenario_timings_from_doc(doc: Mapping[str, Any]) -> list[tuple[str
             groups.append((name, [float(x) for x in raw_runs]))
         return groups
     return None
+
+
+def _scenario_timings_from_per_k(per_k):
+    groups: list[tuple[str, list[float]]] = []
+    for raw_key in sorted(per_k.keys(), key=_natural_scenario_key):
+        records = per_k.get(raw_key)
+        if not isinstance(records, list) or len(records) < 2:
+            return None
+        ordered = sorted(
+            (r for r in records if isinstance(r, Mapping)),
+            key=lambda r: int(r["run_idx"]) if isinstance(r.get("run_idx"), int) else (
+                int(r["run"]) if isinstance(r.get("run"), int) else 0
+            ),
+        )
+        if len(ordered) != len(records):
+            return None
+        timings: list[float] = []
+        for item in ordered:
+            ms = item.get("ms_per_token")
+            if type(ms) not in (int, float) or not math.isfinite(ms) or ms <= 0:
+                return None
+            timings.append(float(ms))
+        key_text = str(raw_key).strip()
+        label = f"mtp={int(key_text)}" if key_text.isdigit() else key_text
+        groups.append((label, timings))
+    return groups
 
 
 def _job_scenario_timings(
@@ -1150,7 +1167,7 @@ def _graph_trace(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dic
     rendered tick marks are reproducible from the bundle alone.
     """
 
-    from flagmega.runtime.graph_trace import normalize_trace
+    from flagmega.runtime.profiling.graph_trace import normalize_trace
 
     profile = state.get("profile")
     if not isinstance(profile, Mapping):
@@ -1232,7 +1249,9 @@ def _group_launches(launches: Sequence[Mapping[str, Any]]) -> dict[str, list[Map
     return grouped
 
 
-def _probed_unavailable_backends(state: Mapping[str, Any], sota: Mapping[str, Any] | None) -> list[tuple[str, None, str]]:
+def _probed_unavailable_backends(
+    state: Mapping[str, Any], sota: Mapping[str, Any] | None
+) -> list[tuple[str, None, str]]:
     if not isinstance(sota, Mapping):
         return []
     job_id = str(sota.get("job") or "").strip()
@@ -1515,7 +1534,9 @@ def _prune_bundle(
     keep_data: set[Path],
 ) -> list[str]:
     removed: list[str] = []
-    for candidate in sorted((directory / "snapshots").glob("state-*.json")) if (directory / "snapshots").is_dir() else ():
+    for candidate in (
+        sorted((directory / "snapshots").glob("state-*.json")) if (directory / "snapshots").is_dir() else ()
+    ):
         if candidate.resolve() not in keep_snapshots:
             candidate.unlink(missing_ok=True)
             removed.append(str(candidate))
@@ -1547,11 +1568,7 @@ def publish(work_dir: str | Path, output: str | Path | None = None, *, clean: bo
     """
 
     root = Path(work_dir)
-    if output is None:
-        run = task_mod.optimize_dir(root)
-        target = (run if run == root / hook.WORK_DIR_NAME else root) / FIGURES_DIR
-    else:
-        target = Path(output)
+    target = root / FIGURES_DIR if output is None else Path(output)
     for probe in (target / "sources" / "figure.json", target / "snapshots" / "state.json"):
         if _protected_output(probe):
             raise FigureError("the output would write the run state; figures belong under optimize/figures")
