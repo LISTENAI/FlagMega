@@ -1,0 +1,65 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "dreamwaq-espressif-esp32p4-fp32",
+  "model": {
+    "name": "DreamWaQ",
+    "family": "dreamwaq",
+    "task": "proprioceptive policy inference",
+    "checkpoint": "Seeded DreamWaQ FP32 (seed 2023)"
+  },
+  "hardware": {
+    "vendor": "Espressif",
+    "device": "ESP32-P4",
+    "target": "espressif-esp32p4",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "FP32",
+    "format": "safetensors"
+  },
+  "backend": "cpp-ftt",
+  "performance": {
+    "metric": "Median policy latency",
+    "value": "9.8660",
+    "unit": "ms/step",
+    "boundary": "Warm, batch-one DreamWaQ policy call on ESP32-P4, with in-memory FP32 input and output. Timing starts after the input buffers are populated and ends when the action buffer is ready. SSH, weight loading, warmup, and output serialization occur outside the timed region.",
+    "flagtree_ref": "N/A (native C++/FTT)",
+    "workload": "g002 (candidate-322a97)",
+    "note": "101.36 Hz on the seeded DreamWaQ FP32 checkpoint, more than twice the 50 Hz policy target (20.0 ms/step). Five runs (ms/step) were [9.8367, 9.8660, 9.9315, 9.8813, 9.8518]. Against PyTorch 2.8.0+cu128, max_abs = 4.17e-7 and min_cos = 0.9999999999995106. The independent GPT verifier rerun was 9.8255 ms/step. The timing job recorded FlagMega HEAD 53d4183b47055db3b0b7b14de150d0a930785249.",
+    "baseline": {
+      "name": "ESP-DSP ANSI RV32IMAFC (sota_e2e-a654cd, espressif/esp-dsp@84c1e1ab)",
+      "value": "17.3718",
+      "speedup": "176.1%"
+    },
+    "additional_baselines": [
+      {
+        "name": "FlagMega scalar soft-float RV32IMAC FTT (baseline-1b5abc)",
+        "value": "148.6268",
+        "speedup": "15.06×"
+      }
+    ]
+  },
+  "commands": {
+    "setup": "export PYTHONPATH=\"$PWD/src\"\npy=/home/sunnycase/miniconda3/envs/flagtree/bin/python\nexample=examples/06-dreamwaq/esp32p4\nfinal=\"$example/.local/reproduction-fpu\"",
+    "compile": "\"$py\" \"$example/compile.py\" --output \"$final\"\n\"$py\" -m flagmega artifact verify \"$final\"",
+    "run": "\"$py\" \"$example/benchmark/numerics.py\" --artifact \"$final\"\n\"$py\" \"$example/benchmark/benchmark.py\" --artifact \"$final\" --output \"$final/runs.json\""
+  },
+  "figures": [
+    "figures/comparison.svg",
+    "figures/history.svg",
+    "figures/operator-latency.svg",
+    "figures/graph-trace.svg",
+    "figures/kernel-dense_matmul_fpu.svg",
+    "figures/kernel-elu_fpu.svg",
+    "figures/kernel-swimlane-dense_matmul_fpu.svg",
+    "figures/kernel-swimlane-elu_fpu.svg"
+  ],
+  "published_artifact": "artifacts/published.json",
+  "flagrelease": {
+    "release_id": "dreamwaq-espressif-esp32p4-fp32",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

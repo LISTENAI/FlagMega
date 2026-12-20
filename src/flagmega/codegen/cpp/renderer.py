@@ -340,6 +340,12 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capabil
         "grid_barrier_group_bases": _barrier_group_bases(descriptor),
         "argument_types": _argument_types(descriptor, module),
     })
+    if platform == "espressif":
+        from flagmega.codegen.cpp.platforms.espressif.esp32p4.package import RUNNER_TEMPLATE, runner_layout
+
+        descriptor["launch_resource_limits"].pop("compute_capability")
+        descriptor.update(entry_template=RUNNER_TEMPLATE, launch_admission="single-hart/v1",
+                          native_runner=runner_layout(module, descriptor))
     from flagmega.codegen.gdn_head_gates import validate_call as validate_head_gates
     for call in descriptor.get("render_calls", ()):
         validate_head_gates(call, descriptor)
@@ -629,6 +635,8 @@ def _gemv_k_streams(descriptor: Mapping[str, object]) -> None:
     """
 
     import re
+    if descriptor.get("platform") == "espressif":
+        return
 
     for call in descriptor.get("render_calls", ()):
         if call.get("family") not in {

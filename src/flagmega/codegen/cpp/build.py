@@ -22,6 +22,7 @@ from flagmega.abi.native.config import validate_cpp_max_registers as validate_cp
 from flagmega.errors import CodegenError
 
 FTT_INCLUDE_DIR = Path(__file__).parent / "ftt" / "include"
+ESP32P4_TARGET = "espressif-esp32p4"
 
 
 @dataclass(frozen=True)
@@ -144,12 +145,17 @@ def build_cpp_package(
     """Compile one generated source into a shared library and return its path."""
 
     validate_cpp_max_registers(max_registers_per_thread, target=target)
-    toolchain = resolve_toolchain(target)
     source_path = Path(source).resolve()
     output_path = Path(output).resolve()
     if not source_path.is_file():
         raise CodegenError(f"Generated C++ source {source_path} is missing.")
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if target == ESP32P4_TARGET:
+        from flagmega.codegen.cpp.platforms.espressif.esp32p4.build import build_runner
+
+        provenance = {} if build_provenance is None else build_provenance
+        return build_runner(source_path, output_path, FTT_INCLUDE_DIR, provenance)
+    toolchain = resolve_toolchain(target)
     command = toolchain.command(
         source_path, output_path, max_registers_per_thread=max_registers_per_thread)
     if build_provenance is not None:
@@ -189,6 +195,10 @@ def build_cpp_package(
 
 
 def toolchain_available(target: str) -> bool:
+    if target == ESP32P4_TARGET:
+        from flagmega.codegen.cpp.platforms.espressif.esp32p4.build import toolchain_paths
+
+        return all(path.is_file() for path in toolchain_paths())
     factory = _TOOLCHAINS.get(str(target))
     if factory is None:
         return False

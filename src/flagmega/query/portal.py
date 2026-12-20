@@ -82,7 +82,7 @@ def _merge_release(slot: dict, releases: Mapping) -> dict:
 
 def _load_example(path: Path, releases: Mapping) -> dict:
     entry = _read_json(path)
-    directory = path.parent
+    directory = path.parent.parent if path.parent.name == "benchmark" else path.parent
     if entry.get("schema") != _CATALOG_SCHEMA or not _ID.fullmatch(entry.get("id", "")):
         raise ValueError(f"{path}: expected {_CATALOG_SCHEMA} and a valid example ID")
     _local_file(directory, "README.md")
@@ -103,7 +103,8 @@ def load_example_catalog(
     """
     root = Path(root).resolve()
     releases = _release_entries(root, flagrelease_index)
-    entries = [_load_example(path, releases) for path in sorted(root.glob("examples/*/*/model.json"))]
+    catalogs = (*root.glob("examples/*/*/model.json"), *root.glob("examples/*/*/benchmark/model.json"))
+    entries = [_load_example(path, releases) for path in sorted(catalogs)]
     ids = {entry["id"] for entry in entries}
     release_ids = {entry["flagrelease"]["release_id"] for entry in entries}
     if len(ids) != len(entries) or len(release_ids) != len(entries) or "index" in ids:

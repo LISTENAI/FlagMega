@@ -81,9 +81,9 @@ Codegen options:
 
 | Option | Meaning |
 | --- | --- |
-| `--codegen-backend {triton,cpp}` | Selects the backend for backend-specific passes and proposals, and for executable source when emitted. Defaults to `triton` on `compile`, `resume`, and `replay`. On `stage`, omitting the flag leaves `codegen_backend` unset (`None`) and preserves target-defined stage defaults. |
-| `--cpp-operator-profile {...}` | Separate eager diagnostic timestamps that are ineligible for ordinary timing. Available on `compile`, `resume`, and `replay` when emitting a C++ executable. |
-| `--cpp-max-registers N` | Optional NVIDIA C++ register limit per thread (1–255). Available on `compile`, `resume`, and `replay` when emitting a C++ executable. |
+| `--codegen-backend {triton,cpp}` | Selects the backend for backend-specific passes and proposals, and for executable source when emitted. On `compile`, `resume`, and `replay`, ESP32-P4 defaults to `cpp` and other built-in targets default to `triton`. On `stage`, omitting the flag leaves `codegen_backend` unset (`None`) and preserves target-defined stage defaults. |
+| `--cpp-operator-profile {...}` | Separate eager diagnostic timestamps that are ineligible for ordinary timing. Available on `compile`, `resume`, and `replay` for supported GPU C++ targets. The ESP32-P4 example captures operator times through its board runner. |
+| `--cpp-max-registers N` | Optional NVIDIA C++ register limit per thread (1–255) when emitting an executable on `compile`, `resume`, or `replay`. |
 
 ## verify
 

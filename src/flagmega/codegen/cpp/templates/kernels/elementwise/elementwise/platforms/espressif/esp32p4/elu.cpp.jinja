@@ -1,0 +1,48 @@
+// flagmega-kernel: elementwise/elu platform=espressif/esp32p4
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% macro scalar_elu(call) %}
+{% with render_calls = [call], elementwise_variant = "elu" %}
+{% include "kernels/elementwise/elementwise/_function.cpp.jinja" %}
+{% endwith %}
+{% endmacro %}
+{% for call in render_calls if call.family == "elementwise" and call.variant == "elu" %}
+{% if block_threads == 1 and not (call.fusion_lines | default(()))
+      and call.lhs_scalar_type is none and call.inputs | length == 1
+      and call.inputs[0].buffers[0].abi.scalar_dtype == "float32" and call.output_type == "tl.float32"
+      and call.local_capacity <= (2 ** 31 - 1) // 4
+      and call.active | cppexpr == "true" and call.lhs_read_active | default('True') | cppexpr == "true"
+      and call.lhs_offset | cppexpr == "local_offsets" and call.result_offset | cppexpr == "local_offsets" %}
+#if defined(__riscv_flen) && (__riscv_flen >= 32)
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+    auto *const ftt_lhs = {{ call.lhs | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    ftt::arch::elu_f32_contiguous(ftt_lhs, ftt_result, {{ call.local_capacity }});
+}
+#else
+{{ scalar_elu(call) }}
+#endif
+{% elif not (call.fusion_lines | default(())) %}
+#if defined(__riscv_flen) && (__riscv_flen >= 32)
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{{ entry.strided_loop("local_offsets", call.local_capacity) }} {
+        if (!({{ call.active | cppexpr }})) {
+            continue;
+        }
+        const float lhs_value = ({{ call.lhs_read_active | default('True') | cppexpr }})
+            ? ftt::to_float(({{ call.lhs | cppexpr }})[{{ call.lhs_offset | cppexpr }}])
+            : ftt::to_float(ftt::store_as({{ call.lhs | cppexpr }}, {{ call.lhs_other | default(0.0) }}));
+        auto *const ftt_result = {{ call.result | cppexpr }};
+        ftt_result[{{ call.result_offset | cppexpr }}] =
+            ftt::store_as(ftt_result, ftt::arch::elu_f32(lhs_value));
+    }
+}
+#else
+{{ scalar_elu(call) }}
+#endif
+{% else %}
+{{ scalar_elu(call) }}
+{% endif %}
+{% endfor %}

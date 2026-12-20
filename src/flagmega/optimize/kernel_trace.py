@@ -145,6 +145,7 @@ def build_document(
     kernel: str,
     programs: Sequence[str],
     invocation: str | None = None,
+    step_label: str = "decode step",
 ) -> dict[str, Any]:
     """Rebase one recorded step onto the launches of ``programs``.
 
@@ -211,7 +212,7 @@ def build_document(
         "schema": KERNEL_TRACE_SCHEMA,
         "schema_version": 1,
         "synthetic": False,
-        "title": f"Kernel {kernel}: program lifetimes over one decode step",
+        "title": f"Kernel {kernel}: program lifetimes over one {step_label}",
         "kernel": kernel,
         "programs": names,
         "artifact": _artifact(trace["artifact"], "kernel trace.artifact"),
@@ -224,7 +225,7 @@ def build_document(
             {
                 "label": kernel,
                 "invocation": invocation,
-                "scope": "one decode step, device timeline",
+                "scope": f"one {step_label}, device timeline",
                 "timebase": {**clock, "alignment": "validated_common"},
                 "lanes": lanes,
             }
@@ -477,6 +478,7 @@ def capture(
     job_id: str | None = None,
     job_dir: str | Path | None = None,
     invocation: str | None = None,
+    step_label: str = "decode step",
     now: str | None = None,
     backend: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:

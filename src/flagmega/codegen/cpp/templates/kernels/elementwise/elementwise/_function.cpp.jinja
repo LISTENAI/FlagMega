@@ -38,6 +38,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% else %}
         const float ftt_value = lhs_value * ftt::sigmoid(lhs_value);
 {% endif %}
+{% elif call.variant == "elu" %}
+        const float ftt_value = lhs_value < 0.0f ? expf(lhs_value) - 1.0f : lhs_value;
 {% elif call.variant == "cast" %}
         const float ftt_value = lhs_value;
 {% endif %}

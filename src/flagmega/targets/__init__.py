@@ -13,6 +13,9 @@ from flagmega.targets.core.base import (
 )
 
 _EXPORT_MODULES = {
+    "EspressifEsp32p4Capability": "flagmega.targets.espressif.esp32p4.capability",
+    "EspressifEsp32p4Machine": "flagmega.targets.espressif.esp32p4.machine",
+    "EspressifEsp32p4Target": "flagmega.targets.espressif.esp32p4.target",
     "ASCEND_910B_20AIC": "flagmega.targets.core.topology",
     "ASCEND_910B_24AIC": "flagmega.targets.core.topology",
     "ASCEND_910C_24AIC": "flagmega.targets.core.topology",
@@ -55,6 +58,7 @@ _EXPORT_MODULES = {
 }
 
 _BUILTIN_TARGETS = (
+    "EspressifEsp32p4Target",
     "NvidiaSm90Target",
     "NvidiaSm120Target",
     "IluvatarBiV150Target",
@@ -88,6 +92,9 @@ def __getattr__(name):
 
 
 __all__ = [
+    "EspressifEsp32p4Capability",
+    "EspressifEsp32p4Machine",
+    "EspressifEsp32p4Target",
     "ASCEND_910B_20AIC",
     "ASCEND_910B_24AIC",
     "ASCEND_910C_24AIC",

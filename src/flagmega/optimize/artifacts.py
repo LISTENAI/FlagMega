@@ -6,7 +6,7 @@ Executable builds under ``.local/optimize/artifacts/`` carry multi-gigabyte
 packed weight images (``assets/*.bin``) and full manifests that do not belong in
 git.  ``flagmega opt artifact publish`` exports only the human- and CI-reviewable
 compiler outputs — stage Python/text IR checkpoints, the bufferized TIR
-``.script`` dump, and ``generated_kernels.py`` — into ``<work_dir>/artifacts/``
+``.script`` dump, and generated Python or C++ kernels — into ``<work_dir>/artifacts/``
 (or an explicit ``--output`` / ``--subdir``), removes stale ``.gitkeep`` and
 ``__pycache__`` clutter, and pins every exported file by sha256 in
 ``published.json`` against the verified executable artifact's ``artifact.json``
@@ -26,7 +26,10 @@ from pathlib import Path
 from typing import Any
 
 import flagmega as fm
+from flagmega.artifacts.manifest import resolve_artifact_path
+from flagmega.codegen.registry import default_codegen_backends
 from flagmega.diagnostics.paths import encode_file_component
+from flagmega.errors import ArtifactError
 from flagmega.ir import companion_suffix, emit_module
 from flagmega.optimize import jobs, stage_ir
 from flagmega.optimize import state as state_mod
@@ -34,8 +37,11 @@ from flagmega.optimize.errors import TaskError
 
 PUBLISHED_SCHEMA = "flagmega.optimize.published-artifacts/v1"
 PUBLISHED_FILENAME = "published.json"
-_PUBLISHED_KERNELS = Path("generated/generated_kernels.py")
-FORBIDDEN_SUFFIXES = frozenset({".bin", ".gguf", ".pt", ".pth", ".safetensors", ".pyc", ".pyo", ".so", ".cubin"})
+_PUBLISHED_KERNELS = {backend: Path("generated") / f"generated_kernels.{suffix}"
+                      for backend, suffix in (("triton", "py"), ("cpp", "cpp"))}
+FORBIDDEN_SUFFIXES = frozenset({
+    ".bin", ".gguf", ".pt", ".pth", ".safetensors", ".pyc", ".pyo", ".so", ".cubin", ".o", ".a", ".bflt",
+})
 FORBIDDEN_NAMES = frozenset({".gitkeep", ".DS_Store"})
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -172,6 +178,32 @@ def _verify_superseded_kernels(
         )
 
 
+def _verified_cpp_source(artifact_dir, manifest):
+    try:
+        backend = default_codegen_backends().get(manifest["codegen_backend"])
+        verified, _ = fm.load_artifact(artifact_dir, backend=backend)
+        if verified != manifest or verified["status"] != "executable":
+            raise ArtifactError("Expected the verified executable manifest read for publication.")
+        source = next(section for section in verified["sections"] if section["name"] == "codegen.source")
+        kernels = resolve_artifact_path(artifact_dir, source["path"]).read_bytes()
+        if _sha256_bytes(kernels) != source["sha256"]:
+            raise ArtifactError("C++ codegen source changed after artifact verification.")
+        return kernels
+    except (ArtifactError, OSError) as error:
+        raise TaskError(f"{artifact_dir}: cannot publish verified C++ source: {error}") from error
+
+
+def _publication_source(artifact_dir, manifest, relative_kernels):
+    if manifest.get("codegen_backend") == "cpp":
+        return _verified_cpp_source(artifact_dir, manifest)
+    kernels_src = artifact_dir / relative_kernels.name
+    if not kernels_src.is_file():
+        kernels_src = artifact_dir / relative_kernels
+    if not kernels_src.is_file():
+        raise TaskError(f"{artifact_dir}: missing {relative_kernels.name}")
+    return kernels_src.read_bytes()
+
+
 def publish(
     work_dir: str | Path,
     *,
@@ -203,10 +235,11 @@ def publish(
     if not manifest_path.is_file():
         raise TaskError(f"{artifact_dir}: missing artifact.json; pass an executable artifact directory")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+    except (OSError, ValueError) as error:
         raise TaskError(f"{manifest_path}: unreadable artifact manifest: {error}") from error
-    digest = _sha256_file(manifest_path)
+    digest = _sha256_bytes(manifest_bytes)
     target_info = manifest.get("target")
     target_id = target_info.get("id") if isinstance(target_info, Mapping) else str(target_info or "")
 
@@ -230,14 +263,13 @@ def publish(
 
     written: list[Path] = []
 
-    # 1. Generated Triton kernel package (no binary weights).
-    kernels_src = artifact_dir / "generated_kernels.py"
-    if not kernels_src.is_file():
-        kernels_src = artifact_dir / _PUBLISHED_KERNELS
-    if not kernels_src.is_file():
-        raise TaskError(f"{artifact_dir}: missing generated_kernels.py")
-    kernels_dst = scope / _PUBLISHED_KERNELS
-    kernels = kernels_src.read_bytes()
+    # 1. Generated kernel source.
+    backend = manifest.get("codegen_backend", "triton")
+    relative_kernels = _PUBLISHED_KERNELS.get(backend)
+    if relative_kernels is None:
+        raise TaskError(f"{artifact_dir}: unsupported publication codegen backend {backend!r}")
+    kernels = _publication_source(artifact_dir, manifest, relative_kernels)
+    kernels_dst = scope / relative_kernels
     provenance = {}
     if supersedes_artifact_sha256 is not None:
         kernels_sha256 = _sha256_bytes(kernels)
@@ -454,15 +486,15 @@ def _verify_published_entries(entries, problems, digests, allow_superseded, trac
                 problems.append(f"entry {key!r} has an invalid supersedes_artifact_sha256")
             elif allow_superseded:
                 kernels_sha256 = entry.get("supersedes_kernels_sha256")
-                kernels_rel = (Path(key) / _PUBLISHED_KERNELS).as_posix()
+                kernels_rel = [(Path(key) / path).as_posix() for path in _PUBLISHED_KERNELS.values()]
                 if (
                     isinstance(kernels_sha256, str)
                     and _SHA256.fullmatch(kernels_sha256)
-                    and files.get(kernels_rel) == kernels_sha256
+                    and sum(files.get(path) == kernels_sha256 for path in kernels_rel) == 1
                 ):
                     digests.add(supersedes)
                 else:
-                    problems.append(f"entry {key!r} has no matching supersedes_kernels_sha256 for {kernels_rel}")
+                    problems.append(f"entry {key!r} has no matching supersedes_kernels_sha256 for its kernel source")
         for rel, expected_sha in sorted(files.items()):
             tracked_files.add(str(rel))
             target = root / str(rel)
@@ -481,7 +513,13 @@ def _verify_publication_paths(root, problems, tracked_files):
                 problems.append(f"{path.relative_to(root).as_posix()}: __pycache__ clutter in published artifacts")
             continue
         rel = path.relative_to(root).as_posix()
-        if path.name in FORBIDDEN_NAMES or path.suffix.lower() in FORBIDDEN_SUFFIXES:
+        if (path.name in FORBIDDEN_NAMES or path.suffix.lower() in FORBIDDEN_SUFFIXES
+                or (path.is_file() and _has_flat_binary_magic(path))):
             problems.append(f"{rel}: forbidden binary or clutter file in published artifacts")
         elif rel not in tracked_files:
             problems.append(f"{rel}: untracked stale file not in {PUBLISHED_FILENAME}")
+
+
+def _has_flat_binary_magic(path):
+    with path.open("rb") as handle:
+        return handle.read(4) == b"bFLT"

@@ -1,7 +1,7 @@
 # Examples
 
-Runnable model tutorials. Each one states its checkpoint, hardware, exact commands, and what
-it measures. None of them is a toy graph: every example compiles a real decoder, verifies the
+Each example states its checkpoint, hardware, exact commands, and what
+it measures. Every example compiles its model graph, verifies the
 artifact, runs it, and reports a result with its method.
 
 Hardware-specific tutorials live under `<number>-<model>/<hardware>-<precision>/`.
@@ -17,6 +17,7 @@ The shared Qwen3 performance gate lives in `02-qwen3-1.7b/benchmark/`.
 | [04](04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4/README.md) | Qwen4 35B A3B NVFP4 | NVIDIA RTX 5060 Ti 16 GB (SM120) | safetensors (ModelOpt NVFP4) | Tiered GPU/CPU/PCIe MoE + PLE offloading, hybrid Q6_K/hc8/Q8_0/NVFP4 kernels, two-phase CUDA Graph decode |
 | [04](04-qwen4-35b-a3b/ascend-910-q4_0/README.md) | Qwen4 35B A3B Q4_0 | Ascend 910 | GGUF | Native Q4_0 decode with a Q8_0 PLE companion and verified Triton artifacts |
 | [05](05-qwen-image-2.1-nvfp4/nvidia-rtx5060ti/README.md) | Qwen-Image-2.1 NVFP4 | NVIDIA RTX 5060 Ti (SM120) | safetensors | Text-to-image compilation, numerical parity, and end-to-end comparisons |
+| [06](06-dreamwaq/esp32p4/README.md) | DreamWaQ FP32 | Espressif ESP32-P4 | Seeded safetensors | Verified C++ FTT and on-board FP32 parity, latency, and operator traces |
 
 ## Before you run
 

@@ -155,11 +155,12 @@ def write_artifact(
     # disjoint asset files and spends its time in NumPy, hashing and I/O. Start
     # both producers together rather than putting serialization on the weight
     # materialization critical path. Publish the manifest only after both join.
+    source_layout = getattr(backend, "supports_source_layout", lambda target: True)(target)
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="flagmega-assets") as worker:
         rdata_future = (
             worker.submit(pack_rdata, module, checkpoint, destination / "assets",
                           cache_dir=rdata_cache_dir, readonly_source=readonly_source,
-                          require_reflink=require_reflink)
+                          require_reflink=require_reflink, source_layout=source_layout)
             if checkpoint is not None else None
         )
         final_ir = emit_module(module, ir_dir / "final.py")

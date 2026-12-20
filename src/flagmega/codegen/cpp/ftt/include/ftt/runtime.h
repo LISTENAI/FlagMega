@@ -3,7 +3,9 @@
  */
 #pragma once
 #include "compiler_defs.h"
+#if !defined(FTT_ARCH_ESPRESSIF_ESP32P4)
 #include "program_abi.h"
+#endif
 
 // FlagMega runtime ABI for generated C++ packages.
 //

@@ -147,6 +147,7 @@ class FttDistributionPolicy:
                     "math.exp",
                     "math.sigmoid",
                     "math.silu",
+                    "nn.elu",
                     "math.reduce_sum",
                     "math.vectorized_unary",
                     "nn.softmax",

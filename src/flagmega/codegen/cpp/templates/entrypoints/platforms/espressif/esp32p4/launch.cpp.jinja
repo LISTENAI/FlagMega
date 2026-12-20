@@ -1,0 +1,47 @@
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+using OperatorEvent = void (*)(void *, unsigned, int);
+
+template <bool Profile>
+static void {{ symbol }}(
+{% for argument in signature_arguments %}
+    {{ entry.parameter(argument) }},
+{% endfor %}
+    OperatorEvent event, void *context) {
+{{ entry.mesh_coordinates() }}
+{% for call in entry_events if call.kind == "tir.kernel_call" %}
+    if constexpr (Profile) event(context, {{ loop.index0 }}, 0);
+    if ({{ call.participation_active | default("True") | cppexpr }})
+        {{ call.symbol }}({{ call.arguments }});
+    if constexpr (Profile) event(context, {{ loop.index0 }}, 1);
+{% endfor %}
+}
+
+{% macro launch_arguments() %}
+{% for argument in signature_arguments %}
+        reinterpret_cast<{{ argument_types[argument].type }} *>(arguments[{{ loop.index0 }}]),
+{% endfor %}
+{% endmacro %}
+extern "C" int flagmega_launch(void **arguments, void *) {
+    if (!arguments) return -1;
+    {{ symbol }}<false>({{ launch_arguments() }} nullptr, nullptr);
+    return 0;
+}
+
+extern "C" int flagmega_launch_profiled(void **arguments, OperatorEvent event, void *context) {
+    if (!arguments || !event) return -1;
+    {{ symbol }}<true>({{ launch_arguments() }} event, context);
+    return 0;
+}
+
+extern "C" int flagmega_argument_count() { return {{ signature_arguments | length }}; }
+extern "C" int flagmega_abi_version() { return FLAGMEGA_CPP_ABI_VERSION; }
+extern "C" unsigned flagmega_operator_count() { return {{ native_runner.operators | length }}; }
+
+extern "C" void flagmega_argument_layout(unsigned index, unsigned *bytes, unsigned *alignment, char *role) {
+    static constexpr unsigned sizes[] = { {{ native_runner.arguments | map(attribute="nbytes") | join(", ") }} };
+    static constexpr unsigned alignments[] = { {{ native_runner.arguments | map(attribute="alignment") | join(", ") }} };
+    static constexpr char roles[] = "{{ native_runner.arguments | map(attribute="role") | join }}";
+    *bytes = sizes[index];
+    *alignment = alignments[index];
+    *role = roles[index];
+}

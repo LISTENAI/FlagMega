@@ -221,19 +221,21 @@ class _PipelineSourceBuilder(PipelineTransferEmitter):
             for stage in self.stages
             for workspace in stage["workspaces"]
         ), default=16)
-        shared_space = next(
-            value for value in verify_buffer_plan(self.module).memory_spaces
-            if value.name == "shared"
-        )
-        try:
-            shared_arena_nbytes = shared_space.allocation_bytes(
-                shared_arena_required_nbytes
+        shared_arena_nbytes = 0
+        if shared_arena_required_nbytes:
+            shared_space = next(
+                value for value in verify_buffer_plan(self.module).memory_spaces
+                if value.name == "shared"
             )
-        except IRSchemaError as error:
-            raise CodegenError(
-                "Triton Shared arena allocation violates the target "
-                f"memory-space contract: {error}"
-            ) from error
+            try:
+                shared_arena_nbytes = shared_space.allocation_bytes(
+                    shared_arena_required_nbytes
+                )
+            except IRSchemaError as error:
+                raise CodegenError(
+                    "Triton Shared arena allocation violates the target "
+                    f"memory-space contract: {error}"
+                ) from error
         return {
             "schema": "flagmega.triton-pipeline-source-schedule/v3",
             "drained_stage_ids": tuple(sorted(self.drained_stage_ids)),

@@ -623,7 +623,15 @@ def _history(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict[st
 
     policy = gates.policy_of(state)
     direction = policy["direction"]
-    tokens = _tokens_per_step(policy)
+    inference = policy.get("workload", {}).get("mode") == "inference"
+    metric = policy["metric"] if inference else THROUGHPUT_METRIC
+    unit = policy["unit"] if inference else THROUGHPUT_UNIT
+    description = ("Each point is its measurement's recorded statistic" if inference else
+                   "Each point is its measurement's statistic of tokens per step over the recorded times")
+    tokens = None if inference else _tokens_per_step(policy)
+
+    def plot_point(measurement):
+        return (float(measurement["value"]), None) if inference else _throughput_point(measurement, tokens)
     baseline = state["measurements"].get("baseline")
     if not _measured(baseline):
         return None
@@ -634,7 +642,7 @@ def _history(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict[st
     milestones: list[dict[str, Any]] = []
 
     baseline_summary = _baseline_improvement(baseline)
-    baseline_point = _throughput_point(baseline, tokens)
+    baseline_point = plot_point(baseline)
     if isinstance(baseline_point, str):
         rows.append(
             {
@@ -685,7 +693,7 @@ def _history(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict[st
         value = float(best["value"])
         achieved = gates.gain_ok(direction, previous_value, value, policy["noise_pct"])
         improvement = _loop_improvement(state, loop, entry, best)
-        point = _throughput_point(best, tokens)
+        point = plot_point(best)
         if isinstance(point, str):
             rows.append({"label": series, "x": index, "value": None, "reason": point,
                          "point_id": loop, "main_improvement": improvement})
@@ -730,12 +738,12 @@ def _history(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict[st
         snapshot,
         sources,
         title="End-to-end result per big loop",
-        metric=THROUGHPUT_METRIC,
-        unit=THROUGHPUT_UNIT,
+        metric=metric,
+        unit=unit,
         x_axis="milestone",
-        direction="higher",
+        direction=direction if inference else "higher",
         uncertainty_method=(
-            f"Each point is its measurement's statistic of tokens per step over the recorded times; "
+            f"{description}; "
             f"a gain within {policy['noise_pct']:g}% of the task metric is no-gain"
         ),
         rows=rows,
@@ -760,7 +768,7 @@ def _history(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict[st
         else:
             status_text = str(
                 row.get("reason")
-                or f"unchanged ({row['value']:.6f} {THROUGHPUT_UNIT}; {row.get('status', 'no_gain')})"
+                or f"unchanged ({row['value']:.6f} {unit}; {row.get('status', 'no_gain')})"
             )
             revision_table.append(
                 {
@@ -964,6 +972,11 @@ def _comparison(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict
         (sota_label, sota, "no verified SOTA measurement recorded"),
         *unavailable,
     ]
+    if policy.get("workload", {}).get("mode") == "inference":
+        return _bars(
+            state, snapshot, sources, title="Backend comparison", metric=policy["metric"], unit=policy["unit"],
+            scenario=str(state.get("task")), entries=entries, aggregation="Recorded statistic of each measurement",
+        )
     tokens_per_step = _tokens_per_step(policy)
     aggregation = (
         f"Each bar is the recorded statistic of one verified measurement converted to {THROUGHPUT_UNIT}; "
@@ -1217,13 +1230,16 @@ def _graph_trace(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dic
                 "intervals": intervals,
             }
         )
+    inference = gates.policy_of(state)["workload"].get("mode") == "inference"
+    step_label = "inference step" if inference else "decode step"
+    metric = "Device timeline" if inference else THROUGHPUT_METRIC
     document = _base(
         state,
         "graph",
         snapshot,
         sources,
-        title="Device timeline of one decode step",
-        metric=THROUGHPUT_METRIC,
+        title=f"Device timeline of one {step_label}",
+        metric=metric,
         unit="ns",
         x_axis="revision",
         invocation=f"loop-{profile.get('loop')}-step-{trace['step']}",

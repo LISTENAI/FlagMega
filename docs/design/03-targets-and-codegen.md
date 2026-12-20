@@ -41,6 +41,9 @@ Triton emits Python kernels using Triton Language Extensions (TLE). The C++ back
 source using FTT and builds a native library. Both consume the same buffer-plan and call
 ABI vocabulary, with backend-specific bindings, launch facts, and source sections. Review
 a backend change against the execution package that supplies its buffers and schedule.
+The ESP32-P4 DreamWaQ example under `examples/06-dreamwaq/esp32p4/` builds
+an executable bFLT runner with a contiguous readonly image. The runner binds tensors
+and pools from the same package ABI and records operator timestamps on the ESP32-P4 clock.
 
 Hardware capability is a condition for a candidate, and the catalog must also supply an
 implementation for the selected backend. An optional variant enters compilation through

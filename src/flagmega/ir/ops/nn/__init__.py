@@ -21,6 +21,7 @@ from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache import (
     UpdatePagedAttentionKVCache,
 )
 from flagmega.ir.ops.nn.attention.update_paged_attention_kv_cache_pair import UpdatePagedAttentionKVCachePair
+from flagmega.ir.ops.nn.elementwise.elu import Elu
 from flagmega.ir.ops.nn.elementwise.softmax import Softmax
 from flagmega.ir.ops.nn.embedding.token_embedding import Embedding
 from flagmega.ir.ops.nn.matmul.dense_matmul_glu import DenseMatMulGlu
@@ -133,6 +134,9 @@ from .attention import (
 )
 from .attention import (
     update_paged_attention_kv_cache_pair as update_paged_attention_kv_cache_pair,
+)
+from .elementwise import (
+    elu as elu,
 )
 from .elementwise import (
     softmax as softmax,
@@ -290,7 +294,7 @@ __all__ = [
     "DeltaRuleBlockUpdate",
     "DeltaRuleLogPrefix",
     "DeltaRuleCoefficients",
-    "Softmax", "KdaConvolution", "KdaRecurrentCore", "KdaGatedRecurrentCore", "KdaGatedStep", "StagedRouting",
+    "Elu", "Softmax", "KdaConvolution", "KdaRecurrentCore", "KdaGatedRecurrentCore", "KdaGatedStep", "StagedRouting",
     "MhcPre", "MhcPost", "GatedBlockScaledMatMul", "HyperInject", "GatedResidualInject", "SwigluBlockScaledMatMul",
     "MlaProjection", "KdaInputProjection", "PartitionedLinear", "PartitionedBlockScaledLinear",
     "PackInt8Weight",

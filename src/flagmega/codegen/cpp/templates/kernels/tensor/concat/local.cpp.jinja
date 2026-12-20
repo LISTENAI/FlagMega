@@ -1,0 +1,20 @@
+// flagmega-kernel: concat/local platform=generic
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls if call.family == "concat" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    if (!({{ call.writer_active | cppexpr }}))
+        return;
+    auto *const result = {{ call.result | cppexpr }};
+{% for source in call.entries %}
+    {
+        const auto *const input = {{ source.source | cppexpr }};
+{{ entry.strided_loop("_fm_offsets", source.capacity) }} {
+            if ({{ source.active | cppexpr }})
+                result[{{ source.output_offset | cppexpr }}] = input[{{ source.input_offset | cppexpr }}];
+        }
+    }
+{% endfor %}
+}
+{% endfor %}

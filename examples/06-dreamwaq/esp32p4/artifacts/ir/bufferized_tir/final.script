@@ -1,0 +1,311 @@
+// FlagMega bufferized_tir stage=bufferized_tir semantic_hash=af489a657652111fba5e56ffe56c94623622ab52a46dc81dd58eb417fb0f4eef
+
+T.KernelDef("kernel_dense_matmul_gemv_5018d9054fce13d8", kind='triton', %lhs: Dist(f32[1,225], (B,B), [1,225], ) [input], %rhs: Dist(f32[128,225], (B,B), [128,225], ) [input], %result: Dist(f32[1,128], (B,B), [1,128], ) [output]) {
+  T.Kernel(SemanticOp: 'math.matmul', SemanticCandidate: 'tir.dense_matmul.scalar_gemv', MicroKernel: 'tir.dense_matmul.scalar_gemv', Parameters: {block_k: 128, distribution: {input_types: [Dist(f32[1,225], (B,B), [x:1], Partial: ), Dist(f32[128,225], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,128], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, distribution_schedule: {kind: 'canonical'}, family: 'dense_matmul', tile_n: 1, variant: 'gemv', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'output_tile', physical: {tile_n: 1}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_add_a4f6ba92a55399a8", kind='triton', %lhs: Dist(f32[1,128], (B,B), [1,128], ) [input], %rhs: Dist(f32[1,128], (B,B), [1,128], ) [input], %result: Dist(f32[1,128], (B,B), [1,128], ) [output]) {
+  T.Kernel(SemanticOp: 'math.add', SemanticCandidate: 'tir.elementwise.add.scalar', MicroKernel: 'tir.elementwise.add.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,128], (B,B), [x:1], Partial: ), Dist(f32[1,128], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,128], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 256, family: 'elementwise', variant: 'add', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 256}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [%result <- %lhs], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_elu_64e1472f313b4a9a", kind='triton', %value: Dist(f32[1,128], (B,B), [1,128], ) [input], %result: Dist(f32[1,128], (B,B), [1,128], ) [output]) {
+  T.Kernel(SemanticOp: 'nn.elu', SemanticCandidate: 'tir.elementwise.elu.scalar', MicroKernel: 'tir.elementwise.elu.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,128], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,128], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 128, family: 'elementwise', variant: 'elu', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 128}}}, Inputs: [%value], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['value'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_dense_matmul_gemv_918576e952542ec5", kind='triton', %lhs: Dist(f32[1,128], (B,B), [1,128], ) [input], %rhs: Dist(f32[64,128], (B,B), [64,128], ) [input], %result: Dist(f32[1,64], (B,B), [1,64], ) [output]) {
+  T.Kernel(SemanticOp: 'math.matmul', SemanticCandidate: 'tir.dense_matmul.scalar_gemv', MicroKernel: 'tir.dense_matmul.scalar_gemv', Parameters: {block_k: 128, distribution: {input_types: [Dist(f32[1,128], (B,B), [x:1], Partial: ), Dist(f32[64,128], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,64], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, distribution_schedule: {kind: 'canonical'}, family: 'dense_matmul', tile_n: 1, variant: 'gemv', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'output_tile', physical: {tile_n: 1}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_add_d669009bd0140040", kind='triton', %lhs: Dist(f32[1,64], (B,B), [1,64], ) [input], %rhs: Dist(f32[1,64], (B,B), [1,64], ) [input], %result: Dist(f32[1,64], (B,B), [1,64], ) [output]) {
+  T.Kernel(SemanticOp: 'math.add', SemanticCandidate: 'tir.elementwise.add.scalar', MicroKernel: 'tir.elementwise.add.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,64], (B,B), [x:1], Partial: ), Dist(f32[1,64], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,64], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 256, family: 'elementwise', variant: 'add', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 256}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [%result <- %lhs], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_elu_0377304f1735f33e", kind='triton', %value: Dist(f32[1,64], (B,B), [1,64], ) [input], %result: Dist(f32[1,64], (B,B), [1,64], ) [output]) {
+  T.Kernel(SemanticOp: 'nn.elu', SemanticCandidate: 'tir.elementwise.elu.scalar', MicroKernel: 'tir.elementwise.elu.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,64], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,64], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 128, family: 'elementwise', variant: 'elu', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 128}}}, Inputs: [%value], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['value'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_dense_matmul_gemv_8e698d29cb4d82c0", kind='triton', %lhs: Dist(f32[1,64], (B,B), [1,64], ) [input], %rhs: Dist(f32[19,64], (B,B), [19,64], ) [input], %result: Dist(f32[1,19], (B,B), [1,19], ) [output]) {
+  T.Kernel(SemanticOp: 'math.matmul', SemanticCandidate: 'tir.dense_matmul.scalar_gemv', MicroKernel: 'tir.dense_matmul.scalar_gemv', Parameters: {block_k: 128, distribution: {input_types: [Dist(f32[1,64], (B,B), [x:1], Partial: ), Dist(f32[19,64], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,19], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, distribution_schedule: {kind: 'canonical'}, family: 'dense_matmul', tile_n: 1, variant: 'gemv', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'output_tile', physical: {tile_n: 1}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_add_e96696647868d2e3", kind='triton', %lhs: Dist(f32[1,19], (B,B), [1,19], ) [input], %rhs: Dist(f32[1,19], (B,B), [1,19], ) [input], %result: Dist(f32[1,19], (B,B), [1,19], ) [output]) {
+  T.Kernel(SemanticOp: 'math.add', SemanticCandidate: 'tir.elementwise.add.scalar', MicroKernel: 'tir.elementwise.add.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,19], (B,B), [x:1], Partial: ), Dist(f32[1,19], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,19], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 256, family: 'elementwise', variant: 'add', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 256}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [%result <- %lhs], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_concat_local_0a93b5feb716d68c", kind='triton', %values: Dist(f32[1,19], (B,B), [1,19], ) [input], %values_1: Dist(f32[1,45], (B,B), [1,45], ) [input], %result: Dist(f32[1,64], (B,B), [1,64], ) [output]) {
+  T.Kernel(SemanticOp: 'tensors.concat', SemanticCandidate: 'tir.concat.local128', MicroKernel: 'tir.concat.local128', Parameters: {distribution: {input_types: [Dist(f32[1,19], (B,B), [x:1], Partial: ), Dist(f32[1,45], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,64], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 128, family: 'concat', variant: 'local'}, Inputs: [%values, %values_1], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['values', 'values_1'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_dense_matmul_gemv_761ed85f52b95d92", kind='triton', %lhs: Dist(f32[1,64], (B,B), [1,64], ) [input], %rhs: Dist(f32[512,64], (B,B), [512,64], ) [input], %result: Dist(f32[1,512], (B,B), [1,512], ) [output]) {
+  T.Kernel(SemanticOp: 'math.matmul', SemanticCandidate: 'tir.dense_matmul.scalar_gemv', MicroKernel: 'tir.dense_matmul.scalar_gemv', Parameters: {block_k: 128, distribution: {input_types: [Dist(f32[1,64], (B,B), [x:1], Partial: ), Dist(f32[512,64], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,512], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, distribution_schedule: {kind: 'canonical'}, family: 'dense_matmul', tile_n: 1, variant: 'gemv', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'output_tile', physical: {tile_n: 1}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_add_538d1ee54b392bf5", kind='triton', %lhs: Dist(f32[1,512], (B,B), [1,512], ) [input], %rhs: Dist(f32[1,512], (B,B), [1,512], ) [input], %result: Dist(f32[1,512], (B,B), [1,512], ) [output]) {
+  T.Kernel(SemanticOp: 'math.add', SemanticCandidate: 'tir.elementwise.add.scalar', MicroKernel: 'tir.elementwise.add.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,512], (B,B), [x:1], Partial: ), Dist(f32[1,512], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,512], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 256, family: 'elementwise', variant: 'add', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 256}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [%result <- %lhs], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_elu_8151b4c7e586c499", kind='triton', %value: Dist(f32[1,512], (B,B), [1,512], ) [input], %result: Dist(f32[1,512], (B,B), [1,512], ) [output]) {
+  T.Kernel(SemanticOp: 'nn.elu', SemanticCandidate: 'tir.elementwise.elu.scalar', MicroKernel: 'tir.elementwise.elu.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,512], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,512], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 128, family: 'elementwise', variant: 'elu', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 128}}}, Inputs: [%value], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['value'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_dense_matmul_gemv_86e88a71453d70e6", kind='triton', %lhs: Dist(f32[1,512], (B,B), [1,512], ) [input], %rhs: Dist(f32[256,512], (B,B), [256,512], ) [input], %result: Dist(f32[1,256], (B,B), [1,256], ) [output]) {
+  T.Kernel(SemanticOp: 'math.matmul', SemanticCandidate: 'tir.dense_matmul.scalar_gemv', MicroKernel: 'tir.dense_matmul.scalar_gemv', Parameters: {block_k: 128, distribution: {input_types: [Dist(f32[1,512], (B,B), [x:1], Partial: ), Dist(f32[256,512], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,256], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, distribution_schedule: {kind: 'canonical'}, family: 'dense_matmul', tile_n: 1, variant: 'gemv', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'output_tile', physical: {tile_n: 1}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_add_d278b93956e69719", kind='triton', %lhs: Dist(f32[1,256], (B,B), [1,256], ) [input], %rhs: Dist(f32[1,256], (B,B), [1,256], ) [input], %result: Dist(f32[1,256], (B,B), [1,256], ) [output]) {
+  T.Kernel(SemanticOp: 'math.add', SemanticCandidate: 'tir.elementwise.add.scalar', MicroKernel: 'tir.elementwise.add.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,256], (B,B), [x:1], Partial: ), Dist(f32[1,256], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,256], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 256, family: 'elementwise', variant: 'add', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 256}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [%result <- %lhs], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_elu_8e8d011b68abdf52", kind='triton', %value: Dist(f32[1,256], (B,B), [1,256], ) [input], %result: Dist(f32[1,256], (B,B), [1,256], ) [output]) {
+  T.Kernel(SemanticOp: 'nn.elu', SemanticCandidate: 'tir.elementwise.elu.scalar', MicroKernel: 'tir.elementwise.elu.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,256], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,256], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 128, family: 'elementwise', variant: 'elu', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 128}}}, Inputs: [%value], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['value'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_dense_matmul_gemv_780a076defa16b92", kind='triton', %lhs: Dist(f32[1,256], (B,B), [1,256], ) [input], %rhs: Dist(f32[128,256], (B,B), [128,256], ) [input], %result: Dist(f32[1,128], (B,B), [1,128], ) [output]) {
+  T.Kernel(SemanticOp: 'math.matmul', SemanticCandidate: 'tir.dense_matmul.scalar_gemv', MicroKernel: 'tir.dense_matmul.scalar_gemv', Parameters: {block_k: 128, distribution: {input_types: [Dist(f32[1,256], (B,B), [x:1], Partial: ), Dist(f32[128,256], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,128], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, distribution_schedule: {kind: 'canonical'}, family: 'dense_matmul', tile_n: 1, variant: 'gemv', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'output_tile', physical: {tile_n: 1}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_dense_matmul_gemv_6665e419927e9187", kind='triton', %lhs: Dist(f32[1,128], (B,B), [1,128], ) [input], %rhs: Dist(f32[12,128], (B,B), [12,128], ) [input], %result: Dist(f32[1,12], (B,B), [1,12], ) [output]) {
+  T.Kernel(SemanticOp: 'math.matmul', SemanticCandidate: 'tir.dense_matmul.scalar_gemv', MicroKernel: 'tir.dense_matmul.scalar_gemv', Parameters: {block_k: 128, distribution: {input_types: [Dist(f32[1,128], (B,B), [x:1], Partial: ), Dist(f32[12,128], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,12], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, distribution_schedule: {kind: 'canonical'}, family: 'dense_matmul', tile_n: 1, variant: 'gemv', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'output_tile', physical: {tile_n: 1}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.KernelDef("kernel_elementwise_add_c1e54b011585b852", kind='triton', %lhs: Dist(f32[1,12], (B,B), [1,12], ) [input], %rhs: Dist(f32[1,12], (B,B), [1,12], ) [input], %result: Dist(f32[1,12], (B,B), [1,12], ) [output]) {
+  T.Kernel(SemanticOp: 'math.add', SemanticCandidate: 'tir.elementwise.add.scalar', MicroKernel: 'tir.elementwise.add.scalar', Parameters: {distribution: {input_types: [Dist(f32[1,12], (B,B), [x:1], Partial: ), Dist(f32[1,12], (B,B), [x:1], Partial: )], output_type: Dist(f32[1,12], (B,B), [x:1], Partial: ), placement: {hierarchy: [1], hierarchy_levels: 'b', name: 'x'}}, elements_per_program: 256, family: 'elementwise', variant: 'add', vector_schedule: {contract: {axes: [], kind: 'scalar', lane_count: 1, lanes: []}, lowering: 'packed_axes', physical: {elements_per_program: 256}}}, Inputs: [%lhs, %rhs], Workspaces: [], SharedWorkspaces: [], InplaceAliases: [%result <- %lhs], Reads: ['lhs', 'rhs'], Writes: ['result']) -> (%result)
+}
+
+T.ExecutionFunc("main", [%obs_history, %obs]) -> [%act_out.add] {
+  T.Invoke('enc_fc1.matmul', @kernel_dense_matmul_gemv_5018d9054fce13d8, Args: [%lhs -> %obs_history.reshard1, %rhs -> %enc_fc1.weight.reshard2], Results: [%result -> %enc_fc1.matmul], Workspaces: [], MemoryPools: [], DependsOn: [], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['enc_fc1.matmul'], Before: 'enc_fc1.add', Hazards: ['WRITE->READ_WRITE'], Ranges: [workspace:workspace:@main[0:512]/read_write])
+  T.Invoke('enc_fc1.add', @kernel_elementwise_add_a4f6ba92a55399a8, Args: [%lhs -> %enc_fc1.matmul, %rhs -> %enc_fc1.bias.reshard3], Results: [%result -> %enc_fc1.add], Workspaces: [], MemoryPools: [], DependsOn: ['enc_fc1.matmul'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['enc_fc1.add'], Before: 'enc_fc1.elu', Hazards: ['READ_WRITE->READ'], Ranges: [workspace:workspace:@main[0:512]/read])
+  T.Invoke('enc_fc1.elu', @kernel_elementwise_elu_64e1472f313b4a9a, Args: [%value -> %enc_fc1.add], Results: [%result -> %enc_fc1.elu], Workspaces: [], MemoryPools: [], DependsOn: ['enc_fc1.add'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['enc_fc1.elu'], Before: 'enc_fc2.matmul', Hazards: ['READ->WRITE', 'WRITE->READ'], Ranges: [workspace:workspace:@main[0:256]/write, workspace:workspace:@main[512:1024]/read])
+  T.Invoke('enc_fc2.matmul', @kernel_dense_matmul_gemv_918576e952542ec5, Args: [%lhs -> %enc_fc1.elu, %rhs -> %enc_fc2.weight.reshard4], Results: [%result -> %enc_fc2.matmul], Workspaces: [], MemoryPools: [], DependsOn: ['enc_fc1.elu'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['enc_fc2.matmul'], Before: 'enc_fc2.add', Hazards: ['WRITE->READ_WRITE'], Ranges: [workspace:workspace:@main[0:256]/read_write])
+  T.Invoke('enc_fc2.add', @kernel_elementwise_add_d669009bd0140040, Args: [%lhs -> %enc_fc2.matmul, %rhs -> %enc_fc2.bias.reshard5], Results: [%result -> %enc_fc2.add], Workspaces: [], MemoryPools: [], DependsOn: ['enc_fc2.matmul'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['enc_fc2.add'], Before: 'enc_fc2.elu', Hazards: ['READ_WRITE->READ'], Ranges: [workspace:workspace:@main[0:256]/read])
+  T.Invoke('enc_fc2.elu', @kernel_elementwise_elu_0377304f1735f33e, Args: [%value -> %enc_fc2.add], Results: [%result -> %enc_fc2.elu], Workspaces: [], MemoryPools: [], DependsOn: ['enc_fc2.add'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['enc_fc2.elu'], Before: 'enc_head.matmul', Hazards: ['READ->WRITE', 'WRITE->READ'], Ranges: [workspace:workspace:@main[0:76]/write, workspace:workspace:@main[256:512]/read])
+  T.Invoke('enc_head.matmul', @kernel_dense_matmul_gemv_8e698d29cb4d82c0, Args: [%lhs -> %enc_fc2.elu, %rhs -> %enc_head.weight.reshard6], Results: [%result -> %enc_head.matmul], Workspaces: [], MemoryPools: [], DependsOn: ['enc_fc2.elu'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['enc_head.matmul'], Before: 'enc_head.add', Hazards: ['WRITE->READ_WRITE'], Ranges: [workspace:workspace:@main[0:76]/read_write])
+  T.Invoke('enc_head.add', @kernel_elementwise_add_e96696647868d2e3, Args: [%lhs -> %enc_head.matmul, %rhs -> %enc_head.bias.reshard7], Results: [%result -> %enc_head.add], Workspaces: [], MemoryPools: [], DependsOn: ['enc_head.matmul'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['enc_head.add'], Before: 'actor_in', Hazards: ['READ_WRITE->READ'], Ranges: [workspace:workspace:@main[0:76]/read])
+  T.Invoke('actor_in', @kernel_concat_local_0a93b5feb716d68c, Args: [%values -> %enc_head.add, %values_1 -> %obs.reshard8], Results: [%result -> %actor_in], Workspaces: [], MemoryPools: [], DependsOn: ['enc_head.add'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['actor_in'], Before: 'act_fc1.matmul', Hazards: ['WRITE->READ'], Ranges: [workspace:workspace:@main[80:336]/read])
+  T.Invoke('act_fc1.matmul', @kernel_dense_matmul_gemv_761ed85f52b95d92, Args: [%lhs -> %actor_in, %rhs -> %act_fc1.weight.reshard9], Results: [%result -> %act_fc1.matmul], Workspaces: [], MemoryPools: [], DependsOn: ['actor_in'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_fc1.matmul'], Before: 'act_fc1.add', Hazards: ['WRITE->READ_WRITE'], Ranges: [workspace:workspace:@main[2048:4096]/read_write])
+  T.Invoke('act_fc1.add', @kernel_elementwise_add_538d1ee54b392bf5, Args: [%lhs -> %act_fc1.matmul, %rhs -> %act_fc1.bias.reshard10], Results: [%result -> %act_fc1.add], Workspaces: [], MemoryPools: [], DependsOn: ['act_fc1.matmul'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_fc1.add'], Before: 'act_fc1.elu', Hazards: ['READ_WRITE->READ'], Ranges: [workspace:workspace:@main[2048:4096]/read])
+  T.Invoke('act_fc1.elu', @kernel_elementwise_elu_8151b4c7e586c499, Args: [%value -> %act_fc1.add], Results: [%result -> %act_fc1.elu], Workspaces: [], MemoryPools: [], DependsOn: ['act_fc1.add'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_fc1.elu'], Before: 'act_fc2.matmul', Hazards: ['READ->WRITE', 'WRITE->READ'], Ranges: [workspace:workspace:@main[2048:3072]/write, workspace:workspace:@main[0:2048]/read])
+  T.Invoke('act_fc2.matmul', @kernel_dense_matmul_gemv_86e88a71453d70e6, Args: [%lhs -> %act_fc1.elu, %rhs -> %act_fc2.weight.reshard11], Results: [%result -> %act_fc2.matmul], Workspaces: [], MemoryPools: [], DependsOn: ['act_fc1.elu'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_fc2.matmul'], Before: 'act_fc2.add', Hazards: ['WRITE->READ_WRITE'], Ranges: [workspace:workspace:@main[2048:3072]/read_write])
+  T.Invoke('act_fc2.add', @kernel_elementwise_add_d278b93956e69719, Args: [%lhs -> %act_fc2.matmul, %rhs -> %act_fc2.bias.reshard12], Results: [%result -> %act_fc2.add], Workspaces: [], MemoryPools: [], DependsOn: ['act_fc2.matmul'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_fc2.add'], Before: 'act_fc2.elu', Hazards: ['READ_WRITE->READ'], Ranges: [workspace:workspace:@main[2048:3072]/read])
+  T.Invoke('act_fc2.elu', @kernel_elementwise_elu_8e8d011b68abdf52, Args: [%value -> %act_fc2.add], Results: [%result -> %act_fc2.elu], Workspaces: [], MemoryPools: [], DependsOn: ['act_fc2.add'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_fc2.elu'], Before: 'act_fc3.matmul', Hazards: ['WRITE->READ'], Ranges: [workspace:workspace:@main[1024:2048]/read])
+  T.Invoke('act_fc3.matmul', @kernel_dense_matmul_gemv_780a076defa16b92, Args: [%lhs -> %act_fc2.elu, %rhs -> %act_fc3.weight.reshard13], Results: [%result -> %act_fc3.matmul], Workspaces: [], MemoryPools: [], DependsOn: ['act_fc2.elu'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_fc3.matmul'], Before: 'act_fc3.add', Hazards: ['WRITE->READ_WRITE'], Ranges: [workspace:workspace:@main[0:512]/read_write])
+  T.Invoke('act_fc3.add', @kernel_elementwise_add_a4f6ba92a55399a8, Args: [%lhs -> %act_fc3.matmul, %rhs -> %act_fc3.bias.reshard14], Results: [%result -> %act_fc3.add], Workspaces: [], MemoryPools: [], DependsOn: ['act_fc3.matmul'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_fc3.add'], Before: 'act_fc3.elu', Hazards: ['READ_WRITE->READ'], Ranges: [workspace:workspace:@main[0:512]/read])
+  T.Invoke('act_fc3.elu', @kernel_elementwise_elu_64e1472f313b4a9a, Args: [%value -> %act_fc3.add], Results: [%result -> %act_fc3.elu], Workspaces: [], MemoryPools: [], DependsOn: ['act_fc3.add'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_fc3.elu'], Before: 'act_out.matmul', Hazards: ['READ->WRITE', 'WRITE->READ'], Ranges: [workspace:workspace:@main[0:48]/write, workspace:workspace:@main[512:1024]/read])
+  T.Invoke('act_out.matmul', @kernel_dense_matmul_gemv_6665e419927e9187, Args: [%lhs -> %act_fc3.elu, %rhs -> %act_out.weight.reshard15], Results: [%result -> %act_out.matmul], Workspaces: [], MemoryPools: [], DependsOn: ['act_fc3.elu'], Shared: [], TransferSources: [])
+  T.Barrier(Block, After: ['act_out.matmul'], Before: 'act_out.add', Hazards: ['WRITE->READ'], Ranges: [workspace:workspace:@main[0:48]/read])
+  T.Invoke('act_out.add', @kernel_elementwise_add_c1e54b011585b852, Args: [%lhs -> %act_out.matmul, %rhs -> %act_out.bias.reshard16], Results: [%result -> %act_out.add], Workspaces: [], MemoryPools: [], DependsOn: ['act_out.matmul'], Shared: [], TransferSources: [])
+}
+T.PrimFunc("main", %obs_history: f32[1,225], %obs: f32[1,45]).Body(
+  weights {
+    // display grouping only; not an execution schedule
+    T.ConstantRecipe constant_recipe_0000 // fingerprint=d657dd991fd5e888a4dc8cabb87b68620917c4a764aa3453f7f1349c269a366c
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[128,225], (B,B), [x:1], Partial: ), T.WeightRef(f32[128,225], 'enc_fc1.weight', Source: 'safetensors')): // Dist(f32[128,225], (B,B), [128,225], ) name='enc_fc1.weight.reshard2'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0001 // fingerprint=fb39c9ddd7ad3578f946d62ed185174396ac6e78a2725d1d7d0e5cc9c57f0866
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[1,128], (B,B), [x:1], Partial: ), T.WeightRef(f32[1,128], 'enc_fc1.bias', Source: 'safetensors')): // Dist(f32[1,128], (B,B), [1,128], ) name='enc_fc1.bias.reshard3'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0002 // fingerprint=409802c9b3bf5bfab552936e9055a3443a3eabce744c5b1cfd8831e076981c25
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[64,128], (B,B), [x:1], Partial: ), T.WeightRef(f32[64,128], 'enc_fc2.weight', Source: 'safetensors')): // Dist(f32[64,128], (B,B), [64,128], ) name='enc_fc2.weight.reshard4'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0003 // fingerprint=d138abb4fb920dce375c8c295e7c2f316d1c15041739d1ad62539ed655a143bf
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[1,64], (B,B), [x:1], Partial: ), T.WeightRef(f32[1,64], 'enc_fc2.bias', Source: 'safetensors')): // Dist(f32[1,64], (B,B), [1,64], ) name='enc_fc2.bias.reshard5'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0004 // fingerprint=d40412d601bff9fa24534e4fc6b8a31bf64e38c8fa6e9ec0606e574d35ac30e7
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[19,64], (B,B), [x:1], Partial: ), T.WeightRef(f32[19,64], 'enc_head.weight', Source: 'safetensors')): // Dist(f32[19,64], (B,B), [19,64], ) name='enc_head.weight.reshard6'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0005 // fingerprint=2e7d073fb38326b47d15e6b16667430c9aa265e395e5cf30a93c15e1ff94a19c
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[1,19], (B,B), [x:1], Partial: ), T.WeightRef(f32[1,19], 'enc_head.bias', Source: 'safetensors')): // Dist(f32[1,19], (B,B), [1,19], ) name='enc_head.bias.reshard7'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0006 // fingerprint=943f9742ae8724618fb961ce5319977cb43a08d8fde1f67ad5cddba1962b98fa
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[512,64], (B,B), [x:1], Partial: ), T.WeightRef(f32[512,64], 'act_fc1.weight', Source: 'safetensors')): // Dist(f32[512,64], (B,B), [512,64], ) name='act_fc1.weight.reshard9'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0007 // fingerprint=9b1ee19aeb46012defaf46e2e904d5e3f75ab7ffc8d6ed00a93801f088a63aa8
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[1,512], (B,B), [x:1], Partial: ), T.WeightRef(f32[1,512], 'act_fc1.bias', Source: 'safetensors')): // Dist(f32[1,512], (B,B), [1,512], ) name='act_fc1.bias.reshard10'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0008 // fingerprint=42f24c246bb15cd1869ad68e9cee41755381103710e4f0f9f981be9779015cad
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[256,512], (B,B), [x:1], Partial: ), T.WeightRef(f32[256,512], 'act_fc2.weight', Source: 'safetensors')): // Dist(f32[256,512], (B,B), [256,512], ) name='act_fc2.weight.reshard11'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0009 // fingerprint=b941433e23f547495e94f8b4784075c972c91e712d6e945c1b6312217a5393b1
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[1,256], (B,B), [x:1], Partial: ), T.WeightRef(f32[1,256], 'act_fc2.bias', Source: 'safetensors')): // Dist(f32[1,256], (B,B), [1,256], ) name='act_fc2.bias.reshard12'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0010 // fingerprint=073346fe6cb941cb0b4af1544d7ce7702485167db7841d3819b7aa2dc031c42a
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[128,256], (B,B), [x:1], Partial: ), T.WeightRef(f32[128,256], 'act_fc3.weight', Source: 'safetensors')): // Dist(f32[128,256], (B,B), [128,256], ) name='act_fc3.weight.reshard13'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0011 // fingerprint=8da3e4148715d7aafc72cc7af9863678352a597e0243e00385504539ab1abed9
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[1,128], (B,B), [x:1], Partial: ), T.WeightRef(f32[1,128], 'act_fc3.bias', Source: 'safetensors')): // Dist(f32[1,128], (B,B), [1,128], ) name='act_fc3.bias.reshard14'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0012 // fingerprint=6de0aa589476891ab3df8d80a16637ed2d230af0ec6252cec8d6b55c9d9ff2bd
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[12,128], (B,B), [x:1], Partial: ), T.WeightRef(f32[12,128], 'act_out.weight', Source: 'safetensors')): // Dist(f32[12,128], (B,B), [12,128], ) name='act_out.weight.reshard15'
+      yield (%0)
+    }
+    T.ConstantRecipe constant_recipe_0013 // fingerprint=d03999a015c7a0271de2ba58c71ff27ba7720dc374bdb90ba4eaf4d53a8d5b0e
+    {
+      %0 = Distributed.ShardedView(NewType: Dist(f32[1,12], (B,B), [x:1], Partial: ), T.WeightRef(f32[1,12], 'act_out.bias', Source: 'safetensors')): // Dist(f32[1,12], (B,B), [1,12], ) name='act_out.bias.reshard16'
+      yield (%0)
+    }
+  }
+  // compute
+  %0  = T.BufferView(AliasKind: 'sharded_view', %obs_history) // Dist(f32[1,225], (B,B), [1,225], ) name='obs_history.reshard1'
+  %1  = T.Call(@kernel_dense_matmul_gemv_5018d9054fce13d8, %0, T.Buffer(Dist(f32[128,225], (B,B), [128,225], ), Name: 'enc_fc1.weight.reshard2', storage='rdata', alignment=16, key='enc_fc1.weight.reshard2')) // Dist(f32[1,128], (B,B), [1,128], ) name='enc_fc1.matmul'
+  %2  = T.Call(@kernel_elementwise_add_a4f6ba92a55399a8, %1, T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), Name: 'enc_fc1.bias.reshard3', storage='rdata', alignment=16, key='enc_fc1.bias.reshard3')) // Dist(f32[1,128], (B,B), [1,128], ) name='enc_fc1.add'
+  %3  = T.Call(@kernel_elementwise_elu_64e1472f313b4a9a, %2) // Dist(f32[1,128], (B,B), [1,128], ) name='enc_fc1.elu'
+  %4  = T.Call(@kernel_dense_matmul_gemv_918576e952542ec5, %3, T.Buffer(Dist(f32[64,128], (B,B), [64,128], ), Name: 'enc_fc2.weight.reshard4', storage='rdata', alignment=16, key='enc_fc2.weight.reshard4')) // Dist(f32[1,64], (B,B), [1,64], ) name='enc_fc2.matmul'
+  %5  = T.Call(@kernel_elementwise_add_d669009bd0140040, %4, T.Buffer(Dist(f32[1,64], (B,B), [1,64], ), Name: 'enc_fc2.bias.reshard5', storage='rdata', alignment=16, key='enc_fc2.bias.reshard5')) // Dist(f32[1,64], (B,B), [1,64], ) name='enc_fc2.add'
+  %6  = T.Call(@kernel_elementwise_elu_0377304f1735f33e, %5) // Dist(f32[1,64], (B,B), [1,64], ) name='enc_fc2.elu'
+  %7  = T.Call(@kernel_dense_matmul_gemv_8e698d29cb4d82c0, %6, T.Buffer(Dist(f32[19,64], (B,B), [19,64], ), Name: 'enc_head.weight.reshard6', storage='rdata', alignment=16, key='enc_head.weight.reshard6')) // Dist(f32[1,19], (B,B), [1,19], ) name='enc_head.matmul'
+  %8  = T.Call(@kernel_elementwise_add_e96696647868d2e3, %7, T.Buffer(Dist(f32[1,19], (B,B), [1,19], ), Name: 'enc_head.bias.reshard7', storage='rdata', alignment=16, key='enc_head.bias.reshard7')) // Dist(f32[1,19], (B,B), [1,19], ) name='enc_head.add'
+  %9  = T.BufferView(AliasKind: 'sharded_view', %obs) // Dist(f32[1,45], (B,B), [1,45], ) name='obs.reshard8'
+  %10 = T.Call(@kernel_concat_local_0a93b5feb716d68c, %8, %9) // Dist(f32[1,64], (B,B), [1,64], ) name='actor_in'
+  %11 = T.Call(@kernel_dense_matmul_gemv_761ed85f52b95d92, %10, T.Buffer(Dist(f32[512,64], (B,B), [512,64], ), Name: 'act_fc1.weight.reshard9', storage='rdata', alignment=16, key='act_fc1.weight.reshard9')) // Dist(f32[1,512], (B,B), [1,512], ) name='act_fc1.matmul'
+  %12 = T.Call(@kernel_elementwise_add_538d1ee54b392bf5, %11, T.Buffer(Dist(f32[1,512], (B,B), [1,512], ), Name: 'act_fc1.bias.reshard10', storage='rdata', alignment=16, key='act_fc1.bias.reshard10')) // Dist(f32[1,512], (B,B), [1,512], ) name='act_fc1.add'
+  %13 = T.Call(@kernel_elementwise_elu_8151b4c7e586c499, %12) // Dist(f32[1,512], (B,B), [1,512], ) name='act_fc1.elu'
+  %14 = T.Call(@kernel_dense_matmul_gemv_86e88a71453d70e6, %13, T.Buffer(Dist(f32[256,512], (B,B), [256,512], ), Name: 'act_fc2.weight.reshard11', storage='rdata', alignment=16, key='act_fc2.weight.reshard11')) // Dist(f32[1,256], (B,B), [1,256], ) name='act_fc2.matmul'
+  %15 = T.Call(@kernel_elementwise_add_d278b93956e69719, %14, T.Buffer(Dist(f32[1,256], (B,B), [1,256], ), Name: 'act_fc2.bias.reshard12', storage='rdata', alignment=16, key='act_fc2.bias.reshard12')) // Dist(f32[1,256], (B,B), [1,256], ) name='act_fc2.add'
+  %16 = T.Call(@kernel_elementwise_elu_8e8d011b68abdf52, %15) // Dist(f32[1,256], (B,B), [1,256], ) name='act_fc2.elu'
+  %17 = T.Call(@kernel_dense_matmul_gemv_780a076defa16b92, %16, T.Buffer(Dist(f32[128,256], (B,B), [128,256], ), Name: 'act_fc3.weight.reshard13', storage='rdata', alignment=16, key='act_fc3.weight.reshard13')) // Dist(f32[1,128], (B,B), [1,128], ) name='act_fc3.matmul'
+  %18 = T.Call(@kernel_elementwise_add_a4f6ba92a55399a8, %17, T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), Name: 'act_fc3.bias.reshard14', storage='rdata', alignment=16, key='act_fc3.bias.reshard14')) // Dist(f32[1,128], (B,B), [1,128], ) name='act_fc3.add'
+  %19 = T.Call(@kernel_elementwise_elu_64e1472f313b4a9a, %18) // Dist(f32[1,128], (B,B), [1,128], ) name='act_fc3.elu'
+  %20 = T.Call(@kernel_dense_matmul_gemv_6665e419927e9187, %19, T.Buffer(Dist(f32[12,128], (B,B), [12,128], ), Name: 'act_out.weight.reshard15', storage='rdata', alignment=16, key='act_out.weight.reshard15')) // Dist(f32[1,12], (B,B), [1,12], ) name='act_out.matmul'
+  %21 = T.Call(@kernel_elementwise_add_c1e54b011585b852, %20, T.Buffer(Dist(f32[1,12], (B,B), [1,12], ), Name: 'act_out.bias.reshard16', storage='rdata', alignment=16, key='act_out.bias.reshard16')) // Dist(f32[1,12], (B,B), [1,12], ) name='act_out.add'
+  T.Return(%21)
+)
+
+// buffer allocation: optimized (ortools-cp-sat/no-overlap-2d)
+// @main/workspace: OPTIMAL; high_water=4096 [OPTIMAL, bound=4096.0]
+
+// physical buffers
+T.PhysicalBuffer('rdata:0', Location: rdata, Start: 0, Size: 115200, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:1', Location: rdata, Start: 115200, Size: 512, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:2', Location: rdata, Start: 115712, Size: 32768, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:3', Location: rdata, Start: 148480, Size: 256, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:4', Location: rdata, Start: 148736, Size: 4864, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:5', Location: rdata, Start: 153600, Size: 76, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:6', Location: rdata, Start: 153680, Size: 131072, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:7', Location: rdata, Start: 284752, Size: 2048, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:8', Location: rdata, Start: 286800, Size: 524288, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:9', Location: rdata, Start: 811088, Size: 1024, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:10', Location: rdata, Start: 812112, Size: 131072, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:11', Location: rdata, Start: 943184, Size: 512, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:12', Location: rdata, Start: 943696, Size: 6144, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('rdata:13', Location: rdata, Start: 949840, Size: 48, Alignment: 16, Role: readonly_data)
+T.PhysicalBuffer('external:main:obs_history', Location: external, Start: 0, Size: 900, Alignment: 1, Function: @main, Role: parameter)
+T.PhysicalBuffer('external:main:obs', Location: external, Start: 0, Size: 180, Alignment: 1, Function: @main, Role: parameter)
+T.PhysicalBuffer('workspace:14', Location: workspace, Start: 0, Size: 512, Alignment: 16, Function: @main, Lifetime: [4, 7], Role: workspace)
+T.PhysicalBuffer('workspace:15', Location: workspace, Start: 512, Size: 512, Alignment: 16, Function: @main, Lifetime: [7, 9], Role: workspace)
+T.PhysicalBuffer('workspace:16', Location: workspace, Start: 0, Size: 256, Alignment: 16, Function: @main, Lifetime: [9, 12], Role: workspace)
+T.PhysicalBuffer('workspace:17', Location: workspace, Start: 256, Size: 256, Alignment: 16, Function: @main, Lifetime: [12, 14], Role: workspace)
+T.PhysicalBuffer('workspace:18', Location: workspace, Start: 0, Size: 76, Alignment: 16, Function: @main, Lifetime: [14, 18], Role: workspace)
+T.PhysicalBuffer('workspace:19', Location: workspace, Start: 80, Size: 256, Alignment: 16, Function: @main, Lifetime: [18, 20], Role: workspace)
+T.PhysicalBuffer('workspace:20', Location: workspace, Start: 2048, Size: 2048, Alignment: 16, Function: @main, Lifetime: [20, 23], Role: workspace)
+T.PhysicalBuffer('workspace:21', Location: workspace, Start: 0, Size: 2048, Alignment: 16, Function: @main, Lifetime: [23, 25], Role: workspace)
+T.PhysicalBuffer('workspace:22', Location: workspace, Start: 2048, Size: 1024, Alignment: 16, Function: @main, Lifetime: [25, 28], Role: workspace)
+T.PhysicalBuffer('workspace:23', Location: workspace, Start: 1024, Size: 1024, Alignment: 16, Function: @main, Lifetime: [28, 30], Role: workspace)
+T.PhysicalBuffer('workspace:24', Location: workspace, Start: 0, Size: 512, Alignment: 16, Function: @main, Lifetime: [30, 33], Role: workspace)
+T.PhysicalBuffer('workspace:25', Location: workspace, Start: 512, Size: 512, Alignment: 16, Function: @main, Lifetime: [33, 35], Role: workspace)
+T.PhysicalBuffer('workspace:26', Location: workspace, Start: 0, Size: 48, Alignment: 16, Function: @main, Lifetime: [35, 37], Role: workspace)
+T.PhysicalBuffer('external:main:result:act_out.add', Location: external, Start: 0, Size: 48, Alignment: 1, Function: @main, Role: function_result)
+
+// logical buffer views
+T.Buffer(Dist(f32[128,225], (B,B), [128,225], ), MemSpan: T.MemSpan('rdata:0', Start: 0, Size: 115200), Strides: [225,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %enc_fc1.weight.reshard2
+T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), MemSpan: T.MemSpan('rdata:1', Start: 0, Size: 512), Strides: [128,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %enc_fc1.bias.reshard3
+T.Buffer(Dist(f32[64,128], (B,B), [64,128], ), MemSpan: T.MemSpan('rdata:2', Start: 0, Size: 32768), Strides: [128,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %enc_fc2.weight.reshard4
+T.Buffer(Dist(f32[1,64], (B,B), [1,64], ), MemSpan: T.MemSpan('rdata:3', Start: 0, Size: 256), Strides: [64,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %enc_fc2.bias.reshard5
+T.Buffer(Dist(f32[19,64], (B,B), [19,64], ), MemSpan: T.MemSpan('rdata:4', Start: 0, Size: 4864), Strides: [64,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %enc_head.weight.reshard6
+T.Buffer(Dist(f32[1,19], (B,B), [1,19], ), MemSpan: T.MemSpan('rdata:5', Start: 0, Size: 76), Strides: [19,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %enc_head.bias.reshard7
+T.Buffer(Dist(f32[512,64], (B,B), [512,64], ), MemSpan: T.MemSpan('rdata:6', Start: 0, Size: 131072), Strides: [64,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %act_fc1.weight.reshard9
+T.Buffer(Dist(f32[1,512], (B,B), [1,512], ), MemSpan: T.MemSpan('rdata:7', Start: 0, Size: 2048), Strides: [512,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %act_fc1.bias.reshard10
+T.Buffer(Dist(f32[256,512], (B,B), [256,512], ), MemSpan: T.MemSpan('rdata:8', Start: 0, Size: 524288), Strides: [512,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %act_fc2.weight.reshard11
+T.Buffer(Dist(f32[1,256], (B,B), [1,256], ), MemSpan: T.MemSpan('rdata:9', Start: 0, Size: 1024), Strides: [256,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %act_fc2.bias.reshard12
+T.Buffer(Dist(f32[128,256], (B,B), [128,256], ), MemSpan: T.MemSpan('rdata:10', Start: 0, Size: 131072), Strides: [256,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %act_fc3.weight.reshard13
+T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), MemSpan: T.MemSpan('rdata:11', Start: 0, Size: 512), Strides: [128,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %act_fc3.bias.reshard14
+T.Buffer(Dist(f32[12,128], (B,B), [12,128], ), MemSpan: T.MemSpan('rdata:12', Start: 0, Size: 6144), Strides: [128,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %act_out.weight.reshard15
+T.Buffer(Dist(f32[1,12], (B,B), [1,12], ), MemSpan: T.MemSpan('rdata:13', Start: 0, Size: 48), Strides: [12,1], Storage: rdata, Alignment: 16, DistributedStorage: canonical_global, Role: readonly_data) // %act_out.bias.reshard16
+T.Buffer(f32[1,225], MemSpan: T.MemSpan('external:main:obs_history', Start: 0, Size: 900), Strides: [225,1], Storage: input, Alignment: 16, Function: @main, Role: parameter) // %obs_history
+T.Buffer(f32[1,45], MemSpan: T.MemSpan('external:main:obs', Start: 0, Size: 180), Strides: [45,1], Storage: input, Alignment: 16, Function: @main, Role: parameter) // %obs
+T.Buffer(Dist(f32[1,225], (B,B), [1,225], ), MemSpan: T.MemSpan('external:main:obs_history', Start: 0, Size: 900), Strides: [225,1], Storage: input, Alignment: 16, DistributedStorage: canonical_global, Function: @main, Alias: view(%obs_history), Role: sharded_view) // %obs_history.reshard1
+T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), MemSpan: T.MemSpan('workspace:14', Start: 0, Size: 512), Strides: [128,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %enc_fc1.matmul
+T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), MemSpan: T.MemSpan('workspace:14', Start: 0, Size: 512), Strides: [128,1], Storage: workspace, Alignment: 16, Function: @main, Alias: inplace(%enc_fc1.matmul), Role: alias) // %enc_fc1.add
+T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), MemSpan: T.MemSpan('workspace:15', Start: 0, Size: 512), Strides: [128,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %enc_fc1.elu
+T.Buffer(Dist(f32[1,64], (B,B), [1,64], ), MemSpan: T.MemSpan('workspace:16', Start: 0, Size: 256), Strides: [64,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %enc_fc2.matmul
+T.Buffer(Dist(f32[1,64], (B,B), [1,64], ), MemSpan: T.MemSpan('workspace:16', Start: 0, Size: 256), Strides: [64,1], Storage: workspace, Alignment: 16, Function: @main, Alias: inplace(%enc_fc2.matmul), Role: alias) // %enc_fc2.add
+T.Buffer(Dist(f32[1,64], (B,B), [1,64], ), MemSpan: T.MemSpan('workspace:17', Start: 0, Size: 256), Strides: [64,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %enc_fc2.elu
+T.Buffer(Dist(f32[1,19], (B,B), [1,19], ), MemSpan: T.MemSpan('workspace:18', Start: 0, Size: 76), Strides: [19,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %enc_head.matmul
+T.Buffer(Dist(f32[1,19], (B,B), [1,19], ), MemSpan: T.MemSpan('workspace:18', Start: 0, Size: 76), Strides: [19,1], Storage: workspace, Alignment: 16, Function: @main, Alias: inplace(%enc_head.matmul), Role: alias) // %enc_head.add
+T.Buffer(Dist(f32[1,45], (B,B), [1,45], ), MemSpan: T.MemSpan('external:main:obs', Start: 0, Size: 180), Strides: [45,1], Storage: input, Alignment: 16, DistributedStorage: canonical_global, Function: @main, Alias: view(%obs), Role: sharded_view) // %obs.reshard8
+T.Buffer(Dist(f32[1,64], (B,B), [1,64], ), MemSpan: T.MemSpan('workspace:19', Start: 0, Size: 256), Strides: [64,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %actor_in
+T.Buffer(Dist(f32[1,512], (B,B), [1,512], ), MemSpan: T.MemSpan('workspace:20', Start: 0, Size: 2048), Strides: [512,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %act_fc1.matmul
+T.Buffer(Dist(f32[1,512], (B,B), [1,512], ), MemSpan: T.MemSpan('workspace:20', Start: 0, Size: 2048), Strides: [512,1], Storage: workspace, Alignment: 16, Function: @main, Alias: inplace(%act_fc1.matmul), Role: alias) // %act_fc1.add
+T.Buffer(Dist(f32[1,512], (B,B), [1,512], ), MemSpan: T.MemSpan('workspace:21', Start: 0, Size: 2048), Strides: [512,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %act_fc1.elu
+T.Buffer(Dist(f32[1,256], (B,B), [1,256], ), MemSpan: T.MemSpan('workspace:22', Start: 0, Size: 1024), Strides: [256,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %act_fc2.matmul
+T.Buffer(Dist(f32[1,256], (B,B), [1,256], ), MemSpan: T.MemSpan('workspace:22', Start: 0, Size: 1024), Strides: [256,1], Storage: workspace, Alignment: 16, Function: @main, Alias: inplace(%act_fc2.matmul), Role: alias) // %act_fc2.add
+T.Buffer(Dist(f32[1,256], (B,B), [1,256], ), MemSpan: T.MemSpan('workspace:23', Start: 0, Size: 1024), Strides: [256,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %act_fc2.elu
+T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), MemSpan: T.MemSpan('workspace:24', Start: 0, Size: 512), Strides: [128,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %act_fc3.matmul
+T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), MemSpan: T.MemSpan('workspace:24', Start: 0, Size: 512), Strides: [128,1], Storage: workspace, Alignment: 16, Function: @main, Alias: inplace(%act_fc3.matmul), Role: alias) // %act_fc3.add
+T.Buffer(Dist(f32[1,128], (B,B), [1,128], ), MemSpan: T.MemSpan('workspace:25', Start: 0, Size: 512), Strides: [128,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %act_fc3.elu
+T.Buffer(Dist(f32[1,12], (B,B), [1,12], ), MemSpan: T.MemSpan('workspace:26', Start: 0, Size: 48), Strides: [12,1], Storage: workspace, Alignment: 16, Function: @main, Role: temporary) // %act_out.matmul
+T.Buffer(Dist(f32[1,12], (B,B), [1,12], ), MemSpan: T.MemSpan('external:main:result:act_out.add', Start: 0, Size: 48), Strides: [12,1], Storage: output, Alignment: 16, DistributedStorage: canonical_global, Function: @main, Role: function_result) // %act_out.add
+
+// selections
+T.Select('tir.enc_fc1.matmul', 'tir.dense_matmul.scalar_gemv', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.enc_fc1.add', 'tir.elementwise.add.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.enc_fc1.elu', 'tir.elementwise.elu.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.enc_fc2.matmul', 'tir.dense_matmul.scalar_gemv', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.enc_fc2.add', 'tir.elementwise.add.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.enc_fc2.elu', 'tir.elementwise.elu.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.enc_head.matmul', 'tir.dense_matmul.scalar_gemv', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.enc_head.add', 'tir.elementwise.add.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.actor_in', 'tir.concat.local128', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_fc1.matmul', 'tir.dense_matmul.scalar_gemv', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_fc1.add', 'tir.elementwise.add.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_fc1.elu', 'tir.elementwise.elu.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_fc2.matmul', 'tir.dense_matmul.scalar_gemv', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_fc2.add', 'tir.elementwise.add.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_fc2.elu', 'tir.elementwise.elu.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_fc3.matmul', 'tir.dense_matmul.scalar_gemv', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_fc3.add', 'tir.elementwise.add.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_fc3.elu', 'tir.elementwise.elu.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_out.matmul', 'tir.dense_matmul.scalar_gemv', origin='default-policy', policy='espressif-esp32p4-ftt/v1')
+T.Select('tir.act_out.add', 'tir.elementwise.add.scalar', origin='default-policy', policy='espressif-esp32p4-ftt/v1')

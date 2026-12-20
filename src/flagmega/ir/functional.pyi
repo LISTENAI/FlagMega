@@ -908,6 +908,8 @@ class _nn:
         metadata: Metadata = ...,
     ) -> Node: ...
     @staticmethod
+    def elu(value: Node, *, name: str | None = ..., metadata: Metadata = ...) -> Node: ...
+    @staticmethod
     def embedding(
         indices: Node,
         weight: Node,

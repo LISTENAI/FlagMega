@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from flagmega.codegen.cpp.build import build_cpp_package, validate_cpp_max_registers
+from flagmega.codegen.cpp.platforms.espressif.esp32p4.package import RUNNER_NAME, TARGET
 from flagmega.codegen.cpp.renderer import render_cpp_source_package
 
 if TYPE_CHECKING:
@@ -65,7 +66,7 @@ def render_cpp_package_artifact(
     provenance: dict[str, object] = {}
     library = build_cpp_package(
         destination / str(package["source"]),
-        destination / LIBRARY_NAME,
+        destination / (RUNNER_NAME if target == TARGET else LIBRARY_NAME),
         target=target,
         max_registers_per_thread=cpp_max_registers,
         build_provenance=provenance,

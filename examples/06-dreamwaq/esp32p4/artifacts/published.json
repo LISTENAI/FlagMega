@@ -1,0 +1,18 @@
+{
+  "entries": {
+    ".": {
+      "artifact_path": "/mnt/home-nas/work/repo/FlagMega-dreamwaq-esp32p4/examples/06-dreamwaq/esp32p4/.local/candidates/g002_dense_matmul_fpu_a1/artifact",
+      "artifact_sha256": "79277f897c1074768e4cfcd58d69e1f5434a3781cc099f09c0fdd3981b10df7c",
+      "files": {
+        "generated/generated_kernels.cpp": "f84753de9772b8129666be4038df7c132354b9aedb928f6492040612315a0acc",
+        "ir/bufferized_tir/final.script": "8fdbacf92e9d71deef551a1c73b1f47d169d01421aba9d7204f02e0fc3b2700a",
+        "ir/distributed/final.il": "81090540b00bb6748a1b652ad6dcd2a820e312cbaeecf2f3bf8e66e5038911a3",
+        "ir/distributed/final.py": "efcf63c753c72da7732072e5e4404dde6316c2e747a8e1c70b13b0d89745d093",
+        "ir/distribution_candidates/final.il": "5dc3356946229113aae40bf21aff1bba460085449e5c0013954a3bc0ced100b9",
+        "ir/distribution_candidates/final.py": "e6e0906fc6bea07eba719e563f0ff106652f48a6fbe57b0802444604ed6c9cd4"
+      },
+      "target": "espressif-esp32p4"
+    }
+  },
+  "schema": "flagmega.optimize.published-artifacts/v1"
+}

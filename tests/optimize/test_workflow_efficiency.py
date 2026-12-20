@@ -217,7 +217,9 @@ def test_find_repo_root_falls_back_to_cwd_for_external_work_dir(tmp_path, monkey
     from flagmega.lint import sources
 
     repo = tmp_path / "checkout"
-    (repo / "src" / "flagmega").mkdir(parents=True)
+    # Isolate these fake checkouts even when pytest scratch space is inside the repo.
+    monkeypatch.setattr(sources, "SOURCE_DIRECTORY", Path("src/flagmega-fixture"))
+    (repo / sources.SOURCE_DIRECTORY).mkdir(parents=True)
     external = tmp_path / "external_run"
     external.mkdir()
     fake_installed = tmp_path / "venv" / "lib" / "python" / "site-packages" / "flagmega" / "lint" / "sources.py"

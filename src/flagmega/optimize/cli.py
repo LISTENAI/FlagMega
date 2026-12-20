@@ -225,7 +225,7 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
         ),
     )
     profile.add_argument("--work-dir")
-    profile.add_argument("--file", help="Profile JSON written by `opt profile capture`")
+    profile.add_argument("--file", help="Recorded flagmega.profile/v1 JSON")
     profile.add_argument("--job", help="The job that produced the profile")
     profile_subparsers = profile.add_subparsers(dest="profile_command")
     profile_capture = profile_subparsers.add_parser(
@@ -512,7 +512,7 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
     artifact_subparsers = artifact.add_subparsers(dest="artifact_command", required=True)
     artifact_publish = artifact_subparsers.add_parser(
         "publish",
-        help="Publish reviewable IR/TIR checkpoints and generated_kernels.py into artifacts/",
+        help="Publish reviewable IR/TIR checkpoints and generated kernel source into artifacts/",
     )
     artifact_publish.add_argument("--work-dir")
     artifact_publish.add_argument(

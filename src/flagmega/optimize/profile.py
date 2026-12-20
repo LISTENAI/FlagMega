@@ -55,6 +55,7 @@ _TOP_KEYS = {
     "created_at",
     "artifact",
     "device",
+    "environment",
     "command",
     "job",
     "inputs",
@@ -301,6 +302,8 @@ def normalize_profile(document: Any) -> dict[str, Any]:
     }
     if inputs is not None:
         canonical["inputs"] = inputs
+    if "environment" in document:
+        canonical["environment"] = dict(_mapping(document["environment"], "profile.environment"))
     if document.get("trace") is not None:
         canonical["trace"] = _nonempty(document.get("trace"), "profile.trace")
     if document.get("ttgir") is not None:
@@ -508,6 +511,8 @@ def capture_device(device: str | None, work_dir: str | Path | None = None) -> st
 
     root = work_dir or os.environ.get("FLAGMEGA_WORK_DIR") or discover_work_dir(Path.cwd())
     hardware = jobs.task_device(root) if root is not None else {}
+    if hardware.get("vendor") == "espressif":
+        raise StateError("Capture on ESP32-P4 with a dispatched board harness and record its profile or trace.")
     return "npu:0" if hardware.get("vendor") == "ascend" else "cuda:0"
 
 
