@@ -79,7 +79,7 @@ def dsa_decode_extents(attrs, input_types):
             or query.shape[0].value != 1 or not all(dim.is_fixed for dim in (*query.shape, *topk.shape))):
         return None
     cache = dict(state.fields)["kv_caches"]
-    if cache.dtype.elem_type not in (DType.FLOAT16, DType.BFLOAT16):
+    if cache.dtype.elem_type not in (DType.FLOAT16, DType.BFLOAT16, DType.UINT8):
         return None
     heads, dim, width = query.shape[1].fixed_value, query.shape[2].fixed_value, topk.shape[1].fixed_value
     kv_heads = cache.shape[-2].fixed_value

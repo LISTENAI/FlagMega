@@ -22,6 +22,7 @@ from flagmega.ir.bufferization import (
 from flagmega.ir.core.model import DistributedType, Function, RefType, TensorType, logical_type
 from flagmega.ir.types.distributed_storage import DistributedBufferStorageKind
 from flagmega.ir.types.distributed_type import (
+    block_owner_count,
     chip_shared_backing_type,
     is_component_shard_subview,
     is_fully_replicated,
@@ -30,6 +31,7 @@ from flagmega.ir.types.distributed_type import (
 from flagmega.passes.tir.bufferize.allocators.arena import _component_shape as _component_shape
 from flagmega.passes.tir.bufferize.allocators.arena import _dense_strides as _dense_strides
 from flagmega.passes.tir.bufferize.analysis.liveness import _descriptor_matches_type as _descriptor_matches_type
+from flagmega.passes.tir.bufferize.analysis.liveness import _dynamic_logical_shape
 from flagmega.passes.tir.bufferize.analysis.liveness import _leaf_types as _leaf_types
 from flagmega.passes.tir.bufferize.analysis.liveness import _maximum_shape as _maximum_shape
 from flagmega.passes.tir.bufferize.analysis.liveness import _tensor_type as _tensor_type
@@ -363,6 +365,8 @@ class AliasSolver:
                 # fused output conversion must allocate its own representation.
                 if not _descriptor_matches_type(source, result_type):
                     continue
+                if self._shares_residual_across_stats_owners(node, source):
+                    continue
                 if (node.id in output_leaf_ids or (result_index is not None
                                                    and f"{node.id}.{result_index}" in output_leaf_ids)) and any(
                     other.physical_id == source.physical_id and not other.mem_span.must_alias(source.mem_span)
@@ -397,6 +401,19 @@ class AliasSolver:
                 ):
                     return source.id
         return None
+
+    def _shares_residual_across_stats_owners(self, node, source):
+        if self._semantic_op(node) not in {"ftt.matmul_norm_stats", "ftt.add_norm_stats"}:
+            return False
+        kind = source.distributed_type
+        if kind is None or source.distributed_storage_kind != DistributedBufferStorageKind.CANONICAL_GLOBAL:
+            return False
+        # Multiple CTAs can read the same residual to produce owner-local
+        # statistics. The canonical writer must not overwrite those reads.
+        placement = kind.placement
+        block_count = prod(extent for extent, level in zip(placement.hierarchy, placement.hierarchy_levels, strict=True)
+                           if level == "b")
+        return block_owner_count(kind) < block_count
 
     def _named_inplace_inputs(self, node, result_index) -> tuple[str, ...]:
         """Resolve TIR-owned aliases, with a legacy graph-definition fallback."""
@@ -528,7 +545,8 @@ class AliasSolver:
         source_type = self.module.node_map[source_id].type
         index = self.module.node_map[index_id]
         length = int(node.attrs["length"])
-        extent = source_type.fields[0][1].shape[0].fixed_value
+        passthrough = set(node.attrs.get("passthrough_fields", ()))
+        extent = next(field.shape[0].fixed_value for name, field in source_type.fields if name not in passthrough)
         offset_bindings = ()
         if index.op in {"builtin.scalar_const", "tir.scalar_const"}:
             coordinate = dim(int(index.attrs["value"]))
@@ -536,19 +554,27 @@ class AliasSolver:
             bound = self.bindings[index_id]
             if len(bound) != 1 or self.descriptors[bound[0]].storage != "scalar":
                 raise IRVerificationError("RefSlice index requires a scalar buffer binding.", node_id=node.id)
-            symbol = "ref_index_" + bound[0].encode("utf-8").hex()
-            coordinate = DimVar(symbol, 0, extent - length)
-            offset_bindings = ((symbol, bound[0]), )
+            if extent == length:
+                # A full-length slice starts at zero, so its offset has no runtime symbol.
+                coordinate = dim(0)
+            else:
+                symbol = "ref_index_" + bound[0].encode("utf-8").hex()
+                coordinate = DimVar(symbol, 0, extent - length)
+                offset_bindings = ((symbol, bound[0]), )
         views = []
         leaves = _leaf_types(node.id, node.type)
         for source_buffer_id, (buffer_id, value_type, field) in zip(self.bindings[source_id], leaves, strict=True):
+            if buffer_id.rsplit(".", 1)[-1] in passthrough:
+                views.append(source_buffer_id)
+                continue
             source = self.descriptors[source_buffer_id]
             shape = _maximum_shape(value_type, self.module.stage, node.id)
             row_bytes = source.strides[0] * source.dtype.itemsize
             view = source.subview(buffer_id, dtype=source.dtype, shape=shape, strides=source.strides,
                                   byte_offset=coordinate * row_bytes, byte_size=length * row_bytes,
                                   alignment=gcd(source.alignment, row_bytes), source_node=node.id, field=field,
-                                  role="reference_view", offset_bindings=offset_bindings)
+                                  role="reference_view", offset_bindings=offset_bindings,
+                                  logical_shape=_dynamic_logical_shape(value_type))
             self.descriptors[buffer_id] = view
             self.alias_analysis.add_alias(buffer_id, source_buffer_id, byte_offset=coordinate * row_bytes,
                                           nbytes=length * row_bytes, kind=AliasKind.VIEW)
@@ -579,6 +605,7 @@ class AliasSolver:
                               byte_offset=offset, byte_size=size, alignment=alignment, source_node=node.id,
                               role="tensor_subspan")
         view = replace(view, distributed_type=node.type if isinstance(node.type, DistributedType) else None,
+                       logical_shape=_dynamic_logical_shape(node.type),
                        distributed_storage_kind=source.distributed_storage_kind, distributed_backing_type=backing,
                        owner_stride_bytes=(source.component_stride_bytes if source.distributed_storage_kind
                                            in {

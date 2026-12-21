@@ -39,8 +39,10 @@ from flagmega.runtime.backends.triton.kernels.portable.ggml_dequant import store
 {% endif %}
 {% if native_calls | selectattr("int8_plane_screen", "defined") | list %}
 from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.int8_head import (
-    compact as _flagmega_head_compact, max_blocks as _flagmega_head_max, project as _flagmega_head_project,
-    select_seeds as _flagmega_head_select_seeds,
+    compact as _flagmega_head_compact, exact_rows_dp4a_planes as _flagmega_head_exact_dp4a,
+    max_blocks as _flagmega_head_max, prep_x_q8 as _flagmega_head_prep_x_q8,
+    project as _flagmega_head_project, screen3_dp4a as _flagmega_head_screen3_dp4a,
+    select_seeds as _flagmega_head_select_seeds, tighten6_dp4a as _flagmega_head_tighten6_dp4a,
 )
 {% endif %}
 {% if native_calls | selectattr("nvfp4_weight_only", "defined") | list %}
@@ -621,11 +623,26 @@ def _flagmega_block_linear_local_tile(
             mask=n_mask,
             other=0.0,
         ).to(tl.float32)
+        weight_offsets = weight_row_offsets[:, None] + k_offsets[None, :]
+        weight_mask = n_mask[:, None] & k_mask[None, :]
+{% if platform | default("") == "nvidia" %}
+        if weight.dtype.element_ty == tl.float8e4nv:
+            # Load the storage bytes so the masked zero has the FP8 zero bit pattern.
+            weight_bytes = tl.load(weight.to(tl.pointer_type(tl.uint8)) + weight_offsets, mask=weight_mask, other=0)
+            weight_value = weight_bytes.to(tl.float8e4nv, bitcast=True)
+        else:
+            weight_value = tl.load(
+                weight + weight_offsets,
+                mask=weight_mask,
+                other=0.0 if weight.dtype.element_ty.is_floating() else 0,
+            )
+{% else %}
         weight_value = tl.load(
-            weight + weight_row_offsets[:, None] + k_offsets[None, :],
-            mask=n_mask[:, None] & k_mask[None, :],
+            weight + weight_offsets,
+            mask=weight_mask,
             other=0.0 if weight.dtype.element_ty.is_floating() else 0,
         )
+{% endif %}
         if ACTIVATION_QUANTIZATION == "none" and weight.dtype.element_ty == tl.uint8:
             weight_value = weight_value.to(tl.int8, bitcast=True)
         weight_value = weight_value.to(tl.float32)

@@ -17,8 +17,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from flagmega.abi.native.config import CppCodegenConfig
-from flagmega.abi.native.program_abi import CPP_PACKAGE_DESCRIPTOR_SCHEMA, CPP_RENDERER_VERSION
+from flagmega.abi.native.program_abi import (
+    CPP_PACKAGE_DESCRIPTOR_SCHEMA,
+    CPP_RENDERER_VERSION,
+    runtime_dimension_formal,
+)
 from flagmega.abi.package.package_descriptor import describe_execution_package
+from flagmega.abi.package.runtime_binding import runtime_dimension_arguments
 from flagmega.abi.package.safe_expr import SafeExpressionError, parse_arithmetic_expr
 from flagmega.codegen.cpp.templates import (
     CppKernelTemplateSpec,
@@ -213,6 +218,11 @@ def describe_cpp_package(
             descriptor,
             lambda m, d: _describe_cpp_entry(m, d, config=active, capability_snapshot=capability_snapshot),
         )
+    binding = descriptor["runtime_binding"]
+    if dimensions := runtime_dimension_arguments(binding):
+        descriptor["native_runtime_dimensions"] = [
+            runtime_dimension_formal(name, binding["dim_bounds"][symbol]) for symbol, name in dimensions.items()
+        ]
     return _describe_cpp_entry(module, descriptor, config=active, capability_snapshot=capability_snapshot)
 
 
@@ -900,6 +910,8 @@ def _argument_types(
     bindings.extend(describe_function_runtime_binding(module, function_name=str(function["function"]))
                     for function in descriptor.get("device_functions", ()))
     for binding in bindings:
+        resolved.update({name: {"type": "int32_t", "pointer": False}
+                         for name in runtime_dimension_arguments(binding).values()})
         for value in binding.get("values", ()):
             argument, buffer_id = value.get("runtime_argument"), value.get("buffer")
             if isinstance(argument, str) and argument and buffer_id in plan.buffer_map:
@@ -1044,6 +1056,8 @@ def render_cpp_source_package(
     destination.mkdir(parents=True, exist_ok=True)
     descriptor = describe_cpp_package(module, config=config, capability_snapshot=capability_snapshot)
     if cpp_operator_profile is not None:
+        if runtime_dimension_arguments(descriptor["runtime_binding"]):
+            raise CodegenError("C++ operator profiling requires fixed runtime shapes.")
         from flagmega.codegen.cpp.operator_profile import configure_descriptor
         descriptor = configure_descriptor(descriptor, cpp_operator_profile)
     source = render_cpp_package(descriptor, CPP_RENDERER_VERSION)

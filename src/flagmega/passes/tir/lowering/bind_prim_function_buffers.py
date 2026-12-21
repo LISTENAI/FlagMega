@@ -201,6 +201,8 @@ def _formal_buffer(
     size = dim(logical.dtype.itemsize)
     for dimension in component_dimensions:
         size = (size * dimension).simplify()
+    if size.maximum is not None:
+        size = dim(size.maximum)
     physical_size = (
         ((layout.component_stride_bytes if layout is not None else size)
          * ((placement_owner_count(distributed)

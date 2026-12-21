@@ -31,6 +31,7 @@ from flagmega.codegen.triton.layout.physical_access import (
 )
 from flagmega.errors import CodegenError
 from flagmega.ir import (
+    Dimension,
     DistributedType,
     is_fully_replicated,
     local_shard_descriptor,
@@ -38,6 +39,7 @@ from flagmega.ir import (
     type_from_data,
     vector_type,
 )
+from flagmega.ir.types.dim_expr import dim, iter_dim_vars
 
 _MAX_OWNER_LOCAL_ROWS = 6
 
@@ -503,6 +505,37 @@ def _pointer(binding: Mapping[str, object]) -> str:
     )
 
 
+def _logical_dimensions(abi):
+    data = abi.get("logical_shape_data")
+    if data is not None:
+        return tuple(Dimension.from_data(axis) for axis in data)
+    return tuple(dim(axis) for axis in abi["logical_shape"])
+
+
+def bind_active_shape(abi, names):
+    """Project typed active extents into the device wrapper's scalar namespace."""
+    data = abi.get("active_shape_data")
+    if data is None:
+        return abi
+    shape = tuple(Dimension.from_data(value) for value in data)
+    expressions = []
+    for value in shape:
+        symbols = {v.symbol: names.get(v.symbol, v.symbol) for v in iter_dim_vars(value)}
+        expressions.append(emit_dimension(value, symbols=symbols))
+    return {**abi, "active_shape_expressions": tuple(expressions)}
+
+
+def _active_prefix_size(abi, end, *, scale=1):
+    """Loop over the active prefix while retaining compile-time inner strides."""
+    capacity = _static_shape(abi, "local_capacity_shape")[:end]
+    shape = _logical_dimensions(abi)[:end]
+    if not shape or shape[0].is_fixed or any(not axis.is_fixed for axis in shape[1:]):
+        return prod(capacity) * scale
+    inner = prod(capacity[1:]) * scale
+    extent = emit_active_extent(abi, 0)
+    return f"({extent}) * {inner}" if inner != 1 else extent
+
+
 def _static_shape(abi: Mapping[str, object], key: str) -> tuple[int, ...]:
     try:
         values = tuple(int(value) for value in abi[key])
@@ -586,10 +619,12 @@ def _semantic_weight_block_shape(
 
 
 def _scalar_logical_axis_extent(abi: Mapping[str, object], axis: int) -> int:
-    shape = _static_shape(abi, "logical_shape")
+    shape = _logical_dimensions(abi)
     index = axis if axis >= 0 else len(shape) + axis
+    if not shape[index].is_fixed:
+        raise CodegenError("This renderer requires a fixed scalar feature extent.")
     lane_count = int(abi.get("scalar_lane_count", 1))
-    return shape[index] * lane_count
+    return shape[index].fixed_value * lane_count
 
 
 def _scalar_last_axis_domain(
@@ -1182,7 +1217,21 @@ def _tensor_type(abi):
     dtype = abi["scalar_dtype"]
     if abi["scalar_lane_shape"]:
         dtype = vector_type(dtype, abi["scalar_lane_shape"])
-    return tensor_type(dtype, abi["logical_shape"])
+    return tensor_type(dtype, _logical_dimensions(abi))
+
+
+def dense_token_abi(abi, dtype):
+    """Bind a bounded leading token axis and tightly packed scalar features."""
+    logical = _logical_dimensions(abi)
+    capacity = _static_shape(abi, "local_capacity_shape")
+    if (len(logical) < 2 or len(logical) != len(capacity)
+            or (logical[0].maximum, *(axis.value for axis in logical[1:])) != capacity
+            or abi["scalar_dtype"] != dtype or int(abi.get("scalar_lane_count", 1)) != 1
+            or tuple(abi["scalar_storage_strides"]) != tuple(prod(capacity[i + 1:]) for i in range(len(capacity)))
+            or tuple(abi["storage_coordinate_expressions"]) != tuple(f"local_coord_{i}" for i in range(len(capacity)))):
+        raise CodegenError("A complete dense scalar token buffer is required.")
+    rows = logical[0].fixed_value if logical[0].is_fixed else emit_active_extent(abi, 0)
+    return (rows, *capacity[1:])
 
 
 def dense_row_abi(abi, dtype):

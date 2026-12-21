@@ -1,0 +1,12 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: ple_gate/prefill platform=nvidia architecture=sm120
+{% for call in render_calls if call.family == "ple_gate" and call.variant == "prefill" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    index = tl.program_id(0) * {{ call.tile }} + tl.arange(0, {{ call.tile }})
+    active = index < {{ call.count }}
+    x = tl.load({{ call.value }} + index, active, 0.).to(tl.float32)
+    root = tl.sqrt(tl.maximum(tl.abs(x), 1e-6))
+    signed = tl.where(x > 0., root, tl.where(x < 0., -root, 0.)).to({{ call.value }}.dtype.element_ty).to(tl.float32)
+    tl.store({{ call.result }} + index, 1.0 / (1.0 + libdevice.exp(-signed)), active)
+{% endfor %}

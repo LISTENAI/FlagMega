@@ -163,7 +163,7 @@ def test_hyper_inject_renders_separately_rounded_operations(tmp_path):
     assert source.index('"mul.rn.f32 $0, $1, $2;"') < source.index('"add.rn.f32 $0, $1, $2;"')
 
 
-@pytest.mark.parametrize("tokens,gates,width", [(2, 2, 13), (3, 8, 17)])
+@pytest.mark.parametrize("tokens,gates,width", [(2, 2, 13), (3, 8, 17), (fm.DimVar("tokens", 2, 2048), 4, 13)])
 def test_hyper_inject_and_repeated_concat_follow_gate_shape(tokens, gates, width):
     class Graph(fm.Module):
         def forward(self):
@@ -185,7 +185,8 @@ def test_hyper_inject_and_repeated_concat_follow_gate_shape(tokens, gates, width
     assert sum(node.op == "tensors.broadcast_to" for node in formed.nodes) == 1
     assert not any(node.op == "tensors.concat" for node in formed.nodes)
     rng = torch.Generator().manual_seed(83)
-    inputs = {name: torch.randn((tokens, cols), generator=rng)
+    rows = 32 if isinstance(tokens, fm.DimVar) else tokens
+    inputs = {name: torch.randn((rows, cols), generator=rng)
               for name, cols in (("value", width), ("gate", gates), ("stream", gates * width))}
     evaluator = TorchEvaluator(DictWeightResolver({}))
     for actual, expected in zip(evaluator.run(formed, inputs), evaluator.run(source, inputs), strict=True):

@@ -281,6 +281,11 @@ def _tensor_type(value_type):
     raise IRVerificationError(f"Expected tensor buffer leaf, got {type(value_type).__name__}.")
 
 
+def _dynamic_logical_shape(value_type):
+    shape = _tensor_type(value_type).shape
+    return shape if any(not axis.is_fixed for axis in shape) else None
+
+
 def _descriptor_matches_type(
     descriptor: BufferDescriptor,
     value_type: IRType,
@@ -294,6 +299,7 @@ def _descriptor_matches_type(
         None not in shape
         and descriptor.dtype == tensor.dtype
         and descriptor.shape == tuple(shape)
+        and descriptor.logical_shape == _dynamic_logical_shape(value_type)
         and descriptor.distributed_type
         == (value_type if isinstance(value_type, DistributedType) else None)
     )

@@ -14,7 +14,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% filter indent(4 if attention_head_mesh | default(false) else 12, true) %}
 {{ paged_attention_partial_helper | default("_flagmega_paged_attention_partial") }}(
     {{ call.query }}, {{ call.kv_cache }},
-    {{ call.slot_mapping }}, {{ call.block_table }},
+    {{ call.sequence_lengths | default(call.slot_mapping) }}, {{ call.block_table }},
     {{ call.layer_id }}, {{ call.partial_max }},
     {{ call.partial_sum }}, {{ call.partial_accumulator }},
     {{ call.context_shard }}, {{ call.head }},
@@ -28,6 +28,7 @@ def {{ call.symbol }}({{ call.signature }}):
     {{ call.probability_rounding | default("normalized") == "online_bf16" }},
     {{ call.softmax_block_size | default(64) }},
     {{ call.softmax_traversal | default("forward") == "reverse" }},
+    {{ call.sequence_lengths is defined }},
 )
 {% endfilter %}
 

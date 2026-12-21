@@ -71,11 +71,19 @@ class ReadonlyGroupResolver:
                 pending.extend((value, False) for value in reversed(current.inputs))
         if len(ordered) == 1 and ordered[0].op == "builtin.weight":
             return None
+        # A producer can explicitly group its unannotated checkpoint inputs
+        # by operand position. Input order and types still distinguish roles.
+        explicit_output_group = ordered[-1].metadata.get("rdata_group")
+        group_sources_by_position = (isinstance(explicit_output_group, Mapping)
+                                     and explicit_output_group.get("sources_by_position") is True)
         normalized = []
         for current in ordered:
-            group = current.metadata.get("rdata_group")
-            if current.op == "builtin.weight" and isinstance(group, Mapping) and group.get("name"):
-                current = replace(current, attrs={"rdata_group": str(group["name"])})
+            if current.op == "builtin.weight":
+                group = current.metadata.get("rdata_group")
+                if isinstance(group, Mapping) and group.get("name"):
+                    current = replace(current, attrs={"rdata_group": str(group["name"])})
+                elif group_sources_by_position:
+                    current = replace(current, attrs={})
             normalized.append(current)
         return constant_recipe_fingerprint(tuple(normalized), (output, ))
 

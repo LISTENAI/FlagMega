@@ -7,6 +7,7 @@ from pathlib import Path
 
 from flagmega.errors import ImporterError
 from flagmega.importer.core.checkpoint import DirectoryCheckpoint
+from flagmega.importer.core.ragged import DEFAULT_RAGGED_BATCH, RaggedBatch
 from flagmega.importer.core.source import attach_import_source_locations
 from flagmega.importer.models.qwen3_5.config import Qwen35MoeConfig
 from flagmega.importer.models.qwen3_5.decoder import (
@@ -28,15 +29,10 @@ class Qwen35MoeImporter:
     """Import text inference only; vision and speculative MTP are separate models."""
 
     def __init__(self, checkpoint, *, layer=None, revision=None, block_size=256, num_blocks=16,
-                 execution_phase="decode", num_tokens=1, fused_qkvg_projection=False):
+                 batch: RaggedBatch = DEFAULT_RAGGED_BATCH, fused_qkvg_projection=False):
         self.checkpoint = DirectoryCheckpoint(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.config = Qwen35MoeConfig.parse(self.checkpoint.config)
-        if execution_phase not in ("decode", "prefill"):
-            raise ImporterError("Qwen3.5 MoE execution_phase must be decode or prefill; it is not inferred from state.")
-        if type(num_tokens) is not int or num_tokens <= 0 or execution_phase == "decode" and num_tokens != 1:
-            raise ImporterError("Token count must be a positive integer; decode requires exactly one token.")
-        self.execution_phase = execution_phase
-        self.num_tokens = num_tokens
+        self.batch = batch
         self.fused_qkvg_projection = bool(fused_qkvg_projection)
         c = self.config
         if layer is not None and (isinstance(layer, bool) or not isinstance(layer, int)
@@ -52,9 +48,11 @@ class Qwen35MoeImporter:
         counts = Counter(c.layer_types[index] for index in self.layers)
         self.gdn_config = GatedDeltaNetStateConfig(max(1,
                                                        counts["linear_attention"]), c.num_key_heads, c.num_value_heads,
-                                                   c.key_head_dim, c.value_head_dim, c.conv_kernel_size, c.hidden_size)
+                                                   c.key_head_dim, c.value_head_dim, c.conv_kernel_size, c.hidden_size,
+                                                   **batch.recurrent_options)
         self.paged_config = PagedAttentionStateConfig(max(1, counts["full_attention"]), c.num_key_value_heads,
-                                                      c.head_dim, block_size=block_size, num_blocks=num_blocks)
+                                                      c.head_dim, block_size=block_size, num_blocks=num_blocks,
+                                                      **batch.paged_options)
 
     def import_module(self):
         c = self.config
@@ -74,9 +72,7 @@ class Qwen35MoeImporter:
         metadata = {
             "architecture": "Qwen3_5MoeForConditionalGeneration",
             "model_type": "qwen3_5_moe",
-            "mode": "decode-1" if self.execution_phase == "decode" else "prefill",
-            "execution_phase": self.execution_phase,
-            "tokens_per_call": self.num_tokens,
+            "shape_bucket": self.batch.declaration(),
             "scope": "text-decoder",
             "revision": self.revision,
             "model_prefix": self.model_prefix,
@@ -86,6 +82,7 @@ class Qwen35MoeImporter:
             "layer_types": tuple(c.layer_types[index] for index in self.layers),
             "hidden_size": c.hidden_size,
             "vocab_size": c.vocab_size,
+            "max_sequence_length": self.paged_config.max_sequence_length,
             "num_experts": c.num_experts,
             "num_experts_per_tok": c.num_experts_per_tok,
             "numerical_contract": "nncase",
@@ -131,7 +128,7 @@ class _Qwen35MoeGraph(Module):
         native_gdn_output = self._native_gdn_output
         packed_output_type = self._packed_output_type
         value_head_order = self._value_head_order
-        name = importer.execution_phase + ("_linear" if kind == "linear_attention" else "_attention")
+        name = "decode" + ("_linear" if kind == "linear_attention" else "_attention")
         params = []
 
         def parameter(key, value_type, *, offline_vector_rhs=False):
@@ -141,12 +138,11 @@ class _Qwen35MoeGraph(Module):
             params.append(node)
             return node
 
-        hidden = parameter("hidden", tensor_type("bfloat16", (importer.num_tokens, c.hidden_size)))
+        hidden = parameter("hidden", tensor_type("bfloat16", (importer.batch.tokens, c.hidden_size)))
         state = parameter("state", state_type)
         layer_id = parameter("layer_id", tensor_type("int32", ()))
         advance = cosine = sine = None
         if kind == "full_attention":
-            advance = parameter("advance_sequence", tensor_type("bool", ()))
             cosine, sine = (parameter(key, rotary_type) for key in ("rotary_cos", "rotary_sin"))
         types = c.weight_types(kind)
         if kind == "linear_attention" and native_gdn_output:
@@ -197,16 +193,19 @@ class _Qwen35MoeGraph(Module):
         c = self._c
         importer = self._importer
         native_gdn_output = self._native_gdn_output
-        ids = self.input("input_ids", tensor_type("int32", (importer.num_tokens, )), id="input_ids")
+        ids = self.input("input_ids", tensor_type("int32", (importer.batch.tokens,)), id="input_ids")
+        positions = self.input("positions", ids.type, id="positions")
+        logits_indices = self.input("logits_indices", tensor_type("int32", (importer.batch.logits_rows,)),
+                                    id="logits_indices")
         entry_gdn = gdn = self.input("gated_delta_net_state", importer.gdn_config.ref_type, id="gdn_state")
         entry_paged = paged = self.input("paged_attention_state", importer.paged_config.ref_type,
                                          id="paged_state")
         embedding = self.weight_at(importer.model_prefix + "embed_tokens.weight",
                                    tensor_type("bfloat16", (c.vocab_size, c.hidden_size)))
         hidden = F.nn.embedding(ids, embedding, padding_idx=c.padding_idx, name="token_embedding")
-        positions = F.nn.rotary_embedding(hidden, paged, head_dim=c.rotary_dim, theta=c.rope_theta,
+        rotary = F.nn.rotary_embedding(hidden, positions, head_dim=c.rotary_dim, theta=c.rope_theta,
                                           name="position_embeddings")
-        cosine, sine = F.tensors.get_items(positions, 0, 1, name_prefix="main_rotary")
+        cosine, sine = F.tensors.get_items(rotary, 0, 1, name_prefix="main_rotary")
         counts = Counter(c.layer_types[index] for index in importer.layers)
         decoders = {
             kind: self.decoder(kind, gdn.type if kind == "linear_attention" else paged.type, cosine.type)
@@ -270,9 +269,7 @@ class _Qwen35MoeGraph(Module):
             state = gdn if kind == "linear_attention" else paged
             args = [hidden, state, layer_id]
             if kind == "full_attention":
-                advance = F.builtin.scalar_const(tensor_type("bool", ()), indices[kind] == counts[kind],
-                                                 name=f"layer_{layer}_advance_sequence")
-                args.extend((advance, cosine, sine))
+                args.extend((cosine, sine))
             args.extend(weights[key] for key in keys)
             call = F.builtin.call(
                 *args, callee=name, result_type=TupleType((hidden.type, state.type)), effect=effect(
@@ -286,12 +283,11 @@ class _Qwen35MoeGraph(Module):
                 paged = updated
         norm_weight = self.weight_at(importer.model_prefix + "norm.weight",
                                      tensor_type("bfloat16", (c.hidden_size, )))
-        if importer.execution_phase == "prefill":
-            hidden = F.tensors.slice(hidden, starts=(importer.num_tokens - 1,), ends=(importer.num_tokens,),
-                                     axes=(0,), name="prefill_last_hidden")
+        hidden = F.tensors.gather(hidden, logits_indices, axis=0, name="select_logits_hidden",
+                                  metadata={"valid_logits_indices": True})
         hidden = rms_norm(hidden, norm_weight, c.epsilon, name="final_norm")
         lm_head = embedding if c.tie_word_embeddings else self.weight_at(
             "lm_head.weight", tensor_type("bfloat16", (c.vocab_size, c.hidden_size)))
         logits = linear(hidden, lm_head, output_dtype="float32", name="logits")
         token = F.nn.greedy_sample(logits, name="next_token")
-        self.function("main", (ids, entry_gdn, entry_paged), (logits, token, gdn, paged))
+        self.function("main", (ids, positions, logits_indices, entry_gdn, entry_paged), (logits, token, gdn, paged))

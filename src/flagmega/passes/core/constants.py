@@ -56,6 +56,7 @@ class ConstnessAnalysis:
                 continue
             if (
                 definition.const_evaluable
+                and not node.metadata.get("defer_constant_materialization")
                 and definition.deterministic
                 and node.effect.is_pure
                 and node.inputs
@@ -115,11 +116,11 @@ class FreezeConstantIslandsPass:
     name: str = "FreezeConstantIslands"
     preserves: frozenset[str] = frozenset({"types", "effects", "shape"})
 
-    def run(self, module: IRModule) -> IRModule:
-        return freeze_constant_islands(module)
+    def run(self, module: IRModule, *, preserve_sharded_views: bool = False) -> IRModule:
+        return freeze_constant_islands(module, preserve_sharded_views=preserve_sharded_views)
 
 
-def freeze_constant_islands(module: IRModule) -> IRModule:
+def freeze_constant_islands(module: IRModule, *, preserve_sharded_views: bool = False) -> IRModule:
     module = verify_module(module)
     require_constants_open(module, "FreezeConstantIslands")
     # ``None`` and other symbolic compile-time values may appear inside a
@@ -131,6 +132,13 @@ def freeze_constant_islands(module: IRModule) -> IRModule:
     for node in module.nodes:
         for input_id in node.inputs:
             users[input_id].append(node.id)
+    if preserve_sharded_views:
+        # Terminal ShardedViews are address maps over a readonly owner. Keep
+        # them explicit so block geometry cannot change the packed asset.
+        # A view used inside an offline compute recipe still belongs there.
+        for node in reversed(module.nodes):
+            if node.op == "distributed.sharded_view" and all(user not in const_ids for user in users[node.id]):
+                const_ids.discard(node.id)
     function_outputs = {value for function in module.functions for value in function.outputs}
     boundaries = {
         node_id

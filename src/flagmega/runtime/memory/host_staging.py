@@ -21,7 +21,12 @@ from flagmega.artifacts.host_staging import (
 from flagmega.artifacts.manifest import resolve_artifact_path
 from flagmega.errors import ArtifactError, IRSchemaError, RuntimeContractError
 from flagmega.ir import logical_type
-from flagmega.ir.formats.host_fp8 import dequantize_q8_0_rows, dequantize_row
+from flagmega.ir.formats.host_fp8 import (
+    dequantize_fp8_rows,
+    dequantize_q8_0_rows,
+    dequantize_row,
+    q8_0_float_rows,
+)
 from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
 from flagmega.runtime.core.device_backend import (
     device_graph_cls,
@@ -61,6 +66,24 @@ def ngram_rows(token, context, *, eos, multipliers, sizes, offsets, heads_per_ng
         end = begin + heads_per_ngram
         rows.extend([signed % sizes[i] + offsets[i] for i in range(begin, end)])
     return rows
+
+
+def ngram_rows_batch(tokens, context, *, eos, multipliers, sizes, offsets, heads_per_ngram):
+    """Vectorize independent token hashes while preserving sequential EOS boundaries."""
+    torch = _torch()
+    width = len(context)
+    sequence = torch.cat((tokens.new_tensor(context), tokens))
+    mixed = tokens * multipliers[0]
+    boundary = torch.zeros_like(tokens, dtype=torch.bool)
+    rows = []
+    for distance in range(1, width + 1):
+        previous = sequence[width - distance:width - distance + tokens.numel()]
+        boundary |= previous == eos
+        mixed = mixed ^ (torch.where(boundary, eos, previous) * multipliers[distance])
+        begin = (distance - 1) * heads_per_ngram
+        end = begin + heads_per_ngram
+        rows.append(mixed[:, None] % tokens.new_tensor(sizes[begin:end]) + tokens.new_tensor(offsets[begin:end]))
+    return torch.cat(rows, dim=1)
 
 
 class ArtifactHostLookupTable:
@@ -113,13 +136,105 @@ class ArtifactHostLookupTable:
             token, context, eos=self._eos, multipliers=self._multipliers, sizes=self._sizes,
             offsets=self._offsets, heads_per_ngram=self._heads_per_ngram,
         )
+        self.gather_rows_into(rows, out_bytes)
+
+    def gather_rows_into(self, rows, out_bytes, *, prefetched=False):
+        """Copy pre-resolved row indices into an existing writable byte buffer."""
         if self._q8_0:
-            self._gather_q8_rows(rows, out_bytes)
+            self._gather_q8_rows(rows, out_bytes, prefetched=prefetched)
             return
         for head, row in enumerate(rows):
             payload = self._cached_row(row)
             start = head * len(payload)
             out_bytes[start:start + len(payload)] = payload
+
+    def gather_batch_into(self, tokens, context, output):
+        rows = ngram_rows_batch(
+            tokens, context, eos=self._eos, multipliers=self._multipliers, sizes=self._sizes,
+            offsets=self._offsets, heads_per_ngram=self._heads_per_ngram,
+        )
+        import numpy as np
+
+        indices = rows.flatten().numpy()
+        destination = output.view(_torch().uint8).numpy().reshape(indices.size, -1)
+        start = 0
+        for shard in self._shards:
+            end = shard["row_end"]
+            if len(self._shards) == 1:
+                selected, local = slice(None), indices
+            else:
+                selected = np.flatnonzero((start <= indices) & (indices < end))
+                local = indices[selected] - start
+            if local.size:
+                with self._read(shard, 0, shard["nbytes"]) as view:
+                    source = np.frombuffer(view, dtype=np.uint8).reshape(end - start, self._row_bytes)
+                    if self._q8_0:
+                        self._decode_q8_batch(shard, source, local, destination, selected)
+                    else:
+                        destination[selected] = self._decode_batch_shard(
+                            shard, source[local], local, end - start, destination.shape[1],
+                        )
+                    del source
+            start = end
+
+    def _decode_q8_batch(self, shard, source, local, destination, selected):
+        import numpy as np
+
+        if len(local) > 1:
+            self._prefetch_shard_rows(shard, local)
+
+        # Sample across tokens and heads before paying for a sort, since a
+        # high-cardinality prompt is cheaper to gather directly.
+        sample = local[::17]
+        if np.unique(sample).size * 3 >= sample.size * 2:
+            self._decode_q8_chunks(source, local, destination, selected)
+            return
+        unique, inverse = np.unique(local, return_inverse=True)
+        decoded = np.empty((len(unique), destination.shape[1]), dtype=np.uint8)
+        self._decode_q8_chunks(source, unique, decoded, slice(None))
+        if isinstance(selected, slice):
+            np.take(decoded, inverse, axis=0, out=destination, mode="clip")
+        else:
+            destination[selected] = decoded[inverse]
+
+    def _decode_q8_chunks(self, source, local, destination, selected):
+        import numpy as np
+
+        torch = _torch()
+        dtype = self._descriptor["host_dtype"]
+        width = destination.shape[1]
+
+        def decode_range(start, end):
+            chunk = local[start:end]
+            packed = source[chunk]
+            values = q8_0_float_rows(packed, len(packed))
+            if dtype == "bfloat16":
+                rounded = torch.from_numpy(values).to(torch.bfloat16).view(torch.uint16).numpy()
+                # PyTorch and the host ABI use different BF16 NaN encodings.
+                np.copyto(rounded, 0x7fc0, where=np.isnan(values))
+                values = rounded.astype("<u2", copy=False)
+            else:
+                values = values.astype("<f4", copy=False)
+            rows = slice(start, end) if isinstance(selected, slice) else selected[start:end]
+            destination[rows] = values.view(np.uint8).reshape(len(packed), width)
+
+        total = len(local)
+        rows_per_chunk = max(1, 32768 // width)
+        for start in range(0, total, rows_per_chunk):
+            decode_range(start, min(start + rows_per_chunk, total))
+
+    def _decode_batch_shard(self, shard, packed, local, size, output_width):
+        import numpy as np
+
+        dtype = self._descriptor["host_dtype"]
+        if (scale := shard.get("weight_scale")) is not None:
+            with self._read(scale, 0, scale["nbytes"]) as view:
+                weights = np.frombuffer(view, dtype="<f4", count=size if scale["per_row"] else 1)
+                scales = weights[local, None] if scale["per_row"] else weights.copy()
+            decoded = dequantize_fp8_rows(packed, scales, dtype)
+        else:
+            return packed
+        return np.frombuffer(decoded, dtype=np.uint8).reshape(local.size, output_width)
 
     def _row_location(self, row):
         index = bisect_right(self._shard_ends, row)
@@ -127,15 +242,82 @@ class ArtifactHostLookupTable:
         local_row = row - (self._shard_ends[index - 1] if index else 0)
         return shard, local_row
 
-    def _gather_q8_rows(self, rows, out_bytes):
+    def _prefetch_shard_rows(self, shard, local_rows):
+        import numpy as np
+
+        if not hasattr(mmap, "MADV_WILLNEED"):
+            return
+        mapped = self._files.get(self._sources[shard["source"]])
+        if mapped is None:
+            return
+        mapping, _ = mapped
+        limit = len(mapping)
+        if not hasattr(mapping, "madvise") or limit < (1 << 20):
+            return
+        page_size = mmap.PAGESIZE
+        offsets = shard["offset"] + np.sort(local_rows) * self._row_bytes
+        starts = offsets // page_size * page_size
+        ends = np.minimum((offsets + self._row_bytes + page_size - 1) // page_size * page_size, limit)
+        # Equal-size rows make both page endpoints monotonic after sorting.
+        gaps = np.flatnonzero(starts[1:] > ends[:-1])
+        range_starts = starts[np.concatenate(([0], gaps + 1))]
+        range_ends = ends[np.concatenate((gaps, [len(ends) - 1]))]
+        for page_start, page_end in zip(range_starts.tolist(), range_ends.tolist(), strict=True):
+            with suppress(OSError, ValueError):
+                mapping.madvise(mmap.MADV_WILLNEED, page_start, page_end - page_start)
+
+    def _prefetch_locations(self, locations):
+        if not hasattr(mmap, "MADV_WILLNEED"):
+            return
+        page_size = mmap.PAGESIZE
+        row_bytes = self._row_bytes
+        for shard, local in locations:
+            mapped = self._files.get(self._sources[shard["source"]])
+            if mapped is None:
+                continue
+            mapping, _ = mapped
+            limit = len(mapping)
+            if not hasattr(mapping, "madvise") or limit < (1 << 20):
+                continue
+            offset = shard["offset"] + local * row_bytes
+            page_start = (offset // page_size) * page_size
+            page_end = min(limit, ((offset + row_bytes + page_size - 1) // page_size) * page_size)
+            if page_end > page_start:
+                with suppress(OSError, ValueError):
+                    mapping.madvise(mmap.MADV_WILLNEED, page_start, page_end - page_start)
+
+    def resolve_rows(self, token, context):
+        """Resolve n-gram row indices once and check cache without blocking on syscalls."""
+        rows = ngram_rows(
+            token, context, eos=self._eos, multipliers=self._multipliers, sizes=self._sizes,
+            offsets=self._offsets, heads_per_ngram=self._heads_per_ngram,
+        )
+        if not self._q8_0:
+            return rows, True
+        cached = self._cache
+        return rows, all(row in cached for row in rows)
+
+    def is_cached(self, token, context):
+        if not self._q8_0:
+            return True
+        rows = ngram_rows(
+            token, context, eos=self._eos, multipliers=self._multipliers, sizes=self._sizes,
+            offsets=self._offsets, heads_per_ngram=self._heads_per_ngram,
+        )
+        cached = self._cache
+        return all(row in cached for row in rows)
+
+    def _gather_q8_rows(self, rows, out_bytes, *, prefetched=False):
         cached = self._cache
         payloads = [cached.get(row) for row in rows]
         missing = dict.fromkeys(row for row, payload in zip(rows, payloads, strict=False) if payload is None)
         stride = self._out_row_bytes
         if missing:
+            locations = [self._row_location(row) for row in missing]
+            if not prefetched and len(locations) > 1:
+                self._prefetch_locations(locations)
             packed = bytearray(len(missing) * self._row_bytes)
-            for i, row in enumerate(missing):
-                shard, local = self._row_location(row)
+            for i, (shard, local) in enumerate(locations):
                 start = i * self._row_bytes
                 with self._read(shard, local * self._row_bytes, self._row_bytes) as payload:
                     packed[start:start + self._row_bytes] = payload
@@ -225,6 +407,12 @@ class ArtifactHostTokenEmbedding:
         else:
             out_bytes[:] = self._bytes[start:start + self._row_bytes]
 
+    def gather_batch_into(self, tokens, context, output):
+        torch = _torch()
+        torch.index_select(self._weight, 0, tokens, out=output)
+        if self._padding_idx is not None:
+            output.masked_fill_((tokens == self._padding_idx)[:, None], 0)
+
     def close(self):
         self._bytes.release()
         self._weight = None
@@ -254,6 +442,7 @@ class HostStagedDecodeState:
     staged_token_value: int | None = None
     binding_template: dict = field(default_factory=dict, repr=False)
     reference_values: tuple = field(default=(), repr=False)
+    prefill_staging: tuple | None = field(default=None, repr=False)
     alternate_staging: tuple | None = field(default=None, repr=False)
     use_alternate_staging: bool = False
 
@@ -283,12 +472,27 @@ class HostStagedDecodeEntry:
             raise RuntimeContractError(f"Host-staged decode has an invalid cache ABI: {error}") from error
 
     def load(self, device="cuda:0", *, shared_rdata=None):
+        return HostStagedDecodeEntry._load_host_tables(self, lambda: super(HostStagedDecodeEntry, self).load(
+            device, shared_rdata=shared_rdata,
+        ))
+
+    def _load_bucket_pools(self, device, **options):
+        load_pools = super()._load_bucket_pools
+        return self._load_host_tables(lambda: load_pools(device, **options))
+
+    def _load_host_tables(self, load_pools):
         if self.runtime_state is not RuntimeState.CREATED:
             raise RuntimeContractError("Host-staged decode load requires a fresh runtime context.")
         descriptor = self.manifest.get("host_staging")
         if descriptor is None:
             raise ArtifactError("Host-staged decode requires a host staging descriptor.")
-        verify_host_staging_payload(self.artifact, descriptor["sources"])
+        if getattr(self, "_trust_verified", False):
+            for source in descriptor["sources"]:
+                path = resolve_artifact_path(self.artifact, source["path"])
+                if not path.is_file() or path.stat().st_size != source["nbytes"]:
+                    raise ArtifactError(f"Host staging source size mismatch: {source['path']}.")
+        else:
+            verify_host_staging_payload(self.artifact, descriptor["sources"])
         sources = tuple(resolve_artifact_path(self.artifact, source["path"]) for source in descriptor["sources"])
         verify_host_staging_abi(self.ir_module, descriptor)
         tables = tuple(ArtifactHostLookupTable(
@@ -298,7 +502,7 @@ class HostStagedDecodeEntry:
         self._staged_rows = self._tables
         torch = _torch()
         try:
-            super().load(device, shared_rdata=shared_rdata)
+            load_pools()
             self._staging_cuda = torch.device(self._device).type == "cuda"
             embedding = descriptor.get("token_embedding")
             if embedding is not None:
@@ -362,9 +566,10 @@ class HostStagedDecodeEntry:
         if self._staging_device and not self._staging_cuda:
             alternate_rows = tuple(torch.empty_like(row, pin_memory=True) for row in pinned_rows)
             alternate_staging = alternate_rows, writable_bytes(alternate_rows), make_event(torch, self._device)
+        initial_blocks = min(24, self._paged_config.num_blocks) if self._paged_config.num_blocks > 24 else None
         state = HostStagedDecodeState(
-            gdn, create_paged_attention_state(self._paged_config, device=self._device),
-            create_paged_attention_state(self._index_config, device=self._device),
+            gdn, create_paged_attention_state(self._paged_config, device=self._device, initial_blocks=initial_blocks),
+            create_paged_attention_state(self._index_config, device=self._device, initial_blocks=initial_blocks),
             tuple(_allocate_tensor(torch, value, self._device, zero=True) for value in histories),
             tuple(_allocate_tensor(torch, value, self._device) for value in histories),
             [self._config["eos_token_id"]] * (self._config["ngram_size"] - 1),
@@ -383,16 +588,99 @@ class HostStagedDecodeEntry:
         )
         return state
 
-    def reset_state(self, state):
-        """Restore the initial decode state using the existing device buffers."""
+    def ensure_kv_capacity(self, state, needed_tokens: int) -> None:
+        """Grow elastic paged KV and index caches on demand up to artifact capacity."""
         self._require_loaded()
+        if needed_tokens > self._capacity:
+            raise RuntimeContractError("Host-staged context exceeds artifact cache capacity.")
+        block_size = self._paged_config.block_size
+        min_blocks = (needed_tokens + block_size - 1) // block_size + 1
+        current_blocks = int(state.paged.kv_caches.shape[0])
+        if current_blocks >= min_blocks:
+            return
+        padded = min_blocks + (8 if self._paged_config.num_blocks >= 64 else 0)
+        target_blocks = (
+            max(32, 1 << (padded - 1).bit_length()) if padded <= 64 else ((padded + 63) // 64) * 64
+        )
+        need_blocks = min(self._paged_config.num_blocks, target_blocks)
+        torch = _torch()
+        self._synchronize_device(torch)
         self._clear_cuda_graphs()
         self._clear_step_graphs()
-        self._synchronize_device(_torch())
+        paged_shape = (need_blocks, *state.paged.config.storage_shape[1:])
+        index_shape = (need_blocks, *state.index.config.storage_shape[1:])
+        paged_nbytes = prod(paged_shape) * state.paged.kv_caches.element_size()
+        index_nbytes = prod(index_shape) * state.index.kv_caches.element_size()
+        tail_borrow = getattr(self, "_tail_borrow", None)
+        use_borrow = False
+        if tail_borrow is not None and torch.device(self._device).type == "cuda":
+            free_bytes, _ = torch.cuda.mem_get_info(self._device)
+            already_borrowed = tail_borrow.owns_tensor(state.paged.kv_caches)
+            if already_borrowed or free_bytes < paged_nbytes + index_nbytes + 256 * 1024 * 1024:
+                use_borrow = True
+        copy_blocks = (
+            min(current_blocks, (state.length + block_size - 1) // block_size)
+            if state.length > 0 else 0
+        )
+        if use_borrow:
+            saved = []
+            for cache in (state.paged, state.index):
+                if copy_blocks > 0:
+                    old = cache.kv_caches
+                    prefix = old[:copy_blocks]
+                    saved.append(prefix.detach().cpu() if tail_borrow.owns_tensor(old) else prefix.clone())
+                else:
+                    saved.append(None)
+                cache.kv_caches = None
+            paged_raw, index_raw = tail_borrow.borrow(paged_nbytes, index_nbytes)
+            for (cache, raw, shape, prev) in zip(
+                (state.paged, state.index), (paged_raw, index_raw), (paged_shape, index_shape), saved, strict=True,
+            ):
+                dtype = getattr(torch, cache.config.cache_dtype.value)
+                view = raw.view(dtype).view(shape)
+                view.zero_()
+                if prev is not None:
+                    view[:copy_blocks].copy_(prev, non_blocking=False)
+                cache.kv_caches = view
+        else:
+            for cache, new_shape in ((state.paged, paged_shape), (state.index, index_shape)):
+                old = cache.kv_caches
+                grown = torch.zeros(new_shape, dtype=old.dtype, device=self._device)
+                if copy_blocks > 0:
+                    grown[:copy_blocks].copy_(old[:copy_blocks])
+                cache.kv_caches = grown
+                del old
+        state.reference_values = ()
+        state.binding_template = None
+
+    def reset_state(self, state, *, preserve_graphs=False):
+        """Restore the initial decode state using the existing device buffers."""
+        self._require_loaded()
+        torch = _torch()
+        tail_borrow = getattr(self, "_tail_borrow", None)
+        borrowed = tail_borrow is not None and tail_borrow.owns_tensor(state.paged.kv_caches)
+        restore_tail = borrowed and not preserve_graphs
+        if preserve_graphs:
+            if state.length % 2:
+                state.history, state.next_history = state.next_history, state.history
+        else:
+            self._clear_cuda_graphs()
+            self._clear_step_graphs()
+        self._synchronize_device(torch)
+        if restore_tail:
+            initial_blocks = min(24, self._paged_config.num_blocks)
+            for cache in (state.paged, state.index):
+                dtype = getattr(torch, cache.config.cache_dtype.value)
+                shape = (initial_blocks, *cache.config.storage_shape[1:])
+                cache.kv_caches = torch.zeros(shape, dtype=dtype, device=self._device)
+            tail_borrow.restore_all()
+            state.reference_values = ()
+            state.binding_template = None
         state.gdn.convolution.zero_()
         state.gdn.recurrent.zero_()
         for cache in (state.paged, state.index):
-            cache.kv_caches.zero_()
+            if not restore_tail:
+                cache.kv_caches.zero_()
             cache.seq_lens.zero_()
             cache.slot_mapping.zero_()
         for history in state.history:
@@ -426,7 +714,7 @@ class HostStagedDecodeEntry:
         return tuple(_allocate_tensor(torch, logical_type(value), self._device)
                      for value in self._output_types[:2])
 
-    def _validate_step(self, input_ids, state, logits, next_token):
+    def _validate_step(self, input_ids, state, logits, next_token, *, token_value=None):
         if self._io_guard is None or not self._io_guard(input_ids, logits, next_token):
             for (name, tensor, shape, dtype), value in zip(
                 self._io_contracts, (input_ids, logits, next_token), strict=True
@@ -443,7 +731,7 @@ class HostStagedDecodeEntry:
                     )
         if state.length >= self._capacity:
             raise RuntimeContractError("Host-staged decode exceeds artifact cache capacity.")
-        token = self.read_next_token(input_ids, state)
+        token = self.read_next_token(input_ids, state) if token_value is None else token_value
         if (len(state.context) != self._config["ngram_size"] - 1
                 or any(type(value) is not int or not 0 <= value < self._config["vocab_size"]
                        for value in (*state.context, token))):
@@ -461,6 +749,8 @@ class HostStagedDecodeEntry:
         staged = state.staged_token
         if (staged is None or token is not staged[0]
                 or token.data_ptr() != staged[1] or self._token_version(token) != staged[2]):
+            if getattr(token, "is_cuda", False) and getattr(self, "_bank_stream", None) is not None:
+                self._bank_stream.synchronize()
             return int(token.item())
         if state.staged_token_value is None:
             self._bank_stream.synchronize()
@@ -515,13 +805,102 @@ class HostStagedDecodeEntry:
             bindings[outputs[descriptor["next_history_output_index"]][1][0]] = state.next_history[i]
         return bindings
 
+    def _prefill_arguments(self, runtime, input_ids, rows, logits, next_token, state):
+        function = runtime.buffer_plan.function_map[runtime.ir_module.entry]
+        params, outputs = function.parameters, function.outputs
+        bindings = {params[0][1][0]: input_ids, outputs[0][1][0]: logits, outputs[1][1][0]: next_token}
+        references = (
+            {"convolution": state.gdn.convolution, "recurrent": state.gdn.recurrent},
+            _paged_state_values(state.paged), _paged_state_values(state.index),
+        )
+        for index, values in enumerate(references):
+            for node, buffers in (params[index + 1], outputs[index + 2]):
+                bindings.update(_bind_ref_buffers(runtime.ir_module.node_map[node].type, buffers, values))
+        for row, (_, descriptor) in zip(rows, self._staged_rows, strict=True):
+            bindings[params[descriptor["rows_parameter_index"]][1][0]] = row
+        for index, (_, descriptor) in enumerate(self._tables):
+            bindings[params[descriptor["history_parameter_index"]][1][0]] = state.history[index]
+            bindings[outputs[descriptor["next_history_output_index"]][1][0]] = state.next_history[index]
+        return runtime._external_values(bindings)
+
+    def _prefill_layout(self, size):
+        torch = _torch()
+        specs = [(torch.int32, ())]
+        specs.extend((getattr(torch, descriptor["host_dtype"]), (descriptor["host_shape"][1],))
+                     for _, descriptor in self._staged_rows)
+        extent = 0
+        views = []
+        for dtype, widths in specs:
+            start = -(-extent // 256) * 256
+            shape = (size, *widths)
+            extent = start + prod(shape) * dtype.itemsize
+            views.append((start, extent, dtype, shape))
+        return views, extent
+
+    def _ensure_prefill_staging(self, state, capacity, *, slots=2, device_slab=None):
+        torch = _torch()
+        _, extent = self._prefill_layout(capacity)
+        aligned = -(-extent // 256) * 256
+        if device_slab is not None:
+            if device_slab.numel() < slots * aligned:
+                raise RuntimeContractError("Borrowed prefill staging slab is smaller than required capacity.")
+            existing = state.prefill_staging
+            if existing is None or len(existing) != slots or existing[0][0].numel() < extent:
+                hosts_events = [
+                    (
+                        torch.empty(extent, dtype=torch.uint8, device="cpu", pin_memory=self._staging_cuda),
+                        make_event(torch, self._device) if self._staging_device else None,
+                    )
+                    for _ in range(slots)
+                ]
+            else:
+                hosts_events = [(host, event) for host, _, event in existing]
+            state.prefill_staging = tuple(
+                (host, device_slab.narrow(0, slot * aligned, extent), event)
+                for slot, (host, event) in enumerate(hosts_events)
+            )
+            return state.prefill_staging
+        if state.prefill_staging is None or state.prefill_staging[0][0].numel() < extent:
+            buffers = []
+            for _ in range(slots):
+                host = torch.empty(extent, dtype=torch.uint8, device="cpu", pin_memory=self._staging_cuda)
+                device = torch.empty_like(host, device=self._device) if self._staging_device else host
+                event = make_event(torch, self._device) if self._staging_device else None
+                buffers.append((host, device, event))
+            state.prefill_staging = tuple(buffers)
+        return state.prefill_staging
+
+    def _prefill_rows_host(self, tokens, context, state, capacity, slot=0):
+        host, _, event = self._ensure_prefill_staging(state, capacity)[slot]
+        if event is not None:
+            event.synchronize()
+        views, extent = self._prefill_layout(tokens.numel())
+        host_views = tuple(host[start:end].view(dtype).view(shape) for start, end, dtype, shape in views)
+        host_views[0].copy_(tokens)
+        for (table, _), output in zip(self._staged_rows, host_views[1:], strict=True):
+            table.gather_batch_into(tokens, context, output)
+        return views, extent, slot
+
+    def _prefill_rows_commit(self, views, extent, state, slot=0):
+        host, device, event = state.prefill_staging[slot]
+        device_views = tuple(device[start:end].view(dtype).view(shape) for start, end, dtype, shape in views)
+        if event is not None:
+            device[:extent].copy_(host[:extent], non_blocking=True)
+            event.record()
+        ids, *rows = device_views
+        return ids, rows
+
+    def _prefill_rows(self, tokens, context, state, capacity):
+        views, extent, slot = self._prefill_rows_host(tokens, context, state, capacity, slot=0)
+        return self._prefill_rows_commit(views, extent, state, slot=slot)
+
     def _stage_rows(self, token, state):
         alternate = getattr(state, "alternate_staging", None)
         if alternate is not None and state.use_alternate_staging:
             pinned_rows, pinned_bytes, complete = alternate
         else:
             pinned_rows, pinned_bytes, complete = state.pinned_rows, state.pinned_bytes, state.staging_complete
-        if complete is not None:
+        if complete is not None and not complete.query():
             # Wait for the DMA using this slot. The previous step has its own slot.
             complete.synchronize()
         for i, (table, _) in enumerate(self._staged_rows):
@@ -561,6 +940,7 @@ class HostStagedDecodeEntry:
         else:
             self._validate_external_arguments(self._external_values(values))
         self._prepare_io_guard(input_ids, logits, next_token)
+        self._compute_ple_split_index()
         self._graph_compatible = (
             self._staging_device
             and all(not kernel.contract.requires_grid_wide_sync
@@ -591,7 +971,123 @@ class HostStagedDecodeEntry:
         super()._clear_step_graphs()
         self._host_step_graphs.clear()
 
-    def _launch_host_bank_graph(self, input_ids, state, logits, next_token, staging, *, capture_graph):
+    @staticmethod
+    def _ple_buffer_sets(nodes, slow_names):
+        slow_buffers = set(slow_names)
+        readonly_buffers = set(slow_names)
+        for node in nodes:
+            if node.op in ("builtin.constant", "tir.constant", "tir.buffer") and not node.inputs:
+                readonly_buffers.add(node.id)
+            elif node.op in ("tir.buffer_view", "distributed.sharded_view"):
+                if any(inp in slow_buffers for inp in node.inputs):
+                    slow_buffers.add(node.id)
+                if node.inputs and all(inp in readonly_buffers for inp in node.inputs):
+                    readonly_buffers.add(node.id)
+        slow_calls = {
+            node.id for node in nodes
+            if node.op not in ("tir.buffer_view", "distributed.sharded_view")
+            and any(inp in slow_buffers for inp in node.inputs)
+        }
+        return slow_calls, readonly_buffers
+
+    @staticmethod
+    def _defer_ple_pre_projection(ir_module, specs, first_idx, slow_calls, readonly_buffers):
+        first_calls = specs[first_idx].get("calls", ())
+        if len(first_calls) != 1:
+            return None
+        call_node = ir_module.node_map.get(first_calls[0])
+        if call_node is None or not call_node.inputs or not all(inp in readonly_buffers for inp in call_node.inputs):
+            return None
+        out_aliases = {call_node.id}
+        for node in ir_module.nodes:
+            if node.op in ("tir.buffer_view", "distributed.sharded_view") and any(
+                inp in out_aliases for inp in node.inputs
+            ):
+                out_aliases.add(node.id)
+        consumer_calls = {
+            node.id for node in ir_module.nodes
+            if node.op not in ("tir.buffer_view", "distributed.sharded_view")
+            and any(inp in out_aliases for inp in node.inputs)
+        }
+        defer_forks = 0
+        for idx in range(first_idx + 1, len(specs)):
+            sp = specs[idx]
+            if any(call in consumer_calls or call in slow_calls for call in sp.get("calls", ())):
+                if defer_forks == 0 and not sp.get("fork_gather") and not sp.get("join_gather") and idx > first_idx + 1:
+                    return idx
+                return None
+            if sp.get("fork_gather"):
+                defer_forks += 1
+            if sp.get("join_gather"):
+                defer_forks = max(0, defer_forks - 1)
+        return None
+
+    def _compute_ple_split_index(self):
+        """Partition decode kernels into (pre_ple, post_ple) so Layer 0 overlaps PLE I/O."""
+        self._bank_graph_split_plan = None
+        self._fast_stage_indices = ()
+        self._slow_stage_indices = ()
+        if (os.environ.get("FLAGMEGA_DISABLE_ASYNC_PLE_SPLIT") == "1"
+                or not self._staging_cuda or getattr(self, "_expert_bank", None) is None
+                or len(self._staged_rows) < 2 or self._prepared is None):
+            return
+        fast_indices = tuple(
+            i for i, (table, _) in enumerate(self._staged_rows)
+            if isinstance(table, ArtifactHostTokenEmbedding)
+        )
+        slow_indices = tuple(
+            i for i, (table, _) in enumerate(self._staged_rows)
+            if isinstance(table, ArtifactHostLookupTable)
+        )
+        if not fast_indices or not slow_indices or len(fast_indices) + len(slow_indices) != len(self._staged_rows):
+            return
+        slow_names = {
+            self._function.parameters[self._staged_rows[i][1]["rows_parameter_index"]][0]
+            for i in slow_indices
+        }
+        slow_calls, readonly_buffers = self._ple_buffer_sets(self.ir_module.nodes, slow_names)
+        specs = self.codegen.get("kernels") or ()
+        if not slow_calls or len(specs) != len(self._prepared):
+            return
+        open_forks = 0
+        first_idx = None
+        for idx, spec in enumerate(specs):
+            if spec.get("fork_gather"):
+                open_forks += 1
+            if spec.get("join_gather"):
+                open_forks = max(0, open_forks - 1)
+            if any(call in slow_calls for call in spec.get("calls", ())):
+                if idx > 0 and open_forks == 0 and not spec.get("fork_gather") and not spec.get("join_gather"):
+                    first_idx = idx
+                break
+        if first_idx is None:
+            return
+        consumer_idx = self._defer_ple_pre_projection(
+            self.ir_module, specs, first_idx, slow_calls, readonly_buffers,
+        )
+        if consumer_idx is not None:
+            pre_indices = (*range(0, first_idx), *range(first_idx + 1, consumer_idx))
+            post_indices = (first_idx, *range(consumer_idx, len(specs)))
+        else:
+            pre_indices = tuple(range(0, first_idx))
+            post_indices = tuple(range(first_idx, len(specs)))
+        self._bank_graph_split_plan = (pre_indices, post_indices)
+        self._fast_stage_indices = fast_indices
+        self._slow_stage_indices = slow_indices
+
+    def _replay_entry(self, key, entry):
+        if entry.graph is not None:
+            self._replay_cached_bank_graph(key, entry.graph)
+        else:
+            self._replay_cached_bank_graph(key, entry.pre_graph)
+            entry.post_graph.replay()
+
+    def _stage_subset(self, token, state, indices):
+        pinned_bytes = state.pinned_bytes
+        for i in indices:
+            self._staged_rows[i][0].gather_into(token, state.context, pinned_bytes[i])
+
+    def _launch_host_bank_graph(self, input_ids, state, logits, next_token, token, *, capture_graph):
         from flagmega.runtime.programs.call_graph_runtime import BaseCallGraphRuntime
 
         if (capture_graph and self._step_graph_compatible and self._step_graph_enabled()
@@ -601,14 +1097,61 @@ class HostStagedDecodeEntry:
                 slot = (id(state), id(input_ids), id(logits), id(next_token), id(state.history), id(state.next_history))
                 cached = self._host_step_graphs.get(slot)
                 if cached is not None:
-                    key, args, guard, references, histories = cached
+                    key, args, guard, references, histories, expected_ptrs = cached
                     entry = self._step_graphs.get(key)
                     current = self._reference_tensors(state)
                     if (entry is not None and state.history is histories[0] and state.next_history is histories[1]
                             and len(current) == len(references) and all(map(is_, current, references))
                             and guard(*args)
-                            and all(value.data_ptr() == binding[0]
-                                    for value, binding in zip(args, key[1], strict=True))):
+                            and all(value.data_ptr() == ptr
+                                    for value, ptr in zip(args, expected_ptrs, strict=True))):
+                        if entry.pre_graph is not None and entry.post_graph is not None and self._fast_stage_indices:
+                            resolved = [
+                                (i, *self._staged_rows[i][0].resolve_rows(token, state.context))
+                                for i in self._slow_stage_indices
+                            ]
+                            all_cached = all(hit for _, _, hit in resolved)
+                            complete = state.staging_complete
+                            if complete is not None and not complete.query():
+                                complete.synchronize()
+                            if not all_cached:
+                                self._stage_subset(token, state, self._fast_stage_indices)
+                                with self._bank_submission(None, skip_idle_wait=True):
+                                    for i in self._fast_stage_indices:
+                                        state.rows[i].copy_(state.pinned_rows[i], non_blocking=True)
+                                    self._replay_cached_bank_graph(key, entry.pre_graph)
+                                    pinned_bytes = state.pinned_bytes
+                                    for i, rows, _ in resolved:
+                                        self._staged_rows[i][0].gather_rows_into(
+                                            rows, pinned_bytes[i], prefetched=False,
+                                        )
+                                    try:
+                                        for i in self._slow_stage_indices:
+                                            state.rows[i].copy_(state.pinned_rows[i], non_blocking=True)
+                                    finally:
+                                        if complete is not None:
+                                            complete.record()
+                                    entry.post_graph.replay()
+                                    version = self._token_version(next_token)
+                                    if state.pinned_next_token is not None and version is not None:
+                                        state.pinned_next_token.copy_(next_token, non_blocking=True)
+                                        state.staged_token = (next_token, next_token.data_ptr(), version)
+                                self._host_step_graphs.move_to_end(slot)
+                                return
+                            self._stage_subset(token, state, self._fast_stage_indices)
+                            pinned_bytes = state.pinned_bytes
+                            for i, rows, _ in resolved:
+                                self._staged_rows[i][0].gather_rows_into(rows, pinned_bytes[i], prefetched=True)
+                            with self._bank_submission(None, skip_idle_wait=True):
+                                self._copy_rows(state, (state.pinned_rows, complete))
+                                self._replay_entry(key, entry)
+                                version = self._token_version(next_token)
+                                if state.pinned_next_token is not None and version is not None:
+                                    state.pinned_next_token.copy_(next_token, non_blocking=True)
+                                    state.staged_token = (next_token, next_token.data_ptr(), version)
+                            self._host_step_graphs.move_to_end(slot)
+                            return
+                        staging = self._stage_rows(token, state)
                         with self._bank_submission(None, skip_idle_wait=True):
                             self._copy_rows(state, staging)
                             self._replay_cached_bank_graph(key, entry.graph)
@@ -618,6 +1161,7 @@ class HostStagedDecodeEntry:
                                 state.staged_token = (next_token, next_token.data_ptr(), version)
                         self._host_step_graphs.move_to_end(slot)
                         return
+                staging = self._stage_rows(token, state)
                 args = self._external_values(self._binding_values(input_ids, state, logits, next_token))
                 self._copy_rows(state, staging)
                 self._launch_external(args, capture_graph=True)
@@ -628,11 +1172,13 @@ class HostStagedDecodeEntry:
                     if guard is not None:
                         self._host_step_graphs[slot] = (
                             key, args, guard, state.reference_values, (state.history, state.next_history),
+                            tuple(binding[0] for binding in key[1]),
                         )
                         self._host_step_graphs.move_to_end(slot)
                         if len(self._host_step_graphs) > 8:
                             self._host_step_graphs.popitem(last=False)
                 return
+        staging = self._stage_rows(token, state)
         values = self._binding_values(input_ids, state, logits, next_token)
         self._copy_rows(state, staging)
         self._launch_external(self._external_values(values), capture_graph=capture_graph)
@@ -703,23 +1249,35 @@ class HostStagedDecodeEntry:
         caller.wait_stream(stream)
         return True
 
-    def run_into(self, logits, next_token, input_ids, state, *, stream=None):
-        self._run_into(logits, next_token, input_ids, state, stream=stream, capture_graph=True)
+    def run_into(self, logits, next_token, input_ids, state, *, stream=None, capture_graph=True, token_value=None):
+        self._run_into(
+            logits, next_token, input_ids, state,
+            stream=stream, capture_graph=capture_graph, token_value=token_value,
+        )
 
-    def _run_into(self, logits, next_token, input_ids, state, *, stream, capture_graph):
+    def _run_into(self, logits, next_token, input_ids, state, *, stream, capture_graph, token_value=None):
         if stream is not None:
             raise RuntimeContractError("Host staging uses the current PyTorch device stream.")
         self._require_prepared()
-        token = self._validate_step(input_ids, state, logits, next_token)
+        paged = getattr(state, "paged", None)
+        if (paged is not None and self._paged_config is not None
+                and state.length + 1 > int(paged.kv_caches.shape[0]) * self._paged_config.block_size):
+            self.ensure_kv_capacity(state, state.length + 1)
+        token = (
+            self._validate_step(input_ids, state, logits, next_token, token_value=token_value)
+            if token_value is not None
+            else self._validate_step(input_ids, state, logits, next_token)
+        )
         state.staged_token = None
         state.staged_token_value = None
-        staging = self._stage_rows(token, state)
         if getattr(self, "_expert_bank", None) is not None:
-            self._launch_host_bank_graph(input_ids, state, logits, next_token, staging, capture_graph=capture_graph)
-        elif not (capture_graph and self._can_use_cuda_graph()
-                  and self._replay_step(input_ids, state, logits, next_token, staging)):
-            self._copy_rows(state, staging)
-            self._launch_bound_eager(self._binding_values(input_ids, state, logits, next_token))
+            self._launch_host_bank_graph(input_ids, state, logits, next_token, token, capture_graph=capture_graph)
+        else:
+            staging = self._stage_rows(token, state)
+            if not (capture_graph and self._can_use_cuda_graph()
+                    and self._replay_step(input_ids, state, logits, next_token, staging)):
+                self._copy_rows(state, staging)
+                self._launch_bound_eager(self._binding_values(input_ids, state, logits, next_token))
         state.history, state.next_history = state.next_history, state.history
         state.context[:] = (*state.context[1:], token)
         state.length += 1

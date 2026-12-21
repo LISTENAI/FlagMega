@@ -77,7 +77,7 @@ class PagedAttentionPartial(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
-        attention_type = PagedAttention.infer_type(inputs, attrs)
+        attention_type = PagedAttention._infer_type(inputs, attrs, singleton_split=True)
         return create_partial_state_type(
             attention_type,
             attrs["layout"],

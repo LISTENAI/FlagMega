@@ -17,6 +17,7 @@ from pathlib import Path
 
 from flagmega.abi.native.program_validation import verify_native_programs as _compat_verify_native_programs
 from flagmega.errors import ArtifactError, RuntimeContractError
+from flagmega.ir.types.dim_expr import Dimension, evaluate_dim
 
 verified_cpp_programs = _compat_verify_native_programs
 from flagmega.abi.native.program_abi import (
@@ -31,6 +32,7 @@ from flagmega.abi.native.program_abi import (
     ResourceRecord,
     canonical_json,
     identity,
+    runtime_dimension_values,
     slot,
     validate_slots,
 )
@@ -260,6 +262,12 @@ def _pointer(value):
 def bind_slots(bindings, roots, signature, output):
     if len(bindings) != len(signature) or len(output) != len(signature):
         raise RuntimeContractError('Native binding count mismatch.')
+    dims = {}
+    if any("runtime_dim_bounds" in formal for formal in signature):
+        dims = runtime_dimension_values(
+            (roots[binding["source"]] if "runtime_dim_bounds" in formal else None
+             for binding, formal in zip(bindings, signature, strict=True)), signature,
+        )
     for i, (binding, formal) in enumerate(zip(bindings, signature, strict=True)):
         kind = binding.get("kind")
         fields = {
@@ -289,6 +297,8 @@ def bind_slots(bindings, roots, signature, output):
             address, nbytes = _pointer(value)
             offset = binding.get('byte_offset', 0)
             required = formal.get('min_nbytes', 1)
+            if "min_nbytes_expression" in formal:
+                required = evaluate_dim(Dimension.from_data(formal["min_nbytes_expression"]), dims)
             alignment = formal.get('alignment', 1)
             if (type(offset) is not int or offset < 0 or offset + required > nbytes or
                     (address + offset) % alignment):

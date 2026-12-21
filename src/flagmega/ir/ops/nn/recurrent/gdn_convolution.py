@@ -20,6 +20,7 @@ from flagmega.ir.ops.core import (
     variadic_input_parameter,
 )
 from flagmega.ir.ops.distributed.boxing import Boxing
+from flagmega.ir.schemas.states.gdn import gdn_state_config_from_type, is_ragged_gdn_type
 from flagmega.ir.types.distributed_inference import placement_of, tensor_of
 from flagmega.ir.types.distributed_type import SBPBroadCast, SBPSplit, boxing_crossing_chip_axes
 from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
@@ -79,6 +80,12 @@ class GatedDeltaNetConvolution(OpDefinition):
             raise IRSchemaError("GatedDeltaNetConvolution weight must be rank 2 or checkpoint rank 3.")
         if qkv.shape[1] != conv_weight.shape[0] or conv_weight.shape[-1].fixed_value != kernel:
             raise IRSchemaError("GatedDeltaNetConvolution QKV channels and convolution weight shape do not match.")
+        if is_ragged_gdn_type(state_type):
+            config = gdn_state_config_from_type(state_type)
+            if qkv.shape[1].fixed_value != config.conv_dim or kernel != config.conv_kernel_size:
+                raise IRSchemaError("Ragged GDN convolution channels and kernel must match the state pool.")
+            if conv_weight.rank == 3 and conv_weight.shape[1].fixed_value != 1:
+                raise IRSchemaError("Ragged GDN convolution weights require one depthwise group per channel.")
         placement = placement_of(qkv_type, conv_weight_type)
         if placement is None:
             return TupleType((qkv_type, state_type))
@@ -97,6 +104,14 @@ class GatedDeltaNetConvolution(OpDefinition):
         if conv_weight_type != expected_weight:
             raise IRSchemaError("GatedDeltaNetConvolution weight channel ownership must match QKV channels.")
         return TupleType((expected_qkv, state_type))
+
+    @classmethod
+    def input_memory_effect(cls, parameter, value_type):
+        if parameter is cls.state and is_ragged_gdn_type(value_type):
+            return MemoryEffect.for_fields(
+                convolution=MemoryEffect.READ_WRITE, query_start_loc=MemoryEffect.READ, state_slots=MemoryEffect.READ,
+            )
+        return super().input_memory_effect(parameter, value_type)
 
     @classmethod
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> Effect:

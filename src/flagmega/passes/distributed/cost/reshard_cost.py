@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
-from flagmega.ir import DistributedType, Node, is_local_shard_subview
+from flagmega.ir import DistributedType, is_local_shard_subview
 from flagmega.ir.ops.distributed.boxing import Boxing
 from flagmega.passes.distributed.cost.operation_cost import DistributedOperationCostModel
 from flagmega.passes.distributed.materialize.realization import (
@@ -30,8 +32,10 @@ class DistributedReshardCostModel:
 
     grid_synchronization_cost: int = 2200
     operation_cost_model: DistributedOperationCostModel | None = None
+    dim_bindings: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}), hash=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "dim_bindings", MappingProxyType(dict(self.dim_bindings)))
         value = self.grid_synchronization_cost
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(
@@ -47,11 +51,10 @@ class DistributedReshardCostModel:
             return 2_000_000_000
         if realization == DistributedReshardRealization.BOXING:
             if self.operation_cost_model is not None:
-                source = Node("<collective-source>", "builtin.var", (), context.source_type)
-                factors = Boxing.cost_factors((source,), {"new_type": context.target_type}, context.target_type)
+                factors = Boxing.estimate_cost(context.source_type, context.target_type, dim_bindings=self.dim_bindings)
                 if factors is not None:
                     return self.operation_cost_model.get_latency(factors, context.target_type)
-            return reshard_step_cost(context.source_type, context.target_type)
+            return reshard_step_cost(context.source_type, context.target_type, dim_bindings=self.dim_bindings)
         if realization != DistributedReshardRealization.SHARDED_VIEW:
             raise ValueError(f"Unknown distributed reshard realization {realization!r}.")
 
@@ -99,8 +102,7 @@ class DistributedReshardCostModel:
         if realization is DistributedReshardRealization.SHARDED_VIEW:
             return self.realization_cost(context, realization)
         if realization is DistributedReshardRealization.BOXING and self.operation_cost_model is not None:
-            source = Node("<collective-source>", "builtin.var", (), context.source_type)
-            factors = Boxing.cost_factors((source,), {"new_type": context.target_type}, context.target_type)
+            factors = Boxing.estimate_cost(context.source_type, context.target_type, dim_bindings=self.dim_bindings)
             if factors is not None and factors.grid_synchronizations == 1:
                 return self.operation_cost_model.grid_synchronization_cycles
         return 0

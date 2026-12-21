@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Physical buffer bindings for stream injection."""
 
-from flagmega.codegen.triton.renderers.common import dense_row_abi
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, TensorType, VectorType, local_tensor_type
 
@@ -32,12 +31,14 @@ def ascend_hyper_inject_tiles(operands, tile):
 
 
 def hyper_inject_call(raw):
+    from flagmega.codegen.triton.layout.physical_access import emit_active_extent
     from flagmega.codegen.triton.renderers.common import (
         _buffer,
+        _logical_dimensions,
         _next_power_of_two,
         _pointer,
         _scalar_last_axis_domain,
-        _static_shape,
+        dense_token_abi,
     )
     from flagmega.codegen.triton.renderers.distributed.boxing import _canonical_writer_active
 
@@ -45,8 +46,10 @@ def hyper_inject_call(raw):
     result = _buffer(raw, "outputs", "result")
     result_abi = result["abi"]
     value_abi = value["abi"]
-    tokens, gates = dense_row_abi(injection["abi"], "float32")
-    value_tokens, width = _static_shape(value_abi, "logical_shape")
+    tokens, gates = dense_token_abi(injection["abi"], "float32")
+    value_rows, value_width = _logical_dimensions(value_abi)
+    value_tokens = value_rows.fixed_value if value_rows.is_fixed else emit_active_extent(value_abi, 0)
+    width = value_width.fixed_value
     width *= int(value_abi.get("scalar_lane_count", 1))
     source = _scalar_last_axis_domain(streams["abi"], "lane", owner="HyperInject streams", row_coordinate="token")
     output = _scalar_last_axis_domain(result_abi, "lane", owner="HyperInject output", row_coordinate="token")
@@ -64,6 +67,8 @@ def hyper_inject_call(raw):
            (("streams", streams), ("value", value), ("injection", injection), ("result", result))},
         "tokens": tokens, "gates": gates, "width": width, "local_width": output["capacity"],
         "tile": ascend_tile, "full_tile": tile,
+        "batched_grid": raw["parameters"].get("task_mapping") is not None and not ascend and tokens != 1,
+        "tiles_per_token": (output["capacity"] + tile - 1) // tile,
         "global_lane": output["global_scalar"], "active": output["active"],
         "stream_offset": source["offset"], "value_offset": contribution["offset"], "result_offset": output["offset"],
         "writer_active": _canonical_writer_active(result_abi),

@@ -36,7 +36,7 @@ verifies the segment it reads.
 ## Explicit placement
 
 ```sh
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
   --target nvidia-sm90 --placement cyx=4x8x16/cbb \
   --emit-executable --output "$WORK_DIR/artifact"
 ```

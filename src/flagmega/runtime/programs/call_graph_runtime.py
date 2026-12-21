@@ -12,14 +12,21 @@ from pathlib import Path
 from threading import RLock
 from typing import NamedTuple
 
-from flagmega.abi.package.runtime_binding import DEVICE_CONTEXT_ABI, DEVICE_CONTEXT_ARGUMENTS, DEVICE_CONTEXT_HANDLES
+from flagmega.abi.package.runtime_binding import (
+    DEVICE_CONTEXT_ABI,
+    DEVICE_CONTEXT_ARGUMENTS,
+    DEVICE_CONTEXT_HANDLES,
+    runtime_dimension_arguments,
+)
 from flagmega.artifacts.rdata import read_rdata_index, verify_rdata
 from flagmega.errors import ArtifactError, IRVerificationError, RuntimeContractError
-from flagmega.ir import VectorType, verify_buffer_plan
+from flagmega.ir import RefType, VectorType, verify_buffer_plan
+from flagmega.ir.types.dim_expr import Dimension
 from flagmega.runtime.core.device_backend import device_namespace
 from flagmega.runtime.core.lifecycle import RuntimeModule, RuntimeState
 from flagmega.runtime.core.scalar import validate_scalar_argument
-from flagmega.runtime.entries.tensor_abi import _resolve_runtime_device, _runtime_chip_index, _torch
+from flagmega.runtime.entries.shape_unification import evaluate_external_shape, resolve_runtime_dims
+from flagmega.runtime.entries.tensor_abi import _bind_ref_buffers, _resolve_runtime_device, _runtime_chip_index, _torch
 from flagmega.runtime.entries.tensor_descriptor import TensorDescriptorCache
 from flagmega.runtime.hal import builtin_device_hal
 from flagmega.runtime.hal.base import DeviceHal
@@ -34,6 +41,8 @@ class _CapturedCallGraph(NamedTuple):
     graph: object
     bindings: tuple[object, ...]
     stream: object
+    pre_graph: object = None
+    post_graph: object = None
 
 
 class BaseCallGraphRuntime(RuntimeModule):
@@ -42,9 +51,10 @@ class BaseCallGraphRuntime(RuntimeModule):
     _counter_slots = 0
     _counter_argument_names = ()
     _counter_values = None
+    _trust_verified = False
 
     def __init__(self, artifact: Path, manifest: dict[str, object], ir_module, *,
-                 hal: DeviceHal | None = None, package_descriptor=None) -> None:
+                 hal: DeviceHal | None = None, package_descriptor=None, trust_verified: bool = False) -> None:
         super().__init__()
         self.artifact = artifact
         self.manifest = manifest
@@ -52,11 +62,17 @@ class BaseCallGraphRuntime(RuntimeModule):
         self.codegen = manifest["codegen"]
         self.hal = hal or builtin_device_hal(str(manifest.get("target") or ""))
         self.package_descriptor = package_descriptor
+        self._trust_verified = bool(trust_verified)
         self._diagnostic_resources = None
         binding = self.codegen.get("runtime_binding")
         if not isinstance(binding, Mapping):
             raise ArtifactError("TIR call-graph artifact has no runtime binding.")
         self.runtime_binding = binding
+        self._runtime_dim_names = runtime_dimension_arguments(binding)
+        self._external_shapes = tuple(
+            (edge, tuple(Dimension.from_data(axis) for axis in edge["logical_shape"]))
+            for edge in binding.get("external_dim_bindings", ())
+        )
         self.buffer_plan = verify_buffer_plan(ir_module)
         self._expert_bank = self.buffer_plan.expert_bank if ir_module.metadata.get("expert_bank") is not None else None
         if self._expert_bank is not None:
@@ -64,11 +80,15 @@ class BaseCallGraphRuntime(RuntimeModule):
             from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
             from flagmega.abi.programs.contracts import KERNEL_PROGRAM_STRUCTURED_SCHEMA
 
-            expected = describe_function_runtime_binding(ir_module)
             bank_schemas = {"flagmega.kernel-programs/v4-functions", "flagmega.kernel-programs/v7-mesh-dag"}
             if self._expert_bank.nvfp4 is not None:
                 bank_schemas = {KERNEL_PROGRAM_STRUCTURED_SCHEMA}
-            if (plain_package_value(expected) != plain_package_value(binding)
+            binding_mismatch = (
+                False
+                if self._trust_verified
+                else plain_package_value(describe_function_runtime_binding(ir_module)) != plain_package_value(binding)
+            )
+            if (binding_mismatch
                     or self.codegen.get("kernel_program_schema") not in bank_schemas
                     or self.codegen.get("distributed_device_dptr")
                     or self.codegen.get("device_window_storage") is not None):
@@ -112,6 +132,8 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._tensor_descriptors = TensorDescriptorCache()
         self._function_offset_values = ()
         self.prepare_count = 0
+        self.graph_replay_count = 0
+        self._fixed_graph_stream = None
 
         arguments = tuple(binding.get("arguments", ()))
         pools = tuple(binding.get("pools", ()))
@@ -169,6 +191,7 @@ class BaseCallGraphRuntime(RuntimeModule):
             *self._counter_argument_names,
             *descriptor_names,
             *(spec["name"] for spec in self._function_offset_specs),
+            *self._runtime_dim_names.values(),
         )
         codegen_signature = tuple(
             str(value) for value in self.codegen.get(
@@ -193,6 +216,7 @@ class BaseCallGraphRuntime(RuntimeModule):
                 descriptor_base + index
                 for index in self._dynamic_descriptor_indices
             ),
+            *range(len(expected_codegen_signature) - len(self._runtime_dim_names), len(expected_codegen_signature)),
         )
         dynamic = tuple(
             int(value)
@@ -212,6 +236,33 @@ class BaseCallGraphRuntime(RuntimeModule):
     def external_arguments(self) -> tuple[Mapping[str, object], ...]:
         return tuple(self.runtime_binding["arguments"])
 
+    def bind_inputs(self, inputs: Mapping[str, object]) -> tuple[object, ...]:
+        """Expand named entry tensors and bound state objects into the flat input ABI."""
+        bound_states = {}
+        arguments = []
+        for edge in self.external_arguments:
+            if edge["role"] != "parameter":
+                continue
+            node = self.ir_module.node_map[edge["value"]]
+            name = node.attrs.get("name", node.id)
+            if name not in inputs:
+                raise RuntimeContractError(f"Missing entry input {name!r}.")
+            value = inputs[name]
+            if isinstance(node.type, RefType):
+                if node.id not in bound_states:
+                    config = getattr(value, "config", None)
+                    if getattr(config, "ref_type", None) != node.type or not hasattr(value, "tensor_fields"):
+                        raise RuntimeContractError(f"Entry state {name!r} must match the compiled reference type.")
+                    fields = value.tensor_fields()
+                    buffers = tuple(dict(self.buffer_plan.function_map[self.ir_module.entry].parameters)[node.id])
+                    bound_states[node.id] = _bind_ref_buffers(node.type, buffers, fields)
+                value = bound_states[node.id][edge["buffer"]]
+                if value is None:
+                    raise RuntimeContractError(
+                        f"Entry state {name!r} needs compact scheduler metadata from bind_batch.")
+            arguments.append(value)
+        return tuple(arguments)
+
     @property
     def prepare_arguments(self) -> tuple[Mapping[str, object], ...]:
         """The caller-owned values ``prepare`` takes positionally, in order.
@@ -230,27 +281,27 @@ class BaseCallGraphRuntime(RuntimeModule):
         The caller must order all users of shared scratch on the same stream
         and keep inputs and outputs disjoint from that scratch.
         """
-        if getattr(self, "_expert_bank", None) is None:
-            return self._load(device, shared_rdata=shared_rdata, workspace=workspace)
-        if workspace is not None:
+        if getattr(self, "_expert_bank", None) is not None and workspace is not None:
             raise RuntimeContractError("Expert bank execution requires a private workspace.")
-        with self._bank_lock:
-            if self.runtime_state is not RuntimeState.CREATED:
-                raise RuntimeContractError("Expert bank load requires a fresh runtime context.")
-            specs = self._kernel_launch_specs()
-            self._bank_launch_specs = specs
-            self._bank_external_writes = (
-                frozenset(index for spec in specs for index in spec["external_writes"])
-                if self._expert_bank.nvfp4 is None else self._structured_bank_external_writes()
-            )
-            try:
-                return self._load(device, shared_rdata=shared_rdata)
-            except BaseException:
-                self._release_resources()
-                raise
+        return self._load(device, shared_rdata=shared_rdata, workspace=workspace)
 
     def load_with_shared_rdata(self, device, shared_rdata):
         return self.load(device, shared_rdata=shared_rdata)
+
+    @property
+    def captured_graph_count(self) -> int:
+        return len(self._step_graphs)
+
+    def memory_pool(self, name):
+        """Return the bound device byte view for a published runtime pool."""
+        self._require_loaded()
+        return self._pool_values[name]
+
+    def _load_bucket_pools(self, device, *, shared_rdata, workspace_pools, graph_stream=None,
+                           shared_expert_bank=None):
+        self._fixed_graph_stream = graph_stream
+        return self._load(device, shared_rdata=shared_rdata, workspace_pools=workspace_pools,
+                          shared_expert_bank=shared_expert_bank)
 
     def _structured_bank_external_writes(self):
         from flagmega.ir.bufferization.access_analysis import _node_accesses
@@ -268,7 +319,25 @@ class BaseCallGraphRuntime(RuntimeModule):
                          if str(plan.buffer_map[binding["buffer"]].physical_id) in written)
 
 
-    def _load(self, device, *, shared_rdata, workspace=None):
+    def _load(self, device, *, shared_rdata, workspace=None, workspace_pools=None, shared_expert_bank=None):
+        if getattr(self, "_expert_bank", None) is None:
+            return self._load_pools(device, shared_rdata, workspace, workspace_pools, shared_expert_bank)
+        with self._bank_lock:
+            if self.runtime_state is not RuntimeState.CREATED:
+                raise RuntimeContractError("Expert bank load requires a fresh runtime context.")
+            specs = self._kernel_launch_specs()
+            self._bank_launch_specs = specs
+            self._bank_external_writes = (
+                frozenset(index for spec in specs for index in spec["external_writes"])
+                if self._expert_bank.nvfp4 is None else self._structured_bank_external_writes()
+            )
+            try:
+                return self._load_pools(device, shared_rdata, workspace, workspace_pools, shared_expert_bank)
+            except BaseException:
+                self._release_resources()
+                raise
+
+    def _load_pools(self, device, shared_rdata, workspace, workspace_pools, shared_expert_bank):
         torch = _torch()
         target = str(self.manifest.get("target") or "")
         hal = self._device_hal
@@ -310,6 +379,13 @@ class BaseCallGraphRuntime(RuntimeModule):
             or sum(pool["storage"] == "workspace" for pool in self.runtime_binding["pools"]) != 1
         ):
             raise RuntimeContractError("Shared workspace requires one ordinary invocation scratch pool.")
+        if workspace_pools is not None and (
+            self._needs_device_dptr or window_storage is not None or persistent is not None
+            or self.codegen.get("continuous_stream_contract") or min_workspace_bytes > 0 or zeroed_spaces
+            or set(workspace_pools) != {pool["name"] for pool in self.runtime_binding["pools"]
+                                        if pool["storage"] != "rdata" and pool.get("expert_bank") is None}
+        ):
+            raise RuntimeContractError("Multi-bucket workspace requires ordinary invocation scratch pools.")
         for pool in self.runtime_binding["pools"]:
             if getattr(self, "_expert_bank", None) is not None and pool.get("expert_bank") is not None:
                 continue
@@ -330,6 +406,12 @@ class BaseCallGraphRuntime(RuntimeModule):
             )
             if packet_lut:
                 nbytes = max(nbytes, 8192)
+            if workspace_pools is not None and storage != "rdata":
+                tensor = workspace_pools[name]
+                if packet_lut or tensor.numel() != nbytes:
+                    raise RuntimeContractError(f"Shared workspace pool {name!r} differs from its runtime binding.")
+                pools[name] = tensor
+                continue
             self._allocate_bound_pool(
                 storage,
                 workspace,
@@ -353,18 +435,7 @@ class BaseCallGraphRuntime(RuntimeModule):
                 "this artifact does not allocate."
             )
         if getattr(self, "_expert_bank", None) is not None:
-            from flagmega.runtime.memory.source_rdata import load_expert_bank
-
-            dynamic_cache = any(spec.get("expert_cache_phase") == "plan"
-                                for spec in self.codegen.get("kernels", ()))
-            values, self._bank_mapping = load_expert_bank(
-                self.artifact, self.manifest["expert_bank"], self._expert_bank, device=device,
-                dynamic_cache=dynamic_cache,
-                extra_resident_experts=self.ir_module.metadata.get("nvfp4_extra_resident_experts"),
-                dynamic_slots=self.ir_module.metadata.get("nvfp4_dynamic_slots"),
-                victim_layers=self.ir_module.metadata.get("nvfp4_cache_victims"))
-            pools.update({pool["name"]: values[pool["storage"]] for pool in self.runtime_binding["pools"]
-                          if pool.get("expert_bank") is not None})
+            pools.update(self._load_bank_pools(device, shared_expert_bank))
         self._pool_values = pools
         self._counter_values = (
             torch.zeros((self._counter_slots,), dtype=torch.int64, device=device)
@@ -372,6 +443,48 @@ class BaseCallGraphRuntime(RuntimeModule):
         )
         self._mark_loaded(device)
         return self
+
+    def _load_bank_pools(self, device, shared_expert_bank):
+        from flagmega.runtime.memory.source_rdata import load_expert_bank
+
+        dynamic_cache = any(spec.get("expert_cache_phase") == "plan"
+                            for spec in self.codegen.get("kernels", ()))
+        values = shared_expert_bank
+        if values is None or not values:
+            kv_reserve_bytes = 0
+            paged_cfg = getattr(self, "_paged_config", None)
+            index_cfg = getattr(self, "_index_config", None)
+            if paged_cfg is not None and index_cfg is not None and paged_cfg.max_sequence_length > 16384:
+                from math import prod
+
+                torch = _torch()
+                p_bytes = prod(paged_cfg.storage_shape) * getattr(torch, paged_cfg.cache_dtype.value).itemsize
+                i_bytes = prod(index_cfg.storage_shape) * getattr(torch, index_cfg.cache_dtype.value).itemsize
+                kv_reserve_bytes = -(-p_bytes // 256) * 256 + -(-i_bytes // 256) * 256
+            extra_borrow = int(getattr(self, "_extra_borrow_bytes", 0) or 0)
+            if extra_borrow > 0:
+                kv_reserve_bytes += -(-extra_borrow // 256) * 256
+            bank_kwargs = {
+                "device": device,
+                "dynamic_cache": dynamic_cache,
+                "extra_resident_experts": self.ir_module.metadata.get("nvfp4_extra_resident_experts"),
+                "dynamic_slots": self.ir_module.metadata.get("nvfp4_dynamic_slots"),
+                "victim_layers": self.ir_module.metadata.get("nvfp4_cache_victims"),
+                "kv_reserve_bytes": kv_reserve_bytes,
+                "profile_path": os.environ.get("FLAGMEGA_EXPERT_PROFILE"),
+                "verify_images": not self._trust_verified,
+            }
+            headroom_override = getattr(self, "_bank_headroom_bytes", None)
+            if headroom_override is not None:
+                bank_kwargs["headroom_bytes"] = int(headroom_override)
+            values, self._bank_mapping = load_expert_bank(
+                self.artifact, self.manifest["expert_bank"], self._expert_bank, **bank_kwargs,
+            )
+            if shared_expert_bank is not None:
+                shared_expert_bank.update(values)
+        self._tail_borrow = values.get("_tail_borrow")
+        return {pool["name"]: values[pool["storage"]] for pool in self.runtime_binding["pools"]
+                if pool.get("expert_bank") is not None}
 
     def _allocate_bound_pool(
         self,
@@ -450,6 +563,10 @@ class BaseCallGraphRuntime(RuntimeModule):
         return self
 
     def run_into(self, *external_arguments, stream=None) -> None:
+        if self._runtime_dim_names and not self.prepared:
+            with self._step_graph_lock:
+                if not self.prepared:
+                    self._prepare_external(external_arguments)
         self._launch_external(tuple(external_arguments), stream=stream)
 
     def diagnostic_workspace(self, *, clone: bool = False) -> dict[str, object]:
@@ -627,14 +744,39 @@ class BaseCallGraphRuntime(RuntimeModule):
                     self._seen_step_graph_keys.popitem(last=False)
                 return True
             descriptors = self._materialize_dynamic_tensor_descriptors(arguments)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                self._enqueue_external(arguments, stream=stream.cuda_stream, dynamic_descriptors=descriptors)
-            self._step_graphs[key] = _CapturedCallGraph(graph, (*arguments, *descriptors), stream)
+            split_plan = getattr(self, "_bank_graph_split_plan", None)
+            if split_plan is not None:
+                pre_indices, post_indices = split_plan
+                pre_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(pre_graph, stream=stream):
+                    self._enqueue_external(
+                        arguments, stream=stream.cuda_stream, dynamic_descriptors=descriptors,
+                        kernel_indices=pre_indices,
+                    )
+                post_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(post_graph, stream=stream):
+                    self._enqueue_external(
+                        arguments, stream=stream.cuda_stream, dynamic_descriptors=descriptors,
+                        kernel_indices=post_indices,
+                    )
+                graph = None
+            else:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    self._enqueue_external(arguments, stream=stream.cuda_stream, dynamic_descriptors=descriptors)
+                pre_graph = post_graph = None
+            entry = _CapturedCallGraph(
+                graph, (*arguments, *descriptors), stream, pre_graph=pre_graph, post_graph=post_graph,
+            )
+            self._step_graphs[key] = entry
             del self._seen_step_graph_keys[key]
         else:
-            graph = cached.graph
-        self._replay_cached_bank_graph(key, graph)
+            entry = cached
+        if entry.graph is not None:
+            self._replay_cached_bank_graph(key, entry.graph)
+        else:
+            self._replay_cached_bank_graph(key, entry.pre_graph)
+            entry.post_graph.replay()
         return True
 
 
@@ -694,11 +836,12 @@ class BaseCallGraphRuntime(RuntimeModule):
                             self._seen_step_graph_keys.popitem(last=False)
                         return True
                     if self._step_graph_stream is None:
-                        self._step_graph_stream = torch.cuda.Stream(device=self._device)
+                        self._step_graph_stream = self._fixed_graph_stream or torch.cuda.Stream(device=self._device)
                     capture = self._step_graph_stream
                     with torch.cuda.stream(caller):
                         descriptors = self._materialize_dynamic_tensor_descriptors(arguments)
-                    capture.wait_stream(caller)
+                    if capture.cuda_stream != caller.cuda_stream:
+                        capture.wait_stream(caller)
                     graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(graph, stream=capture):
                         self._enqueue_external(arguments, stream=capture.cuda_stream, dynamic_descriptors=descriptors)
@@ -715,17 +858,24 @@ class BaseCallGraphRuntime(RuntimeModule):
                     self._step_graphs.popitem(last=False)
                 with torch.cuda.stream(caller):
                     graph.replay()
+                self.graph_replay_count += 1
                 self._step_graph_last_stream = caller
             return True
 
     def _enqueue_external(
-        self, external_arguments: tuple[object, ...], *, stream=None, dynamic_descriptors=None
+        self, external_arguments: tuple[object, ...], *, stream=None, dynamic_descriptors=None,
+        kernel_indices=None,
     ) -> None:
         self._require_prepared()
         if self._prepared is None:
             raise RuntimeContractError("Artifact must be prepared before launch.")
-        if getattr(self, "_expert_bank", None) is None:
+        # Expert-bank launches already validated their bindings before taking
+        # the bank stream. Recover the runtime sizes needed by dynamic grids.
+        runtime_dims = (
             self._validate_external_arguments(external_arguments)
+            if getattr(self, "_expert_bank", None) is None
+            else self._runtime_dims_for_arguments(external_arguments)
+        )
         if dynamic_descriptors is None:
             dynamic_descriptors = self._materialize_dynamic_tensor_descriptors(external_arguments)
             if dynamic_descriptors:
@@ -738,7 +888,10 @@ class BaseCallGraphRuntime(RuntimeModule):
                         if not isinstance(caller, torch.cuda.Stream):
                             caller = torch.cuda.ExternalStream(caller, device=self._device)
                         descriptor.record_stream(caller)
-        self._launch_prepared(external_arguments, stream=stream, dynamic_descriptors=dynamic_descriptors)
+        options = {"runtime_dims": runtime_dims} if runtime_dims else {}
+        if kernel_indices is not None:
+            options["kernel_indices"] = kernel_indices
+        self._launch_prepared(external_arguments, stream=stream, dynamic_descriptors=dynamic_descriptors, **options)
 
     @contextmanager
     def _bank_submission(self, stream, *, skip_idle_wait=False):
@@ -816,9 +969,25 @@ class BaseCallGraphRuntime(RuntimeModule):
             sources,
         )
 
+    def _resolve_runtime_dims(self, bound_tensors_by_arg) -> dict[str, int]:
+        return resolve_runtime_dims(
+            ((edge, shape, self.buffer_plan.buffer_map[edge["buffer"]].dtype)
+             for edge, shape in self._external_shapes),
+            bound_tensors_by_arg,
+            {symbol: self.runtime_binding["dim_bounds"][symbol] for symbol in self._runtime_dim_names},
+        )
+
+    def _runtime_dims_for_arguments(self, external_arguments):
+        if not self._runtime_dim_names:
+            return {}
+        return self._resolve_runtime_dims({
+            arg["name"]: value for arg, value in zip(self.external_arguments, external_arguments, strict=True)
+            if arg.get("runtime_value_kind") != "scalar"
+        })
+
     def _validate_external_arguments(
         self, external_arguments: tuple[object, ...]
-    ) -> None:
+    ) -> dict[str, int]:
         if len(external_arguments) != len(self.external_arguments):
             raise RuntimeContractError(
                 f"TIR entry expects {len(self.external_arguments)} external "
@@ -844,7 +1013,25 @@ class BaseCallGraphRuntime(RuntimeModule):
                 buffer = self.buffer_plan.buffer_map[descriptor["buffer"]]
                 dtype = buffer.dtype.elem_type if isinstance(buffer.dtype, VectorType) else buffer.dtype
                 extent = buffer.physical_access_span.nbytes
-                if value.dtype != getattr(torch, dtype.value) or value.numel() * value.element_size() < extent:
+                supplied = value.numel() * value.element_size()
+                # Dynamic arguments are dense active prefixes; elastic paged KV
+                # pools also allocate an active block prefix [1..num_blocks].
+                elastic_kv = (
+                    len(buffer.shape) == 6
+                    and all(isinstance(d, int) for d in buffer.shape)
+                    and value.ndim in (6, 7)
+                    and 1 <= value.shape[0] <= buffer.shape[0]
+                    and (
+                        tuple(value.shape[1:]) == tuple(buffer.shape[1:])
+                        or (
+                            isinstance(buffer.dtype, VectorType)
+                            and tuple(value.shape[1:-1]) == tuple(buffer.shape[1:])
+                        )
+                    )
+                )
+                if self._runtime_dim_names or elastic_kv:
+                    extent = min(extent, supplied)
+                if value.dtype != getattr(torch, dtype.value) or supplied < extent:
                     raise RuntimeContractError(
                         f"Expert bank external buffer {buffer.id!r} has an invalid dtype or extent."
                     )
@@ -859,6 +1046,7 @@ class BaseCallGraphRuntime(RuntimeModule):
                 end = max(end, limit)
                 if writable:
                     write_end = limit
+        return self._runtime_dims_for_arguments(external_arguments)
 
     def _load_rdata(self, torch, device: str, expected_nbytes: int, *, shared_rdata=None):
         if shared_rdata is not None and self._has_readonly_device_layout():
@@ -872,18 +1060,26 @@ class BaseCallGraphRuntime(RuntimeModule):
         # digest to here (see ``verify_rdata(verify_image_bytes=...)``) precisely
         # so the image is hashed once per process rather than once per layer that
         # inspects the artifact, and scoped to the one segment this chip maps.
+        if shared_rdata is not None:
+            from flagmega.runtime.memory.shared_readonly import SharedReadonlyPool
+
+            if not isinstance(shared_rdata, SharedReadonlyPool):
+                raise ArtifactError("Shared readonly storage requires a SharedReadonlyPool proof owner.")
+            full_image = shared_rdata._bind_artifact_tensor(self.artifact, device, expected_nbytes)
+            if full_image is not None:
+                return full_image
         assets = self.artifact / "assets"
         published = read_rdata_index(assets)
         chip = _runtime_chip_index(int(published.get("chip_count", 1)))
-        # An index predating per-segment digests can only be verified whole, so
-        # the scope follows what the image actually publishes.
-        scope = chip if (isinstance(published.get("segment_sha256"), list)
-                         or published.get("digest_kind") == "sha256-source-layout/v1") else None
-        index = verify_rdata(assets, module=self.ir_module, segment=scope, reuse_source_proofs=True)
+        if self._trust_verified:
+            index = verify_rdata(assets, module=None, verify_image_bytes=False)
+        else:
+            # An index predating per-segment digests can only be verified whole, so
+            # the scope follows what the image actually publishes.
+            scope = chip if (isinstance(published.get("segment_sha256"), list)
+                             or published.get("digest_kind") == "sha256-source-layout/v1") else None
+            index = verify_rdata(assets, module=self.ir_module, segment=scope, reuse_source_proofs=True)
         if shared_rdata is not None:
-            from flagmega.runtime.memory.shared_readonly import SharedReadonlyPool
-            if not isinstance(shared_rdata, SharedReadonlyPool):
-                raise ArtifactError("Shared readonly storage requires a SharedReadonlyPool proof owner.")
             return shared_rdata._bind_verified(assets, index, self.ir_module, chip=chip,
                                                device=device, expected_nbytes=expected_nbytes)
         if index.get("digest_kind") == "sha256-source-layout/v1":
@@ -910,6 +1106,7 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._clear_step_graphs()
         self._step_graph_compatible = False
         self._step_graph_stream = None
+        self._fixed_graph_stream = None
         if getattr(self, "_expert_bank", None) is not None:
             if self._device is not None:
                 _torch().cuda.synchronize(self._device)
@@ -929,6 +1126,10 @@ class BaseCallGraphRuntime(RuntimeModule):
             self._bank_gather_stream = None
             self._bank_gather_schedule = ()
             self._bank_launch_specs = None
+        self._tail_borrow = None
+        self._cold_stager = None
+        self._borrowed_cold_staging = None
+        self._expert_bank = None
         # ``_device_window`` is assigned before world-size validation and
         # window registration.  Treat that partially initialized state as a
         # live communicator too, so a failed prepare cannot leak FlagCX.
@@ -1019,12 +1220,38 @@ class BaseCallGraphRuntime(RuntimeModule):
         return self.ir_module.metadata.get("target_capability")
 
     def run(self, *external_arguments, stream=None):
-        """Submit the flattened ABI using caller-owned argument and output storage."""
-        self.run_into(*external_arguments, stream=stream)
+        """For dynamic entries, allocate and return the outputs when given inputs alone."""
+        if not self._runtime_dim_names or len(external_arguments) == len(self.external_arguments):
+            return self.run_into(*external_arguments, stream=stream)
+        inputs = tuple(arg for arg in self.external_arguments if arg["role"] == "parameter")
+        if len(inputs) != len(external_arguments):
+            raise RuntimeContractError(f"TIR entry expects {len(inputs)} inputs, got {len(external_arguments)}.")
+        self._require_loaded()
+        values = {arg["name"]: value for arg, value in zip(inputs, external_arguments, strict=True)}
+        dims = self._resolve_runtime_dims(values)
+        outputs = []
+        for arg in self.external_arguments:
+            if arg["role"] != "result":
+                continue
+            output = self._allocate_runtime_output(arg["name"], dims)
+            values[arg["name"]] = output
+            outputs.append(output)
+        self.run_into(*(values[arg["name"]] for arg in self.external_arguments), stream=stream)
+        return tuple(outputs)
+
+    def _allocate_runtime_output(self, name, dims):
+        edge, shape = next((edge, shape) for edge, shape in self._external_shapes if edge["name"] == name)
+        extents = evaluate_external_shape(edge, shape, dims)
+        dtype = self.buffer_plan.buffer_map[edge["buffer"]].dtype
+        if isinstance(dtype, VectorType):
+            extents += dtype.lanes
+            dtype = dtype.elem_type
+        torch = _torch()
+        return torch.empty(extents, dtype=getattr(torch, dtype.value), device=self._device)
 
     def _prepare_runtime_arguments(self, external_arguments):
         self._require_loaded()
-        self._validate_external_arguments(external_arguments)
+        dims = self._validate_external_arguments(external_arguments)
         # All caller-owned tensors (including adapter-created outputs and
         # state) must exist before FlagCX registers its symmetric window.
         # FlagCX's registration changes the CUDA allocation state and a later
@@ -1068,6 +1295,8 @@ class BaseCallGraphRuntime(RuntimeModule):
             self._counter_values.zero_()
             arguments = (*arguments, self._counter_values)
         arguments = (*arguments, *descriptors, *self._function_offset_values)
+        if dims:
+            arguments += tuple(dims[symbol] for symbol in self._runtime_dim_names)
         return arguments
 
     def _prepare_backend(self, external_arguments) -> None:

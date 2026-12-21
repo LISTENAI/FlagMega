@@ -6,7 +6,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% if call.mode == "local_partial_rms" %}
 {% if call.local_m != 1 %}
-    for add_stats_row in tl.range(0, {{ call.local_m }}):
+    for add_stats_row in tl.range(0, {{ call.active_m | default(call.local_m) }}):
 {% endif %}
 {% filter indent(4 if call.local_m != 1 else 0, first=True) %}
     add_stats_square_sum = tl.zeros(({{ call.tile }},), tl.float32)

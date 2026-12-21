@@ -1,12 +1,10 @@
 # Serving
 
-FlagMega ships a small standalone text-serving path. It is not vLLM and it does not run a
-Transformers model forward. It loads the tokenizer and config from the checkpoint and
-executes a full-vocabulary, single-token paged-attention artifact for both prompt ingestion
-and generation.
-
-That makes it useful for seeing the compiled artifact behave as a model, with honest
-per-response timings, without adding a serving framework to the dependency graph.
+FlagMega serves full-vocabulary text decoder artifacts directly. The chat CLI loads the
+tokenizer and config from the checkpoint and uses the weights packed into the artifact.
+Multi-bucket `flagmega.artifact/v3` executables support chunked prefill, single-token CUDA
+Graph decode, and continuous batching. Legacy single-token artifacts still serve prompts
+through the compiled causal token scan.
 
 ## Run
 
@@ -18,9 +16,21 @@ python -m flagmega.serving.chat_cli \
   --metrics-file .local/chat.jsonl
 ```
 
-The artifact must be an executable decode artifact for the model. The checkpoint supplies
-the tokenizer and configuration; it does not supply weights to the runtime, because the
-weights are already packed into the artifact.
+Compile and verify a multi-bucket executable for an RTX 5060 Ti with these commands.
+
+```sh
+flagmega compile --model "$CHECKPOINT" --full-model --target nvidia-sm120 \
+  --buckets 1,2-16,17-64 --max-num-seqs 8 --emit-executable --output "$ARTIFACT"
+flagmega artifact verify "$ARTIFACT"
+```
+
+With these intervals, the chat CLI consumes a prompt in chunks of up to 64 tokens. The
+runtime dispatches each actual chunk length to its matching bucket. A 20-token prompt
+uses `[17, 64]` with one selected logit row, and each subsequent decode step uses the
+`[1, 1]` CUDA Graph bucket on CUDA. An attention-only model reuses the exact cached
+prefix of the next turn and prefills its remaining suffix. Hybrid models replay the
+prompt to rebuild recurrent state. Use `--bucket decode` when compiling a single-token
+artifact.
 
 ## Flags
 
@@ -80,14 +90,38 @@ Two conventions matter when comparing numbers:
 The metrics file is JSONL, one record per response, so it can be appended across a session
 and analyzed without parsing stdout.
 
-## What this path is not
+## Continuous batching
 
-- It is not batched serving. Prefill is a compiled-token causal scan, not continuous
-  batching, and the graph is for a fixed token extent.
-- It does not import vLLM, Transformers' model classes, or a third-party inference engine.
-  `transformers` is only an optional extra for the tokenizer helper.
-- It does not promise cross-framework token equality. See
-  [Numerical contracts](../design/05-numerics-and-gates.md).
+Use `ContinuousBatchEngine` with a loaded Ragged text runtime to serve multiple token
+prompts from one host loop. Each step packs decode tokens first, then fits prefill
+chunks into the remaining budget. The runtime receives compact token and sequence
+metadata and computes logits only for sequences that emit in that step. A batch made
+entirely of intermediate prefill chunks selects one logit row to meet the artifact's
+lower bound and discards that row.
+
+```python
+from flagmega.runtime import load
+from flagmega.serving import ContinuousBatchEngine
+
+with load(artifact_path, device="cuda:0") as runtime:
+    engine = ContinuousBatchEngine(runtime, max_batched_tokens=64)
+    first = engine.submit(first_prompt_ids, max_new_tokens=32, on_token=print)
+    second = engine.submit(second_prompt_ids, max_new_tokens=16)
+    results = engine.run_until_complete()
+    print(results[first].token_ids, results[second].metrics)
+```
+
+`step()` runs one batch and returns the token IDs emitted by request ID. Queue further
+requests between steps, or use `generate_batch()` for a list of prompts with the same
+generation settings. Callbacks run synchronously. Set `chunk_size` to cap total tokens
+per step below the compiled token limit.
+
+The engine shares one KV pool and, where present, one recurrent state pool across
+requests. Attention-only models reuse full matching KV pages, with the final prompt
+token evaluated to produce logits. Recurrent models allocate a separate state slot per
+active request. `buckets_used` counts dispatches and `prefix_cache_hits` counts reused
+pages. Completed requests release their pages and recurrent slots. Cached pages are
+evicted as space is needed, and `reset()` clears requests and the prefix cache.
 
 ## A sane first session
 

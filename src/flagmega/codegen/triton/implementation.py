@@ -129,6 +129,23 @@ class TritonImplementation:
         object.__setattr__(self, "facts", facts)
         object.__setattr__(self, "shared_workspaces", shared_workspaces)
 
+    def prefill_task_work(self, node, module):
+        """Return independent work only for the SM120 single-sequence prefill ABI."""
+        if self.contract.get("prefill_op") != node.op:
+            return None
+        from flagmega.ir.types.distributed_inference import tensor_of
+
+        gdn = self.family in ("gdn_convolution", "gdn_recurrent")
+        first = module.node_map[node.inputs[int(self.family == "gdn_recurrent")]].type
+        tokens = tensor_of(first).shape[0]
+        if tokens.minimum is None or tokens.minimum < 2 or tokens.maximum is None or tokens.maximum > 8192:
+            return None
+        if gdn:
+            from flagmega.codegen.triton.candidates.recurrent.gdn import gdn_prefill_work
+            return gdn_prefill_work(node, module)
+        from flagmega.codegen.triton.candidates.attention.attention_primitives import attention_prefill_work
+        return attention_prefill_work(node, module)
+
     def matches_whole_head_domain(self, node, module) -> bool:
         if self.facts.get("whole_head_cta") is not True:
             return False
@@ -394,7 +411,7 @@ def _plan_fp32_router_logits(self, request):
     experts = result.shape[1].fixed_value
     weights = logical_type(request.input_types[1])
     rows_per_cta = (
-        4 if weights.dtype == DType.BFLOAT16 and experts % 4 == 0
+        4 if weights.dtype == DType.BFLOAT16 and experts >= 128 and experts % 4 == 0
         and weights.shape[-1].fixed_value % 256 == 0 and params["tile_k"] == 256 else 1
     )
     geometry = experts // rows_per_cta, params["num_warps"]
@@ -435,6 +452,7 @@ def _plan_weight_only_gemv(self, request):
             rows, width, value.shape[-1].fixed_value, owners,
             shape_tuning=params.get("int8_shape_tuning", False),
             reuse_rows=params.get("int8_reuse_rows", False),
+            block_k=semantic_attrs.get("weight_block_k", 128),
         )
         kind = "int8_gemv" if width < 32768 else "gemv"
     return geometry, kind
@@ -712,7 +730,7 @@ _TASK_LAUNCH_PLANNERS = {
         _plan_weight_only_gemv,
     ),
     "fp32_router_logits": (
-        lambda self, request: self.family == "fp32_router_logits",
+        lambda self, request: self.family == "fp32_router_logits" and self.variant == "row_k256_v1",
         _plan_fp32_router_logits,
     ),
     "q6_k_prepare": (

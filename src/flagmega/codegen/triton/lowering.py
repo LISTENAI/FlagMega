@@ -307,10 +307,15 @@ class TritonTirLoweringPolicy:
 
 def _lower_structural_node(node, nodes, inputs, module, distribution_adapters):
     if node.op in {"nn.gdn_state_slice", "tir.ref_slice"}:
+        from flagmega.ir.schemas.states.gdn import is_ragged_gdn_type
+
+        attrs = {"length": int(node.attrs.get("length", 1)), **node.attrs}
+        if node.op == "nn.gdn_state_slice" and is_ragged_gdn_type(node.type):
+            attrs["passthrough_fields"] = ("state_slots", "query_start_loc")
         # A reference view is address computation, never a compute
         # kernel or a fresh state allocation. Bufferize owns its spans.
         nodes.append(
-            replace(node, op="tir.ref_slice", inputs=inputs, attrs={"length": int(node.attrs.get("length", 1))},
+            replace(node, op="tir.ref_slice", inputs=inputs, attrs=attrs,
                     metadata={**node.metadata, "lowered_from": node.op}))
         return True
     if node.op in {"distributed.sharded_view", "distributed.boxing"}:

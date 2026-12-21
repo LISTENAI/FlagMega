@@ -162,7 +162,7 @@ def test_dense_gguf_imports_all_layers_with_exact_packed_storage(checkpoint, tmp
 
     from flagmega.importer.models.qwen3_5.dense import Qwen35DenseImporter
 
-    traced = Qwen35DenseImporter(source, num_tokens=6, _expose_hidden=True, _expose_gdn_trace=True).import_module()
+    traced = Qwen35DenseImporter(source, _fixed_tokens=6, _expose_hidden=True, _expose_gdn_trace=True).import_module()
     outputs = next(f.outputs for f in traced.functions if f.name == "main")
     for layer in range(3):
         for name, width in (("qkv", 768), ("input", 256)):
@@ -234,7 +234,7 @@ def test_mtp_kv_sync_imports_only_the_shifted_attention_path(tmp_path):
 
     for rows in range(1, 7):
         module = Qwen35MTPImporter(path, num_tokens=rows, kv_sync=True).import_module()
-        assert module.metadata["mode"] == "mtp-kv-sync"
+        assert module.metadata["mtp_kv_only"] is True
         main = next(f for f in module.functions if f.name == "main")
         assert main.parameters == ("input_ids", "hidden_input", "paged_state")
         assert len(main.outputs) == 2

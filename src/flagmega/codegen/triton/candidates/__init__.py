@@ -69,6 +69,7 @@ from .norm.normalization import (
 )
 from .norm.vectorized_add_norm_stats import VectorizedAddNormStatsCandidateProvider
 from .recurrent.delta_rule import DeltaRuleCandidateProvider
+from .recurrent.ple import PlePrefillCandidateProvider
 from .tensor.static_tensor import StaticTensorCandidateProvider
 from .tensor.tensor_transform import TensorTransformCandidateProvider
 
@@ -81,6 +82,8 @@ def default_triton_candidate_registry(
     from flagmega.codegen.triton.catalogs.matmul.platforms.nvidia.sm90.pdl_gemv import Sm90PdlGemvCandidateProvider
 
     registry = TritonCandidateProviderRegistry()
+    attention_primitives = AttentionPrimitiveSemanticTIRCandidateProvider()
+    attention_primitives.op_names -= PlePrefillCandidateProvider.op_names
     for provider in (
             ElementwiseCandidateProvider(),
             TensorTransformCandidateProvider(),
@@ -119,7 +122,8 @@ def default_triton_candidate_registry(
             PackedQKVSemanticTIRCandidateProvider(),
             PagedAttentionSplitSemanticTIRCandidateProvider(),
             OrdinaryPagedAttentionCandidateProvider(),
-            AttentionPrimitiveSemanticTIRCandidateProvider(),
+            attention_primitives,
+            PlePrefillCandidateProvider(),
             NvidiaMlaProjectionSemanticTIRCandidateProvider(),
             QKVRoPEWithCacheSemanticTIRCandidateProvider(),
             GatherReduceNormApplySemanticTIRCandidateProvider(),

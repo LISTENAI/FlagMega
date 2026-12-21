@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from itertools import combinations
-from math import prod
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir import (
@@ -22,6 +21,7 @@ from flagmega.ir.ops.nn.norm.gated_norm_apply import GatedNormApply
 from flagmega.ir.ops.nn.norm.norm_apply import NormApply
 from flagmega.ir.ops.nn.norm.norm_stats import NormStats
 from flagmega.ir.schemas.partial_materialization import can_materialize_sum_partial
+from flagmega.ir.types.dim_cost import shape_cost_elements
 from flagmega.ir.types.distributed_inference import tensor_of
 
 AddNormStats = get_definition("ftt.add_norm_stats")
@@ -51,7 +51,7 @@ class NormStatsCandidateProvider(DistributedCandidateProviderBase):
             except IRSchemaError:
                 continue
             assert isinstance(output_type, DistributedType)
-            factors = NormStats.cost_factors((input_node,), node.attrs, output_type)
+            factors = context.operation_cost_model.cost_factors(NormStats, (input_node,), node.attrs, output_type)
             results.append(DistributedCandidate(
                 distributed_candidate_id(
                     node.id, "norm_stats", output_type, (input_type,)
@@ -59,7 +59,7 @@ class NormStatsCandidateProvider(DistributedCandidateProviderBase):
                 output_type,
                 (input_type,),
                 (
-                    _local_elements(input_type)
+                    _local_elements(input_type, context.operation_cost_model.dim_bindings)
                     if factors is None
                     else context.operation_cost_model.get_latency(
                         factors, output_type
@@ -123,7 +123,7 @@ class NormApplyCandidateProvider(DistributedCandidateProviderBase):
                 output_type = NormApply.infer_type(inputs, node.attrs)
             except IRSchemaError:
                 continue
-            factors = NormApply.cost_factors(inputs, node.attrs, output_type)
+            factors = context.operation_cost_model.cost_factors(NormApply, inputs, node.attrs, output_type)
             results.append(DistributedCandidate(
                 distributed_candidate_id(
                     node.id,
@@ -134,7 +134,7 @@ class NormApplyCandidateProvider(DistributedCandidateProviderBase):
                 output_type,
                 tuple(item.type for item in inputs),
                 (
-                    _local_elements(input_type)
+                    _local_elements(input_type, context.operation_cost_model.dim_bindings)
                     if factors is None
                     else context.operation_cost_model.get_latency(
                         factors, output_type
@@ -208,7 +208,7 @@ class GatedNormApplyCandidateProvider(DistributedCandidateProviderBase):
                 output_type = GatedNormApply.infer_type(inputs, node.attrs)
             except IRSchemaError:
                 continue
-            factors = GatedNormApply.cost_factors(inputs, node.attrs, output_type)
+            factors = context.operation_cost_model.cost_factors(GatedNormApply, inputs, node.attrs, output_type)
             results.append(DistributedCandidate(
                 distributed_candidate_id(
                     node.id,
@@ -219,7 +219,7 @@ class GatedNormApplyCandidateProvider(DistributedCandidateProviderBase):
                 output_type,
                 tuple(item.type for item in inputs),
                 (
-                    _local_elements(input_type)
+                    _local_elements(input_type, context.operation_cost_model.dim_bindings)
                     if factors is None
                     else context.operation_cost_model.get_latency(
                         factors, output_type
@@ -354,11 +354,13 @@ class AddNormStatsCandidateProvider(DistributedCandidateProviderBase):
                     _typed_node("<combine_input>", input_type),
                     _typed_node("<combine_addend>", addend_type),
                 )
-                factors = AddNormStats.cost_factors(typed_inputs, node.attrs, output_type)
+                factors = context.operation_cost_model.cost_factors(AddNormStats, typed_inputs, node.attrs, output_type)
                 if factors is None:
-                    local_work = _type_local_elements(addend_type)
-                    communication = (_type_local_elements(input_type) if isinstance(input_type, DistributedType)
-                                     and input_type.partial is not None else 0)
+                    local_work = _type_local_elements(addend_type, context.operation_cost_model.dim_bindings)
+                    communication = (
+                        _type_local_elements(input_type, context.operation_cost_model.dim_bindings)
+                        if isinstance(input_type, DistributedType) and input_type.partial is not None else 0
+                    )
                     operation_cost = min(
                         local_work * (4 if node.attrs["use_mean"] else 3) + communication +
                         (context.reshard_cost_model.grid_synchronization_cost if input_type != addend_type else 0),
@@ -458,23 +460,17 @@ def _normalize_axis(axis: int, rank: int) -> int:
     return value
 
 
-def _local_elements(value: DistributedType) -> int:
-    tensor = local_tensor_type(value)
-    if any(not dimension.is_fixed for dimension in tensor.shape):
-        return 1 << 20
-    lanes = getattr(tensor.dtype, "lane_count", 1)
-    return min(prod(dimension.fixed_value for dimension in tensor.shape) * lanes, 2_000_000_000)
+def _local_elements(value: DistributedType, dim_bindings) -> int:
+    return _type_local_elements(value, dim_bindings)
 
 
-def _type_local_elements(value: IRType) -> int:
+def _type_local_elements(value: IRType, dim_bindings) -> int:
     tensor = local_tensor_type(value) if isinstance(value, DistributedType) else tensor_of(value)
-    if any(not dimension.is_fixed for dimension in tensor.shape):
+    elements = shape_cost_elements(tensor.shape, dim_bindings)
+    if elements is None:
         return 1 << 20
     lanes = getattr(tensor.dtype, "lane_count", 1)
-    return min(
-        prod(dimension.fixed_value for dimension in tensor.shape) * lanes,
-        2_000_000_000,
-    )
+    return min(elements * lanes, 2_000_000_000)
 
 
 __all__ = [

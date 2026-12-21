@@ -1,15 +1,22 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
-{% if call.family == "rms_norm_rope" %}
+{% if call.family == "rms_norm_rope" and call.variant in ("decode", "sm120_prefill") %}
+{% set prefill = call.variant == "sm120_prefill" %}
 {% set input_round_dtype = call.input_round_dtype | default(none) %}
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if prefill %}
+    task = tl.program_id(0)
+    token = task // {{ call.num_heads }}
+    head = task % {{ call.num_heads }}
+{% else %}
     head = _flagmega_task_index
+{% endif %}
     layout: tl.constexpr = tle.gpu.BlockEncoding([1], [32], [{{ num_warps }}], [0])
     dim = tle.gpu.set_layout(tl.arange(0, {{ call.padded_head_dim }}), layout)
     valid = dim < {{ call.head_dim }}
-    value = tl.load({{ call.value }} + head * {{ call.value_strides[-2] }} + dim * {{ call.value_strides[-1] }},
+    value = tl.load({{ call.value }}{% if prefill %} + token * {{ call.value_strides[0] }}{% endif %} + head * {{ call.value_strides[-2] }} + dim * {{ call.value_strides[-1] }},
                     valid, 0).to(tl.float32)
 {% if input_round_dtype %}
     value = value.to({{ input_round_dtype }}).to(tl.float32)
@@ -40,11 +47,12 @@ def {{ call.symbol }}({{ call.signature }}):
     first_half = dim < {{ call.rotary_dim // 2 }}
     partner_dim = tl.where(first_half, dim + {{ call.rotary_dim // 2 }}, dim - {{ call.rotary_dim // 2 }})
     partner = tl.load(scratch_base + partner_dim, rotary, 0)
-    cos = tl.load({{ call.cos }} + head * {{ call.cos_head_stride }} + dim * {{ call.cos_dim_stride }}, rotary, 0)
-    sin = tl.load({{ call.sin }} + head * {{ call.sin_head_stride }} + dim * {{ call.sin_dim_stride }}, rotary, 0)
+{% set table_dim = "(dim % " ~ (call.rotary_dim // 2) ~ ")" if call.compact_table else "dim" %}
+    cos = tl.load({{ call.cos }}{% if prefill %} + token * {{ call.cos_token_stride }}{% endif %} + head * {{ call.cos_head_stride }} + {{ table_dim }} * {{ call.cos_dim_stride }}, rotary, 0)
+    sin = tl.load({{ call.sin }}{% if prefill %} + token * {{ call.sin_token_stride }}{% endif %} + head * {{ call.sin_head_stride }} + {{ table_dim }} * {{ call.sin_dim_stride }}, rotary, 0)
     rotated = norm * cos.to(tl.float32) + tl.where(first_half, -partner, partner) * sin.to(tl.float32)
     _fm_output = tl.where(rotary, rotated, norm).to({{ call.rope_type }})
-    tl.store({{ call.result }} + head * {{ call.result_strides[-2] }} + dim * {{ call.result_strides[-1] }},
+    tl.store({{ call.result }}{% if prefill %} + token * {{ call.result_strides[0] }}{% endif %} + head * {{ call.result_strides[-2] }} + dim * {{ call.result_strides[-1] }},
              _fm_output, valid)
 {% endif %}
 {% endfor %}

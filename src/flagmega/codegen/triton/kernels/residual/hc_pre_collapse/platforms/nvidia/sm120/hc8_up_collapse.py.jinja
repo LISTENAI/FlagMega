@@ -1,0 +1,79 @@
+# flagmega-kernel: hc_pre_collapse/sm120_hc8_up_collapse platform=nvidia architecture=sm120
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "hc_pre_collapse" and call.variant == "sm120_hc8_up_collapse" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+    pid = tl.program_id(0)
+    tiles_n: tl.constexpr = {{ call.tiles_n }}
+    pid_m = pid // tiles_n
+    pid_n = pid % tiles_n
+    m = pid_m * {{ call.tile_m }} + tl.arange(0, {{ call.tile_m }})
+    m_ok = m < {{ call.tokens }}
+    n = pid_n * {{ call.tile_n }} + tl.arange(0, {{ call.tile_n }})
+    n_ok = n < {{ call.width }}
+    k32 = tl.arange(0, 32)
+{% if call.hc_count == 4 %}
+    l0 = tl.zeros(({{ call.tile_m }}, {{ call.tile_n }}), tl.float32)
+    l1 = tl.zeros(({{ call.tile_m }}, {{ call.tile_n }}), tl.float32)
+    l2 = tl.zeros(({{ call.tile_m }}, {{ call.tile_n }}), tl.float32)
+    l3 = tl.zeros(({{ call.tile_m }}, {{ call.tile_n }}), tl.float32)
+    w0 = n
+    w1 = {{ call.width }} + n
+    w2 = {{ 2 * call.width }} + n
+    w3 = {{ 3 * call.width }} + n
+    for g in range({{ call.rank // 32 }}):
+        hf = tl.load({{ call.head }} + m[:, None] * {{ call.rank }} + (g * 32 + k32[None, :]),
+                     mask=m_ok[:, None], other=0.0).to(tl.float32)
+        hsc = tl.maximum(tl.max(tl.abs(hf), axis=1) / 127.0, 1e-12)
+        hi = libdevice.rint(hf / hsc[:, None]).to(tl.int8)
+        c0 = tl.load({{ call.weight }} + w0[:, None] * {{ call.rank }} + (g * 32 + k32[None, :]),
+                     mask=n_ok[:, None], other=0).to(tl.int8, bitcast=True)
+        s0 = tl.load({{ call.scale }} + w0 * {{ call.rank // 32 }} + g,
+                     mask=n_ok, other=0.0).to(tl.float32)
+        l0 += tl.dot(hi, tl.trans(c0), out_dtype=tl.int32).to(tl.float32) * (hsc[:, None] * s0[None, :])
+        c1 = tl.load({{ call.weight }} + w1[:, None] * {{ call.rank }} + (g * 32 + k32[None, :]),
+                     mask=n_ok[:, None], other=0).to(tl.int8, bitcast=True)
+        s1 = tl.load({{ call.scale }} + w1 * {{ call.rank // 32 }} + g,
+                     mask=n_ok, other=0.0).to(tl.float32)
+        l1 += tl.dot(hi, tl.trans(c1), out_dtype=tl.int32).to(tl.float32) * (hsc[:, None] * s1[None, :])
+        c2 = tl.load({{ call.weight }} + w2[:, None] * {{ call.rank }} + (g * 32 + k32[None, :]),
+                     mask=n_ok[:, None], other=0).to(tl.int8, bitcast=True)
+        s2 = tl.load({{ call.scale }} + w2 * {{ call.rank // 32 }} + g,
+                     mask=n_ok, other=0.0).to(tl.float32)
+        l2 += tl.dot(hi, tl.trans(c2), out_dtype=tl.int32).to(tl.float32) * (hsc[:, None] * s2[None, :])
+        c3 = tl.load({{ call.weight }} + w3[:, None] * {{ call.rank }} + (g * 32 + k32[None, :]),
+                     mask=n_ok[:, None], other=0).to(tl.int8, bitcast=True)
+        s3 = tl.load({{ call.scale }} + w3 * {{ call.rank // 32 }} + g,
+                     mask=n_ok, other=0.0).to(tl.float32)
+        l3 += tl.dot(hi, tl.trans(c3), out_dtype=tl.int32).to(tl.float32) * (hsc[:, None] * s3[None, :])
+    nx0 = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w0[None, :],
+                  mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
+    nx1 = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w1[None, :],
+                  mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
+    nx2 = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w2[None, :],
+                  mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
+    nx3 = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w3[None, :],
+                  mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
+    accum = nx0 * tl.sigmoid(l0) + nx1 * tl.sigmoid(l1) + nx2 * tl.sigmoid(l2) + nx3 * tl.sigmoid(l3)
+{% else %}
+    accum = tl.zeros(({{ call.tile_m }}, {{ call.tile_n }}), tl.float32)
+    for s in range({{ call.hc_count }}):
+        w_row = s * {{ call.width }} + n
+        logit = tl.zeros(({{ call.tile_m }}, {{ call.tile_n }}), tl.float32)
+        for g in range({{ call.rank // 32 }}):
+            hf = tl.load({{ call.head }} + m[:, None] * {{ call.rank }} + (g * 32 + k32[None, :]),
+                         mask=m_ok[:, None], other=0.0).to(tl.float32)
+            hsc = tl.maximum(tl.max(tl.abs(hf), axis=1) / 127.0, 1e-12)
+            hi = libdevice.rint(hf / hsc[:, None]).to(tl.int8)
+            c = tl.load({{ call.weight }} + w_row[:, None] * {{ call.rank }} + (g * 32 + k32[None, :]),
+                        mask=n_ok[:, None], other=0).to(tl.int8, bitcast=True)
+            wsc = tl.load({{ call.scale }} + w_row * {{ call.rank // 32 }} + g,
+                          mask=n_ok, other=0.0).to(tl.float32)
+            logit += tl.dot(hi, tl.trans(c), out_dtype=tl.int32).to(tl.float32) * (hsc[:, None] * wsc[None, :])
+        nx = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w_row[None, :],
+                     mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
+        accum += nx * tl.sigmoid(logit)
+{% endif %}
+    tl.store({{ call.result }} + m[:, None] * {{ call.width }} + n[None, :],
+             accum * {{ call.stream_scale }}, mask=m_ok[:, None] & n_ok[None, :])
+{% endfor %}

@@ -24,10 +24,10 @@ CHECKPOINT_FILES = {
     "vae": "vae/qwen_image_2.1_vae_bf16.safetensors",
 }
 PHASES = {
-    "text_encoder_prefill": ("text", "prefill"),
-    "dit_cond_prefill": ("dit", "prefill"),
-    "dit_denoise_step": ("dit", "denoise-step"),
-    "vae_decode": ("vae", "vae-decode"),
+    "text_encoder_prefill": ("text", "main"),
+    "dit_cond_prefill": ("dit", "encode_condition"),
+    "dit_denoise_step": ("dit", "denoise_step"),
+    "vae_decode": ("vae", "main"),
 }
 
 
@@ -115,7 +115,8 @@ def emit_profile_input(path, artifact, workload, reference_path=None):
 
     with load(artifact) as runtime:
         metadata = runtime.manifest["metadata"]
-        _, image_rotary = rotary_dit(metadata["prefix_tokens"], metadata["latent_height"],
+        prefix_tokens = len(workload["token_ids"]) - workload["conditioning_start"]
+        _, image_rotary = rotary_dit(prefix_tokens, metadata["latent_height"],
                                      metadata["latent_width"], metadata["axes_dims_rope"])
         inputs = {
             "noisy_latent_tokens": latent_tokens(initial_noise(workload)).bfloat16(),
@@ -128,7 +129,7 @@ def emit_profile_input(path, artifact, workload, reference_path=None):
                 value = reference[name]
                 if not value.isfinite().all() or not value.flatten(1).ne(0).any(1).all():
                     raise ValueError(f"Expected finite, non-zero profile input for every layer of {name!r}.")
-                inputs[name] = value
+                inputs[name] = value.transpose(0, 1).contiguous() if metadata.get("model_entries") else value
         bundle = {}
         for slot in runtime.prepare_arguments:
             name = slot["buffer"]
@@ -154,7 +155,7 @@ def verify_suite(root):
     for name in PHASES:
         manifest = flagmega("artifact", "verify", root / name)["artifact"]
         if (manifest["target"] != TARGET or manifest["codegen_backend"] != "triton"
-                or manifest["status"] != "executable" or manifest["metadata"]["component"] != name
+                or manifest["status"] != "executable" or (manifest["metadata"].get("component") != name and manifest["entry"] != PHASES[name][1])
                 or manifest_digest(root / name) != suite["artifacts"][name]):
             raise ValueError(f"{name} disagrees with the verified suite manifest.")
     triton_cache(Path(suite["cache"]))
@@ -178,13 +179,13 @@ def build(args):
     ir_dir.mkdir(parents=True, exist_ok=True)
     hashes = {}
     rdata_bytes = {}
-    for phase, (component, mode) in PHASES.items():
+    for phase, (component, entry) in PHASES.items():
         count = text_tokens if component == "text" else prefix_tokens if component == "dit" else 1
         checkpoint = checkpoints[component]
         imported = ir_dir / f"{phase}.py"
         artifact = root / phase
-        flagmega("import", "--model", checkpoint, "--full-model", "--mode", mode, "--num-tokens", count,
-                 "--output", imported)
+        bucket = () if component == "vae" else ("--buckets", str(count))
+        flagmega("import", "--model", checkpoint, "--full-model", "--entry", entry, *bucket, "--output", imported)
         flagmega("verify", imported, "--expect-stage", "imported", "--expect-dialect", "high_level")
         flagmega("compile", "--input", imported, "--checkpoint", checkpoint, "--target", TARGET,
                  "--codegen-backend", "triton", "--emit-executable", "--rdata-cache-dir", cache / "rdata",
@@ -193,7 +194,7 @@ def build(args):
                  "--expect-dialect", "bufferized_tir")
         manifest = flagmega("artifact", "verify", artifact)["artifact"]
         if (manifest["target"] != TARGET or manifest["codegen_backend"] != "triton"
-                or manifest["status"] != "executable" or manifest["metadata"]["component"] != phase):
+                or manifest["status"] != "executable" or manifest["entry"] != entry):
             raise ValueError(f"{phase} disagrees with the expected executable target and component.")
         hashes[phase] = manifest_digest(artifact)
         rdata_bytes[phase] = manifest["rdata"]["nbytes"]

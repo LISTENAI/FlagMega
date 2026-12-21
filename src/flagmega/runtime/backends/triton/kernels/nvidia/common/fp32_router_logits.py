@@ -23,52 +23,46 @@ def router_row_k256(activation, weights, result, K: tl.constexpr, BLOCK_K: tl.co
         weights = tl.multiple_of(weights, _INPUT_ALIGNMENT)
     weights_row = weights + expert.to(tl.int64) * K
     lane_k = tl.arange(0, BLOCK_K)
-    accumulator = tl.full((), 0.0, tl.float32)
-    for start in tl.range(0, K, BLOCK_K):
+    accumulator = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for start in tl.range(0, K, BLOCK_K, loop_unroll_factor=4):
         if MASKED_K:
             mask = (start + lane_k) < K
             x = tl.load(activation + start + lane_k, mask, other=0.0)
-            w = tl.load(weights_row + start + lane_k, mask, other=0.0)
+            w = tl.load(weights_row + start + lane_k, mask, other=0.0, eviction_policy="evict_first")
         else:
             x = tl.load(activation + start + lane_k)
-            w = tl.load(weights_row + start + lane_k)
-        # An explicit non-FTZ, non-contractible round-to-nearest multiply
-        # preserves the old store/reload boundary, including subnormals.
+            w = tl.load(weights_row + start + lane_k, eviction_policy="evict_first")
+        # Inline PTX expects FP32 register contents. Convert BF16 weights
+        # before the non-FTZ multiply that preserves the store/reload rounding.
         products = tl.inline_asm_elementwise(
-            "mul.rn.f32 $0, $1, $2;", "=f,f,f", [x, w], dtype=tl.float32, is_pure=True, pack=1,
+            "mul.rn.f32 $0, $1, $2;", "=f,f,f", [x.to(tl.float32), w.to(tl.float32)],
+            dtype=tl.float32, is_pure=True, pack=1,
         )
-        accumulator += tl.sum(products, axis=0)
-    tl.store(result + expert, accumulator)
+        accumulator += products
+    tl.store(result + expert, tl.sum(accumulator, axis=0))
 
 
 _ROUTER_ROWS = tl.constexpr(
-    gpu.BlockEncoding([1, 1, 1, 1, 2], [1, 1, 1, 32, 1], [4, 1, 1, 1, 1], [4, 3, 2, 1, 0])
+    gpu.BlockEncoding([1, 8], [1, 32], [4, 1], [1, 0])
 )
 
 
 @triton.jit
 def router_four_rows_k256(activation, weights, result, K: tl.constexpr):
     tl.static_assert(num_warps() == 4 and K % 256 == 0)
-    row_layout: tl.constexpr = gpu.SlicedEncoding(1, gpu.SlicedEncoding(1, gpu.SlicedEncoding(
-        3, gpu.SlicedEncoding(4, _ROUTER_ROWS)
-    )))
+    row_layout: tl.constexpr = gpu.SlicedEncoding(1, _ROUTER_ROWS)
     expert = 4 * tl.program_id(0) + tl.arange(0, 4)
-    k = (128 * tl.arange(0, 2)[:, None, None, None] + 64 * tl.arange(0, 2)[None, :, None, None]
-         + 2 * tl.arange(0, 32)[None, None, :, None] + tl.arange(0, 2)[None, None, None, :])
-    address = gpu.set_layout(expert[:, None, None, None, None].to(tl.int64) * K + k[None, :, :, :, :],
-                             _ROUTER_ROWS)
+    k = tl.arange(0, 256)
+    address = gpu.set_layout(expert[:, None].to(tl.int64) * K + k[None, :], _ROUTER_ROWS)
     activation = tl.multiple_of(activation, _INPUT_ALIGNMENT)
     weights = tl.multiple_of(weights, _INPUT_ALIGNMENT)
-    accumulator = gpu.set_layout(tl.full((4,), 0.0, tl.float32), row_layout)
-    for start in tl.range(0, K, 256, loop_unroll_factor=2):
+    accumulator = gpu.set_layout(tl.zeros((4, 256), tl.float32), _ROUTER_ROWS)
+    for start in tl.range(0, K, 256, loop_unroll_factor=4):
         x = tl.load(activation + start + k).to(tl.float32)
-        w = tl.load(weights + start + address).to(tl.float32)
+        w = tl.load(weights + start + address, eviction_policy="evict_first").to(tl.float32)
         products = tl.inline_asm_elementwise(
-            "mul.rn.f32 $0, $1, $2;", "=f,f,f", [x[None, :, :, :, :], w],
+            "mul.rn.f32 $0, $1, $2;", "=f,f,f", [x[None, :], w],
             dtype=tl.float32, is_pure=True, pack=1,
         )
-        # Reduce pairs and lanes first. The two chunk axes then preserve
-        # the legacy cross-warp order (c0 + c2) + (c1 + c3).
-        chunks = tl.sum(tl.sum(products, 4), 3)
-        accumulator += tl.sum(tl.sum(chunks, 1), 1)
-    tl.store(result + gpu.set_layout(expert, row_layout), accumulator)
+        accumulator += products
+    tl.store(result + gpu.set_layout(expert, row_layout), tl.sum(accumulator, axis=1))

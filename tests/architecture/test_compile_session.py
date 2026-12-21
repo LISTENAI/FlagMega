@@ -48,4 +48,4 @@ def test_host_compiles_with_a_target_without_a_triton_catalog():
     with pytest.raises(AttributeError):
         compiler.target = Target()
     with pytest.raises(FrozenInstanceError):
-        contexts[1].module_profile.mode = "modified"
+        contexts[1].module_profile.token_dimension = ir.DimConst(2)

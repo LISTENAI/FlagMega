@@ -92,8 +92,9 @@ class RMSNormRoPE(OpDefinition):
             raise IRSchemaError("RMSNormRoPE operands must be floating point.")
         if any(item.rank != 1 or item.shape[0] != logical.shape[-1] for item in (weight, *bias)):
             raise IRSchemaError("RMSNormRoPE affine parameters must match the head dimension.")
-        if cosine.shape != sine.shape or cosine.shape[-1] != RoPE.rotary_extent(logical.shape[-1], attrs):
-            raise IRSchemaError("RMSNormRoPE tables must match the rotary dimension.")
+        rotary = RoPE.rotary_extent(logical.shape[-1], attrs)
+        if cosine.shape != sine.shape or rotary not in (cosine.shape[-1], cosine.shape[-1] * 2):
+            raise IRSchemaError("RMSNormRoPE tables must match the rotary dimension or its compact half.")
         if any(
             source != target and source.value != 1
             for source, target in zip(cosine.shape[:-1], logical.shape[:-1], strict=True)
@@ -140,6 +141,8 @@ class RMSNormRoPE(OpDefinition):
         if bias:
             norm += bias[0]
         extent = attrs.get("rotary_dim") or value.shape[-1]
+        if cos.shape[-1] * 2 == extent:
+            cos, sin = (np.concatenate((table, table), axis=-1) for table in (cos, sin))
         prefix = norm[..., :extent]
         first, second = np.split(prefix, 2, axis=-1)
         rotated = prefix * cos + np.concatenate((-second, first), axis=-1) * sin

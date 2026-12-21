@@ -87,6 +87,7 @@ class _RoutedStage(OpDefinition):
     const_evaluable = False
     result_memory_effects = (MemoryEffect.CHIP_WRITE,)
     result_alignment = 4
+    dynamic_tokens = False
 
     @classmethod
     def infer_type(cls, inputs, attrs):
@@ -103,9 +104,14 @@ class _RoutedStage(OpDefinition):
         for parameter, (dtype, pattern, _) in zip(cls.input_parameters, cls.operands, strict=True):
             value = logical_type(parameter.type_of(inputs))
             dimensions = getattr(value, "shape", ())
-            if len(dimensions) != len(pattern) or any(not d.is_fixed or d.fixed_value <= 0 for d in dimensions):
-                raise IRSchemaError(f"{cls.op_name} requires a positive static shape for {parameter.name}.")
-            shape = tuple(d.fixed_value for d in dimensions)
+            dynamic = cls.dynamic_tokens and parameter.name in {"ids", "scores", "hidden"}
+            if len(dimensions) != len(pattern) or any(
+                (not d.is_fixed or d.fixed_value <= 0) and not
+                (dynamic and axis == 0 and d.minimum is not None and d.maximum is not None)
+                for axis, d in enumerate(dimensions)
+            ):
+                raise IRSchemaError(f"{cls.op_name} requires a valid shape for {parameter.name}.")
+            shape = tuple(d.fixed_value if d.is_fixed else d for d in dimensions)
             if value != tensor_type(dtype, shape) or any(
                 fixed is not None and dim != fixed for dim, fixed in zip(shape, pattern, strict=True)
             ):
@@ -303,10 +309,43 @@ class RoutedExpertsCombine(_RoutedStage):
         return 1, parts[1]
 
 
+@op_definition("nn.routed_experts_nvfp4_grouped", namespace="nn", functional_name="routed_experts_nvfp4_grouped")
+class RoutedExpertsNVFP4Grouped(_RoutedStage):
+    resident_base = _read()
+    cold_mapped_base = _read()
+    layer_desc = _read()
+    expert_offsets = _read()
+    ids = _read()
+    scores = _read()
+    hidden = _read()
+    layer_id = attribute_parameter()
+    intermediate_dim = attribute_parameter()
+    preactivated = attribute_parameter(default=False)
+    operands = (ARENA, ARENA, LAYERS, OFFSETS, (DType.INT32, (None, None), 4),
+                (DType.FLOAT32, (None, None), 4), (DType.FLOAT32, (None, None), 4))
+    result_dtype = DType.FLOAT32
+    dynamic_tokens = True
+
+    @staticmethod
+    def result_shape(_resident, _cold, layers, offsets, ids, scores, hidden, *, layer_id,
+                     intermediate_dim, preactivated=False):
+        if type(preactivated) is not bool:
+            raise IRSchemaError("NVFP4 preactivated must be boolean.")
+        _route_shapes(layers, offsets, ids, layer_id)
+        _require_multiple(intermediate_dim, 128, "Grouped NVFP4 intermediate width")
+        _require_multiple(hidden[1], 128, "Grouped NVFP4 hidden width")
+        tokens = tensor_type(DType.INT32, (ids[0],)).shape[0]
+        if (ids != scores or ids[0] != hidden[0] or not 1 <= tokens.minimum <= tokens.maximum <= 8192
+                or offsets[1] > 256 or ids[1] > 8
+                or hidden[1] & (hidden[1] - 1) or intermediate_dim & (intermediate_dim - 1)):
+            raise IRSchemaError("Grouped NVFP4 requires matching token and route axes and power-of-two widths.")
+        return hidden
+
+
 ROUTED_STAGES = {
     stage.op_name: stage for stage in (
         RoutedExpertsHiddenQ8, RoutedExpertsGather, RoutedExpertsGateUp,
         RoutedExpertsSwiGLUQ8, RoutedExpertsDown, RoutedExpertsCombine,
-        RoutedExpertsNVFP4GateUp, RoutedExpertsNVFP4Down,
+        RoutedExpertsNVFP4GateUp, RoutedExpertsNVFP4Down, RoutedExpertsNVFP4Grouped,
     )
 }

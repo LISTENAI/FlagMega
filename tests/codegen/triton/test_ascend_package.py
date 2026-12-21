@@ -72,7 +72,7 @@ def test_ascend_generated_hybrid_gguf_package(tmp_path, capsys):
 
     shards, _, _ = build_split_checkpoint(tmp_path, finite_weights=True)
     path = tmp_path / "artifact"
-    assert main(["compile", "--model", str(shards[0]), "--full-model", "--mode", "decode-1",
+    assert main(["compile", "--model", str(shards[0]), "--full-model",
                  "--target", "ascend-910", "--emit-executable", "--no-rdata-cache",
                  "--output", str(path), "--json"]) == 0, capsys.readouterr()
     assert main(["artifact", "verify", str(path), "--json"]) == 0, capsys.readouterr()

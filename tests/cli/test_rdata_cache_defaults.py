@@ -76,7 +76,7 @@ def test_compile_accepts_a_safetensors_integrity_report(tmp_path):
 
 
 def test_cli_attaches_integrity_report_before_writing_artifact(monkeypatch):
-    module = SimpleNamespace(semantic_hash="source")
+    module = SimpleNamespace(semantic_hash="source", metadata={})
     checkpoint = object.__new__(DirectoryCheckpoint)
     attached = []
 

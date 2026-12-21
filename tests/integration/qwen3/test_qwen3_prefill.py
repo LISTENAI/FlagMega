@@ -16,34 +16,31 @@ from flagmega.codegen.triton.tir_package import describe_tir_package
 from flagmega.compiler import Compiler
 from flagmega.errors import ImporterError
 from flagmega.options import CompileOptions
-from flagmega.importer import import_qwen3_model
+from flagmega.importer import import_model
+from flagmega.ir import DimVar
+from flagmega.passes.core.shape_bucket import refine_shape_bucket
 
 from tests.integration.qwen3.helpers import full_checkpoint, full_checkpoint_wmma
 
 AMD_TARGETS = ("amd-gfx1100", "amd-gfx1201")
 
 
-def test_prefill_shapes_and_no_argmax_fusion():
-    decode = import_qwen3_model(full_checkpoint(num_hidden_layers=2))
-    prefill = import_qwen3_model(full_checkpoint(num_hidden_layers=2), execution_phase="prefill", num_tokens=8)
-
+def test_one_decoder_refines_token_and_logits_rows_independently():
+    module = import_model(full_checkpoint(num_hidden_layers=2), buckets=[("decode", 1, 1), ("prefill", 2, 8)],
+                          max_num_seqs=1)
+    decode = refine_shape_bucket(module, bucket="decode")
+    prefill = refine_shape_bucket(module, bucket="prefill")
     assert decode.node_map["input_ids"].type.shape[0].fixed_value == 1
-    assert prefill.node_map["input_ids"].type.shape[0].fixed_value == 8
-    # The decoder layers run over all 8 tokens, but only the last token's hidden
-    # is sliced out before the final norm + LM head (next-token prediction), so
-    # logits/lm_head are M=1 -- the 152K-vocab LM head is not paid per token.
-    assert any(node.id == "prefill_last_hidden" for node in prefill.nodes)
+    assert prefill.node_map["input_ids"].type.shape[0] == DimVar("tokens", 2, 8)
+    assert prefill.node_map["select_logits_hidden"].inputs[-1] == "logits_indices"
     assert prefill.node_map["logits"].type.shape[0].fixed_value == 1
     assert prefill.node_map["lm_head"].type.shape[0].fixed_value == 1
-    # Decode fuses lm_head with greedy-sample; prefill emits bare last-token
-    # logits with no sampler.
-    assert any(node.op == "nn.greedy_sample" for node in decode.nodes)
-    assert not any(node.op == "nn.greedy_sample" for node in prefill.nodes)
+    assert all(any(node.op == "nn.greedy_sample" for node in variant.nodes) for variant in (decode, prefill))
 
 
-def test_decode_requires_single_token():
+def test_invalid_token_capacity_is_rejected():
     with pytest.raises(ImporterError):
-        import_qwen3_model(full_checkpoint(num_hidden_layers=1), execution_phase="decode-1", num_tokens=4)
+        import_model(full_checkpoint(num_hidden_layers=1), max_batched_tokens=0)
 
 
 @pytest.mark.parametrize("target_name", AMD_TARGETS)
@@ -90,10 +87,9 @@ def test_prefill_full_lowering_completes(target_name, num_tokens):
     # norm-statistics epilogue existed this raised an IRVerificationError
     # ("No reviewed Triton TIR candidate ... ftt.gather_reduce_add_norm_apply"):
     # the fused combine's provider only offered a single decode row.
-    module = import_qwen3_model(
+    module = import_model(
         full_checkpoint_wmma(num_hidden_layers=2),
-        execution_phase="prefill",
-        num_tokens=num_tokens,
+        buckets=[("prefill", num_tokens, num_tokens)], max_num_seqs=1,
     )
     compiled = Compiler(CompileOptions(target=target_name)).compile(module)
     assert describe_tir_package(compiled.module)
@@ -105,10 +101,9 @@ def test_prefill_token_sharded_materialized_norm_stats():
     # result (partial=None) and the local RMS implementation must accept that
     # complete per-token statistic. Before the fix this raised a CodegenError
     # ("AddNormStats local_partial_rms requires an explicit Sum-partial ...").
-    module = import_qwen3_model(
+    module = import_model(
         full_checkpoint_wmma(num_hidden_layers=2),
-        execution_phase="prefill",
-        num_tokens=17,
+        buckets=[("prefill", 17, 17)], max_num_seqs=1,
     )
     compiled = Compiler(CompileOptions(target="amd-gfx1201")).compile(module)
     assert describe_tir_package(compiled.module)

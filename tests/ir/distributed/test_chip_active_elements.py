@@ -64,10 +64,19 @@ def test_busiest_chip_is_not_the_average_of_ragged_shards():
     assert max_chip_active_elements(value) == 4
 
 
-def test_dynamic_chip_traffic_is_unknown():
+def test_dynamic_chip_traffic_uses_bound_cost_point():
     value = fm.DistributedType(
         fm.tensor_type("float32", (fm.dim("tokens", minimum=1, maximum=16), )),
         (fm.SBP.split_block_cyclic((0, 1), 2), ),
         fm.Placement((4, 2), "cx", "cb"),
     )
+    assert max_chip_active_elements(value) == 4
+    assert max_chip_active_elements(value, dim_bindings={"tokens": 7}) == 4
+    assert max_chip_active_elements(value, dim_bindings={"tokens": 3}) == 3
+    assert max_chip_active_elements(value) == 4
+
+
+def test_unbounded_chip_traffic_is_unknown():
+    value = fm.DistributedType(fm.tensor_type("float32", (fm.DimVar("tokens", 1),)),
+                               (fm.SBP.broadcast(),), fm.Placement((4,), "x", "b"))
     assert max_chip_active_elements(value) is None

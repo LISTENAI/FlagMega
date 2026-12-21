@@ -700,6 +700,11 @@ class OpDefinition:
         return None
 
     @classmethod
+    def input_memory_effect(cls, parameter: ParameterInfo, value_type: IRType) -> MemoryEffect:
+        """Describe physical accesses for this specific operand type."""
+        return parameter.memory_effect
+
+    @classmethod
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> Effect:
         return PURE
 

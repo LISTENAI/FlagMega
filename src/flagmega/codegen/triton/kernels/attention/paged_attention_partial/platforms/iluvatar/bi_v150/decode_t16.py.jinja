@@ -13,7 +13,7 @@
 {# The scalar loop bounds are shared by all four heads. A chunk with two
    query tokens and two heads also has capacity four, but its heads need
    different context lengths and cannot use this tensor mapping. #}
-{% if call.local_capacity != 4 or call.head_dim != 128 or call.token_tile != 16
+{% if call.sequence_lengths is defined or call.local_capacity != 4 or call.head_dim != 128 or call.token_tile != 16
    or query_abi.buffers[0].abi.logical_shape[seq_axis] != 1
    or state_shape[seq_axis] != 1 or state_shape[head_axis] != 4
    or state_shape[dim_axis] != 1 %}

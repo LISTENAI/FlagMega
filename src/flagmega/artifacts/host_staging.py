@@ -17,7 +17,7 @@ from flagmega.artifacts.source_verification import (
 from flagmega.errors import ArtifactError
 from flagmega.io.checkpoint_storage import CheckpointStorage
 from flagmega.io.file_integrity import clone_file, file_identity, hash_file
-from flagmega.ir import DType, TensorType, logical_type
+from flagmega.ir import DType, TensorType, logical_type, tensor_type
 from flagmega.ir.schemas.host_staging import HOST_STAGING_DIMENSIONS as _DIMENSIONS
 from flagmega.ir.schemas.host_staging import HOST_STAGING_INDEX_FIELDS as _INDEX_FIELDS
 from flagmega.ir.schemas.host_staging import host_staging_table_indices as _table_indices
@@ -300,14 +300,21 @@ def verify_host_staging_abi(module, descriptor):
     if (not isinstance(logits, TensorType)
             or tuple(dim.fixed_value if dim.is_fixed else None for dim in logits.shape) != expected_shape):
         raise ArtifactError("Host staging vocabulary does not match the entry logits shape.")
+    ids_node = module.node_map.get(parameters[0])
+    ids = logical_type(ids_node.type) if ids_node is not None else None
+
+    def expected_row(dtype, shape):
+        if shape[0] == 1 and dtype != DType.UINT8 and isinstance(ids, TensorType) and ids.rank == 1:
+            return tensor_type(dtype, (ids.shape[0], *shape[1:]))
+        return tensor_type(dtype, shape)
+
     if embedding is not None:
         parameter = parameters[embedding["rows_parameter_index"]]
         row = logical_type(module.node_map[parameter].type)
-        shape = tuple(dim.value for dim in row.shape) if isinstance(row, TensorType) else ()
         if (parameter != "token_embedding_row" or not isinstance(row, TensorType) or row.dtype not in
                 ((DType.BFLOAT16, DType.FLOAT32) if embedding.get("encoding") == "q8_0" else (DType.BFLOAT16,))
                 or row.dtype.value != embedding.get("host_dtype", "bfloat16")
-                or shape != tuple(embedding["host_shape"])
+                or row != expected_row(row.dtype, embedding["host_shape"])
                 or metadata.get("width") != embedding["host_shape"][1]
                 or metadata.get("padding_idx") != embedding["padding_idx"]):
             raise ArtifactError("Host token embedding row does not match the entry ABI.")
@@ -315,8 +322,7 @@ def verify_host_staging_abi(module, descriptor):
         rows, history = (logical_type(module.node_map[parameters[table[key]]].type)
                          for key in _INDEX_FIELDS[:2])
         next_history = logical_type(module.node_map[entry.outputs[table[_INDEX_FIELDS[2]]]].type)
-        if (not isinstance(rows, TensorType) or rows.dtype != _HOST_DTYPES[table["host_dtype"]]
-                or tuple(dim.fixed_value if dim.is_fixed else None for dim in rows.shape) != tuple(table["host_shape"])
+        if (rows != expected_row(_HOST_DTYPES[table["host_dtype"]], table["host_shape"])
                 or not isinstance(history, TensorType) or history != next_history):
             raise ArtifactError("Host staging rows or history do not match the entry ABI.")
 

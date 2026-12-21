@@ -53,12 +53,14 @@ class FttBufferizationPolicy:
     def plan_function_memory(self, module: IRModule) -> IRModule:
         return plan_function_memory(self._with_protocol(module), self.options)
 
-    def bufferize(self, module: IRModule) -> IRModule:
+    def bufferize(self, module: IRModule, *, pinned_readonly_plan=None) -> IRModule:
         module = self._with_protocol(module)
-        session = AllocationSession(self.options)
+        options = (self.options if pinned_readonly_plan is None
+                   else replace(self.options, pinned_readonly_plan=pinned_readonly_plan))
+        session = AllocationSession(options)
         plan = plan_buffers(
             module,
-            options=self.options,
+            options=options,
             allocation_session=session,
         )
         specialized = specialize_prim_functions_for_buffer_layouts(module, plan)
@@ -66,7 +68,7 @@ class FttBufferizationPolicy:
             module = specialized
             # PrimFunction names own shared-workspace identities and kernel
             # call records, so a specialized call graph requires a fresh plan.
-            plan = plan_buffers(module, options=self.options, allocation_session=session)
+            plan = plan_buffers(module, options=options, allocation_session=session)
         module = bind_prim_function_buffers(module, plan=plan)
         nodes: list[Node] = []
         for node in module.nodes:

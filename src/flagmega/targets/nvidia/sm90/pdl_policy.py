@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 
+from flagmega.ir.schemas.decode_geometry import is_exact_single_token
 from flagmega.passes.distributed.search.independent_task_domain import lower_ordinary_decode
 from flagmega.targets.ftt.triton_policies import FttExecutionDomainPolicy
 
@@ -22,8 +23,7 @@ def supports_sm90_pdl_ordinary_decode(module, target) -> bool:
             or getattr(target, "codegen_backend", None) not in (None, "triton")
             or metadata.get("kernel_program_partition") or not placements
             or any(p.physical_level_size("c") * p.physical_level_size("d") != 1 for p in placements)
-            or metadata.get("mode") != "decode-1"
-            or type(metadata.get("tokens_per_call")) is not int or metadata["tokens_per_call"] != 1
+            or not is_exact_single_token(module)
             or metadata.get("kernel_program_kind") not in (None, "ordinary")
             or metadata.get("layer") is not None):
         return False
@@ -40,6 +40,11 @@ def supports_sm90_pdl_ordinary_decode(module, target) -> bool:
                    for node in module.nodes if node.op.startswith(("math.", "nn.", "ftt.", "tensors.")))):
         return False
 
+    indices = [module.node_map[value] for value in module.function_map[module.entry].parameters
+               if module.node_map[value].attrs.get("name") == "logits_indices"]
+    if any(logical_type(node.type).shape[0].minimum != 1 or logical_type(node.type).shape[0].maximum != 1
+           for node in indices):
+        return False
     attention = [node for node in module.nodes if node.op == "nn.paged_attention"]
 
     def supports_attention(node):

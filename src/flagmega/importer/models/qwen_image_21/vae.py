@@ -143,7 +143,7 @@ _LATENTS_STD = (
 
 
 class Decoder(_Component):
-    def __init__(self, source, mode, rows, revision):
+    def __init__(self, source, revision):
         cfg = source.config
         self.z_dim = int(cfg.get("z_dim", 64))
         self.height = int(cfg.get("latent_height", 64))
@@ -158,7 +158,7 @@ class Decoder(_Component):
                 or self.z_dim != len(self.means) or self.z_dim != len(self.stds)
                 or not all(isfinite(x) for x in (*self.means, *self.stds)) or min(self.stds) <= 0):
             raise ImporterError("Expected a residual, unpatched VAE and valid per-channel latent statistics.")
-        super().__init__(source, VAE, mode, rows, revision, component="vae_decode",
+        super().__init__(source, VAE, None, revision, component="vae_decode",
                          latent_height=self.height, latent_width=self.width, latent_channels=self.z_dim,
                          spatial_scale=2 ** (self.blocks - 1))
 

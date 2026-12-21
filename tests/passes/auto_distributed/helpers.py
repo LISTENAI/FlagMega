@@ -6,6 +6,7 @@ from dataclasses import replace
 from flagmega import ir as fm
 from flagmega.compiler import Compiler
 from flagmega.importer import MemoryCheckpoint, Qwen3LayerImporter, TensorInfo
+from flagmega.options import CompileOptions
 
 
 def packed_matmul_module(*, size: int = 1024) -> fm.IRModule:
@@ -94,8 +95,9 @@ def qwen3_packed_module(*, reusable: bool = True) -> fm.IRModule:
                     },
                 ) for function in module.functions),
         )
-    compiler = Compiler()
+    compiler = Compiler(CompileOptions(shape_bucket_segment=0))
     for stage in (
+            "bind-shape-buckets",
             "decompose-gdn",
             "propose-vectorization",
             "apply-vectorization",

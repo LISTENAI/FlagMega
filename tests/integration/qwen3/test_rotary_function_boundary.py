@@ -28,7 +28,7 @@ def test_import_computes_position_embeddings_in_main_and_passes_to_reusable_deco
     )
 
 
-def test_rotary_is_evaluated_once_per_token_step_and_before_sequence_advance(monkeypatch):
+def test_rotary_is_evaluated_once_per_token_step_at_the_supplied_position(monkeypatch):
     checkpoint = full_checkpoint(num_hidden_layers=3)
     importer = Qwen3ModelImporter(checkpoint, block_size=4, num_blocks=2)
     module = importer.import_module()
@@ -37,13 +37,24 @@ def test_rotary_is_evaluated_once_per_token_step_and_before_sequence_advance(mon
     original = RotaryEmbedding.evaluate
 
     def evaluate(cls, node, arguments, context):
-        positions.append(cls.state.read(arguments).sequence_length)
+        positions.extend(cls.state.read(arguments).tolist())
         return original(node, arguments, context)
 
     monkeypatch.setattr(RotaryEmbedding, "evaluate", classmethod(evaluate))
     evaluator = TorchEvaluator(CheckpointWeightResolver(checkpoint))
-    for token in (3, 4):
-        evaluator.run(module,
-                      {"input_ids": torch.tensor([token], dtype=torch.int32), "paged_attention_kv_cache": state})
+    for position, token in enumerate((3, 4)):
+        state = state.bind_batch(
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            seq_lens=torch.tensor([position + 1], dtype=torch.int32),
+            slot_mapping=torch.tensor([position], dtype=torch.int64),
+            block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+        )
+        evaluator.run(module, {
+            "input_ids": torch.tensor([token], dtype=torch.int32),
+            "positions": torch.tensor([position], dtype=torch.int32),
+            "logits_indices": torch.tensor([0], dtype=torch.int32),
+            "paged_attention_kv_cache": state,
+        })
     assert positions == [0, 1]
-    assert state.sequence_length == 2
+    assert state.seq_lens.tolist() == [2]
+    assert torch.count_nonzero(state.kv_caches[0, :, :, :2]).item() > 0

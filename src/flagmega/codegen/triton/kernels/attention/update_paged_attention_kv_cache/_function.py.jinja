@@ -6,7 +6,74 @@
 def {{ call.symbol }}__write({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     cache_position = tl.load({{ call.sequence_lengths }}).to(tl.int64)
-{% if call.token_row %}
+{% if call.pooled_ratio %}
+    if {{ call.metadata_writer_active }}:
+        d = tl.arange(0, {{ call.head_dim }})
+        page0 = tl.load({{ call.block_table }}).to(tl.int64)
+        tail_base = (page0 * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                     + {{ call.block_size // call.pooled_ratio }} * {{ call.cache_strides[3] }})
+        for cache_token in {{ "tl.static_range" if call.num_tokens == 1 else "tl.range" }}({{ call.num_tokens }}):
+            pos = cache_position + cache_token
+            sub = pos % {{ call.pooled_ratio }}
+            val = tl.load({{ call.slots }} + cache_token * {{ call.head_dim }} + d)
+            if sub == {{ call.pooled_ratio - 1 }}:
+                acc = val.to(tl.float32)
+                for prev in tl.static_range({{ call.pooled_ratio - 1 }}):
+                    acc += tl.load({{ call.kv_cache }} + tail_base + prev * {{ call.cache_strides[3] }} + d).to(tl.float32)
+                pooled = (acc * {{ 1.0 / call.pooled_ratio }}).to(tl.bfloat16)
+                g = pos // {{ call.pooled_ratio }}
+                groups_per_page: tl.constexpr = {{ call.block_size // call.pooled_ratio }}
+                page = tl.load({{ call.block_table }} + g // groups_per_page).to(tl.int64)
+                dst = (page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                       + (g % groups_per_page) * {{ call.cache_strides[3] }} + d)
+                tl.store({{ call.kv_cache }} + dst, pooled)
+            else:
+                tl.store({{ call.kv_cache }} + tail_base + sub * {{ call.cache_strides[3] }} + d, val)
+{% elif call.kv_quant == "int8_g64" %}
+    if {{ call.metadata_writer_active }}:
+        d = tl.arange(0, {{ call.head_dim }})
+        sc_idx = tl.arange(0, {{ call.head_dim // 64 }})
+        for cache_token in {{ "tl.static_range" if call.num_tokens == 1 else "tl.range" }}({{ call.num_tokens }}):
+            pos = cache_position + cache_token
+            page = tl.load({{ call.block_table }} + pos // {{ call.block_size }}).to(tl.int64)
+            tok_in_pg = pos % {{ call.block_size }}
+            kind_base = page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+            for h in tl.static_range({{ call.num_kv_heads }}):
+{% if cache_update_family == "update_paged_attention_kv_cache_pair" and not call.shared_kv %}
+                for k_idx in tl.static_range(2):
+                    src = {{ call.slots }} + ((cache_token * {{ call.num_kv_heads }} + h) * 2 + k_idx) * {{ call.head_dim }} + d
+                    x = tl.load(src).to(tl.float32).reshape({{ call.head_dim // 64 }}, 64)
+                    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
+                    scale = (amax / 127.0).to(tl.float16)
+                    q = tl.inline_asm_elementwise(
+                        "cvt.rni.sat.s8.f32 $0, $1;", "=r,f", [x / scale.to(tl.float32)[:, None]],
+                        dtype=tl.int32, is_pure=True, pack=1,
+                    ).to(tl.int8).to(tl.uint8, bitcast=True).reshape({{ call.head_dim }})
+                    plane = kind_base + k_idx * {{ call.cache_strides[2] }}
+                    tl.store({{ call.kv_cache }} + plane + tok_in_pg * {{ call.cache_strides[3] }} + h * {{ call.head_dim }} + d, q)
+                    sc_ptr = ({{ call.kv_cache }} + plane + {{ call.scales_row_offset }}).to(tl.pointer_type(tl.float16))
+                    tl.store(sc_ptr + (tok_in_pg * {{ call.num_kv_heads }} + h) * {{ call.head_dim // 64 }} + sc_idx, scale)
+{% else %}
+                src = {{ call.slots }} + (cache_token * {{ call.num_kv_heads }} + h) * {{ call.head_dim }} + d
+                x = tl.load(src).to(tl.float32).reshape({{ call.head_dim // 64 }}, 64)
+                amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
+                scale = (amax / 127.0).to(tl.float16)
+                q = tl.inline_asm_elementwise(
+                    "cvt.rni.sat.s8.f32 $0, $1;", "=r,f", [x / scale.to(tl.float32)[:, None]],
+                    dtype=tl.int32, is_pure=True, pack=1,
+                ).to(tl.int8).to(tl.uint8, bitcast=True).reshape({{ call.head_dim }})
+                plane = kind_base + {{ call.cache_index }} * {{ call.cache_strides[2] }}
+                tl.store({{ call.kv_cache }} + plane + tok_in_pg * {{ call.cache_strides[3] }} + h * {{ call.head_dim }} + d, q)
+                sc_ptr = ({{ call.kv_cache }} + plane + {{ call.scales_row_offset }}).to(tl.pointer_type(tl.float16))
+                tl.store(sc_ptr + (tok_in_pg * {{ call.num_kv_heads }} + h) * {{ call.head_dim // 64 }} + sc_idx, scale)
+{% if call.shared_kv %}
+                plane1 = kind_base + {{ call.cache_strides[2] }}
+                tl.store({{ call.kv_cache }} + plane1 + tok_in_pg * {{ call.cache_strides[3] }} + h * {{ call.head_dim }} + d, q)
+                sc_ptr1 = ({{ call.kv_cache }} + plane1 + {{ call.scales_row_offset }}).to(tl.pointer_type(tl.float16))
+                tl.store(sc_ptr1 + (tok_in_pg * {{ call.num_kv_heads }} + h) * {{ call.head_dim // 64 }} + sc_idx, scale)
+{% endif %}
+{% endif %}
+{% elif call.token_row %}
     for cache_token in {{ "tl.static_range" if call.num_tokens == 1 else "tl.range" }}({{ call.num_tokens }}):
         cache_token_position = cache_position + cache_token
         cache_physical_block = tl.load({{ call.block_table }} + cache_token_position // {{ call.block_size }}).to(tl.int64)
@@ -42,6 +109,7 @@ def {{ call.symbol }}__write({{ call.signature }}):
         )
         {{ cache_value }} = tl.load({{ call.slots }} + ({{ call.slots_offset }}), mask=cache_mask, other=0.0)
 {% endif %}
+{% if not call.pooled_ratio and call.kv_quant != "int8_g64" %}
 {% if call.round_cache_dtype %}
         {{ cache_value }} = {{ cache_value }}.to({{ call.round_cache_dtype }}, fp_downcast_rounding="rtne")
 {% endif %}
@@ -49,6 +117,7 @@ def {{ call.symbol }}__write({{ call.signature }}):
 {% if call.shared_kv %}
         tl.store({{ call.kv_cache }} + cache_destination
                  + {{ call.block_size * call.num_kv_heads * call.head_dim }}, {{ cache_value }}, mask=cache_mask)
+{% endif %}
 {% endif %}
     if {{ call.metadata_writer_active }}:
         tl.store({{ call.slot_mapping }}, cache_position)

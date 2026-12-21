@@ -8,8 +8,12 @@ from math import prod
 
 from flagmega.errors import ArtifactError
 from flagmega.ir import RefType, TensorType, VectorType
-from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
-from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig, gdn_state_config_from_type, is_ragged_gdn_type
+from flagmega.ir.schemas.states.paged_attention import (
+    PagedAttentionStateConfig,
+    is_ragged_paged_type,
+    paged_attention_state_config_from_type,
+)
 from flagmega.runtime.entries.tensor_abi import _fixed_shape, _single_tensor_output
 
 
@@ -24,7 +28,10 @@ def _gdn_state_config_from_entry(ir_module) -> GatedDeltaNetStateConfig:
         raise ArtifactError(
             "GDN runtime requires exactly one RefType entry parameter."
         )
-    fields = dict(state_types[0].fields)
+    state_type = state_types[0]
+    if is_ragged_gdn_type(state_type):
+        return gdn_state_config_from_type(state_type)
+    fields = dict(state_type.fields)
     try:
         convolution = fields["convolution"]
         recurrent = fields["recurrent"]
@@ -82,6 +89,8 @@ def _paged_state_config_from_entry(ir_module) -> PagedAttentionStateConfig:
         raise ArtifactError(
             "Paged-attention runtime requires exactly one paged-cache RefType entry parameter."
         )
+    if is_ragged_paged_type(state_types[0]):
+        return paged_attention_state_config_from_type(state_types[0])
     fields = dict(state_types[0].fields)
     cache = fields.get("kv_caches")
     if not isinstance(cache, TensorType) or not isinstance(cache.dtype, VectorType):

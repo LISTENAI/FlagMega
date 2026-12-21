@@ -5,6 +5,7 @@
 from dataclasses import replace
 from math import prod
 
+from flagmega.abi.programs.routed_experts import GROUPED_FAMILY, grouped_workspace_shapes
 from flagmega.ir import (
     Candidate,
     DistributedType,
@@ -59,6 +60,14 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
             "lifetime": lifetime,
         })
 
+    if family == GROUPED_FAMILY:
+        _, _, _, offsets, ids, _, hidden = (tensor_of(module.node_map[value].type) for value in node.inputs)
+        shapes = grouped_workspace_shapes(ids.shape[0].maximum, ids.shape[1].fixed_value,
+                                          offsets.shape[1].fixed_value, hidden.shape[1].fixed_value,
+                                          node.attrs["intermediate_dim"])
+        for name, (dtype, shape) in shapes.items():
+            workspace(name, dtype, shape)
+
     _reserve_attention_workspaces(family, variant, module, node, topology, candidate, workspace)
 
     if family == "mhc_pre" and variant in {"cooperative_stream_fma", "cooperative_contiguous_tf32"}:
@@ -72,6 +81,7 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
 
     _reserve_wgmma_workspaces(family, variant, module, node, workspace)
 
+    _reserve_block_scaled_workspaces(family, variant, node, module, workspace)
     _reserve_recurrent_workspaces(family, node, module, workspace, variant, candidate)
 
     if family == "dense_matmul" and candidate.parameters.get("epilogue") == "cast_logits_argmax":
@@ -120,7 +130,7 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
             else partial_type
         )
         from math import prod as _prod
-        local_rows = _prod(dim.fixed_value for dim in local_partial.shape[:-1]) if local_partial.shape[:-1] else 1
+        local_rows = _prod(dim.maximum for dim in local_partial.shape[:-1])
         partials_shape = (mesh_size,) if local_rows == 1 else (mesh_size, local_rows)
         workspace("norm_stats_partials", DType.FLOAT32, partials_shape, 128)
 
@@ -229,6 +239,18 @@ def _reserve_attention_workspaces(family, variant, module, node, topology, candi
         workspace("partial_sum", DType.FLOAT32, stats)
         workspace("partial_acc", DType.FLOAT32, (*stats, extents["head_dim"]))
 
+    if family == "dsa_paged_attention" and variant == "sm120_paged_flash":
+        from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
+
+        query = tensor_of(module.node_map[node.inputs[0]].type)
+        config = paged_attention_state_config_from_type(module.node_map[node.inputs[2]].type)
+        max_tokens = query.shape[0].maximum
+        if config.max_sequence_length > 2048 and max_tokens is not None and max_tokens > 1:
+            n_tiles = (max_tokens + 3) // 4
+            workspace("union_blocks", DType.INT32, (n_tiles, 2048))
+            workspace("union_masks", DType.UINT8, (n_tiles, 2048))
+            workspace("union_counts", DType.INT32, (n_tiles,))
+
 
 def _reserve_wgmma_workspaces(family, variant, module, node, workspace):
     if family == "sparse_experts_gate_up" and variant == "cooperative_wgmma":
@@ -285,7 +307,13 @@ def _reserve_wgmma_workspaces(family, variant, module, node, workspace):
         workspace("activation_scales", DType.FLOAT32, geometry.scale_shape)
 
 
-def _reserve_recurrent_workspaces(family, node, module, workspace, variant, candidate):
+def _reserve_block_scaled_workspaces(family, variant, node, module, workspace):
+    if family == "block_fp8" and variant in ("prefill_mma", "hc8_mma"):
+        activation = tensor_of(module.node_map[node.inputs[0]].type)
+        packed = tensor_of(module.node_map[node.inputs[1]].type)
+        workspace("dense_value", DType.BFLOAT16, (activation.shape[0].maximum, activation.shape[1]))
+        workspace("dense_weight", DType.BFLOAT16, (packed.shape[0], activation.shape[1]))
+
     if family == "block_fp8" and node.attrs.get("int8_plane_screen"):
         n = tensor_of(node.type).shape[-1].fixed_value
         tile = 8
@@ -300,6 +328,8 @@ def _reserve_recurrent_workspaces(family, node, module, workspace, variant, cand
             workspace("screen_final_candidates", DType.INT32, (n,))
             workspace("screen_final_count", DType.INT32, (1,))
 
+
+def _reserve_recurrent_workspaces(family, node, module, workspace, variant, candidate):
     if family == "gdn_fused_q8":
         from flagmega.codegen.triton.candidates.recurrent.gdn_fused_q8 import geometry_for_node, workspaces_for
 
@@ -309,12 +339,17 @@ def _reserve_recurrent_workspaces(family, node, module, workspace, variant, cand
         ).items():
             workspace(name, dtype, shape, 128 if name == "core_scratch" else 16)
 
-    if family == "gdn_recurrent" and variant in {"whole_head_sm90_phased_v4", "whole_head_sm90_phased_v5"}:
+    if family == "gdn_recurrent" and variant == "sm120_chunked_wy":
+        shape = tensor_of(node.type.fields[0]).shape
+        workspace("core_scratch", DType.FLOAT32, (shape[0].maximum, shape[1].fixed_value), 128)
+        rows = -(-shape[0].maximum // 32) * 32
+        workspace("wy_scratch", DType.FLOAT16, (32, rows, 336), 128)
+    elif family == "gdn_recurrent" and variant in {"whole_head_sm90_phased_v4", "whole_head_sm90_phased_v5"}:
         from flagmega.codegen.triton.catalogs.recurrent.gdn import sm90_head_geometry, sm90_phased_scratch_for
 
         for name, (dtype, shape) in sm90_phased_scratch_for(**sm90_head_geometry(node.attrs)).items():
             workspace(name, dtype, shape, 128)
-    elif family == "gdn_recurrent" and variant not in ("whole_head_sm90_direct32", "contiguous"):
+    elif family == "gdn_recurrent" and variant not in ("whole_head_sm90_direct32", "contiguous", "sm120_token_scan"):
         from flagmega.codegen.triton.candidates.recurrent.platforms.nvidia.sm120.gdn import RECURRENT
         if variant == RECURRENT:
             workspace("normalized_qkv", DType.FLOAT32, (10240,))

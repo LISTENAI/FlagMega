@@ -336,7 +336,8 @@ def attrs_key_for(node: Node) -> str:
 
     node_data = node.to_data()
     attrs = node_data["attrs"]
-    if node.op in {"builtin.var", "egraph.opaque"}:
+    # Deferred constants are computed in function-local workspace at runtime.
+    if node.op in {"builtin.var", "egraph.opaque"} or node.metadata.get("defer_constant_materialization"):
         attrs = {"semantic_attrs": attrs, "source_identity": node.id}
     # A typed e-node is (op, children, semantic attributes, result type).
     # Most result types are inferable from the first three fields, but source

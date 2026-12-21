@@ -799,6 +799,7 @@ def _verify_typed_bindings(module, values, buffers, label) -> None:
                 None in shape
                 or descriptor.dtype != tensor.dtype
                 or descriptor.shape != shape
+                or (descriptor.logical_shape is not None and descriptor.logical_shape != tensor.shape)
                 or descriptor.distributed_type != expected_distributed
             ):
                 raise IRVerificationError(
@@ -924,6 +925,7 @@ def _verify_prim_function_shared_workspaces(module: IRModule, plan: BufferPlan) 
                 or descriptor.storage != "shared"
                 or descriptor.function != function.name
                 or descriptor.role != "microkernel_shared_workspace"
+                or (descriptor.logical_shape is not None and descriptor.logical_shape != buffer.dimensions)
                 or descriptor.mem_span.buffer != physical
                 or buffer.mem_span.buffer != physical
                 or buffer.mem_span.start != descriptor.mem_span.start

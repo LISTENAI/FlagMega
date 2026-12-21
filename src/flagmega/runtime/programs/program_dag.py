@@ -120,7 +120,7 @@ class ProgramDAG:
                         "Concurrent kernel programs cannot bind undeclared writable external aliases."
                     )
 
-    def launch(self, external_arguments, descriptors, *, stream=None):
+    def launch(self, external_arguments, descriptors, *, stream=None, grids=None):
         import torch
 
         caller = (
@@ -136,18 +136,20 @@ class ProgramDAG:
             )
         self.caller_stream = caller.cuda_stream
         self._verify_external_aliases(external_arguments)
+        options = tuple({"grid": grid} if grid is not None else {}
+                        for grid in (grids if grids is not None else (None,) * len(self.prepared)))
         if self.serial:
             # Ordered kernels on the caller stream already observe all DAG dependencies.
-            for prepared in self.prepared:
-                prepared.launch(*external_arguments, *descriptors, stream=caller.cuda_stream)
+            for prepared, launch_options in zip(self.prepared, options, strict=True):
+                prepared.launch(*external_arguments, *descriptors, stream=caller.cuda_stream, **launch_options)
             return
         for branch in self.streams:
             branch.wait_stream(caller)
-        for spec, prepared in zip(self.specs, self.prepared, strict=True):
+        for spec, prepared, launch_options in zip(self.specs, self.prepared, options, strict=True):
             branch = self.streams[spec["stream_index"]]
             for parent in spec["depends_on"]:
                 branch.wait_event(self.events[parent])
-            prepared.launch(*external_arguments, *descriptors, stream=branch.cuda_stream)
+            prepared.launch(*external_arguments, *descriptors, stream=branch.cuda_stream, **launch_options)
             self.events[spec["symbol"]].record(branch)
         for sink in self.sinks:
             caller.wait_event(self.events[sink])

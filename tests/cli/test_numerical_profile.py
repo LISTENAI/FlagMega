@@ -22,9 +22,10 @@ def test_import_cli_dispatches_the_explicit_profile(monkeypatch, tmp_path):
     ])
     with pytest.raises(RuntimeError, match="import boundary reached"):
         cli._run(args)
-    assert seen == [("checkpoint",
-                     {"revision": None, "numerical_profile": VLLM_INDUCTOR_LEVEL3, "mode": "decode-1", "num_tokens":
-                      1})]
+    assert seen == [("checkpoint", {
+        "revision": None, "numerical_profile": VLLM_INDUCTOR_LEVEL3, "max_num_seqs": None,
+        "max_batched_tokens": None, "enable_shape_bucket": True, "entry": None,
+    })]
 
 
 def test_compile_cannot_silently_override_a_saved_contract(monkeypatch, tmp_path):

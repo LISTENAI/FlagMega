@@ -230,18 +230,18 @@ class FttTarget(ABC):
     def distributed_operation_cost_model(self):
         return self.operation_cost_model
 
-    def auto_distribute(self, module: IRModule) -> IRModule:
+    def auto_distribute(self, module: IRModule, *, locked_constant_chip_sbps=None) -> IRModule:
         # Distributed type inference owns VectorType just like every other
         # element type.  Lowering a selected vector expression to a scalar
         # schedule contract here used to erase its physical type before the
         # distribution search and made the distributed dump misleading.
-        return AutoDistributedPass.run(module, self)
+        return AutoDistributedPass.run(module, self, locked_constant_chip_sbps=locked_constant_chip_sbps)
 
-    def propose_distribution(self, module: IRModule) -> IRModule:
-        return AutoDistributedPass.propose(module, self)
+    def propose_distribution(self, module: IRModule, *, locked_constant_chip_sbps=None) -> IRModule:
+        return AutoDistributedPass.propose(module, self, locked_constant_chip_sbps=locked_constant_chip_sbps)
 
-    def apply_distribution(self, module: IRModule) -> IRModule:
-        return AutoDistributedPass.apply(module, self)
+    def apply_distribution(self, module: IRModule, *, locked_constant_chip_sbps=None) -> IRModule:
+        return AutoDistributedPass.apply(module, self, locked_constant_chip_sbps=locked_constant_chip_sbps)
 
     def propose_packing(self, module: IRModule) -> IRModule:
         return self.packing_policy.propose(module, self)
@@ -382,8 +382,8 @@ class FttTarget(ABC):
             self.options,
         ))
 
-    def bufferize(self, module: IRModule) -> IRModule:
-        return self.bufferization_policy.bufferize(module)
+    def bufferize(self, module: IRModule, *, pinned_readonly_plan=None) -> IRModule:
+        return self.bufferization_policy.bufferize(module, pinned_readonly_plan=pinned_readonly_plan)
 
     def plan_function_memory(self, module: IRModule) -> IRModule:
         return self.bufferization_policy.plan_function_memory(module)
@@ -428,8 +428,10 @@ def _launch_cta_caps(recipe: TaskLaunchRecipe) -> tuple[int, ...]:
         cap = max(effective // divisor, 1)
         if cap < effective and cap not in caps:
             caps.append(cap)
-    if effective < recipe.task_count:
-        caps.append(recipe.task_count)
+    tasks = recipe.task_count
+    full_grid = tasks if isinstance(tasks, int) else tasks.maximum
+    if full_grid is not None and effective < full_grid:
+        caps.append(full_grid)
     return tuple(caps)
 
 

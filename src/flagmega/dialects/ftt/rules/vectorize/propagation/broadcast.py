@@ -90,6 +90,9 @@ def _pack_broadcast(node, module):
 
 
 def _broadcast_unpack(node, module):
+    # Keep the runtime broadcast boundary when readonly recipes are shared.
+    if module.metadata.get("pinned_readonly") and node.metadata.get("defer_constant_materialization"):
+        return None
     unpack = module.node_map[node.inputs[0]]
     if unpack.op != "tensors.unpack" or not node.effect.is_pure or not unpack.effect.is_pure:
         return None

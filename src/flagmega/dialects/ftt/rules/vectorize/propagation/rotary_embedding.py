@@ -43,8 +43,10 @@ def rotary_embedding_producer_rule():
         restored = []
         for index in range(2):
             field = make_node("builtin.get_item", f"{packed.id}.{index}", (packed, ), {"index": index}, metadata)
-            unpack = make_node("tensors.unpack", f"{field.id}.unpack", (field, ), {"axes": (2, ) * len(lanes)},
-                               metadata)
+            unpack = make_node(
+                "tensors.unpack", f"{field.id}.unpack", (field,),
+                {"axes": (field.type.rank - 1,) * len(lanes)}, metadata,
+            )
             helpers.extend((field, unpack))
             restored.append(unpack)
         result = make_node("builtin.tuple", node.id, tuple(restored), {}, metadata)

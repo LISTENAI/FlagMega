@@ -19,6 +19,8 @@ from flagmega.rules.neutral import (
 )
 from flagmega.rules.neutral.algebraic.fold_cast import fold_cast_rule
 from flagmega.rules.neutral.algebraic.fold_matmul_cast import fold_matmul_cast_rule
+from flagmega.rules.neutral.algebraic.fold_router_input_cast import fold_router_input_cast_rule
+from flagmega.rules.neutral.algebraic.fold_singleton_gather import fold_singleton_gather_rule
 from flagmega.rules.neutral.fusion.form_paged_attention_kv_cache_pair import form_paged_attention_kv_cache_pair_rule
 from flagmega.rules.neutral.fusion.form_qkv_rope_with_cache import form_qkv_rope_with_cache_rule
 from flagmega.rules.neutral.fusion.fuse_concat_sequence_attention import fuse_concat_sequence_attention_rule
@@ -35,7 +37,8 @@ def decompose_complex_ops(module: IRModule, *, interleaved_projection: bool = Tr
 
     current = DataflowPass(
         "DecomposeComplexOps",
-        (fold_cast_rule(), decompose_layer_norm_rule(), decompose_rms_norm_rule(),
+        (fold_cast_rule(), fold_router_input_cast_rule(), fold_singleton_gather_rule(),
+         decompose_layer_norm_rule(), decompose_rms_norm_rule(),
          fuse_wide_glu_rule(), decompose_sparse_experts_rule(),
          fuse_norm_apply_cast_rule(), form_qkv_rope_with_cache_rule(),
          form_paged_attention_kv_cache_pair_rule(), fuse_concat_sequence_attention_rule()),

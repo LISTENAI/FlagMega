@@ -6,8 +6,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from flagmega.abi.package.dim_format import emit_host_grid
 from flagmega.abi.package.package_descriptor import TIR_PACKAGE_DESCRIPTOR_SCHEMA, describe_execution_package
 from flagmega.abi.package.package_descriptor import _verify_package_call_closure as _verify_package_call_closure
+from flagmega.abi.package.runtime_binding import runtime_dimension_arguments
 from flagmega.codegen.source_package import (
     _attach_greedy_sample_workspace_slots as _attach_greedy_sample_workspace_slots,
 )
@@ -157,6 +159,10 @@ def render_tir_package(
         source = TritonTemplateRegistry().render("module.py.jinja", context)
     if descriptor.get("amd_uniform_parameters"):
         source = add_uniform_parameter_prologue(source, skipped_symbols(descriptor.get("render_calls") or ()))
+    if symbols := runtime_dimension_arguments(descriptor.get("runtime_binding", {})):
+        for launch in descriptor.get("kernels", ()):
+            if launch.get("program_kind") == "ordinary" and "dynamic_grid_expressions" in launch:
+                source += "\n" + emit_host_grid(launch["symbol"], launch["dynamic_grid_expressions"], symbols)
     return source
 
 

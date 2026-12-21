@@ -5,7 +5,7 @@ import triton.experimental.tle.language as tle
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-    for norm_outer_index in tl.range(0, {{ call.outer_capacity }}):
+    for norm_outer_index in tl.range(0, {{ call.active_outer | default(call.outer_capacity) }}):
         norm_lanes = tl.arange(0, 64)
         norm_elements = tl.arange(0, 16)
         norm_local_offsets = norm_lanes[:, None] * 8 + (norm_elements[None, :] // 8) * 512 + norm_elements[None, :] % 8

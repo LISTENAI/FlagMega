@@ -29,11 +29,12 @@ def test_importer_uses_metadata_only_and_reuses_each_decoder_kind():
         assert module.function_map[name].attrs["reusable"] is True
 
 
-def test_state_layer_ids_are_dense_within_kind_and_sequence_advances_once():
+def test_state_layer_ids_are_dense_and_cache_updates_preserve_host_cursor():
     module = import_model(checkpoint())
     assert [module.node_map[f"layer_{index}_state_id"].attrs["value"] for index in range(4)] == [0, 0, 1, 1]
-    assert module.node_map["layer_1_advance_sequence"].attrs["value"] is False
-    assert module.node_map["layer_3_advance_sequence"].attrs["value"] is True
+    updates = [node for node in module.nodes if node.op == "nn.update_paged_attention_kv_cache"]
+    assert len(updates) == 2
+    assert all(module.node_map[node.inputs[-1]].attrs["value"] is False for node in updates)
     gdn = dict(module.node_map["gdn_state"].type.fields)
     assert gdn["recurrent"].shape[0].fixed_value == 2
     cache = dict(module.node_map["paged_state"].type.fields)["kv_caches"]

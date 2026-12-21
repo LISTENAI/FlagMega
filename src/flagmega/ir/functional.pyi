@@ -1142,6 +1142,18 @@ class _nn:
     @staticmethod
     def greedy_sample(logits: Node, *, name: str | None = ..., metadata: Metadata = ...) -> Node: ...
     @staticmethod
+    def hc8_up_collapse(
+        norm_x: Node,
+        head: Node,
+        up_weight: Node,
+        up_scale: Node,
+        *,
+        hc_count: Any,
+        stream_scale: Any,
+        name: str | None = ...,
+        metadata: Metadata = ...,
+    ) -> Node: ...
+    @staticmethod
     def hc_pre_collapse(
         norm_x: Node,
         up: Node,
@@ -1167,7 +1179,7 @@ class _nn:
         streams: Node,
         residual: Node,
         norm_weight: Node,
-        *,
+        *injection: Node,
         hc_count: Any,
         epsilon: Any,
         weight_bias: Any = ...,
@@ -1975,9 +1987,10 @@ class _nn:
     ) -> Node: ...
     @staticmethod
     def rotary_embedding(
-        reference: Node,
-        state: Node,
+        reference: Node | None = ...,
+        state: Node | None = ...,
         *cache: Node,
+        positions: Node | None = ...,
         head_dim: Any,
         theta: Any,
         attention_scaling: Any = ...,
@@ -1985,6 +1998,8 @@ class _nn:
         output_dtype: Any = ...,
         math_mode: Any = ...,
         inverse_frequencies: Any = ...,
+        broadcast_heads: Any = ...,
+        compact: Any = ...,
         name: str | None = ...,
         metadata: Metadata = ...,
     ) -> Node: ...
@@ -2104,6 +2119,22 @@ class _nn:
         layer_desc: Node,
         expert_offsets: Node,
         ids: Node,
+        hidden: Node,
+        *,
+        layer_id: Any,
+        intermediate_dim: Any,
+        preactivated: Any = ...,
+        name: str | None = ...,
+        metadata: Metadata = ...,
+    ) -> Node: ...
+    @staticmethod
+    def routed_experts_nvfp4_grouped(
+        resident_base: Node,
+        cold_mapped_base: Node,
+        layer_desc: Node,
+        expert_offsets: Node,
+        ids: Node,
+        scores: Node,
         hidden: Node,
         *,
         layer_id: Any,
@@ -2316,7 +2347,7 @@ class _nn:
         slots: Node,
         state: Node,
         layer_id: Node,
-        advance_sequence: Node,
+        advance_sequence: Node | None = ...,
         *,
         cache_kind: Any,
         layout: Any,
@@ -2328,7 +2359,7 @@ class _nn:
         slots: Node,
         state: Node,
         layer_id: Node,
-        advance_sequence: Node,
+        advance_sequence: Node | None = ...,
         *,
         layout: Any,
         shared_kv: Any = ...,
@@ -2548,6 +2579,7 @@ class _tir:
         index: Node,
         *,
         length: Any = ...,
+        passthrough_fields: Any = ...,
         name: str | None = ...,
         metadata: Metadata = ...,
     ) -> Node: ...

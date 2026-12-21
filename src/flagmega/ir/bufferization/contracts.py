@@ -171,7 +171,6 @@ def _validate_bank_epoch_chains(stages, producer, require_edge, epochs, buffers,
 def _nvfp4_epochs(module, plan):
     """Prove the shared slot's gather, projection and reuse ordering in the entry."""
     from flagmega.ir.schemas.program_execution import ProgramExecution, ProgramInvocation
-    from flagmega.ir.tir.kernels.kernel_dispatch import kernel_dispatch_for_call
 
     execution = module.metadata.get("kernel_program_execution")
     if execution is None:
@@ -183,10 +182,34 @@ def _nvfp4_epochs(module, plan):
     program_for = {program["calls"][0]: order[program["symbol"]] for program in programs
                    if program["symbol"] in order and len(program["calls"]) == 1}
 
+    stages, producers, grouped = _nvfp4_stages(module, plan, program_for)
+
+    def require_edge(before, after):
+        if program_for[before] >= program_for[after]:
+            raise IRVerificationError("ModelOpt expert stages must complete in their dependency order.")
+
+    def producer(value, tag, consumer):
+        call = producers.get(value)
+        if call is None or stages[call][0] != tag:
+            raise IRVerificationError(f"Routed stage {consumer!r} requires a {tag} result.")
+        require_edge(call, consumer)
+        return call
+
+    epochs, used = _nvfp4_epoch_chains(stages, producer, plan.buffer_map)
+    if used != set(stages) or not any((epochs, grouped)):
+        raise IRVerificationError("Each ModelOpt expert stage must belong to a complete routed epoch.")
+    epochs.sort(key=lambda epoch: program_for[epoch[1]])
+    for previous, following in pairwise(epochs):
+        require_edge(previous[3], following[1])
+    return tuple(epochs)
+
+
+def _nvfp4_stages(module, plan, program_for):
+    from flagmega.ir.tir.kernels.kernel_dispatch import kernel_dispatch_for_call
+
     layout = plan.expert_bank.nvfp4
     roots = plan.expert_bank.roots
     values = dict(plan.function_map[module.entry].values)
-    buffers = plan.buffer_map
     resolver = CallAccessResolver(module, plan, _node_accesses)
     contracts = {
         "gather": ("cold_mapped_base", "layer_desc", "expert_offsets"),
@@ -195,6 +218,7 @@ def _nvfp4_epochs(module, plan):
         "combine": (),
     }
     stages, producers = {}, {}
+    grouped = False
     for node in function_nodes(module, module.function_map[module.entry]):
         if node.op not in {"tir.call", "tir.kernel", "builtin.call", "control.for"}:
             continue
@@ -205,6 +229,10 @@ def _nvfp4_epochs(module, plan):
             tag = "combine"
         accesses = {(a.buffer, a.storage, a.mode) for a in resolver.accesses(module.entry, node, values)
                     if a.storage in roots}
+        if tag == "nvfp4_grouped":
+            _verify_grouped_expert_access(node, dispatch.semantic_attrs, values, accesses, plan, program_for)
+            grouped = True
+            continue
         if tag not in contracts:
             if accesses:
                 raise IRVerificationError(f"Only ModelOpt routed stages may access expert storage ({node.id!r}).")
@@ -240,24 +268,20 @@ def _nvfp4_epochs(module, plan):
         stages[node.id] = (tag, layer, operands, output)
         producers[output] = node.id
 
-    def require_edge(before, after):
-        if program_for[before] >= program_for[after]:
-            raise IRVerificationError("ModelOpt expert stages must complete in their dependency order.")
+    return stages, producers, grouped
 
-    def producer(value, tag, consumer):
-        call = producers.get(value)
-        if call is None or stages[call][0] != tag:
-            raise IRVerificationError(f"Routed stage {consumer!r} requires a {tag} result.")
-        require_edge(call, consumer)
-        return call
 
-    epochs, used = _nvfp4_epoch_chains(stages, producer, buffers)
-    if not epochs or used != set(stages):
-        raise IRVerificationError("Each ModelOpt expert stage must belong to a complete routed epoch.")
-    epochs.sort(key=lambda epoch: program_for[epoch[1]])
-    for previous, following in pairwise(epochs):
-        require_edge(previous[3], following[1])
-    return tuple(epochs)
+def _verify_grouped_expert_access(node, attrs, values, accesses, plan, program_for):
+    layout = plan.expert_bank.nvfp4
+    ids = plan.buffer_map[values[node.inputs[4]][0]]
+    hidden = plan.buffer_map[values[node.inputs[6]][0]]
+    names = ("resident_base", "cold_mapped_base", "layer_desc", "expert_offsets")
+    expected = {(values[value][0], name, "read") for value, name in zip(node.inputs[:4], names, strict=True)}
+    if (accesses != expected or node.id not in program_for
+            or ids.shape[-1] != layout.top_k or hidden.shape[-1] != layout.hidden_dim
+            or attrs["intermediate_dim"] != layout.intermediate_dim
+            or not 0 <= attrs["layer_id"] < layout.num_layers):
+        raise IRVerificationError("Grouped NVFP4 requires isolated readonly access to its typed expert bank.")
 
 
 def _nvfp4_epoch_chains(stages, producer, buffers):

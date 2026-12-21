@@ -4,6 +4,7 @@
 
 import json
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 
@@ -14,9 +15,12 @@ def load_tokenizer(checkpoint, backend):
     config = config.get("text_config", config)
     if config.get("vocab_size") != backend.vocab_size:
         raise ValueError("Tokenizer checkpoint and artifact vocabulary sizes differ")
-    if config.get("num_hidden_layers") != backend.model.state_config.num_layers:
+    if config.get("num_hidden_layers") != backend.num_layers:
         raise ValueError("Text serving requires the complete checkpoint, not a layer-only artifact")
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True, trust_remote_code=False)
+    tokenizer_root = checkpoint
+    if not (checkpoint / "tokenizer.json").is_file() and (checkpoint / "tokenizer-compat" / "tokenizer.json").is_file():
+        tokenizer_root = checkpoint / "tokenizer-compat"
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_root, local_files_only=True, trust_remote_code=False)
     generation = checkpoint / "generation_config.json"
     generation = json.loads(generation.read_text()) if generation.exists() else {}
     eos = generation.get("eos_token_id", config.get("eos_token_id", tokenizer.eos_token_id))
@@ -27,17 +31,22 @@ def load_tokenizer(checkpoint, backend):
 class TextStream:
     """Commit complete words/lines; never emit incomplete UTF-8 byte tokens."""
 
+    _COMPACT_WINDOW = 16
+
     def __init__(self, tokenizer, write):
         self.tokenizer = tokenizer
         self.write = write
         self.tokens = []
         self.emitted = 0
         self.text = ""
+        self._committed_tokens = 0
+        self._committed_text = ""
 
     def put(self, token):
         self.tokens.append(token)
-        self.text = self.tokenizer.decode(self.tokens, skip_special_tokens=True,
-                                           clean_up_tokenization_spaces=False)
+        tail = self.tokenizer.decode(self.tokens[self._committed_tokens:], skip_special_tokens=True,
+                                     clean_up_tokenization_spaces=False)
+        self.text = self._committed_text + tail
         boundary = max(self.text.rfind(" "), self.text.rfind("\n")) + 1
         # CJK text does not generally delimit words with spaces.
         if self.text and ("\u4e00" <= self.text[-1] <= "\u9fff"):
@@ -45,6 +54,10 @@ class TextStream:
         if boundary > self.emitted:
             self.write(self.text[self.emitted:boundary])
             self.emitted = boundary
+            if (boundary == len(self.text) and "\ufffd" not in tail
+                    and len(self.tokens) - self._committed_tokens >= self._COMPACT_WINDOW):
+                self._committed_tokens = len(self.tokens)
+                self._committed_text = self.text
 
     def finish(self):
         if self.emitted < len(self.text):
@@ -71,6 +84,10 @@ class ChatSession:
         messages = [*self.messages, {"role": "user", "content": text}]
         prompt = self.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
                                                     **self.template_kwargs)
+        if isinstance(prompt, Mapping) and "input_ids" in prompt:
+            prompt = prompt["input_ids"]
+        if prompt and isinstance(prompt[0], (list, tuple)):
+            prompt = prompt[0]
         tokenization_ms = (time.perf_counter() - started) * 1000
         stream = TextStream(self.tokenizer, write)
         result = self.engine.generate(prompt, max_new_tokens=max_new_tokens, on_token=stream.put,

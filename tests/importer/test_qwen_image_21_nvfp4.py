@@ -203,11 +203,11 @@ def _cli(capsys, *args):
     return payload
 
 
-def _compile(checkpoint, mode, tokens, tmp_path, capsys, placement):
+def _compile(checkpoint, entry, tokens, tmp_path, capsys, placement):
     imported = tmp_path / "imported.py"
     output = tmp_path / "artifact"
-    _cli(capsys, "import", "--model", checkpoint, "--full-model", "--mode", mode, "--num-tokens", tokens,
-         "--output", imported)
+    bucket = ("--buckets", tokens) if tokens is not None else ()
+    _cli(capsys, "import", "--model", checkpoint, "--full-model", "--entry", entry, *bucket, "--output", imported)
     capsys.readouterr()
     _cli(capsys, "verify", imported, "--expect-stage", "imported", "--expect-dialect", "high_level")
     capsys.readouterr()
@@ -227,16 +227,19 @@ def _compile(checkpoint, mode, tokens, tmp_path, capsys, placement):
     return ir.load_module(imported), output
 
 
-@pytest.mark.parametrize(("component", "mode", "tokens"), [
-    ("text", "prefill", 3), ("dit", "prefill", 3), ("dit", "denoise-step", 3), ("vae", "vae-decode", 1),
+@pytest.mark.parametrize(("component", "entry", "tokens"), [
+    ("text", "main", 3), ("dit", "encode_condition", 3), ("dit", "denoise_step", 3), ("vae", "main", None),
 ])
-def test_compile_components(component, mode, tokens, checkpoints, tmp_path, capsys):
+def test_compile_components(component, entry, tokens, checkpoints, tmp_path, capsys):
     checkpoint, _ = checkpoints[component]
-    module, artifact = _compile(checkpoint, mode, tokens, tmp_path, capsys, ())
+    module, artifact = _compile(checkpoint, entry, tokens, tmp_path, capsys, ())
     weights = [n.attrs["key"] for n in module.nodes if n.op == "builtin.weight"]
     assert not any(k.startswith(("lm_head.", "model.norm.", "model.visual.", "encoder.", "conv1."))
                    for k in weights)
     assert (artifact / "generated_kernels.py").is_file()
+    if component == "dit":
+        assert set(module.function_map) == {"encode_condition", "denoise_step"}
+        assert module.entry == entry
     if component != "vae":
         assert "_scale_2" in " ".join(weights)
         source = (artifact / "generated_kernels.py").read_text()
@@ -253,11 +256,25 @@ def test_source_hygiene():
     assert report["ok"] and report["violations"] == []
 
 
+@pytest.mark.parametrize("entry", ["encode_condition", "denoise_step"])
+def test_dit_interval_preserves_dynamic_prefix_in_both_entries(checkpoints, entry, tmp_path, capsys):
+    checkpoint, _ = checkpoints["dit"]
+    imported, artifact = _compile(checkpoint, entry, "2-3", tmp_path, capsys, ())
+    assert set(imported.function_map) == {"encode_condition", "denoise_step"}
+    assert imported.metadata["shape_bucket"]["schema"] == "flagmega.shape-bucket/v2"
+    assert imported.node_map["hidden_states"].type.shape[0] == ir.DimVar("prefix_tokens", 1, 3)
+    lowered = ir.load_module(artifact / "ir/final.py")
+    assert lowered.metadata["shape_bucket_binding"]["ranges"]["prefix_tokens"] == (2, 3)
+    function = lowered.function_map[entry]
+    signature = (*function.parameters, *function.outputs)
+    assert any(ir.DimVar("prefix_tokens", 2, 3) in lowered.node_map[node].type.shape
+               for node in signature if isinstance(lowered.node_map[node].type, ir.TensorType))
+
+
 def test_vae_accepts_unrounded_euler_latent(checkpoints, tmp_path, capsys):
     checkpoint, _ = checkpoints["vae"]
     imported = tmp_path / "imported.py"
-    _cli(capsys, "import", "--model", checkpoint, "--full-model", "--mode", "vae-decode",
-         "--num-tokens", 1, "--output", imported)
+    _cli(capsys, "import", "--model", checkpoint, "--full-model", "--entry", "main", "--output", imported)
     module = ir.load_module(imported)
     latent = next(node for node in module.nodes if node.id == "latent_tokens")
     assert latent.type.dtype == ir.DType.FLOAT32
@@ -402,10 +419,10 @@ def test_component_evaluator_parity(checkpoints, tmp_path, capsys):
         "rotary_cos_sin": _rotary(3, generator),
     }
 
-    def evaluate(checkpoint, mode, count, args):
-        imported = tmp_path / (checkpoint.name + "-" + mode + ".py")
-        _cli(capsys, "import", "--model", checkpoint, "--full-model", "--mode", mode,
-             "--num-tokens", count, "--output", imported)
+    def evaluate(checkpoint, entry, count, args):
+        imported = tmp_path / (checkpoint.name + "-" + entry + ".py")
+        bound = () if count is None else ("--max-batched-tokens", count)
+        _cli(capsys, "import", "--model", checkpoint, "--full-model", "--entry", entry, *bound, "--output", imported)
         source = checkpoint_from_path(checkpoint)
         evaluator = TorchEvaluator(CheckpointWeightResolver(source))
         module = ir.load_module(imported)
@@ -413,23 +430,23 @@ def test_component_evaluator_parity(checkpoints, tmp_path, capsys):
         torch.testing.assert_close(evaluator.run(fuse_static_tensor_blocks(module), args), expected, atol=0, rtol=0)
         return expected
 
-    hidden, = evaluate(text_path, "prefill", 3, inputs)
+    hidden, = evaluate(text_path, "main", 3, inputs)
     torch.testing.assert_close(hidden, _text_reference(text, *inputs.values()), atol=.004, rtol=.01)
     rotary = _rotary(3, generator)
-    k, v = evaluate(dit_path, "prefill", 3, {"hidden_states": hidden, "rotary_cos_sin": rotary})
+    k, v = evaluate(dit_path, "encode_condition", 3, {"hidden_states": hidden, "condition_rotary_cos_sin": rotary})
     ref_k, ref_v = _dit_reference(dit, hidden, rotary)
-    assert k.shape == v.shape == (2, 3, 1, 16)
-    torch.testing.assert_close(k, ref_k, atol=.008, rtol=.02)
-    torch.testing.assert_close(v, ref_v, atol=.004, rtol=.02)
+    assert k.shape == v.shape == (3, 2, 1, 16)
+    torch.testing.assert_close(k.transpose(0, 1), ref_k, atol=.008, rtol=.02)
+    torch.testing.assert_close(v.transpose(0, 1), ref_v, atol=.004, rtol=.02)
     latent = torch.randn((4, 8), generator=generator).bfloat16()
     rotary = _rotary(4, generator)
     sigma = torch.tensor([.63])
-    velocity, = evaluate(dit_path, "denoise-step", 3, {
+    velocity, = evaluate(dit_path, "denoise_step", 3, {
         "noisy_latent_tokens": latent, "sigma": sigma, "rotary_cos_sin": rotary, "cond_k": k, "cond_v": v,
     })
     expected, = _dit_reference(dit, latent, rotary, sigma=sigma, cached=(ref_k, ref_v))
     torch.testing.assert_close(velocity, expected, atol=.006, rtol=.02)
     latent = torch.randn((4, 2), generator=generator)
-    rgba, = evaluate(vae_path, "vae-decode", 1, {"latent_tokens": latent})
+    rgba, = evaluate(vae_path, "main", None, {"latent_tokens": latent})
     assert rgba.shape == (1, 4, 4, 4)
     torch.testing.assert_close(rgba, _vae_reference(vae, latent), atol=.004, rtol=.025)

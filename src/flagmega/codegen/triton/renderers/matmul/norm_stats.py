@@ -13,6 +13,7 @@ from flagmega.codegen.triton.layout.physical_access import (
 )
 from flagmega.codegen.triton.renderers.common import (
     _buffer,
+    _logical_dimensions,
     _parameter,
     _pointer,
     _scalar_last_axis_domain,
@@ -75,8 +76,8 @@ def _dense_matmul_norm_stats_call(raw) -> dict[str, object]:
     value_abi = value["abi"]
     stats_abi = stats["abi"]
     if (
-        _static_shape(residual_abi, "logical_shape")
-        != _static_shape(value_abi, "logical_shape")
+        _logical_dimensions(residual_abi)
+        != _logical_dimensions(value_abi)
         or tuple(residual_abi.get("scalar_lane_shape", ()))
         != tuple(value_abi.get("scalar_lane_shape", ()))
         or str(residual_abi.get("scalar_dtype")) not in {"bfloat16", "float32"}
@@ -86,7 +87,7 @@ def _dense_matmul_norm_stats_call(raw) -> dict[str, object]:
             "Packed MatMulNormStats residual and value must have one identical "
             "BF16 or F32 vector ABI."
         )
-    value_shape = _static_shape(value_abi, "logical_shape")
+    value_shape = _logical_dimensions(value_abi)
     value_lane_count = int(value_abi.get("scalar_lane_count", 1))
     value_scalar_strides = _static_shape(
         value_abi, "scalar_storage_strides"

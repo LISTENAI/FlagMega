@@ -6,6 +6,7 @@ from functools import lru_cache
 from flagmega.compiler import Compiler
 from flagmega.importer import MemoryCheckpoint, TensorInfo, import_qwen3_model
 from flagmega.ir import DType
+from flagmega.options import CompileOptions
 from flagmega import ir as fm
 from flagmega.passes.tir import find_projection_residual_norm_matches
 
@@ -56,7 +57,7 @@ def _checkpoint(num_layers: int) -> MemoryCheckpoint:
 
 @lru_cache(maxsize=1)
 def _tir_candidates():
-    return Compiler().compile(
+    return Compiler(CompileOptions(shape_bucket_segment=0)).compile(
         import_qwen3_model(_checkpoint(2)),
         stop_after="propose-tir",
     ).module

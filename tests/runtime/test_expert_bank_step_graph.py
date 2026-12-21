@@ -4,6 +4,7 @@
 
 from collections import OrderedDict
 from threading import RLock
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -31,6 +32,24 @@ def bank_runtime():
     runtime._require_prepared = lambda: None
     runtime._validate_external_arguments = lambda args: None
     return runtime
+
+
+def test_bank_enqueue_binds_each_invocations_runtime_dimensions():
+    runtime = TritonCallGraphRuntime.__new__(TritonCallGraphRuntime)
+    runtime._expert_bank = object()
+    runtime._prepared = ()
+    runtime._require_prepared = lambda: None
+    runtime._materialize_dynamic_tensor_descriptors = lambda arguments: ()
+    runtime._runtime_dims_for_arguments = lambda arguments: {"tokens": arguments[0].shape[0]}
+    runtime._launch_prepared = Mock()
+
+    for length in (32, 128):
+        arguments = (torch.zeros(length, dtype=torch.int32),)
+        runtime._enqueue_external(arguments, stream=23)
+        runtime._launch_prepared.assert_called_once_with(
+            arguments, stream=23, dynamic_descriptors=(), runtime_dims={"tokens": length},
+        )
+        runtime._launch_prepared.reset_mock()
 
 
 @pytest.mark.gpu

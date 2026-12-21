@@ -39,18 +39,18 @@ The decoder activations and recurrent convolution state are FP32. The attention 
 
 ## Supported families
 
-| Family | Importer | Config keys | Modes |
+| Family | Importer | Config keys | Entries |
 | --- | --- | --- | --- |
-| Llama 3.x | `llama3` | `LlamaForCausalLM` / `llama` | decode-1, prefill |
-| Qwen3 | `qwen3` | `Qwen3ForCausalLM` / `qwen3` | decode-1, prefill |
-| Qwen3.5 dense | `qwen3.5` | `Qwen3_5ForConditionalGeneration` / `qwen3_5` | decode-1, layer 0 only |
-| Qwen3.5 / Qwen3.8 MoE | `qwen3.5_moe` | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` / `qwen3_5_moe` | decode-1, prefill |
-| Qwen4 MoE | `qwen4_moe` | `Qwen4MoeForConditionalGeneration` / `qwen4_moe` / GGUF `qwen4exp` | decode-1 |
-| GLM5 MoE | `glm5_moe` | `Glm5NextForConditionalGeneration` / `glm5_next_text` | decode-1 |
-| Qwen3-VL text conditioning | `qwen3_vl` | `Qwen3VLForConditionalGeneration` / `qwen3_vl` | prefill |
-| Qwen Image 2.1 transformer | `qwen_image_21_dit` | `QwenImage21Transformer2DModel` / `qwen_image_21_dit` | prefill, denoise-step |
-| Qwen Image 2.1 RGBA decoder | `qwen_image_21_vae` | `AutoencoderKLQwenImage21` / `qwen_image_21_vae` | vae-decode |
-| DFlash | `dflash` | `DFlashForCausalLM` / `dflash` | decode-1 |
+| Llama 3.x | `llama3` | `LlamaForCausalLM` / `llama` | Ragged `main` |
+| Qwen3 | `qwen3` | `Qwen3ForCausalLM` / `qwen3` | Ragged `main` |
+| Qwen3.5 dense | `qwen3.5` | `Qwen3_5ForConditionalGeneration` / `qwen3_5` | Ragged `main`, optional NextN `mtp_draft` |
+| Qwen3.5 / Qwen3.8 MoE | `qwen3.5_moe` | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` / `qwen3_5_moe` | Ragged `main` |
+| Qwen4 MoE | `qwen4_moe` | `Qwen4MoeForConditionalGeneration` / `qwen4_moe` / GGUF `qwen4exp` | Single-token `main` |
+| GLM5 MoE | `glm5_moe` | `Glm5NextForConditionalGeneration` / `glm5_next_text` | Single-token `main` |
+| Qwen3-VL text conditioning | `qwen3_vl` | `Qwen3VLForConditionalGeneration` / `qwen3_vl` | Dynamic `main` |
+| Qwen Image 2.1 transformer | `qwen_image_21_dit` | `QwenImage21Transformer2DModel` / `qwen_image_21_dit` | `encode_condition`, `denoise_step` |
+| Qwen Image 2.1 RGBA decoder | `qwen_image_21_vae` | `AutoencoderKLQwenImage21` / `qwen_image_21_vae` | `main` |
+| DFlash | `dflash` | `DFlashForCausalLM` / `dflash` | Checkpoint import plan |
 
 Dispatch must be unique. Two matching specs raise `Importer dispatch is ambiguous`; no match
 raises `FlagMega has no ... importer for architectures=...`.
@@ -69,43 +69,39 @@ flagmega import --model "$CHECKPOINT" --layer 0 --output layer0.py
 flagmega import --model "$CHECKPOINT" --full-model --output full.py
 ```
 
-`--layer` defaults to 0. A layer import is a real graph, not a stub; it is useful for
-checking a new target or a numerical change without paying for the full model. Some
-importers only implement layer import (Qwen3.5 dense); `--full-model` then fails explicitly.
+`--layer` defaults to 0. Use it to inspect or compile one decoder block.
 
-## Execution mode
+## Dynamic decoder shapes
+
+A Ragged text decoder accepts flat `input_ids[T]`, `positions[T]`, and `logits_indices[L]`
+alongside scheduler-managed state. Set `--max-batched-tokens` and `--max-num-seqs` to bound the
+batch. The paged state uses one page table per active sequence. The final projection computes
+logits only for the rows selected by `logits_indices`.
 
 ```sh
-# Batch-one, single-token decode
-flagmega import --model "$CHECKPOINT" --full-model --mode decode-1 --output decode.py
-
-# Static prompt of N tokens
-flagmega import --model "$CHECKPOINT" --full-model --mode prefill --num-tokens 512 \
-  --output prefill.py
+flagmega import --model "$CHECKPOINT" --full-model --max-batched-tokens 2048 \
+  --max-num-seqs 64 --output imported.py
+flagmega verify imported.py --expect-stage imported --expect-dialect high_level
+flagmega compile --input imported.py --checkpoint "$CHECKPOINT" --target nvidia-sm120 \
+  --emit-executable --output artifact
 ```
 
-The mode and token extent become module metadata. They are selected **at import**, not at
-compile: `compile --input` with a mismatched `--mode` or `--num-tokens` raises an
-`IRSchemaError`. This prevents silently compiling a graph for the wrong execution phase.
-
-Prefill in this compiler is a static-token causal scan, not a batched continuous-batching
-prefill. If you need a different prompt length, import another graph.
+The default declaration has token intervals `1`, `2–16`, `17–64`, and `65–2048`, clipped to
+the chosen upper bound. Use `--buckets 1,2-16,17-64` or a ShapeBucket/v2 JSON file to select
+different ranges. `--bucket decode` selects the single-token point for an editable compile
+or executable. `--no-shape-bucket` compiles the full bounded interval in one package.
 
 ## Text-to-image components
 
-Use `--full-model` for each component. The text encoder's `prefill` mode takes the full
-formatted text token count. The transformer's `prefill` and `denoise-step` modes both take
-the conditioning prefix length as `--num-tokens`. The released image grid uses 4096 tokens
-and the VAE decodes the resulting latent grid into BF16 RGBA.
-
-Build the batch-one pipeline with `--target nvidia-sm120 --codegen-backend triton`. The script
-`examples/05-qwen-image-2.1-nvfp4/nvidia-rtx5060ti/t2i/build_t2i_suite.py` in the
-repository imports and verifies all four artifacts.
+Use `--full-model` for each component. The text encoder and VAE expose `main`. The transformer
+exposes `encode_condition` and `denoise_step`. Select a function with `--entry`.
+The transformer takes a bounded dynamic conditioning prefix and a configured static image grid.
+Conditioning K/V uses a leading prefix-token axis followed by layer, head, and head width.
 
 ## Numerical profile
 
 ```sh
-flagmega import --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega import --model "$CHECKPOINT" --full-model \
   --numerical-profile vllm-493bd8323-inductor-level3 \
   --output imported.py
 ```
@@ -120,7 +116,7 @@ A directory checkpoint is hashed once per source file during its first snapshot.
 already audited a checkpoint, reuse the result:
 
 ```sh
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
   --checkpoint-integrity-report /path/to/report.json \
   --target nvidia-sm90 --emit-executable --output "$WORK_DIR/artifact"
 ```
@@ -152,7 +148,7 @@ reading and review.
 | `has no layer importer` | Unsupported family | Check the table above; file an issue with the config keys if it should be supported. |
 | `has no full-model importer` | Importer implements only layer import | Use `--layer` on that family, or choose a family with a full-model importer. |
 | `Importer dispatch is ambiguous` | Overlapping registry entries | Report it; this is a compiler bug, not a checkpoint problem. |
-| `--mode does not match the saved IR` | Passed a different mode to `compile --input` | Select the mode at import; do not override it later. |
+| Token bounds rejected with `compile --input` | The imported tensor types already encode the bounds. | Set the bounds when importing the checkpoint. |
 | `--numerical-profile does not match the saved IR` | Same, for the profile | Re-import with the intended profile. |
 
 ## Next

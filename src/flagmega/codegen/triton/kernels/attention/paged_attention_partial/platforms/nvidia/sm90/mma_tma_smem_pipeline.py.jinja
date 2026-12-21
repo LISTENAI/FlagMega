@@ -12,7 +12,10 @@
 {% set compact_shards = call.compact_context_shards | default(call.context_shards) %}
 {% set single_pass_limit = call.single_pass_max_tokens | default(call.block_size) %}
 {% macro split_bounds() %}
-    context_length = tl.load({{ call.slot_mapping }}, eviction_policy="evict_last").to(tl.int32) + ({{ call.query_token }}) + 1
+    context_length = tl.load({{ call.sequence_lengths | default(call.slot_mapping) }}, eviction_policy="evict_last").to(tl.int32)
+{% if call.sequence_lengths is not defined %}
+    context_length += ({{ call.query_token }}) + 1
+{% endif %}
     single_pass = context_length <= {{ single_pass_limit }}
     effective_shards = tl.where(single_pass, 1, {{ compact_shards }})
     shard_active = {{ call.context_shard }} < effective_shards

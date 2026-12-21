@@ -6,14 +6,15 @@
 
 
 def int8_gemv_task_geometry(rows, width, k=0, owners=1, *, shape_tuning=False, legacy_hc=False,
-                            reuse_rows=False):
+                            reuse_rows=False, block_k=128):
     if rows != 1:
         return None
     if reuse_rows and owners == 1:
+        hc_down = (1, 4) if block_k == 32 else (4, 4)
         tiles = {
             (12352, 2048): (4, 4), (9856, 2048): (8, 2), (2048, 4096): (4, 2),
             (1024, 2048): (4, 4), (512, 2048): (4, 2), (2048, 512): (4, 4),
-            (260, 8192): (4, 4), (256, 8192): (4, 4), (8192, 256): (16, 2),
+            (260, 8192): hc_down, (256, 8192): hc_down, (8192, 256): (16, 2),
             (248320, 2048): (8, 2),
         }
         if (width, k) in tiles:

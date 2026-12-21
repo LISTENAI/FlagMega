@@ -1,21 +1,18 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Physical paged-attention cache ABI for single-request token chunks.
+"""Physical paged attention pools with legacy and ragged scheduler metadata.
 
-The semantic axes and vector-lane representation follow nncase's
-``PagedAttentionConfig``: ``[NumBlocks, NumLayers, KV, BlockSize,
-NumKVHeads, HeadDim / lanes]<lanes>``.  Scheduler tensors are explicit fields
-so Python IR checkpoints retain the complete resumable entry ABI.
-``slot_mapping[0]`` is the logical base position of the current query chunk,
-not a per-token physical-slot list. ``query_start_loc`` is ``[0, num_tokens]``.
-Only the final updating layer advances ``seq_lens`` by the chunk length.
+Both contracts use the packed nncase KV page layout. In legacy mode the first
+slot is a logical chunk position and a final update can advance its cursor.
+Ragged mode binds a physical slot per token and host-owned sequence lengths.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
+from flagmega.abi.states.ragged import validate_paged_batch
 from flagmega.errors import EvaluationError
 from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig as PagedAttentionStateConfig
 from flagmega.ir.schemas.states.paged_attention import (
@@ -48,15 +45,21 @@ class PagedAttentionState:
     block_table: Any
     config: PagedAttentionStateConfig
 
+    def bind_batch(self, *, query_start_loc, seq_lens, slot_mapping, block_table) -> PagedAttentionState:
+        """Bind compact scheduler tensors to the existing physical pool."""
+        if not self.config.is_ragged:
+            raise EvaluationError("Binding paged batches requires a ragged state configuration.")
+        state = replace(self, query_start_loc=query_start_loc, seq_lens=seq_lens,
+                        slot_mapping=slot_mapping, block_table=block_table)
+        state.validate()
+        return state
+
+    def tensor_fields(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name, _ in self.config.ref_type.fields}
+
     def clone(self) -> PagedAttentionState:
-        return PagedAttentionState(
-            self.kv_caches.clone(),
-            self.query_start_loc.clone(),
-            self.seq_lens.clone(),
-            self.slot_mapping.clone(),
-            self.block_table.clone(),
-            self.config,
-        )
+        return replace(self, **{name: tensor.clone() if tensor is not None else None
+                                for name, tensor in self.tensor_fields().items()})
 
     @property
     def sequence_length(self) -> int:
@@ -65,10 +68,23 @@ class PagedAttentionState:
     def validate(self, *, dynamic_values: bool = True) -> None:
         torch = _torch()
         dtype = getattr(torch, self.config.cache_dtype.value)
-        if tuple(self.kv_caches.shape) != self.config.storage_shape or self.kv_caches.dtype != dtype:
+        expected = self.config.storage_shape
+        shape = tuple(self.kv_caches.shape)
+        elastic_ok = (
+            not self.config.is_ragged
+            and len(shape) == len(expected)
+            and 1 <= shape[0] <= expected[0]
+            and shape[1:] == expected[1:]
+        )
+        if not elastic_ok and shape != expected or self.kv_caches.dtype != dtype:
             raise EvaluationError(
-                f"Packed KV cache must be {self.config.cache_dtype.value}{self.config.storage_shape}, got "
-                f"{self.kv_caches.dtype}{tuple(self.kv_caches.shape)}.")
+                f"Packed KV cache must be {self.config.cache_dtype.value}{expected}, got "
+                f"{self.kv_caches.dtype}{shape}.")
+        if self.config.is_ragged:
+            if not self.kv_caches.is_contiguous():
+                raise EvaluationError("Ragged KV pool must be contiguous.")
+            validate_paged_batch(self, self.kv_caches, dynamic_values=dynamic_values)
+            return
         contracts = (
             ("query_start_loc", self.query_start_loc, (2,), torch.int32),
             ("seq_lens", self.seq_lens, (1,), torch.int32),
@@ -87,9 +103,14 @@ class PagedAttentionState:
     def _validate_page_table(self, length: int) -> None:
         torch = _torch()
         table = self.block_table.flatten()
+        active = (length + self.config.block_size - 1) // self.config.block_size
+        physical_pages = int(self.kv_caches.shape[0])
+        if active > physical_pages:
+            raise EvaluationError("Paged-attention active logical pages exceed allocated physical storage.")
+        if bool(((table[:active] < 0) | (table[:active] >= physical_pages)).any()):
+            raise EvaluationError("Paged-attention physical page is outside allocated cache capacity.")
         if bool(((table < 0) | (table >= self.config.num_blocks)).any()):
             raise EvaluationError("Paged-attention physical page is outside cache capacity.")
-        active = (length + self.config.block_size - 1) // self.config.block_size
         if torch.unique(table[:active]).numel() != active:
             raise EvaluationError("Paged-attention active logical pages must not alias physical storage.")
 
@@ -128,6 +149,16 @@ class PagedAttentionState:
             raise EvaluationError("Paged-attention cache kind must be key or value.")
         slots = self._slot_chunk(slots)
         tokens = slots.shape[0]
+        if self.config.is_ragged:
+            if tokens != self.slot_mapping.numel():
+                raise EvaluationError("Ragged KV update must have one row per slot_mapping entry.")
+            live = self.slot_mapping >= 0
+            physical = self.slot_mapping[live]
+            block, offset = physical // self.config.block_size, physical % self.config.block_size
+            kind = 0 if cache_kind == "key" else 1
+            target = self.kv_caches[block, layer_id, kind, offset]
+            self.kv_caches[block, layer_id, kind, offset] = slots[live].reshape(target.shape).to(target.dtype)
+            return 0
         position = self.sequence_length
         if position + tokens > self.config.max_sequence_length:
             raise EvaluationError("Paged-attention cache capacity is exhausted.")
@@ -158,9 +189,23 @@ class PagedAttentionState:
                 f"Paged-attention slots must have shape {expected} or nonempty [seq, {expected[0]}, {expected[1]}].")
         return slots
 
-    def gather(self, *, layer_id: int, length: int | None = None):
+    def gather(self, *, layer_id: int, length: int | None = None, sequence: int = 0):
         self.validate()
         self._validate_layer(layer_id)
+        if self.config.is_ragged:
+            if not 0 <= sequence < self.seq_lens.numel():
+                raise EvaluationError("Ragged KV gather sequence is outside the active batch.")
+            total = int(self.seq_lens[sequence].item())
+            length = total if length is None else length
+            if type(length) is not int or not 0 <= length <= total:
+                raise EvaluationError("Ragged KV gather length is outside the sequence context.")
+            torch = _torch()
+            positions = torch.arange(length, device=self.kv_caches.device)
+            pages = self.block_table[sequence, positions // self.config.block_size].long()
+            offsets = positions % self.config.block_size
+            gathered = self.kv_caches[pages, layer_id, :, offsets]
+            gathered = gathered.reshape(length, 2, self.config.num_kv_heads, self.config.head_dim)
+            return gathered[:, 0], gathered[:, 1]
         if length is None:
             length = self.sequence_length
         if isinstance(length, bool) or not isinstance(length, int):
@@ -192,10 +237,22 @@ class PagedAttentionState:
             raise EvaluationError(f"Paged-attention layer id {layer_id!r} is out of range.")
 
 
-def create_paged_attention_state(config: PagedAttentionStateConfig, *, device: str = "cpu") -> PagedAttentionState:
+def create_paged_attention_state(
+    config: PagedAttentionStateConfig,
+    *,
+    device: str = "cpu",
+    initial_blocks: int | None = None,
+) -> PagedAttentionState:
     torch = _torch()
+    blocks = config.num_blocks if initial_blocks is None else min(int(initial_blocks), config.num_blocks)
+    if blocks <= 0:
+        raise EvaluationError("Paged-attention initial_blocks must be positive.")
+    shape = (blocks, *config.storage_shape[1:])
+    pool = torch.zeros(shape, dtype=getattr(torch, config.cache_dtype.value), device=device)
+    if config.is_ragged:
+        return PagedAttentionState(pool, None, None, None, None, config)
     state = PagedAttentionState(
-        torch.zeros(config.storage_shape, dtype=getattr(torch, config.cache_dtype.value), device=device),
+        pool,
         torch.tensor([0, 1], dtype=torch.int32, device=device),
         torch.zeros((1,), dtype=torch.int32, device=device),
         torch.zeros((1,), dtype=torch.int64, device=device),

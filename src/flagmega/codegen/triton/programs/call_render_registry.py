@@ -31,11 +31,17 @@ from flagmega.codegen.triton.renderers.attention.platforms.nvidia.sm90.pdl_front
     rms_qkv_proj_call,
     rope_kv_cache_gqa_decode_call,
 )
+from flagmega.codegen.triton.renderers.attention.ragged import (
+    ragged_kv_update_call,
+    ragged_paged_attention_call,
+    rotary_positions_call,
+)
 from flagmega.codegen.triton.renderers.common import (
     _FAMILY_ENCODERS,
     _ascend_encoder_arguments,
     _bind_explicit_task_recipe,
     _bind_rendered_operands,
+    bind_active_shape,
     register_family_encoder,
     supports_vectorized_q8,
 )
@@ -216,6 +222,7 @@ from flagmega.codegen.triton.renderers.recurrent import (
     kda_input_projection_call,
     kda_recurrent_call,
 )
+from flagmega.codegen.triton.renderers.recurrent.ragged import ragged_gdn_convolution_call, ragged_gdn_recurrent_call
 from flagmega.codegen.triton.renderers.residual import (
     gated_residual_inject_call,
     hc_pre_collapse_call,
@@ -234,6 +241,7 @@ from flagmega.codegen.triton.renderers.tensor import (
     vector_relayout_call,
 )
 from flagmega.codegen.triton.renderers.tensor.static_tensor import static_tensor_call
+from flagmega.codegen.triton.renderers.tensor.tensor_transform import gather_rows_call
 from flagmega.errors import CodegenError
 
 _FAMILY_ENCODERS.update(dict.fromkeys(FAMILIES, static_tensor_call))
@@ -288,6 +296,12 @@ _FAMILY_ENCODERS.update({
     "gated_residual_inject": gated_residual_inject_call,
     "interleaved_projection": interleaved_projection_call,
     "distributed_boxing": _boxing_call,
+    "rotary_positions": rotary_positions_call,
+    "ragged_kv_update": ragged_kv_update_call,
+    "ragged_paged_attention": ragged_paged_attention_call,
+    "ragged_gdn_convolution": ragged_gdn_convolution_call,
+    "ragged_gdn_recurrent": ragged_gdn_recurrent_call,
+    "gather_rows": gather_rows_call,
     "gdn_convolution": _gdn_convolution_call,
     "gdn_recurrent": _gdn_recurrent_call,
     "add_norm_stats": _add_norm_stats_call,
@@ -344,6 +358,7 @@ def prepare_kernel_calls(
     readonly_device_views=None,
     owned_pool_origins=None,
     platform=None,
+    runtime_dimensions=None,
 ) -> list[dict[str, object]]:
     """Lower bufferized PrimFunction calls to structured template operands."""
 
@@ -366,6 +381,22 @@ def prepare_kernel_calls(
         if encoder is None:
             raise CodegenError(f"TIR call {call['call']!r} has no renderer for {family}/{call['variant']}.")
         encoder_raw = encoder_arguments(raw, family, owned_pool_origins, readonly_device_views)
+        if runtime_dimensions:
+            encoder_raw = {
+                **encoder_raw,
+                **{
+                    group: [
+                        {**parameter, "buffers": [
+                            {**binding, "abi": bind_active_shape(binding["abi"], runtime_dimensions)}
+                            for binding in parameter["buffers"]
+                        ]}
+                        for parameter in encoder_raw[group]
+                    ]
+                    for group in ("inputs", "outputs", "workspaces")
+                },
+            }
+            call["arguments"].extend(runtime_dimensions.values())
+            call["signature"] = ", ".join(call["arguments"])
         if platform == "ascend":
             encoder_raw = _ascend_encoder_arguments(encoder_raw)
         call.update(encoder(encoder_raw))

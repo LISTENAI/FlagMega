@@ -86,6 +86,14 @@ def _dsa_paged_attention_call(raw) -> dict[str, object]:
         owned['simt_query_offset'] = packed_offset(query, 'head', 'query_dim')
         owned['simt_result_offset'] = packed_offset(result, 'head', 'query_dim')
         owned['global_head'] = emit_logical_coordinate(query['abi'], 1, ('0', 'head', '0'))
+    cache_scalar_dtype = state[0]["abi"]["scalar_dtype"]
+    kv_quant = "int8_g64" if cache_scalar_dtype == "uint8" else None
+    block_size = cache_shape[3] * 32 // 33 if kv_quant == "int8_g64" else cache_shape[3]
+    scales_offset = block_size * cache_shape[-2] * cache_dim if kv_quant == "int8_g64" else 0
+    if raw["variant"] == "sm120_paged_flash":
+        return _sm120_paged_flash_call(
+            raw, query, topk, state, layer_id, result, attrs, kv_quant, block_size, scales_offset,
+        )
     schedule = str(raw.get("parameters", {}).get("decode_schedule", "simt"))
     if schedule not in {"simt", "bf16_mma", "gqa_split_kv"}:
         raise CodegenError(f"Unknown DSA decode_schedule {schedule!r}.")
@@ -172,7 +180,9 @@ def _dsa_paged_attention_call(raw) -> dict[str, object]:
         "query_value_type": _triton_dtype(str(query["abi"]["scalar_dtype"])),
         "num_kv_heads": cache_shape[-2],
         "head_dim": query_dim,
-        "block_size": cache_shape[3],
+        "block_size": block_size,
+        "kv_quant": kv_quant,
+        "scales_offset": scales_offset,
         "num_layers": cache_shape[1],
         "topk_width": _static_shape(topk["abi"], "logical_shape")[-1],
         "index_traversal": index_traversal,
@@ -192,6 +202,40 @@ def _dsa_paged_attention_call(raw) -> dict[str, object]:
         "probability_rounding": str(attrs.get("probability_rounding", "normalized")),
         "writer_active": _canonical_writer_active(result["abi"]),
         **split,
+    }
+
+
+def _sm120_paged_flash_call(raw, query, topk, state, layer_id, result, attrs, kv_quant, block_size, scales_offset):
+    gate = _buffer(raw, "inputs", "gate")
+    gate_pointer, gate_strides = _head_window_pointer(gate, attrs.get("gate_window"))
+    has_union = any(item["formal"] == "union_blocks" for item in raw.get("workspaces", ()))
+    union_fields = {}
+    if has_union:
+        from flagmega.codegen.triton.renderers.common import _logical_dimensions
+        from flagmega.ir import ceil_div
+        from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+        m_axis = _logical_dimensions(query["abi"])[0]
+        union_fields = {
+            "has_union_sparse": True,
+            "union_blocks": _pointer(_buffer(raw, "workspaces", "union_blocks")),
+            "union_masks": _pointer(_buffer(raw, "workspaces", "union_masks")),
+            "union_counts": _pointer(_buffer(raw, "workspaces", "union_counts")),
+            "union_recipe": TaskLaunchRecipe(ceil_div(m_axis, 4), 1, "ordinary").to_data(),
+        }
+    return {
+        "query": _pointer(query), "result": _pointer(result), "topk": _pointer(topk),
+        "cache": _pointer(state[0]), "position": _pointer(state[3]), "table": _pointer(state[4]),
+        "layer": _scalar_expression(layer_id), "gate": gate_pointer, "gate_strides": gate_strides,
+        "query_strides": _contiguous_vector_strides(query),
+        "result_strides": _contiguous_vector_strides(result),
+        "topk_strides": _contiguous_vector_strides(topk),
+        "cache_strides": tuple(int(stride) for stride in state[0]["abi"]["scalar_storage_strides"]),
+        "cache_dim_stride": _contiguous_vector_strides(state[0])[-1],
+        "kv_quant": kv_quant, "block_size": block_size, "scales_offset": scales_offset,
+        "tokens": emit_active_extent(query["abi"], 0), "scale": repr(float(attrs["scale"])),
+        "scale_log2": repr(float(attrs["scale"]) * 1.4426950408889634),
+        **union_fields,
     }
 
 

@@ -46,7 +46,7 @@
   },
   "commands": {
     "setup": "export CUDA_VISIBLE_DEVICES=0\nexport FLAGTREE_TLE=1\n\nCHECKPOINT=/path/to/Llama-3.2-1B-Instruct\nWORK_DIR=\"$(mktemp -d)\"",
-    "compile": "flagmega compile --model \"$CHECKPOINT\" --full-model --mode decode-1 \\\n    --target nvidia-sm90 --codegen-backend triton --emit-executable \\\n    --output \"$WORK_DIR/artifact\"\nflagmega artifact verify \"$WORK_DIR/artifact\" --json",
+    "compile": "flagmega compile --model \"$CHECKPOINT\" --full-model --bucket decode \\\n    --target nvidia-sm90 --codegen-backend triton --emit-executable \\\n    --output \"$WORK_DIR/artifact\"\nflagmega artifact verify \"$WORK_DIR/artifact\" --json",
     "run": "python - \"$WORK_DIR/input.pt\" <<'PYTHON'\nimport sys, torch\ntorch.save(torch.tensor([128000], dtype=torch.int32), sys.argv[1])\nPYTHON\nflagmega artifact run \"$WORK_DIR/artifact\" --input \"$WORK_DIR/input.pt\" \\\n    --device cuda:0 --output \"$WORK_DIR/output.pt\"\npython - \"$WORK_DIR/output.pt\" <<'PYTHON'\nimport sys, torch\noutput = torch.load(sys.argv[1], weights_only=True)\nassert torch.isfinite(output[\"logits\"]).all()\nprint(\"Next token ID:\", output[\"next_token\"].item())\nPYTHON"
   },
   "figures": [

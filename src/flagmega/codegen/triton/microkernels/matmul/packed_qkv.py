@@ -68,7 +68,9 @@ class PackedQKVMicroKernelProvider:
             )
             if bool(implementation.parameters.get("stage_rms"))
             == (dispatch.semantic_op == "ftt.rms_packed_qkv_parallel_linear_fused_rhs")
-            if _applicable(context, implementation.contract)
+            if _applicable(context, implementation.contract, dynamic_rows=implementation.variant in {
+                "packed_fused_gemv", "packed_ordered_mma",
+            })
         )
         if not implementations:
             raise CodegenError(
@@ -82,7 +84,7 @@ class PackedQKVMicroKernelProvider:
         )
 
 
-def _applicable(context: TIRMicroKernelContext, contract) -> bool:
+def _applicable(context: TIRMicroKernelContext, contract, *, dynamic_rows=False) -> bool:
     """Match optional target-owned profile constraints to semantic local ABI."""
 
     dispatch = context.dispatch
@@ -104,8 +106,8 @@ def _applicable(context: TIRMicroKernelContext, contract) -> bool:
         or any(value.rank != 2 for value in outputs)
     ):
         return False
-    source_shape = _local_fixed_shape(source_type)
-    output_shapes = tuple(_local_fixed_shape(value) for value in output_types)
+    source_shape = _local_shape(source_type, dynamic_rows=dynamic_rows)
+    output_shapes = tuple(_local_shape(value, dynamic_rows=dynamic_rows) for value in output_types)
     if source_shape is None or any(value is None for value in output_shapes):
         return False
     assert all(value is not None for value in output_shapes)
@@ -241,14 +243,15 @@ def _matches_packed_qkv_outputs(contract, outputs, output_lanes, output_types, w
     )
 
 
-def _local_fixed_shape(value) -> tuple[int, ...] | None:
+def _local_shape(value, *, dynamic_rows=False) -> tuple[int | None, ...] | None:
     tensor = logical_type(value)
     if not isinstance(tensor, TensorType):
         return None
     shape = local_shape(value) if isinstance(value, DistributedType) else tensor.shape
-    if any(not dimension.is_fixed for dimension in shape):
+    if any(not dimension.is_fixed and (axis != 0 or not dynamic_rows or dimension.maximum is None)
+           for axis, dimension in enumerate(shape)):
         return None
-    return tuple(dimension.fixed_value for dimension in shape)
+    return tuple(dimension.fixed_value if dimension.is_fixed else None for dimension in shape)
 
 
 def _scalar_dtype(value) -> DType:

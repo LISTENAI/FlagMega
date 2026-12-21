@@ -321,3 +321,106 @@ def test_q8_staging_batches_unique_misses_and_predecodes_embeddings(tmp_path, mo
         assert batch_sizes == [3, 2, 6]
     finally:
         embedding.close()
+
+
+def test_q8_ple_batch_prefetch_coalesces_mapped_pages(monkeypatch):
+    import mmap
+
+    import numpy as np
+
+    from flagmega.runtime.memory.host_staging import ArtifactHostLookupTable
+
+    advice = object()
+    monkeypatch.setattr(mmap, "MADV_WILLNEED", advice, raising=False)
+    page = mmap.PAGESIZE
+    calls = []
+
+    class Mapping:
+        def __len__(self):
+            return 300 * page + page // 4
+
+        def madvise(self, option, start, size):
+            calls.append((option, start, size))
+
+    table = ArtifactHostLookupTable.__new__(ArtifactHostLookupTable)
+    table._sources = ("ple.bin",)
+    table._files = {"ple.bin": (Mapping(), None)}
+    table._row_bytes = page // 2
+
+    table._prefetch_shard_rows({"source": 0, "offset": 3 * page // 4}, np.array([10, 1, 598, 0, 5, 2, 1]))
+
+    assert calls == [(advice, 0, 4 * page), (advice, 5 * page, 2 * page), (advice, 299 * page, 5 * page // 4)]
+
+
+@pytest.mark.parametrize("tokens", [32, 1024])
+def test_q8_ple_batch_gather_matches_tokenwise(tmp_path, tokens):
+    import numpy as np
+    from time import perf_counter
+
+    torch = pytest.importorskip("torch")
+    from flagmega.runtime.memory.host_staging import ArtifactHostLookupTable
+
+    rng = np.random.default_rng(471)
+    packed = rng.integers(0, 256, (8192, 4, 34), dtype=np.uint8)
+    scales = rng.uniform(-2, 2, (8192, 4)).astype("<f2")
+    scales[0, :] = [0.0, -0.0, np.nan, 1.0]
+    packed[..., :2] = scales.view(np.uint8).reshape(8192, 4, 2)
+    path = tmp_path / "ple.bin"
+    path.write_bytes(packed.tobytes())
+    row_bytes = packed[0].nbytes
+    split = 4096
+    descriptor = {
+        "encoding": "q8_0", "host_dtype": "bfloat16", "host_shape": [1, 2048], "row_bytes": row_bytes,
+        "multipliers": [23703573157769, 20109073645365, 8052911324071], "sizes": [509] * 16,
+        "offsets": list(range(0, 8192, 512)),
+        "shards": [
+            {"source": 0, "offset": 0, "nbytes": split * row_bytes, "row_end": split},
+            {"source": 0, "offset": split * row_bytes, "nbytes": split * row_bytes, "row_end": 8192},
+        ],
+    }
+    lookup = ArtifactHostLookupTable([path], descriptor, eos=1, heads_per_ngram=8)
+    try:
+        prompts = (Path(__file__).resolve().parents[2] / "examples/04-qwen4-35b-a3b"
+                   / "nvidia-rtx5060ti-nvfp4/benchmark/prompts.json")
+        prompt = torch.tensor(json.loads(prompts.read_text())[str(tokens)])
+        output = torch.empty((tokens, 2048), dtype=torch.bfloat16)
+        reference = torch.empty_like(output)
+        context = (4, 13)
+        history = context
+        for i, token in enumerate(prompt.tolist()):
+            lookup.gather_into(token, history, memoryview(reference[i].view(torch.uint8).numpy()).cast("B"))
+            history = (*history[1:], token)
+        timings = []
+        for _ in range(5):
+            start = perf_counter()
+            lookup.gather_batch_into(prompt, context, output)
+            timings.append(perf_counter() - start)
+        assert torch.equal(output.view(torch.uint8), reference.view(torch.uint8))
+        if tokens == 1024:
+            assert min(timings) < 0.005, timings
+    finally:
+        lookup.close()
+
+
+@pytest.mark.parametrize("padding_idx", [None, 0])
+def test_host_embedding_batch_matches_tokenwise_padding(tmp_path, padding_idx):
+    torch = pytest.importorskip("torch")
+    from flagmega.runtime.memory.host_staging import ArtifactHostTokenEmbedding
+
+    weights = torch.arange(1, 9, dtype=torch.bfloat16).reshape(4, 2)
+    path = tmp_path / "embedding.bin"
+    path.write_bytes(weights.view(torch.uint8).numpy().tobytes())
+    embedding = ArtifactHostTokenEmbedding(
+        path, {"host_shape": [1, 2], "offset": 0, "nbytes": 16, "padding_idx": padding_idx},
+        4, pin_memory=False,
+    )
+    try:
+        tokens = torch.tensor([0, 3, 0, 2])
+        output = torch.empty_like(weights)
+        embedding.gather_batch_into(tokens, (), output)
+        expected = torch.empty_like(output)
+        for index, token in enumerate(tokens.tolist()):
+            embedding.gather_into(token, (), memoryview(expected[index].view(torch.uint8).numpy()).cast("B"))
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    finally:
+        embedding.close()

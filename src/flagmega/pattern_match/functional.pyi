@@ -1354,6 +1354,19 @@ class _nn:
         condition: Condition = ...,
     ) -> CallPattern: ...
     @staticmethod
+    def is_hc8_up_collapse(
+        norm_x: PatternInput = ...,
+        head: PatternInput = ...,
+        up_weight: PatternInput = ...,
+        up_scale: PatternInput = ...,
+        *,
+        hc_count: Any = ...,
+        stream_scale: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
     def is_hc_pre_collapse(
         norm_x: PatternInput = ...,
         up: PatternInput = ...,
@@ -1381,7 +1394,7 @@ class _nn:
         streams: PatternInput = ...,
         residual: PatternInput = ...,
         norm_weight: PatternInput = ...,
-        *,
+        *injection: PatternInput,
         hc_count: Any = ...,
         epsilon: Any = ...,
         weight_bias: Any = ...,
@@ -2268,6 +2281,8 @@ class _nn:
         output_dtype: Any = ...,
         math_mode: Any = ...,
         inverse_frequencies: Any = ...,
+        broadcast_heads: Any = ...,
+        compact: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2402,6 +2417,23 @@ class _nn:
         layer_desc: PatternInput = ...,
         expert_offsets: PatternInput = ...,
         ids: PatternInput = ...,
+        hidden: PatternInput = ...,
+        *,
+        layer_id: Any = ...,
+        intermediate_dim: Any = ...,
+        preactivated: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_routed_experts_nvfp4_grouped(
+        resident_base: PatternInput = ...,
+        cold_mapped_base: PatternInput = ...,
+        layer_desc: PatternInput = ...,
+        expert_offsets: PatternInput = ...,
+        ids: PatternInput = ...,
+        scores: PatternInput = ...,
         hidden: PatternInput = ...,
         *,
         layer_id: Any = ...,
@@ -2955,6 +2987,7 @@ class _tir:
         index: PatternInput = ...,
         *,
         length: Any = ...,
+        passthrough_fields: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,

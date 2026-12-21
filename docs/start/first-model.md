@@ -26,16 +26,15 @@ export CUDA_VISIBLE_DEVICES=0
 CHECKPOINT=/path/to/Llama-3.2-1B-Instruct
 WORK_DIR="$(mktemp -d)"
 
-flagmega import --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega import --model "$CHECKPOINT" --full-model \
     --output "$WORK_DIR/imported.py"
 
 flagmega verify "$WORK_DIR/imported.py" --expect-stage imported
 flagmega inspect "$WORK_DIR/imported.py" | head -40
 ```
 
-`--mode decode-1` selects a single-token decode graph. `--mode prefill --num-tokens N`
-selects a static prompt length instead. The mode and token extent are properties of the
-saved IR; pass them at import, not at compile.
+The importer emits a bounded dynamic decoder. Use `--bucket decode` to compile its
+single-token point for this walkthrough.
 
 `inspect` shows the stage, dialect, node count, metadata, constant recipes, and selection
 points. At this boundary there are no distribution or kernel selections yet — those appear
@@ -46,7 +45,7 @@ after the pipeline proposes them.
 One command imports and compiles end to end:
 
 ```sh
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
     --target nvidia-sm90 --emit-executable --output "$WORK_DIR/artifact"
 ```
 

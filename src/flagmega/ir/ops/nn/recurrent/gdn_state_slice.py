@@ -9,11 +9,13 @@ not allocate or copy new state. This op itself does not read/write field data.
 """
 
 
+from dataclasses import replace
+
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.memory_effect import MemoryEffect
 from flagmega.ir.core.model import DType, RefType, TensorType, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, ParameterKind, input_parameter, op_definition
-from flagmega.ir.schemas.states.gdn import GDN_STATE_REF_KIND
+from flagmega.ir.schemas.states.gdn import GDN_STATE_REF_KIND, gdn_state_config_from_type, is_ragged_gdn_type
 from flagmega.ir.types import VectorType
 from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
@@ -31,6 +33,13 @@ class GatedDeltaNetStateSlice(OpDefinition):
         source = cls.state.type_of(inputs)
         if source.name != GDN_STATE_REF_KIND:
             raise IRSchemaError("GatedDeltaNetStateSlice requires a configured GDN state reference.")
+        if is_ragged_gdn_type(source):
+            config = gdn_state_config_from_type(source)
+            layer = cls.layer_id.read(inputs)
+            if (layer.op in {"builtin.scalar_const", "tir.scalar_const"}
+                    and not 0 <= layer.attrs["value"] < config.num_layers):
+                raise IRSchemaError("GatedDeltaNetStateSlice layer is outside the state pool.")
+            return replace(config, num_layers=1).ref_type
         fields = dict(source.fields)
         if set(fields) != {"convolution", "recurrent"}:
             raise IRSchemaError("GatedDeltaNetStateSlice requires convolution/recurrent fields.")

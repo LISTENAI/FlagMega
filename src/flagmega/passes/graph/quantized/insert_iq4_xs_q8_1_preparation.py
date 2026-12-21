@@ -25,7 +25,6 @@ class InsertIQ4Q8Preparation:
         original = module.node_map
         result = []
         origins = []
-        tokens = module.metadata.get("tokens_per_call", 1)
         scopes = defaultdict(list)
         prepares = {}
         if self.share_same_source:
@@ -53,10 +52,9 @@ class InsertIQ4Q8Preparation:
                              for dtype in (tensor_of(field).dtype for field in node.type.fields)):
                 result.append(node)
                 continue
-            match = self._verify_q8_projection_geometry(t, tokens, result, node, inter, glu, n, k)
+            match = self._verify_q8_projection_geometry(t, result, node, inter, glu, n, k)
             if match is None:
                 continue
-            rows, = match
             if (
                 node.attrs.get("native_compute_profile", "f32") != "f32"
                 or node.attrs.get("activation_quantization", "none") != "none"
@@ -72,7 +70,7 @@ class InsertIQ4Q8Preparation:
                 raise IRVerificationError("Q8 GLU requires frozen IQ4 gate/up order and no clamp.", node_id=node.id)
             # The static token bucket may widen the activation rows; the feature
             # axis, the weight operands and every rounding contract stay frozen.
-            if rows is None or rows != tokens or isinstance(t.dtype, VectorType):
+            if t.rank != 2 or isinstance(t.dtype, VectorType):
                 raise IRVerificationError('Pre-vectorization Q8 source must be original ready scalar.',node_id=node.id)
             scope = tuple(scopes[node.id])
             share_key = (scope, source.id) if self.share_same_source and scope else ((), node.id)
@@ -128,10 +126,10 @@ class InsertIQ4Q8Preparation:
              'sharing':'same-source' if self.share_same_source else 'unshared',
              'launch_credit':len(origins)-len(prepares)}})
 
-    def _verify_q8_projection_geometry(self, t, tokens, result, node, inter, glu, n, k):
-        rows = t.shape[0].value if t.rank == 2 else None
+    def _verify_q8_projection_geometry(self, t, result, node, inter, glu, n, k):
+        rows = t.shape[0].fixed_value if t.rank == 2 else None
         if ((self.projection_shapes is not None or self.qualified_variant is not None)
-                and (rows is None or not 1 <= rows <= 6 or rows != tokens or isinstance(t.dtype, VectorType))):
+                and (rows is None or not 1 <= rows <= 6 or isinstance(t.dtype, VectorType))):
             result.append(node)
             return
         if self.projection_shapes is not None:
@@ -152,7 +150,7 @@ class InsertIQ4Q8Preparation:
                     or (glu and node.attrs.get("up_weight_encoding") != "IQ4_XS")):
                 result.append(node)
                 return
-        return (rows,)
+        return True
 
 
 def _prepare_interleaved_q8_call(result, md, node, new):

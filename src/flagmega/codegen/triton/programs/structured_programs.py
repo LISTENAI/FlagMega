@@ -24,6 +24,7 @@ from flagmega.abi.package.runtime_binding import (
     DEVICE_CONTEXT_HANDLES,
     DEVICE_CONTEXT_MODE,
     describe_function_runtime_binding,
+    runtime_dimension_arguments,
 )
 from flagmega.abi.programs.contracts import KERNEL_PROGRAM_STRUCTURED_SCHEMA
 from flagmega.codegen.triton.candidates.norm.platforms.nvidia.sm120.norm_q8 import native_norm_entry
@@ -155,7 +156,7 @@ class _StructuredPrograms:
             "signature_arguments": names,
             "typed_signature_arguments": typed,
             "signature": ",\n    ".join(typed),
-            "scalar_arguments": list(scalars),
+            "scalar_arguments": [*scalars, *runtime_dimension_arguments(self.bindings[name]).values()],
             "runtime_binding": self.bindings[name],
             "entry_events": schedule["consumer_events"],
             "pipeline_schedule": schedule if schedule["stages"] else None,
@@ -285,6 +286,8 @@ class _StructuredPrograms:
             stride = int(parent_pool.get('scope_nbytes', 0)) if int(parent_pool.get('scope_count', 1)) > 1 else 0
             actuals[pool['name']] = _pointer(environment[parent_pool['name']], 'uint8',
                                             int(frame['offset']) if frame else 0, stride)
+        for name in runtime_dimension_arguments(callee).values():
+            actuals[name] = dict(environment[name])
         definition = self.definitions[call.callee]
         abi = definition['function_pool_abi']
         if abi is not None:

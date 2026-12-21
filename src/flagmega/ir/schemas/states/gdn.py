@@ -9,7 +9,9 @@ from enum import Enum
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.model import RefType, TensorType, tensor_type
+from flagmega.ir.schemas.states.ragged import batch_axis, field_shape, slot_metadata
 from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.dim_expr import Dimension
 
 GDN_STATE_REF_KIND = "qwen3_5_gated_delta_net_state"
 
@@ -61,6 +63,14 @@ class GatedDeltaNetStateConfig:
     )
     recurrent_lanes: tuple[int, ...] = (4,)
 
+    max_state_slots: int | None = None
+    max_num_seqs: int | None = None
+    num_seqs: Dimension | None = None
+
+    @property
+    def is_ragged(self) -> bool:
+        return self.max_state_slots is not None
+
     def __post_init__(self) -> None:
         integer_fields = (
             self.num_layers,
@@ -107,6 +117,20 @@ class GatedDeltaNetStateConfig:
         if self.hidden_size % _product(self.activation_lanes):
             raise IRSchemaError("GDN hidden size is not divisible by activation lanes.")
 
+        if self.is_ragged:
+            seqs = batch_axis("num_seqs", self.max_num_seqs, self.num_seqs)
+            if type(self.max_state_slots) is not int or self.max_state_slots < seqs.maximum:
+                raise IRSchemaError("GDN slot pool must accommodate the maximum active sequence count.")
+            for name in ("convolution_layout", "recurrent_layout", "convolution_vectorized_axes",
+                         "recurrent_vectorized_axes"):
+                if getattr(self, name) != getattr(type(self), name):
+                    raise IRSchemaError("Ragged GDN requires the canonical packed state layout.")
+            if len(self.convolution_lanes) != 1 or len(self.recurrent_lanes) != 1:
+                raise IRSchemaError("Ragged GDN requires one vector axis per pool.")
+            object.__setattr__(self, "num_seqs", seqs)
+        elif self.max_num_seqs is not None or self.num_seqs is not None:
+            raise IRSchemaError("Ragged GDN requires a state slot pool.")
+
     @property
     def conv_dim(self) -> int:
         return (2 * self.num_key_heads * self.key_head_dim) + self.num_value_heads * self.value_head_dim
@@ -127,6 +151,8 @@ class GatedDeltaNetStateConfig:
         for axis, lane in zip(vectorized_axes, lanes, strict=True):
             shape[layout.index(axis)] //= lane
         dtype = self.activation_dtype if kind == GatedDeltaNetStateKind.CONVOLUTION else DType.FLOAT32
+        if self.is_ragged:
+            shape.insert(1, self.max_state_slots)
         return tensor_type(VectorType(dtype, lanes), shape)
 
     def storage_shape(self, kind: GatedDeltaNetStateKind) -> tuple[int, ...]:
@@ -144,7 +170,10 @@ class GatedDeltaNetStateConfig:
             (
                 ("convolution", self.logical_tensor_type(GatedDeltaNetStateKind.CONVOLUTION)),
                 ("recurrent", self.logical_tensor_type(GatedDeltaNetStateKind.RECURRENT)),
+                *(slot_metadata(self.num_seqs) if self.is_ragged else ()),
             ),
+            (("hidden_size", (self.hidden_size,)), ("activation_lanes", self.activation_lanes))
+            if self.is_ragged else (),
         )
 
     def _parts(self, kind: GatedDeltaNetStateKind):
@@ -186,3 +215,52 @@ def _product(values) -> int:
     for value in values:
         result *= value
     return result
+
+
+def is_ragged_gdn_type(value_type) -> bool:
+    return (isinstance(value_type, RefType) and value_type.name == GDN_STATE_REF_KIND
+            and "state_slots" in dict(value_type.fields))
+
+
+def is_singleton_ragged_gdn(value_type, token_dimension: Dimension) -> bool:
+    return (is_ragged_gdn_type(value_type) and token_dimension.value == 1
+            and dict(value_type.fields)["state_slots"].shape[0].value == 1)
+
+
+def gdn_state_config_from_type(value_type, *, hidden_size: int | None = None) -> GatedDeltaNetStateConfig:
+    if not isinstance(value_type, RefType) or value_type.name != GDN_STATE_REF_KIND:
+        raise IRSchemaError("Expected a configured GDN state reference.")
+    fields = dict(value_type.fields)
+    convolution, recurrent = fields.get("convolution"), fields.get("recurrent")
+    ragged = is_ragged_gdn_type(value_type)
+    if any(not isinstance(field, TensorType) or not isinstance(field.dtype, VectorType)
+           or any(not axis.is_fixed for axis in field.shape) for field in (convolution, recurrent)):
+        raise IRSchemaError("GDN state requires static packed convolution and recurrent pools.")
+    if convolution.rank != 3 + ragged or recurrent.rank != 4 + ragged:
+        raise IRSchemaError("GDN state pools have incompatible ranks.")
+    layers = convolution.shape[0].fixed_value
+    conv_channels, history = (axis.fixed_value for axis in convolution.shape[-2:])
+    heads, value_dim, key_dim = (axis.fixed_value for axis in recurrent.shape[-3:])
+    channels = conv_channels * _product(convolution.dtype.lanes)
+    key_dim *= _product(recurrent.dtype.lanes)
+    remainder = channels - heads * value_dim
+    if key_dim <= 0 or remainder <= 0 or remainder % (2 * key_dim):
+        raise IRSchemaError("GDN state cannot recover an integral key head count.")
+    options = {}
+    if ragged:
+        seqs, = field_shape(fields, "state_slots", DType.INT32, 1)
+        parameters = dict(value_type.parameters)
+        hidden, = parameters.get("hidden_size", (None,))
+        hidden_size = hidden
+        options = dict(
+            max_state_slots=convolution.shape[1].fixed_value, max_num_seqs=seqs.maximum, num_seqs=seqs,
+            activation_lanes=parameters.get("activation_lanes", ()),
+        )
+    config = GatedDeltaNetStateConfig(layers, remainder // (2 * key_dim), heads, key_dim, value_dim,
+                                      history + 1, hidden_size,
+                                      activation_dtype=convolution.dtype.elem_type,
+                                      convolution_lanes=convolution.dtype.lanes,
+                                      recurrent_lanes=recurrent.dtype.lanes, **options)
+    if config.ref_type != value_type:
+        raise IRSchemaError("GDN state reference fields do not match its encoded configuration.")
+    return config

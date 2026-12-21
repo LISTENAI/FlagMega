@@ -110,7 +110,6 @@ def test_bf16_router_preserves_fp32_reduction_and_expert_ids():
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires NVIDIA SM120")
-
     from flagmega.runtime.backends.triton.kernels.nvidia.common.fp32_router_logits import (
         router_four_rows_k256, router_row_k256,
     )
@@ -127,6 +126,25 @@ def test_bf16_router_preserves_fp32_reduction_and_expert_ids():
         assert kernel.n_spills == 0
         assert torch.equal(reference.view(torch.int32), actual.view(torch.int32))
         assert torch.equal(reference.topk(8).indices, actual.topk(8).indices)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("hidden", [2048, 2049])
+def test_scalar_router_converts_bf16_weights_before_fp32_multiply(hidden):
+    from flagmega.runtime.backends.triton.kernels.nvidia.common.fp32_router_logits import router_row_k256
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires NVIDIA SM120")
+
+    activation = torch.ones(hidden, device="cuda", dtype=torch.float32)
+    weights = torch.ones((1, hidden), device="cuda", dtype=torch.bfloat16)
+    actual = torch.empty(1, device="cuda", dtype=torch.float32)
+
+    router_row_k256[(1,)](
+        activation, weights, actual, hidden, 256, MASKED_K=hidden % 256 != 0, num_warps=4,
+    )
+
+    torch.testing.assert_close(actual, torch.full_like(actual, hidden), rtol=0, atol=0)
 
 
 @pytest.mark.nvidia

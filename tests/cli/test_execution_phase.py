@@ -9,26 +9,26 @@ from flagmega import cli
 from flagmega.errors import IRSchemaError
 
 
-def test_import_cli_passes_prefill_mode_and_static_token_extent(monkeypatch):
+def test_import_cli_passes_bucket_and_dynamic_token_bound(monkeypatch):
 
     def imported(path, **kwargs):
         assert path == "checkpoint"
-        assert kwargs["mode"] == "prefill" and kwargs["num_tokens"] == 65
+        assert kwargs["buckets"] == [("2-65", 2, 65)] and kwargs["max_batched_tokens"] == 128
         raise RuntimeError("import reached")
 
     monkeypatch.setattr(cli, "import_model", imported)
     args = cli._parser().parse_args([
-        "import", "--model", "checkpoint", "--full-model", "--mode", "prefill", "--num-tokens", "65", "--output",
+        "import", "--model", "checkpoint", "--full-model", "--buckets", "2-65", "--max-batched-tokens", "128", "--output",
         "out.py"
     ])
     with pytest.raises(RuntimeError, match="import reached"):
         cli._run(args)
 
 
-@pytest.mark.parametrize("options", (("--mode", "decode-1"), ("--num-tokens", "1")))
+@pytest.mark.parametrize("options", (("--max-num-seqs", "2"), ("--max-batched-tokens", "1")))
 def test_compile_input_cannot_override_saved_execution_contract(monkeypatch, options):
-    module = SimpleNamespace(metadata={"mode": "prefill", "tokens_per_call": 65})
+    module = SimpleNamespace(metadata={"shape_bucket": {"schema": "flagmega.shape-bucket/v2", "enable": False}})
     monkeypatch.setattr(cli, "load_module", lambda _: module)
     args = cli._parser().parse_args(["compile", "--input", "prefill.py", "--output", "artifact", *options])
-    with pytest.raises(IRSchemaError, match="does not match the saved IR"):
+    with pytest.raises(IRSchemaError, match="when importing the checkpoint"):
         cli._run(args)

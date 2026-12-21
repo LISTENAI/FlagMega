@@ -139,7 +139,7 @@ def _rewrite_llama3_numerics(
     elif source.op == "builtin.get_item":
         result = replace(source, inputs=tuple(value.id for value in inputs),
                          type=inputs[0].type.fields[source.attrs["index"]])
-    elif source.op == "tensors.slice":
+    elif source.op in {"tensors.slice", "tensors.gather"}:
         result = replace(source, inputs=tuple(value.id for value in inputs),
                          type=tensor_type(inputs[0].type.dtype, source.type.shape))
     else:

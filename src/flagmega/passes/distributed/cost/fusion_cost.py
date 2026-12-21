@@ -24,6 +24,7 @@ def candidate_fusions(graph):
     attached to a merely possible fusion across a reshard, an escaping value,
     or a shared producer. Non-analytic candidate prices remain authoritative.
     """
+    model = graph.operation_cost_model
     nodes = graph.module.node_map
     users = {}
     for node in graph.module.nodes:
@@ -48,7 +49,7 @@ def candidate_fusions(graph):
                 if pc.return_type != cc.input_types[0]:
                     continue
                 candidates = ((producer, pc), (consumer, cc))
-                if any(c.objective_kind != "analytic" or c.objective_model != graph.operation_cost_model.identity
+                if any(c.objective_kind != "analytic" or c.objective_model != model.identity
                        or c.target_op not in (None, node.op) for node, c in candidates):
                     continue
                 # Each use gets its own typed operand: one logical argument
@@ -64,27 +65,29 @@ def candidate_fusions(graph):
                 if not isinstance(fused, Node) or fused.op != 'ftt.matmul_norm_stats':
                     continue
                 definition = get_definition(fused.op)
-                factors = definition.cost_factors(tuple(region.node_map[n] for n in fused.inputs),
-                                                  fused.attrs, fused.type)
+                factors = model.cost_factors(
+                    definition, tuple(region.node_map[n] for n in fused.inputs), fused.attrs, fused.type,
+                )
                 if factors is None:
                     continue
                 # An edited/measured standalone price must not be silently
                 # replaced with the target's default analytic model.
                 canonical = True
                 for typed, candidate in ((typed_producer, pc), (typed_consumer, cc)):
-                    own = get_definition(typed.op).cost_factors(
+                    own = model.cost_factors(
+                        get_definition(typed.op),
                         tuple(region.node_map[n] for n in typed.inputs), typed.attrs, typed.type
                     )
                     if (
                         own is None
-                        or graph.operation_cost_model.get_latency(own, typed.type) != candidate.operation_cost
+                        or model.get_latency(own, typed.type) != candidate.operation_cost
                     ):
                         canonical = False
                         break
                 if canonical:
                     result.append(CandidateFusion(
                         ((producer.id, pi), (consumer.id, ci)), fused.op,
-                        graph.operation_cost_model.get_latency(factors, fused.type),
+                        model.get_latency(factors, fused.type),
                         pc.operation_cost + cc.operation_cost, invocations,
                     ))
     return (*result, *_expert_candidate_fusions(graph, users, exported))
@@ -100,6 +103,7 @@ def _expert_candidate_fusions(graph, users, exported):
     down_combine = get_definition("ftt.sparse_experts_down_combine")
     from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsWeightedSum
 
+    model = graph.operation_cost_model
     nodes = graph.module.node_map
     pairs = {"nn.sparse_experts_gate_up": "nn.sparse_experts_dispatch",
              "nn.sparse_experts_combine": "nn.sparse_experts_down"}
@@ -118,15 +122,15 @@ def _expert_candidate_fusions(graph, users, exported):
             for ci, cc in enumerate(graph.bucket_map[consumer.id].candidates):
                 if pc.return_type != cc.input_types[0]:
                     continue
-                if any(c.objective_kind != "analytic" or c.objective_model != graph.operation_cost_model.identity
+                if any(c.objective_kind != "analytic" or c.objective_model != model.identity
                        or c.target_op not in (None, n.op) for n, c in ((producer, pc), (consumer, cc))):
                     continue
                 pinputs = tuple(Node(f"p{i}", "builtin.var", (), t) for i, t in enumerate(pc.input_types))
                 typed = replace(producer, type=pc.return_type, inputs=tuple(n.id for n in pinputs))
                 cinputs = (typed, *(Node(f"c{i}", "builtin.var", (), t) for i, t in enumerate(cc.input_types[1:])))
-                pf = get_definition(producer.op).cost_factors(pinputs, producer.attrs, pc.return_type)
-                cf = get_definition(consumer.op).cost_factors(cinputs, consumer.attrs, cc.return_type)
-                if pf is None or cf is None or any(graph.operation_cost_model.get_latency(f, t) != c.operation_cost
+                pf = model.cost_factors(get_definition(producer.op), pinputs, producer.attrs, pc.return_type)
+                cf = model.cost_factors(get_definition(consumer.op), cinputs, consumer.attrs, cc.return_type)
+                if pf is None or cf is None or any(model.get_latency(f, t) != c.operation_cost
                                                    for f, t, c in ((pf, pc.return_type, pc), (cf, cc.return_type, cc))):
                     continue
                 try:
@@ -138,7 +142,7 @@ def _expert_candidate_fusions(graph, users, exported):
                         prepared = definition.prepare(arguments, attrs)
                         if prepared.result_type != cc.return_type:
                             continue
-                        factors = definition.cost_factors(arguments, prepared.attrs, prepared.result_type)
+                        factors = model.cost_factors(definition, arguments, prepared.attrs, prepared.result_type)
                     else:
                         definition = down_combine
                         arguments = (*pinputs, cinputs[1])
@@ -150,8 +154,10 @@ def _expert_candidate_fusions(graph, users, exported):
                         )
                         if materialized:
                             prepared = definition.prepare(arguments, {**attrs, "cast_output": True})
-                        fused = definition.cost_factors(arguments, prepared.attrs, prepared.result_type)
-                        local = SparseExpertsWeightedSum.cost_factors(cinputs, consumer.attrs, prepared.result_type)
+                        fused = model.cost_factors(definition, arguments, prepared.attrs, prepared.result_type)
+                        local = model.cost_factors(
+                            SparseExpertsWeightedSum, cinputs, consumer.attrs, prepared.result_type,
+                        )
                         if fused is None or local is None:
                             continue
                         # Preserve the independently priced owner sum and final cast.
@@ -162,7 +168,7 @@ def _expert_candidate_fusions(graph, users, exported):
                     continue
                 if factors is not None:
                     yield CandidateFusion(((producer.id, pi), (consumer.id, ci)), definition.op_name,
-                                          graph.operation_cost_model.get_latency(factors, cc.return_type),
+                                          model.get_latency(factors, cc.return_type),
                                           pc.operation_cost + cc.operation_cost, invocations)
 
 

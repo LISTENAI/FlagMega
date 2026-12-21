@@ -254,6 +254,21 @@ def _qk_exchange(a, b, lane, BIT: tl.constexpr):
 
 
 @triton.jit
+def normalized_qk_v5(a, b, c, d, lane, EPS: tl.constexpr):
+    # Transpose the squared values inside the warp to match v4's
+    # strided lane ownership and FP32 addition order.
+    aa, bb = _qk_exchange(a * a, b * b, lane, 8)
+    cc, dd = _qk_exchange(c * c, d * d, lane, 8)
+    aa, cc = _qk_exchange(aa, cc, lane, 16)
+    bb, dd = _qk_exchange(bb, dd, lane, 16)
+    ss = _qk_shuffle(((aa + bb) + cc) + dd, (lane & 3) * 8 + (lane >> 2))
+    for shift in tl.static_range(5):
+        ss += _iq4_xor(ss, 16 >> shift)
+    length = tl.sqrt(ss + EPS)
+    return tl.div_rn(a, length), tl.div_rn(b, length), tl.div_rn(c, length), tl.div_rn(d, length)
+
+
+@triton.jit
 def _prepare_qk_v5(qkv, scratch, head, EPS: tl.constexpr, WARPS: tl.constexpr):
     layout: tl.constexpr = tle.gpu.BlockEncoding([1], [32], [WARPS], [0])
     lane = tle.gpu.set_layout(tl.arange(0, 32), layout)
@@ -261,22 +276,12 @@ def _prepare_qk_v5(qkv, scratch, head, EPS: tl.constexpr, WARPS: tl.constexpr):
     if thread < 32:
         idx = head * 128 + lane * 4
         a, b, c, d = _prep_load4(qkv + idx, (qkv.to(tl.uint64) & 15) == 0)
-        # Transpose the squared values inside the warp to match v4's
-        # strided lane ownership and FP32 addition order.
-        aa, bb = _qk_exchange(a * a, b * b, lane, 8)
-        cc, dd = _qk_exchange(c * c, d * d, lane, 8)
-        aa, cc = _qk_exchange(aa, cc, lane, 16)
-        bb, dd = _qk_exchange(bb, dd, lane, 16)
-        ss = _qk_shuffle(((aa + bb) + cc) + dd, (lane & 3) * 8 + (lane >> 2))
-        for shift in tl.static_range(5):
-            ss += _iq4_xor(ss, 16 >> shift)
-        length = tl.sqrt(ss + EPS)
+        a, b, c, d = normalized_qk_v5(a, b, c, d, lane, EPS)
         factor = tl.where(head < 16, 128.0 ** -0.5, 1.0)
         tl.inline_asm_elementwise(
             "st.global.v4.f32 [$1], {$2, $3, $4, $5}; mov.u32 $0, 0;",
             "=r,l,f,f,f,f",
-            [(scratch + idx).to(tl.uint64), tl.div_rn(a, length) * factor, tl.div_rn(b, length) * factor,
-             tl.div_rn(c, length) * factor, tl.div_rn(d, length) * factor],
+            [(scratch + idx).to(tl.uint64), a * factor, b * factor, c * factor, d * factor],
             dtype=tl.int32, is_pure=False, pack=1,
         )
 

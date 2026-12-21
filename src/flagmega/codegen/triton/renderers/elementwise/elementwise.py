@@ -17,11 +17,13 @@ from flagmega.codegen.triton.layout.physical_access import (
 )
 from flagmega.codegen.triton.renderers.common import (
     _access_in_result_domain,
+    _active_prefix_size,
     _buffer,
     _pointer,
     _scalar_expression,
     _scalar_local_domain,
     _static_shape,
+    _tensor_type,
     _triton_dtype,
     _unflattened_coordinates,
 )
@@ -68,21 +70,9 @@ def _elementwise_call(raw) -> dict[str, object]:
     task_mapping = raw['parameters'].get('task_mapping')
     recipe = None
     if task_mapping is not None:
-        from flagmega.ir.schemas.launch_recipe import TASK_LAUNCH_SCHEMA, TaskLaunchRecipe
+        from flagmega.abi.package.package_plan import task_recipe
 
-        if (
-            not isinstance(task_mapping, Mapping)
-            or set(task_mapping) != {"schema", "program_kind", "max_ctas", "ctas_per_sm"}
-            or task_mapping.get("schema") != TASK_LAUNCH_SCHEMA
-        ):
-            raise CodegenError("Elementwise dynamic task mapping is invalid.")
-        recipe = TaskLaunchRecipe(
-            domain["capacity"],
-            int(physical["elements_per_program"]),
-            task_mapping["program_kind"],
-            task_mapping["max_ctas"],
-            task_mapping["ctas_per_sm"],
-        )
+        recipe = task_recipe(raw["parameters"], _tensor_type(result_abi), node_id=raw["call"])
     fixed_tile = raw["parameters"].get("fixed_tensor_tile")
     return {
         **({"task_partition": fixed_tensor_partition(domain["capacity"], fixed_tile)} if fixed_tile else {}),
@@ -103,6 +93,8 @@ def _elementwise_call(raw) -> dict[str, object]:
         _pointer(result),
         "local_capacity":
         domain["capacity"],
+        **({"active_elements": _active_prefix_size(result_abi, None, scale=result_abi["scalar_lane_count"])}
+           if result_abi.get("active_shape_data") and domain["padded_shape"] == domain["logical_shape"] else {}),
         "logical_capacity":
         domain["logical_capacity"],
         "logical_shape":

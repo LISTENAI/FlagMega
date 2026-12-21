@@ -5,6 +5,7 @@
 from math import prod
 
 from flagmega.codegen.triton.families.static_tensor import FAMILIES, NVFP4_FAMILIES, _result_shapes, conv_tile
+from flagmega.ir import TupleType
 from flagmega.ir.types.distributed_inference import tensor_of
 
 
@@ -17,11 +18,18 @@ class StaticTensorCandidateProvider:
 
         family = node.op.removeprefix("nn.")
         out = _result_shapes(node.type)[0]
+        dynamic = any(
+            not dim.is_fixed for field in (node.type, *(context.module.node_map[key].type for key in node.inputs))
+            for shape in (field.fields if isinstance(field, TupleType) else (field,))
+            for dim in tensor_of(shape).shape
+        )
         implementations = context.implementations(family, indexing="local")
-        use_flash = (family == "sequence_attention" and out[-1] in (64, 128)
+        use_flash = (not dynamic and family == "sequence_attention" and out[-1] in (64, 128)
                      and any(item.facts.get("flash_sm120") for item in implementations))
         options = []
         for item in implementations:
+            if dynamic and item.variant != "local":
+                continue
             if family == "sequence_attention" and bool(item.facts.get("flash_sm120")) != use_flash:
                 continue
             parameters = {}

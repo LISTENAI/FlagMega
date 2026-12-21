@@ -8,6 +8,7 @@ from math import prod
 
 from flagmega.codegen.triton.layout.physical_access import emit_active_extent
 from flagmega.codegen.triton.renderers.common import (
+    _active_prefix_size,
     _bounded_vector_tile,
     _buffer,
     _buffer_from_formals,
@@ -83,6 +84,7 @@ def _dense_matmul_mma_call(raw) -> dict[str, object]:
         "weight": weight_pointer,
         "result": _pointer(result),
         "local_m_capacity": local_m,
+        **({"active_m": _active_prefix_size(result_abi, -1)} if result_abi.get("active_shape_data") else {}),
         # tl.arange / the accumulator shape must be a power of two, but M (prefill
         # token rows, or a standalone matmul's M=3/M=17) need not be. Round the M
         # tile up to the next power of two; m_mask (< m_active_extent) drops the

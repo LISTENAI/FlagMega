@@ -5,8 +5,9 @@ import pytest
 
 from flagmega.importer import import_model
 from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
+from flagmega.passes.core.shape_bucket import refine_shape_bucket
 from flagmega.passes.core.target_independent import decompose_complex_ops
-from tests.importer.qwen3_5_moe.helpers import checkpoint, configuration
+from tests.importer.qwen3_5_moe.helpers import checkpoint, configuration, ragged_inputs
 
 
 @pytest.mark.parametrize("phase,tokens", [("decode", 1), ("prefill", 3)])
@@ -15,13 +16,19 @@ from tests.importer.qwen3_5_moe.helpers import checkpoint, configuration
 def test_shared_expert_is_an_independent_always_active_group(phase, tokens, kind, intermediate):
     config = configuration()
     config["text_config"]["shared_expert_intermediate_size"] = intermediate
-    module = import_model(checkpoint(config), mode="decode-1" if phase == "decode" else "prefill", num_tokens=tokens)
-    output = module.node_map[f"{phase}_{kind}_moe_output"]
+    module = refine_shape_bucket(import_model(
+        checkpoint(config), buckets=[(phase, tokens, tokens)], max_num_seqs=1,
+    ))
+    output = module.node_map[f"decode_{kind}_moe_output"]
     routed, shared = (module.node_map[n] for n in output.inputs)
     assert shared.op == SparseExperts.op_name
     ids = module.node_map[SparseExperts.router_expert_ids.read(shared.inputs)]
     coefficient = module.node_map[SparseExperts.router_expert_weights.read(shared.inputs)]
-    assert ids.op == "builtin.splat_const" and ids.attrs["value"] == 0
+    assert ids.op == "builtin.get_item" and ids.attrs["index"] == 1
+    source = module.node_map[ids.inputs[0]]
+    assert source.op == "tensors.top_k" and source.attrs["k"] == 1
+    assert source.inputs == (coefficient.id,)
+    assert coefficient.type.shape[-1].fixed_value == 1
     assert tuple(d.fixed_value for d in ids.type.shape) == (tokens, 1)
     assert coefficient.op == "math.sigmoid"
     shared_weight = module.node_map[SparseExperts.gate_weight.read(shared.inputs)]
@@ -48,14 +55,13 @@ def test_shared_group_preserves_the_dense_branch_numerical_contract(profile):
     importer = Qwen35MoeImporter(source)
     module = apply_numerical_profile(importer.import_module(), profile)
     _, trace = TorchEvaluator(CheckpointWeightResolver(source)).run_with_trace(
-        module, {
-            "input_ids": torch.tensor([7], dtype=torch.int32),
-            "gated_delta_net_state": create_gdn_state(importer.gdn_config),
-            "paged_attention_state": create_paged_attention_state(importer.paged_config),
-        })
+        module, ragged_inputs([7], create_gdn_state(importer.gdn_config),
+                                  create_paged_attention_state(importer.paged_config)))
     for kind in ("linear", "attention"):
         node = module.node_map[f"decode_{kind}_shared_experts"]
         values = {p.name: trace[p.read(node.inputs)] for p in SparseExperts.input_parameters}
+        expert_ids = values["router_expert_ids"]
+        torch.testing.assert_close(expert_ids, torch.zeros_like(expert_ids), rtol=0, atol=0)
         q = values["q"]
         gate = torch.nn.functional.linear(q, values["gate_weight"][0])
         up = torch.nn.functional.linear(q, values["up_weight"][0])

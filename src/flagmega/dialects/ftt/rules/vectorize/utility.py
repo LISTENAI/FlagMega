@@ -139,16 +139,16 @@ def finish_vector_result(
             metadata=internal_metadata(original.id, "unpack"),
         )
         helpers.extend((compute, unpack))
-        shape = tuple(dimension.fixed_value for dimension in original.type.shape)
-        replacement = Node(
-            original.id,
-            "tensors.slice_to_shape",
-            (unpack.id, ),
-            original.type,
-            original.effect,
-            {"shape": shape},
-            metadata,
-        )
+        if all(dimension.is_fixed for dimension in original.type.shape):
+            op = "tensors.slice_to_shape"
+            attrs = {"shape": tuple(dimension.fixed_value for dimension in original.type.shape)}
+        else:
+            op = "tensors.slice"
+            padded = tuple(axis for axis, padding in enumerate(pads) if padding)
+            attrs = {"starts": (0,) * len(padded),
+                     "ends": tuple(original.type.shape[axis].fixed_value for axis in padded),
+                     "axes": padded, "steps": (1,) * len(padded)}
+        replacement = Node(original.id, op, (unpack.id,), original.type, original.effect, attrs, metadata)
     else:
         helpers.append(compute)
         replacement = Node(

@@ -290,7 +290,7 @@ def test_modelopt_compiles_verified_artifact(modelopt_checkpoint, tmp_path, monk
     profile.write_bytes(struct.pack("<5I2H", 1, 2, 3, 6, 1, 1, 2))
     monkeypatch.setenv("FLAGMEGA_QWEN4_EXPERT_PROFILE", str(profile))
     artifact = tmp_path / "artifact"
-    assert cli.main(["compile", "--model", str(modelopt_checkpoint), "--full-model", "--mode", "decode-1",
+    assert cli.main(["compile", "--model", str(modelopt_checkpoint), "--full-model",
                      "--target", "nvidia-sm120", "--placement", "x=1/b", "--codegen-backend", "triton", "--emit-executable",
                      "--output", str(artifact), "--no-rdata-cache", "--json"]) == 0, capsys.readouterr()
     assert cli.main(["artifact", "verify", str(artifact), "--json"]) == 0, capsys.readouterr()

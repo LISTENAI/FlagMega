@@ -1,0 +1,29 @@
+# flagmega-kernel: ragged_kv_update/local platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls | default([]) %}
+{% if call.family == "ragged_kv_update" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+    token = tl.program_id(0)
+    slot = tl.load({{ call.slots }} + token)
+    if (slot >= 0) & (slot < {{ call.blocks * call.block }}):
+        page = slot // {{ call.block }}
+        offset = slot % {{ call.block }}
+        base = ((page * {{ call.layers }} + {{ call.layer }}) * 2 * {{ call.block }} + offset) * {{ call.heads * call.width }}
+        for start in tl.range(0, {{ call.heads * call.width }}, {{ call.tile }}):
+            column = start + tl.arange(0, {{ call.tile }})
+            head = column // {{ call.width }}
+            dim = column % {{ call.width }}
+            valid = column < {{ call.heads * call.width }}
+{% if call.key %}
+            key = tl.load({{ call.chunk }} + ({{ call.key_offset }}), valid, other=0)
+            tl.store({{ call.cache }} + base + column, key, valid)
+{% endif %}
+{% if call.value %}
+            value = tl.load({{ call.chunk }} + ({{ call.value_offset }}), valid, other=0)
+            tl.store({{ call.cache }} + base + {{ call.block * call.heads * call.width }} + column, value, valid)
+{% endif %}
+
+
+{% endif %}
+{% endfor %}

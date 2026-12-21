@@ -19,7 +19,12 @@ from flagmega.ir import DistributedType, DType, Node, TupleType, VectorType
 from flagmega.ir.formats.block_scaled import (
     block_scaled_mma_supports_precision,
 )
-from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.formats.quantized import supports_batched_q6_k
+from flagmega.ir.ops.math.block_scaled_matmul import is_batched_hc8_projection
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.types.dim_expr import ceil_div
+from flagmega.ir.types.distributed_inference import all_broadcast, tensor_of
 
 
 def _is_gguf_block_scaled(attrs):
@@ -53,6 +58,26 @@ class BlockFp8CandidateProvider:
     })
 
     def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
+        batched = _batched_q6_k_candidate(node, context)
+        if batched is not None:
+            return _proposal((batched,))
+        if (is_batched_hc8_projection(node, context.module)
+                and effective_execution_mesh(context.module, node) == ExecutionMesh.dynamic()):
+            implementations = context.implementations("block_fp8", architecture="sm120")
+            for implementation in implementations:
+                if implementation.variant == "hc8_mma":
+                    rows, width = tensor_of(node.type).shape
+                    width = width.fixed_value * prod(node.attrs.get("output_lanes", ()))
+                    params = implementation.parameters
+                    tasks = ceil_div(rows, params["tile_m"]) * (-(-width // params["tile_n"]))
+                    recipe = TaskLaunchRecipe(tasks, 1, "ordinary")
+                    k = tensor_of(context.module.node_map[node.inputs[0]].type).shape[-1].fixed_value
+                    unpack_tasks = -(-(width * k) // 1024) + -(-(rows.maximum * k) // 1024)
+                    return _proposal((context.configure_implementation(
+                        implementation, semantic_parameters={
+                            "task_mapping": recipe.to_data(), "unpack_tasks": unpack_tasks,
+                        },
+                    ),))
         nvfp4 = node.attrs.get("weight_encoding") == "NVFP4"
         gguf = _is_gguf_block_scaled(node.attrs) and not nvfp4
         if not block_scaled_precision_supports_target(
@@ -68,6 +93,7 @@ class BlockFp8CandidateProvider:
         q6_swiglu = paired_swiglu and node.attrs.get("weight_encoding") == "Q6_K"
         screen = node.attrs.get("int8_plane_screen", False)
         output = tensor_of(node.type)
+        dynamic_rows = output.rank == 2 and not output.shape[0].is_fixed
         width = output.shape[-1].value
         if width is not None and isinstance(output.dtype, VectorType):
             width *= prod(output.dtype.lanes)
@@ -95,7 +121,9 @@ class BlockFp8CandidateProvider:
                 else None,
             )
             for implementation in context.implementations("block_fp8")
-            if _matches_block_scaled_storage(implementation, gguf, context.target, node.attrs)
+            if implementation.variant not in ("hc8_mma", "prefill_mma")
+            and _matches_block_scaled_storage(implementation, gguf, context.target, node.attrs)
+            and (not dynamic_rows or implementation.variant == "simt")
             and ("min_output_width" not in implementation.contract
                  or width is not None and width >= implementation.contract["min_output_width"])
             and ("max_output_width" not in implementation.contract
@@ -128,7 +156,8 @@ class BlockFp8CandidateProvider:
                  or _supports_iq4_xs_dp4a(node, context, implementation.parameters))
             and (not implementation.parameters.get("q6_k_dp4a") or _supports_q6_k_dp4a(node, context))
             and (not implementation.parameters.get("prequantize_q8_1")
-                 or _supports_prepared_q6_k(node, context))
+                 or (_supports_prepared_q6_k(node, context)
+                     and (implementation.parameters.get("tile_n") != 4 or paired_swiglu)))
             and (not implementation.parameters.get("q5_k_dp4a")
                  or _supports_q5_k_dp4a(node, context, implementation.parameters["dp4a_tile_n"]))
             and (not implementation.parameters.get("q5_k_dp4a_v2")
@@ -146,6 +175,31 @@ class BlockFp8CandidateProvider:
                       if candidate.parameters.get("int8_chunk_k")
                       and candidate.parameters.get("int8_reuse_rows", False) == reuse_rows), None)
         return _proposal(candidates, tuned or context.choose_default("block_fp8", candidates, node=node))
+
+
+def _batched_q6_k_candidate(node, context):
+    if (node.op != "math.block_scaled_matmul" or node.attrs.get("weight_encoding") != "Q6_K"
+            or effective_execution_mesh(context.module, node) != ExecutionMesh.dynamic()):
+        return None
+    operands = tuple(context.module.node_map[name].type for name in node.inputs)
+    value, result = tensor_of(operands[0]), tensor_of(node.type)
+    if (not supports_batched_q6_k(value, result, node.attrs)
+            or any(isinstance(t, DistributedType) and not all_broadcast(t) for t in (*operands, node.type))):
+        return None
+    impl = next((i for i in context.implementations("block_fp8") if i.variant == "prefill_mma"), None)
+    if impl is None:
+        return None
+    n = result.shape[1].fixed_value * prod(node.attrs.get("output_lanes", ()))
+    paired = node.attrs.get("paired_swiglu", False)
+    columns = impl.parameters["tile_n"] // (2 if paired else 1)
+    tasks = ceil_div(value.shape[0], impl.parameters["tile_m"]) * (-(-n // columns))
+    recipe = TaskLaunchRecipe(tasks, 1, "ordinary")
+    k = value.shape[1].fixed_value
+    weight_rows = n * (2 if paired else 1)
+    unpack_tasks = -(-weight_rows // 8) * (k // 256) + -(-(value.shape[0].maximum * k) // 1024)
+    return context.configure_implementation(
+        impl, semantic_parameters={"task_mapping": recipe.to_data(), "unpack_tasks": unpack_tasks},
+    )
 
 
 class GatedBlockFp8CandidateProvider:
@@ -308,6 +362,8 @@ class MatmulGluCandidateProvider:
                 getattr(context.target, "codegen_architecture", None)):
             raise CodegenError("SM90 reciprocal activation quantization requires the NVIDIA SM90 target.")
         gguf = _is_gguf_block_scaled(node.attrs)
+        output = tensor_of(node.type)
+        dynamic_rows = output.rank == 2 and not output.shape[0].is_fixed
         candidates = tuple(
             context.configure_implementation(
                 implementation,
@@ -317,6 +373,7 @@ class MatmulGluCandidateProvider:
             )
             for implementation in context.implementations("matmul_glu")
             if _matches_block_scaled_storage(implementation, gguf, context.target, node.attrs)
+            and (not dynamic_rows or implementation.variant == "simt")
             and (not implementation.contract.get("requires_chip_glu_blocks", False)
                  or _supports_chip_glu_blocks(node, context)))
         if not candidates:

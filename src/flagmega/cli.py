@@ -8,13 +8,15 @@ import argparse
 import json
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
 from flagmega.abi.programs.schedule import describe_function_schedule
-from flagmega.artifacts import load_artifact, write_artifact
+from flagmega.artifacts import load_artifact, write_artifact, write_multi_bucket_artifact
+from flagmega.artifacts.multi_bucket import bucket_path
 from flagmega.compiler import Compiler
 from flagmega.diagnostics import DumpFlags, dump_flags_text, parse_dump_flags
 from flagmega.errors import (
@@ -28,8 +30,16 @@ from flagmega.errors import (
     RuntimeContractError,
     UnsupportedSelectionError,
 )
-from flagmega.importer import Checkpoint, checkpoint_from_path, import_model, import_model_layer, importer_registry
-from flagmega.ir import IRModule, companion_suffix, emit_module, load_module
+from flagmega.importer import Checkpoint, checkpoint_from_path, import_model, import_model_layer
+from flagmega.importer.core.model import select_entry
+from flagmega.ir import IRModule, companion_suffix, emit_module, load_module, verify_module
+from flagmega.ir.schemas.shape_bucket import (
+    BINDING_KEY,
+    DECLARATION_SCHEMA_V2,
+    _bucket_spec_index,
+    shape_bucket_declaration,
+    shape_bucket_specs,
+)
 from flagmega.lint.command import CLI_SCHEMA
 from flagmega.optimize import cli as _optimize_cli
 from flagmega.optimize import stage_ir
@@ -80,14 +90,16 @@ def _parser() -> argparse.ArgumentParser:
     select.add_argument("--rationale", default="Explicit CLI override.")
     _json_option(select)
 
-    import_command = subparsers.add_parser("import", help="Import a supported model layer into editable Python IR")
+    import_command = subparsers.add_parser(
+        "import", allow_abbrev=False, help="Import a supported model into editable Python IR",
+    )
     import_command.add_argument("--model", required=True)
     import_command.add_argument("--revision")
     import_command.add_argument("--numerical-profile", default="nncase", help="Explicit importer numerical contract")
     import_command.add_argument("--layer", type=int, default=0)
     import_command.add_argument("--full-model", action="store_true")
-    import_command.add_argument("--mode", choices=importer_registry.execution_modes, default="decode-1")
-    import_command.add_argument("--num-tokens", type=int, default=1, help="Static text or condition-prefix token count")
+    _import_options(import_command)
+    _bucket_options(import_command)
     import_command.add_argument("--output", required=True)
     _json_option(import_command)
 
@@ -99,7 +111,9 @@ def _parser() -> argparse.ArgumentParser:
     _codegen_option(stage, default_backend=None, include_cpp_executable_options=False)
     _compiler_options(stage)
 
-    compile_command = subparsers.add_parser("compile", help="Compile an imported checkpoint end to end")
+    compile_command = subparsers.add_parser(
+        "compile", allow_abbrev=False, help="Compile an imported checkpoint end to end",
+    )
     compile_source = compile_command.add_mutually_exclusive_group(required=True)
     compile_source.add_argument("--input")
     compile_source.add_argument("--model")
@@ -109,10 +123,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     compile_command.add_argument("--layer", type=int, default=0)
     compile_command.add_argument("--full-model", action="store_true")
-    compile_command.add_argument(
-        "--mode", choices=importer_registry.execution_modes, help="Execution phase selected at model import"
-    )
-    compile_command.add_argument("--num-tokens", type=int, help="Static prompt token count selected at model import")
+    _import_options(compile_command)
     compile_command.add_argument(
         "--checkpoint",
         help="Checkpoint root used to materialize weights when compiling an edited --input IR",
@@ -258,6 +269,21 @@ def _codegen_option(
                             help="Optional NVIDIA executable C++ register limit per thread (1..255)")
 
 
+def _import_options(parser: argparse.ArgumentParser) -> None:
+    buckets = parser.add_mutually_exclusive_group()
+    buckets.add_argument("--buckets", help="Comma-separated inclusive token ranges or a ShapeBucket/v2 JSON file")
+    buckets.add_argument("--no-shape-bucket", action="store_true", help="Compile the full bounded dynamic interval")
+    parser.add_argument("--max-num-seqs", type=int, help="Maximum active sequences and selected logits rows")
+    parser.add_argument("--max-batched-tokens", type=int, help="Upper bound on the total input tokens in one call")
+    parser.add_argument("--entry", help="Select a named function from the imported module")
+
+
+def _bucket_options(parser: argparse.ArgumentParser) -> None:
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--bucket", help="Select one bucket by id or zero-based index")
+    selection.add_argument("--shape-bucket-segment", type=int, help="Select a shape bucket by segment index")
+
+
 def _compiler_options(parser: argparse.ArgumentParser) -> None:
     from flagmega.hosting import default_compiler_host
 
@@ -293,18 +319,13 @@ def _compiler_options(parser: argparse.ArgumentParser) -> None:
         help="Compatibility alias that adds the compile dump flag",
     )
     parser.add_argument("--require-review", action="store_true")
-    parser.add_argument(
-        "--shape-bucket-segment",
-        type=int,
-        help="Specialize the module's declared shape bucket at this segment index "
-             "(default: the declaration's selection, else its largest bucket)",
-    )
+    _bucket_options(parser)
     parser.add_argument("--require-adapter-free", action="store_true",
                         help="Require zero runtime representation adapters after packing and distribution")
     _json_option(parser)
 
 
-def _options(args: argparse.Namespace) -> CompileOptions:
+def _options(args: argparse.Namespace, module: IRModule | None = None) -> CompileOptions:
     codegen_backend = getattr(args, "codegen_backend", None)
     if codegen_backend is None and args.command in {"compile", "resume", "replay"}:
         codegen_backend = getattr(get_target(args.target), "codegen_backend", None) or "triton"
@@ -318,7 +339,9 @@ def _options(args: argparse.Namespace) -> CompileOptions:
         placement=args.placement,
         topology=getattr(args, "topology", None),
         codegen_backend=codegen_backend,
-        shape_bucket_segment=getattr(args, "shape_bucket_segment", None),
+        shape_bucket_segment=(
+            getattr(args, "shape_bucket_segment", None) if module is None else _bucket_index(args, module)
+        ),
         require_adapter_free=args.require_adapter_free,
     )
 
@@ -444,12 +467,62 @@ def _handle_select(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _bucket_index(args: argparse.Namespace, module: IRModule) -> int | None:
+    if args.bucket is None:
+        return args.shape_bucket_segment
+    declaration = shape_bucket_declaration(module)
+    if declaration is None or not declaration["enable"]:
+        raise IRSchemaError("--bucket requires an enabled shape-bucket declaration.")
+    selector = args.bucket
+    if declaration["schema"] != DECLARATION_SCHEMA_V2:
+        if not selector.isdecimal():
+            raise IRSchemaError("Legacy shape buckets require an integer index.")
+        return int(selector)
+    ids = tuple(spec.id for spec in shape_bucket_specs(declaration))
+    if selector not in ids and selector.isdecimal():
+        selector = int(selector)
+    return _bucket_spec_index(ids, selector)
+
+
+def _read_import_buckets(specification: str | None) -> dict:
+    if specification is None or specification == "default":
+        return {}
+    path = Path(specification)
+    if path.suffix == ".json" or path.is_file():
+        return {"shape_bucket": json.loads(path.read_text())}
+    ranges = []
+    for item in specification.split(","):
+        try:
+            first, separator, last = item.partition("-")
+            low, high = int(first), int(last) if separator else int(first)
+        except ValueError as error:
+            raise IRSchemaError(f"Invalid bucket interval {item!r}.") from error
+        name = "decode" if low == high == 1 else str(low) if low == high else f"{low}-{high}"
+        ranges.append((name, low, high))
+    return {"buckets": ranges}
+
+
+def _import_from_args(args: argparse.Namespace) -> IRModule:
+    options = dict(revision=args.revision, numerical_profile=args.numerical_profile or "nncase",
+                   max_num_seqs=args.max_num_seqs, max_batched_tokens=args.max_batched_tokens,
+                   enable_shape_bucket=not args.no_shape_bucket, entry=args.entry,
+                   **_read_import_buckets(args.buckets))
+    if args.full_model:
+        return import_model(args.model, **options)
+    return import_model_layer(args.model, layer=args.layer, **options)
+
+
 def _handle_import(args: argparse.Namespace) -> dict[str, Any]:
-    module = (import_model(args.model, revision=args.revision, numerical_profile=args.numerical_profile,
-                           mode=args.mode, num_tokens=args.num_tokens) if args.full_model else import_model_layer(
-                               args.model, layer=args.layer, revision=args.revision,
-                               numerical_profile=args.numerical_profile, mode=args.mode,
-                               num_tokens=args.num_tokens))
+    module = _import_from_args(args)
+    selection = _bucket_index(args, module)
+    if selection is not None:
+        declaration = shape_bucket_declaration(module)
+        if declaration is None or not declaration["enable"]:
+            raise IRSchemaError("Selecting a bucket requires an enabled shape-bucket declaration.")
+        key = "bucket" if declaration["schema"] == DECLARATION_SCHEMA_V2 else "segment"
+        declaration = {**declaration, key: selection}
+        module = verify_module(replace(module, metadata={**module.metadata, "shape_bucket": declaration}))
+        shape_bucket_declaration(module)
     output = emit_module(module, args.output)
     return _ok(
         args.command,
@@ -462,7 +535,7 @@ def _handle_import(args: argparse.Namespace) -> dict[str, Any]:
 def _handle_stage(args: argparse.Namespace) -> dict[str, Any]:
     module = load_module(args.input)
     plan = None if args.decisions is None else load_plan(args.decisions)
-    compiler = Compiler(_options(args))
+    compiler = Compiler(_options(args, module))
     result = compiler.run_stage(module, args.stage, plan=plan, output=args.output)
     return _ok(
         args.command,
@@ -489,26 +562,38 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
         from flagmega.codegen.cpp.operator_profile import validate_option
         validate_option(args.cpp_operator_profile, target=args.target,
                         codegen_backend=codegen_backend, emit_executable=args.emit_executable)
-    source = ((import_model(args.model, revision=args.revision, numerical_profile=args.numerical_profile
-                            or "nncase", mode=args.mode or "decode-1",
-                            num_tokens=1 if args.num_tokens is None else args.num_tokens) if args.full_model else
-               import_model_layer(args.model, layer=args.layer, revision=args.revision,
-                                  numerical_profile=args.numerical_profile or "nncase", mode=args.mode
-                                  or "decode-1", num_tokens=1 if args.num_tokens is None else args.num_tokens))
-              if args.command == "compile" and args.model is not None else load_module(args.input))
-    compiler = Compiler(options)
-    if args.command == "compile" and args.input is not None:
-        if args.mode is not None and args.mode != source.metadata.get("mode", "decode-1"):
-            raise IRSchemaError("--mode does not match the saved IR; select execution phase at import.")
-        if args.num_tokens is not None and args.num_tokens != source.metadata.get("tokens_per_call", 1):
-            raise IRSchemaError("--num-tokens does not match the saved IR; select token extent at import.")
+    from_model = args.command == "compile" and args.model is not None
+    source = _import_from_args(args) if from_model else load_module(args.input)
+    if args.command == "compile" and not from_model:
+        source = select_entry(source, args.entry)
+        if args.max_batched_tokens is not None or args.max_num_seqs is not None or args.buckets is not None:
+            raise IRSchemaError("Set token bounds and bucket ranges when importing the checkpoint.")
+        if args.no_shape_bucket:
+            declaration = shape_bucket_declaration(source)
+            if BINDING_KEY in source.metadata:
+                raise IRSchemaError("Disabling buckets requires a checkpoint before refinement.")
+            if declaration is not None:
+                source = replace(source, metadata={
+                    **source.metadata, "shape_bucket": {**declaration, "enable": False},
+                })
+    compiler = Compiler(_options(args, source))
     if (args.command == "compile" and args.input is not None and args.numerical_profile is not None
             and args.numerical_profile != source.metadata.get("numerical_contract", "nncase")):
         raise IRSchemaError("--numerical-profile does not match the saved IR; select the contract at import.")
+    declaration = shape_bucket_declaration(source)
+    fan_out = (args.emit_executable and args.stop_after is None and declaration is not None
+               and declaration["enable"] and declaration["schema"] == DECLARATION_SCHEMA_V2
+               and len(declaration["buckets"]) > 1 and "bucket" not in declaration
+               and BINDING_KEY not in source.metadata and compiler.options.shape_bucket_segment is None)
     evidence = None
     with stage_ir.capture(args.dump_stages, executable=args.emit_executable) as capture:
-        result = compiler.compile(source, stop_after=args.stop_after,
-                                  on_boundary=capture.record if capture is not None else None)
+        observer = capture.record if capture is not None else None
+        multi = None
+        if fan_out:
+            multi = compiler.compile_buckets(source, on_boundary=observer)
+            result = multi.anchor.result
+        else:
+            result = compiler.compile(source, stop_after=args.stop_after, on_boundary=observer)
         if capture is not None:
             capture.check_requested()
         checkpoint_path = (args.model if args.command == "compile" and args.model is not None else getattr(
@@ -525,21 +610,31 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
         if args.stop_after is not None and not args.emit_executable and result.module.stage != "bufferized_tir":
             checkpoint = None
         rdata_cache_dir = _rdata_cache_dir(args, checkpoint)
-        artifact = write_artifact(
-            result.module,
-            args.output,
-            target=args.target,
-            checkpoint=checkpoint,
-            emit_executable=args.emit_executable,
-            emit_source=getattr(args, "emit_source", False),
-            codegen_backend=codegen_backend,
-            cpp_max_registers=args.cpp_max_registers,
-            cpp_operator_profile=args.cpp_operator_profile,
-            dumper=result.diagnostics.dumper,
-            rdata_cache_dir=rdata_cache_dir,
-        )
+        if multi is not None:
+            backend_options = {key: value for key, value in (
+                ("cpp_max_registers", args.cpp_max_registers), ("cpp_operator_profile", args.cpp_operator_profile),
+            ) if value is not None}
+            artifact = write_multi_bucket_artifact(
+                multi, args.output, target=args.target, checkpoint=checkpoint,
+                codegen_backend=codegen_backend, backend_options=backend_options, rdata_cache_dir=rdata_cache_dir,
+            )
+        else:
+            artifact = write_artifact(
+                result.module,
+                args.output,
+                target=args.target,
+                checkpoint=checkpoint,
+                emit_executable=args.emit_executable,
+                emit_source=getattr(args, "emit_source", False),
+                codegen_backend=codegen_backend,
+                cpp_max_registers=args.cpp_max_registers,
+                cpp_operator_profile=args.cpp_operator_profile,
+                dumper=result.diagnostics.dumper,
+                rdata_cache_dir=rdata_cache_dir,
+            )
         if capture is not None:
-            evidence = capture.publish(artifact)
+            anchor_ir = None if multi is None else artifact / bucket_path(multi.anchor.spec.id) / "ir" / "final.py"
+            evidence = capture.publish(artifact, final_ir=anchor_ir)
     return _ok(
         args.command,
         input_semantic_hash=source.semantic_hash,
@@ -547,6 +642,8 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
         outputs=[str(artifact)],
         module=_summary(result.module),
         reports=[report.to_data() for report in result.reports],
+        **({"buckets": [{"id": bucket.spec.id, "ranges": bucket.spec.ranges}
+                        for bucket in multi.buckets]} if multi is not None else {}),
         dump_flags=dump_flags_text(compiler.options.effective_dump_flags),
         rdata_cache_dir=(None if rdata_cache_dir is None else str(rdata_cache_dir)),
         **({"stage_evidence": str(evidence)} if evidence is not None else {}),
@@ -559,7 +656,7 @@ def _handle_artifact_verify(args: argparse.Namespace) -> dict[str, Any]:
 
     descriptor = read_artifact_manifest(Path(args.path).resolve())
     backend = None
-    if descriptor.get("flagmega_artifact_version") == 2 and descriptor.get("status") == "executable":
+    if descriptor.get("flagmega_artifact_version") in (2, 3) and descriptor.get("status") == "executable":
         registry = default_compiler_host().codegen_backends
         name = descriptor.get("codegen_backend")
         if isinstance(name, str) and name in registry.names:
@@ -596,6 +693,8 @@ def _handle_artifact_run(args: argparse.Namespace) -> dict[str, Any]:
     inputs = tuple(torch.load(path, map_location=device, weights_only=True) for path in args.inputs)
     if args.steps <= 0:
         raise RuntimeContractError("Artifact run --steps must be positive.")
+    from flagmega.runtime import MultiBucketCallGraphRuntime
+
     runtime = load_runtime(args.path, device=device)
     try:
         if dump_ttgir is not None:
@@ -623,7 +722,10 @@ def _handle_artifact_run(args: argparse.Namespace) -> dict[str, Any]:
         else:
             if args.steps != 1:
                 raise RuntimeContractError("Stateless artifacts only support --steps 1.")
-            if hasattr(runtime, "run"):
+            if isinstance(runtime, MultiBucketCallGraphRuntime):
+                outputs = tuple(output.detach().cpu() for output in runtime.run(*inputs))
+                serialized_output = outputs[0] if len(outputs) == 1 else outputs
+            elif hasattr(runtime, "run"):
                 runtime.prepare(*inputs)
                 serialized_output = runtime.run(*inputs).detach().cpu()
             else:

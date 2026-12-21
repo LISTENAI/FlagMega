@@ -30,10 +30,12 @@ def linear(value, weight, *, name=None, output_dtype=None, paired_swiglu=False):
     encoding = weight.metadata.get("gguf_encoding")
     if encoding is None:
         if weight.metadata.get("bf16_weight_fp32_gemv"):
+            if value.type.shape[0].value != 1:
+                value = F.tensors.cast(value, DType.FLOAT32)
             return F.nn.fp32_router_logits(value, weight, name=name)
         if value.type.dtype != weight.type.dtype:
             weight = F.tensors.cast(weight, value.type.dtype)
-        if value.type.dtype == DType.FLOAT32:
+        if value.type.dtype == DType.FLOAT32 and value.type.shape[0].value == 1:
             rows, width = (dim.fixed_value for dim in weight.type.shape)
             operands = F.tensors.broadcast_to(value, shape=(rows, width))
             products = F.math.mul(operands, weight)
@@ -97,7 +99,14 @@ def packed_moe(value, weights, config, *, prefix):
 
 def nvfp4_route_plan(value, router, config, bank, roots, layer, *, fp32_router=False):
     layout = bank.nvfp4
-    if fp32_router:
+    tokens = value.type.shape[0]
+    grouped = not tokens.is_fixed or tokens.fixed_value > 1
+    if fp32_router and grouped and router.type.dtype == DType.BFLOAT16:
+        logits = F.nn.fp32_router_logits(F.tensors.cast(value, DType.FLOAT32), router)
+    elif grouped:
+        dtype = DType.FLOAT32 if fp32_router else value.type.dtype
+        logits = dense_linear(F.tensors.cast(value, dtype), F.tensors.cast(router, dtype), output_dtype="float32")
+    elif fp32_router:
         if router.type.dtype not in (DType.BFLOAT16, DType.FLOAT32):
             router = F.tensors.cast(router, DType.FLOAT32)
         logits = F.nn.fp32_router_logits(value, router)
@@ -107,9 +116,11 @@ def nvfp4_route_plan(value, router, config, bank, roots, layer, *, fp32_router=F
     scores, ids = F.tensors.get_items(
         F.tensors.top_k(probabilities, k=config.num_experts_per_tok, index_dtype="int32"), 0, 1)
     scores = F.math.div(scores, F.tensors.broadcast_to(F.math.reduce_sum(scores, axes=(-1,), keep_dims=True),
-                                                      shape=(1, layout.top_k)))
+                                                      shape=(tokens if grouped else 1, layout.top_k)))
     resident, cold, descriptors, offsets = (roots[name] for name in
                                             ("resident_base", "cold_mapped_base", "layer_desc", "expert_offsets"))
+    if grouped:
+        return (resident, cold, descriptors, offsets, ids), scores
     stage = F.nn.routed_experts_gather(
         cold, descriptors, offsets, ids, layer_id=layer, stage_slot_bytes=layout.slot_bytes,
         hidden_dim=layout.hidden_dim, intermediate_dim=layout.intermediate_dim,
@@ -120,6 +131,12 @@ def nvfp4_route_plan(value, router, config, bank, roots, layer, *, fp32_router=F
 
 def nvfp4_route_apply(value, plan, layout, layer, *, preactivated=False):
     common, scores = plan
+    tokens = value.type.shape[0]
+    if not tokens.is_fixed or tokens.fixed_value > 1:
+        return F.nn.routed_experts_nvfp4_grouped(
+            *common, scores, F.tensors.cast(value, "float32"),
+            layer_id=layer, intermediate_dim=layout.intermediate_dim, preactivated=preactivated,
+        )
     gate_up = F.nn.routed_experts_nvfp4_gate_up(
         *common, F.tensors.cast(value, "float32"), layer_id=layer, intermediate_dim=layout.intermediate_dim,
         preactivated=preactivated,
@@ -147,13 +164,20 @@ def dense_shared_expert(value, weights, shared_gate, *, prefix):
         up = linear(value, weights["mlp.shared_expert.up_proj.weight"])
         activated = F.math.mul(gate, up)
     down = linear(activated, weights["mlp.shared_expert.down_proj.weight"])
-    broadcast = F.tensors.broadcast_to(shared_gate, shape=tuple(dim.fixed_value for dim in down.type.shape))
+    shape = tuple(dim.fixed_value if dim.is_fixed else dim for dim in down.type.shape)
+    broadcast = F.tensors.broadcast_to(shared_gate, shape=shape)
     return F.math.mul(down, broadcast,
                       name=f"{prefix}_shared_experts")
 
 
 def scaled(value, factor):
-    return F.math.mul(value, F.builtin.splat_const(value.type, factor))
+    shape = value.type.shape
+    if all(dim.is_fixed for dim in shape):
+        scale = F.builtin.splat_const(value.type, factor)
+    else:
+        const = F.builtin.splat_const(tensor_type(value.type.dtype, (1,) * len(shape)), factor)
+        scale = F.tensors.broadcast_to(const, shape=shape, metadata={"defer_constant_materialization": True})
+    return F.math.mul(value, scale)
 
 
 def grouped_norm(value, weight, config, *, name):
@@ -161,15 +185,18 @@ def grouped_norm(value, weight, config, *, name):
 
 
 def _grouped_norm(value, weight, count, hidden, epsilon, *, name):
-    groups = (1, count, hidden)
+    tokens = value.type.shape[0]
+    groups = (tokens, count, hidden)
     value = F.tensors.reshape(value, groups)
     stats = F.nn.norm_stats(value, axis=-1, use_mean=False)
     suffix = tensor_type("float32", (hidden,))
     normalized = F.nn.norm_apply(value, stats, F.builtin.splat_const(suffix, 1.0),
                                  F.builtin.splat_const(suffix, 0.0), axis=-1, epsilon=epsilon,
                                  use_mean=False, round_before_scale=False, output_dtype="float32")
-    affine = F.tensors.cast(F.tensors.reshape(weight, groups), "float32")
+    affine = F.tensors.cast(F.tensors.reshape(weight, (1, count, hidden)), "float32")
     scale = F.math.add(affine, F.builtin.splat_const(affine.type, 1.0))
+    if tokens.value != 1:
+        scale = F.tensors.broadcast_to(scale, shape=groups, metadata={"defer_constant_materialization": True})
     return F.tensors.cast(F.math.mul(normalized, scale), value.type.dtype, name=name)
 
 
@@ -196,14 +223,15 @@ def hyper_mix_primitives(streams, norm_weight, down_weight, up_weight, injection
     width = streams.type.shape[-1].fixed_value
     hidden = width // hc_count
     norm = _grouped_norm(streams, norm_weight, hc_count, hidden, epsilon, name=f"{name}_norm")
-    flat = F.tensors.reshape(norm, (1, width))
+    tokens = streams.type.shape[0]
+    flat = F.tensors.reshape(norm, (tokens, width))
     down = linear(flat, down_weight, name=f"{name}_down")
     injection = None
     if down_rows is not None:
         down, injection = feature_slice(down, 0, down_rows), feature_slice(down, down_rows, None)
     down = F.math.silu(scaled(down, stream_scale))
     gate = F.math.sigmoid(linear(down, up_weight, name=f"{name}_up"))
-    gate = F.tensors.reshape(gate, (1, hc_count, hidden))
+    gate = F.tensors.reshape(gate, (tokens, hc_count, hidden))
     weighted = F.tensors.cast(F.math.mul(norm, gate), mix_product_cast_dtype)
     mixed = F.math.reduce_sum(weighted, axes=(1,), keep_dims=False)
     mixed = F.tensors.cast(scaled(mixed, stream_scale), collapsed_dtype, name=f"{name}_mixed")
@@ -215,17 +243,18 @@ def hyper_mix_primitives(streams, norm_weight, down_weight, up_weight, injection
 
 
 def hyper_inject(streams, output, injection, config):
+    tokens = streams.type.shape[0]
     if streams.type.dtype == DType.FLOAT32:
         width = config.hidden_size
         contributions = tuple(
-            F.math.mul(output, F.tensors.broadcast_to(feature_slice(injection, i, i + 1), shape=(1, width)))
+            F.math.mul(output, F.tensors.broadcast_to(feature_slice(injection, i, i + 1), shape=(tokens, width)))
             for i in range(config.hc_count)
         )
         return F.math.add(streams, F.tensors.concat(*contributions, axis=-1))
-    shape = (1, config.hc_count, config.hidden_size)
-    injection = F.tensors.broadcast_to(F.tensors.reshape(injection, (1, config.hc_count, 1)), shape=shape)
+    shape = (tokens, config.hc_count, config.hidden_size)
+    injection = F.tensors.broadcast_to(F.tensors.reshape(injection, (tokens, config.hc_count, 1)), shape=shape)
     output = F.tensors.reshape(F.tensors.concat(*((output,) * config.hc_count), axis=-1), shape)
-    return F.math.add(streams, F.tensors.reshape(F.math.mul(injection, output), (1, config.hc_width)))
+    return F.math.add(streams, F.tensors.reshape(F.math.mul(injection, output), (tokens, config.hc_width)))
 
 
 def linear_attention(value, state, layer_id, weights, config, *, prefix, value_head_order="grouped",
@@ -288,6 +317,7 @@ def full_attention(value, paged, index_cache, layer_id, advance, cosine, sine, w
                    cache_dtype=DType.BFLOAT16, contiguous_query_gate=False, bf16_norm_boundaries=False):
     def w(key):
         return weights[f"self_attn.{key}"]
+    tokens = value.type.shape[0]
     d = config.head_dim
     merged_index = "self_attn.qkv_index_proj.weight" in weights
     merged = merged_index or "self_attn.qkv_proj.weight" in weights
@@ -303,13 +333,13 @@ def full_attention(value, paged, index_cache, layer_id, advance, cosine, sine, w
     elif "self_attn.gate_proj.weight" not in weights:
         qg = (feature_slice(qkv_index, 0, query_end) if merged else
               linear(value, w("q_proj.weight"), name=f"{prefix}_qg"))
-        qg = F.tensors.reshape(qg, (1, config.num_attention_heads, 2, d))
+        qg = F.tensors.reshape(qg, (tokens, config.num_attention_heads, 2, d))
         query, gate = (F.tensors.slice(qg, starts=(i,), ends=(i + 1,), axes=(2,)) for i in range(2))
     else:
         query = linear(value, w("q_proj.weight"), name=f"{prefix}_query")
         gate = linear(value, w("gate_proj.weight"), name=f"{prefix}_gate")
-    query, gate = (F.tensors.reshape(x, (1, config.num_attention_heads, d)) for x in (query, gate))
-    kv_shape = (1, config.num_key_value_heads, d)
+    query, gate = (F.tensors.reshape(x, (tokens, config.num_attention_heads, d)) for x in (query, gate))
+    kv_shape = (tokens, config.num_key_value_heads, d)
     key = F.tensors.reshape(feature_slice(qkv_index, query_end, key_end) if merged else
                             linear(value, w("k_proj.weight"), name=f"{prefix}_key"), kv_shape)
     val = F.tensors.reshape(feature_slice(qkv_index, key_end, value_end) if merged else
@@ -324,8 +354,8 @@ def full_attention(value, paged, index_cache, layer_id, advance, cosine, sine, w
     else:
         index_query = linear(value, w("indexer.q_proj.weight"), name=f"{prefix}_index_query")
         raw_key = linear(value, w("indexer.k_proj.weight"), name=f"{prefix}_raw_key")
-    index_query = F.tensors.reshape(index_query, (1, config.indexer_n_heads, index_dim))
-    raw_key = F.tensors.reshape(raw_key, (1, 1, index_dim))
+    index_query = F.tensors.reshape(index_query, (tokens, config.indexer_n_heads, index_dim))
+    raw_key = F.tensors.reshape(raw_key, (tokens, 1, index_dim))
     def norm_rotate(x, weight_name, output_dtype, *, lanes=()):
         name = f"{prefix}_{weight_name.removesuffix('.weight')}"
         if x.type.dtype == DType.FLOAT32:
@@ -350,15 +380,20 @@ def full_attention(value, paged, index_cache, layer_id, advance, cosine, sine, w
         rotary_dim=config.rotary_dim, theta=config.rope_theta, epsilon=config.epsilon, name=f"{prefix}_qsa_indices")
 
     query = norm_rotate(query, "q_norm.weight", value.type.dtype, lanes=(8,))
-    key = norm_rotate(key, "k_norm.weight", cache_dtype, lanes=(8,))
+    key_dtype = DType.BFLOAT16 if cache_dtype == DType.UINT8 else cache_dtype
+    key = norm_rotate(key, "k_norm.weight", key_dtype, lanes=(8,))
     val = F.tensors.pack(val, 8, axis=-1)
     no_advance = F.builtin.scalar_const(tensor_type("bool", ()), False)
     paged = F.nn.update_paged_attention_kv_cache(key, paged, layer_id, no_advance, cache_kind="key", layout=layout)
     paged = F.nn.update_paged_attention_kv_cache(val, paged, layer_id, advance, cache_kind="value", layout=layout)
-    attended = F.nn.dsa_paged_attention(query, indices, paged, layer_id, scale=d**-0.5, layout=layout,
-                                        hidden_size=config.query_size, name=f"{prefix}_attention")
-    gated = F.math.mul(F.tensors.unpack(attended, axis=-1), F.math.sigmoid(gate))
-    output = linear(F.tensors.reshape(gated, (1, config.query_size)), w("o_proj.weight"),
+    attention_attrs = dict(scale=d**-0.5, layout=layout, hidden_size=config.query_size, name=f"{prefix}_attention")
+    if tokens.value != 1 and value.type.dtype == DType.FLOAT32:
+        gated = F.nn.dsa_paged_attention_gated(query, indices, paged, layer_id, gate,
+                                               prefix_topk=True, **attention_attrs)
+    else:
+        attended = F.nn.dsa_paged_attention(query, indices, paged, layer_id, **attention_attrs)
+        gated = F.math.mul(F.tensors.unpack(attended, axis=-1), F.math.sigmoid(gate))
+    output = linear(F.tensors.reshape(gated, (tokens, config.query_size)), w("o_proj.weight"),
                     name=f"{prefix}_attention_output")
     return output, paged, index_cache
 
@@ -366,6 +401,7 @@ def full_attention(value, paged, index_cache, layer_id, advance, cosine, sine, w
 def ple(streams, embedding, history, weights, config, *, prefix):
     def w(key):
         return weights[f"ple.{key}.weight"]
+    tokens = streams.type.shape[0]
     output_dtype = streams.type.dtype.value if streams.type.dtype != embedding.type.dtype else None
     key = grouped_norm(linear(embedding, w("key_proj"), output_dtype=output_dtype),
                        w("norm_key"), config, name=f"{prefix}_key")
@@ -373,12 +409,12 @@ def ple(streams, embedding, history, weights, config, *, prefix):
     value = linear(embedding, w("value_proj"), name=f"{prefix}_value", output_dtype=output_dtype)
     dot = F.math.reduce_sum(F.tensors.cast(F.math.mul(key, query), "float32"), axes=(-1,), keep_dims=False)
     gate = F.nn.ple_gate(scaled(F.tensors.cast(dot, streams.type.dtype), config.hidden_size**-0.5))
-    shape = (1, config.hc_count, config.hidden_size)
-    gate = F.tensors.broadcast_to(F.tensors.reshape(gate, (1, config.hc_count, 1)), shape=shape)
+    shape = (tokens, config.hc_count, config.hidden_size)
+    gate = F.tensors.broadcast_to(F.tensors.reshape(gate, (tokens, config.hc_count, 1)), shape=shape)
     value = F.tensors.reshape(F.tensors.concat(*((value,) * config.hc_count), axis=-1), shape)
-    raw = F.tensors.reshape(F.math.mul(gate, value), (1, config.hc_width))
+    raw = F.tensors.reshape(F.math.mul(gate, value), (tokens, config.hc_width))
     normalized = grouped_norm(raw, w("norm_conv"), config, name=f"{prefix}_conv_norm")
-    normalized = F.tensors.reshape(normalized, (1, config.hc_width))
+    normalized = F.tensors.reshape(normalized, (tokens, config.hc_width))
     convolution = F.nn.ple_short_conv(normalized, history, F.tensors.cast(w("conv1d"), streams.type.dtype),
                                      dilation=config.ngram_size,
                                      name=f"{prefix}_short_conv")

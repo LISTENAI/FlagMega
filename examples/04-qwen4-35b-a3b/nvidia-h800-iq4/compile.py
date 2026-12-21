@@ -43,7 +43,7 @@ def main() -> int:
             *flagmega, "compile",
             "--model", args.checkpoint,
             "--full-model",
-            "--mode", "decode-1",
+            "--bucket", "decode",
             "--target", "nvidia-sm90",
             "--codegen-backend", "triton",
             *placement,

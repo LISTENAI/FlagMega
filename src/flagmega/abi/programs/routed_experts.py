@@ -23,6 +23,29 @@ NVFP4_TILE_ROWS = {
     "routed_experts_nvfp4_down": 8,
 }
 NVFP4_COPY_TILE_BYTES = 16384
+GROUPED_FAMILY = "routed_experts_nvfp4_grouped"
+GROUPED_ROUTE_BLOCK = 512
+GROUPED_FP4_PLANES = 1
+
+
+def grouped_workspace_shapes(tokens, top_k, experts, hidden, intermediate):
+    routes = tokens * top_k
+    blocks = (routes + GROUPED_ROUTE_BLOCK - 1) // GROUPED_ROUTE_BLOCK
+    return {
+        "counts": ("int32", (experts, blocks)),
+        "offsets": ("int32", (experts + 1,)),
+        "block_offsets": ("int32", (experts, blocks)),
+        "sorted_tokens": ("int32", (routes,)),
+        "sorted_routes": ("int32", (routes,)),
+        "hidden_codes": ("uint8", (tokens, GROUPED_FP4_PLANES, hidden // 2)),
+        "hidden_scales": ("uint8", (tokens, GROUPED_FP4_PLANES, hidden // 16)),
+        "hidden_globals": ("float32", (tokens,)),
+        "activated": ("bfloat16", (routes, intermediate)),
+        "route_codes": ("uint8", (routes, GROUPED_FP4_PLANES, intermediate // 2)),
+        "route_scales": ("uint8", (routes, GROUPED_FP4_PLANES, intermediate // 16)),
+        "route_globals": ("float32", (routes,)),
+        "parts": ("bfloat16", (routes, hidden)),
+    }
 
 
 def encoding_for(family, attrs):
@@ -31,6 +54,8 @@ def encoding_for(family, attrs):
 
 
 def routed_launch(family, attrs, inputs, output, parameters):
+    if family == GROUPED_FAMILY:
+        return ((inputs["ids"][0] * inputs["ids"][1] + GROUPED_ROUTE_BLOCK - 1) // GROUPED_ROUTE_BLOCK, 1, 1), {}
     if family == "routed_experts_hidden_q8":
         return (inputs["hidden"][1] // 128, 1, 1), {}
     if family == "routed_experts_swiglu_q8":
@@ -87,7 +112,8 @@ def launch_grid(family, dispatch, node, nodes):
     stage = NATIVE_FAMILIES[family]
 
     def shape(value):
-        return tuple(dim.fixed_value for dim in logical_type(value).shape)
+        return tuple(dim.maximum if family == GROUPED_FAMILY else dim.fixed_value
+                     for dim in logical_type(value).shape)
 
     inputs = {parameter.name: shape(nodes[value].type)
               for parameter, value in zip(stage.input_parameters, node.inputs, strict=True)}

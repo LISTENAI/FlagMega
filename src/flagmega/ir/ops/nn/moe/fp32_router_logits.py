@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Decode-one FP32 router projection with the materialized product association."""
+"""FP32 router projection for decode and batched prefill."""
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.memory_effect import MemoryEffect
@@ -14,7 +14,7 @@ from flagmega.ir.types.type_pattern import is_tensor
 
 @op_definition("nn.fp32_router_logits", namespace="nn", functional_name="fp32_router_logits")
 class Fp32RouterLogits(OpDefinition):
-    """Project one normalized activation into independent FP32 logits."""
+    """Project contiguous activations into independent FP32 logits."""
 
     activation = input_parameter(is_tensor(), memory_effect=MemoryEffect.CHIP_READ)
     weights = input_parameter(is_tensor(), memory_effect=MemoryEffect.CHIP_READ)
@@ -32,16 +32,19 @@ class Fp32RouterLogits(OpDefinition):
         weights = cls.weights.type_of(inputs)
         source, weight = map(logical_type, (activation, weights))
         if (source.dtype not in (DType.FLOAT32, DType.BFLOAT16) or weight.dtype not in (DType.FLOAT32, DType.BFLOAT16)
-                or any(value.rank != 2 or not all(dim.is_fixed for dim in value.shape)
-                       for value in (source, weight))):
-            raise IRSchemaError("FP32 router logits require static FP32 or BF16 activation and weights.")
-        rows, hidden = (dim.fixed_value for dim in source.shape)
+                or source.rank != 2 or weight.rank != 2
+                or not all(dim.is_fixed for dim in (*source.shape[1:], *weight.shape))):
+            raise IRSchemaError("FP32 router logits require fixed feature dimensions and FP32 or BF16 operands.")
+        rows, hidden_dim = source.shape
+        hidden = hidden_dim.fixed_value
         experts, weight_hidden = (dim.fixed_value for dim in weight.shape)
-        if (rows != 1 or hidden < 2 or hidden % 2 or experts < 1 or weight_hidden != hidden
-                or source != tensor_type(source.dtype, (1, hidden))
+        if (rows.minimum is None or rows.minimum < 1 or rows.maximum is None
+                or (rows.value != 1 and (source.dtype != DType.FLOAT32 or weight.dtype != DType.BFLOAT16))
+                or hidden < 2 or hidden % 2 or experts < 1 or weight_hidden != hidden
+                or source != tensor_type(source.dtype, (rows, hidden))
                 or weight != tensor_type(weight.dtype, (experts, hidden))):
-            raise IRSchemaError("FP32 router logits require one contiguous activation row and aligned weights.")
-        result = tensor_type(DType.FLOAT32, (1, experts))
+            raise IRSchemaError("FP32 router logits require contiguous rows and aligned weights.")
+        result = tensor_type(DType.FLOAT32, (rows, experts))
         placement = placement_of(activation, weights)
         if placement is None:
             return result

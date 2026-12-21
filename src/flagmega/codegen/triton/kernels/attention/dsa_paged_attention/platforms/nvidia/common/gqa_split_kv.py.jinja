@@ -34,12 +34,61 @@ def {{ call.symbol }}({{ call.signature }}):
         tl.store({{ call.partial_max }} + stat_offset, -float("inf"), head_valid)
         tl.store({{ call.partial_sum }} + stat_offset, 0.0, head_valid)
     else:
+{% if call.kv_quant == "int8_g64" %}
+{% set kv_chunk = [call.padded_tokens, 16] | min %}
+        k_smem = tle.gpu.alloc(({{ call.padded_tokens }}, {{ call.padded_head_dim }}),
+                               tl.bfloat16, nv_mma_shared_layout=False)
+        v_smem = tle.gpu.alloc(({{ call.padded_tokens }}, {{ call.padded_head_dim }}),
+                               tl.bfloat16, nv_mma_shared_layout=False)
+        valid_smem = tle.gpu.alloc(({{ call.padded_tokens }},), tl.int32, nv_mma_shared_layout=False)
+        k_base = tle.gpu.local_ptr(k_smem, (0, 0))
+        v_base = tle.gpu.local_ptr(v_smem, (0, 0))
+        valid_base = tle.gpu.local_ptr(valid_smem, (0,))
+        tl.store(valid_base + token_index, valid.to(tl.int32))
+        d_ld = tl.arange(0, {{ call.padded_head_dim }})
+        sc_idx = tl.arange(0, {{ call.head_dim // 64 }})
+        for kv_off in range(0, {{ call.padded_tokens }}, {{ kv_chunk }}):
+            ti = kv_off + tl.arange(0, {{ kv_chunk }})
+            sl = split * {{ call.tokens_per_split }} + ti
+            tk = tl.load({{ call.topk }} + sl * {{ call.topk_stride }},
+                         (ti < {{ call.tokens_per_split }}) & (sl < {{ call.topk_width }}), -1)
+            tv = (tk >= 0) & (tk <= position)
+            pg = tl.load({{ call.block_table }} + tk // {{ call.block_size }}, tv, 0).to(tl.int64)
+            tip = tk % {{ call.block_size }}
+            pb = pg * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+            ro = tip * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }}
+            sr = (tip * {{ call.num_kv_heads }} + kv_head) * {{ call.head_dim // 64 }}
+            km = tv[:, None] & (d_ld[None, :] < {{ call.head_dim }})
+            kr = tl.load({{ call.kv_cache }} + (pb + ro)[:, None] + d_ld[None, :], km, 0).to(tl.int8, bitcast=True)
+            ks = tl.load(
+                ({{ call.kv_cache }} + pb[:, None] + {{ call.scales_offset }}).to(tl.pointer_type(tl.float16))
+                + sr[:, None] + sc_idx[None, :],
+                tv[:, None], 0.0,
+            ).to(tl.bfloat16)
+            tl.store(
+                k_base + ti[:, None] * {{ call.padded_head_dim }} + d_ld[None, :],
+                (kr.reshape({{ kv_chunk }}, {{ call.head_dim // 64 }}, 64).to(tl.bfloat16) * ks[:, :, None])
+                .reshape({{ kv_chunk }}, {{ call.padded_head_dim }}),
+            )
+            vp = pb + {{ call.cache_strides[2] }}
+            vr = tl.load({{ call.kv_cache }} + (vp + ro)[:, None] + d_ld[None, :], km, 0).to(tl.int8, bitcast=True)
+            vs = tl.load(
+                ({{ call.kv_cache }} + vp[:, None] + {{ call.scales_offset }}).to(tl.pointer_type(tl.float16))
+                + sr[:, None] + sc_idx[None, :],
+                tv[:, None], 0.0,
+            ).to(tl.bfloat16)
+            tl.store(
+                v_base + ti[:, None] * {{ call.padded_head_dim }} + d_ld[None, :],
+                (vr.reshape({{ kv_chunk }}, {{ call.head_dim // 64 }}, 64).to(tl.bfloat16) * vs[:, :, None])
+                .reshape({{ kv_chunk }}, {{ call.padded_head_dim }}),
+            )
+{% else %}
         d = tle.gpu.set_layout(tl.arange(0, {{ call.padded_head_dim }}), tile_dims)
-        page = tl.load({{ call.block_table }} + token // {{ call.block_size }}, valid, 0)
-        offset = (page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
-                  + (token % {{ call.block_size }}) * {{ call.cache_strides[3] }}
-                  + kv_head * {{ call.cache_strides[4] }})
+        page = tl.load({{ call.block_table }} + token // {{ call.block_size }}, valid, 0).to(tl.int64)
+        tok_in_pg = token % {{ call.block_size }}
+        plane_base = page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
         mask = valid[:, None] & (d[None, :] < {{ call.head_dim }})
+        offset = plane_base + tok_in_pg.to(tl.int64) * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }}
         k = tl.load({{ call.kv_cache }} + offset[:, None] + d[None, :], mask, 0)
         v = tl.load({{ call.kv_cache }} + offset[:, None] + {{ call.cache_strides[2] }} + d[None, :], mask, 0)
         k_smem = tle.gpu.alloc(({{ call.padded_tokens }}, {{ call.padded_head_dim }}),
@@ -54,6 +103,7 @@ def {{ call.symbol }}({{ call.signature }}):
         tl.store(k_base + address, k)
         tl.store(v_base + address, v)
         tl.store(valid_base + token_index, valid.to(tl.int32))
+{% endif %}
         tl.debug_barrier()
 
         q_dim = tle.gpu.set_layout(tl.arange(0, {{ call.padded_head_dim }}), q_dims)

@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 from flagmega.ir import DType, RefType, TensorType, TupleType, logical_type, tensor_type
+from flagmega.ir.schemas.states.gdn import is_ragged_gdn_type
+from flagmega.ir.schemas.states.paged_attention import is_ragged_paged_type
 from flagmega.runtime.entries.composite_entry import CompositeModelEntry, _is_composite_model_entry
 from flagmega.runtime.entries.paged_entries import PagedAttentionLayerEntry, PagedAttentionModelEntry
 from flagmega.runtime.entries.tensor_abi import _named_tensor_outputs
@@ -68,21 +70,20 @@ def entry_interface(ir_module):
         if isinstance(ir_module.node_map[value].type, RefType)
     )
     if reference_types:
-        tensor_parameters = tuple(
-            logical_type(ir_module.node_map[value].type)
-            for value in function.parameters
-            if not isinstance(ir_module.node_map[value].type, RefType)
-        )
-        # State field names alone do not establish the convenience ABI. These
-        # wrappers accept one int32 token, not arbitrary tensors or prefill
-        # batches. Such entries expose the same kernel through the raw ABI.
-        if (
-            len(tensor_parameters) != 1
-            or not isinstance(tensor_parameters[0], TensorType)
-            or tensor_parameters[0].dtype != DType.INT32
-            or not all(axis.is_fixed for axis in tensor_parameters[0].shape)
-            or tuple(axis.fixed_value for axis in tensor_parameters[0].shape) != (1,)
-        ):
+        tensors = tuple(ir_module.node_map[value] for value in function.parameters
+                        if not isinstance(ir_module.node_map[value].type, RefType))
+        scalar_token = all(logical_type(node.type) == tensor_type(DType.INT32, (1,)) for node in tensors)
+        if len(reference_types) == 1 and is_ragged_paged_type(reference_types[0]):
+            names = tuple(node.attrs.get("name") for node in tensors)
+            if not scalar_token or names not in {
+                ("input_ids", "positions"), ("input_ids", "positions", "logits_indices"),
+            }:
+                return None
+            fields = dict(reference_types[0].fields)
+            if any(fields[key].shape != tensor_type(DType.INT32, (1,)).shape
+                   for key in ("seq_lens", "slot_mapping")):
+                return None
+        elif len(tensors) != 1 or not scalar_token:
             return None
     reference_fields = (
         frozenset(name for name, _ in reference_types[0].fields)
@@ -91,6 +92,10 @@ def entry_interface(ir_module):
     )
     if reference_fields == {"convolution", "recurrent"}:
         return GatedDeltaNetEntry
+    if len(reference_types) == 1 and is_ragged_gdn_type(reference_types[0]):
+        state_slots = dict(reference_types[0].fields)["state_slots"]
+        if state_slots.shape == tensor_type(DType.INT32, (1,)).shape:
+            return GatedDeltaNetEntry
     if reference_fields == {
         "kv_caches",
         "query_start_loc",

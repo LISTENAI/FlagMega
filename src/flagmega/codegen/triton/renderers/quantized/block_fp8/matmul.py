@@ -8,6 +8,17 @@ import itertools
 from collections.abc import Mapping, Sequence
 from math import prod
 
+from flagmega.abi.programs.prefill_projection import (
+    Q6_K_CAST_BLOCK,
+    Q6_K_UNPACK_ROWS,
+    hc8_affine_projection,
+    hc8_prefill_tile,
+    hc8_unpack_tasks,
+    prefill_projection_recipe,
+    q6_k_affine_projection,
+    q6_k_prefill_tile,
+    q6_k_unpack_tasks,
+)
 from flagmega.codegen.triton.implementation import ascend_inline_f16_projection_geometry, ascend_wide_proj_geometry
 from flagmega.codegen.triton.layout.physical_access import (
     emit_active_extent,
@@ -21,6 +32,7 @@ from flagmega.codegen.triton.renderers.common import (
     _buffer,
     _call_runtime_arguments,
     _contiguous_vector_strides,
+    _logical_dimensions,
     _pointer,
     _scalar_last_axis_domain,
     _scalar_logical_axis_extent,
@@ -39,6 +51,8 @@ from flagmega.ir.formats.block_scaled import (
     normalize_block_scaled_precision,
     normalize_glu_activation_quantization,
 )
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.types.dim_expr import ceil_div
 
 Q8_1_RECORD_BYTES = 36
 
@@ -124,7 +138,106 @@ def _q6_k_q8_1_prepare_call(raw):
     }
 
 
+def _batched_q6_k_call(raw):
+    value = _buffer(raw, "inputs", "value")
+    weight = _buffer(raw, "inputs", "weight")
+    result = _buffer(raw, "outputs", "result")
+    paired = raw["semantic_attrs"].get("paired_swiglu", False)
+    params = raw["parameters"]
+    m, k_dim = _logical_dimensions(value["abi"])
+    k = k_dim.fixed_value
+    n = _scalar_logical_axis_extent(result["abi"], -1)
+    weight_rows = n * (2 if paired else 1)
+    row_bytes = k // 256 * 210
+    active_rows = emit_active_extent(result["abi"], 0)
+    for binding, shape, row_stride in (
+        (value, (m.maximum, k), k),
+        (weight, (weight_rows, row_bytes), row_bytes),
+        (result, (m.maximum, _logical_dimensions(result["abi"])[1].fixed_value), n),
+    ):
+        abi = binding["abi"]
+        if (_static_shape(abi, "local_capacity_shape") != shape
+                or tuple(abi["scalar_storage_strides"]) != (row_stride, abi.get("scalar_lane_count", 1))):
+            raise CodegenError("SM120 Q6_K MMA requires contiguous chip-local projection rows.")
+    columns = params["tile_n"] // (2 if paired else 1)
+    tasks = ceil_div(m, params["tile_m"]) * (-(-n // columns))
+    recipe = TaskLaunchRecipe.from_data(params["task_mapping"])
+    if recipe != TaskLaunchRecipe(tasks, 1, "ordinary") or emit_active_extent(value["abi"], 0) != active_rows:
+        raise CodegenError("SM120 Q6_K MMA launch must cover all active projection rows.")
+    dense_value = _buffer(raw, "workspaces", "dense_value")
+    dense_weight = _buffer(raw, "workspaces", "dense_weight")
+    for scratch, shape in ((dense_value, (m.maximum, k)), (dense_weight, (weight_rows, k))):
+        if (scratch["abi"]["scalar_dtype"] != "bfloat16"
+                or _static_shape(scratch["abi"], "local_capacity_shape") != shape
+                or tuple(scratch["abi"]["scalar_storage_strides"]) != (k, 1)):
+            raise CodegenError("SM120 Q6_K MMA requires contiguous BF16 scratch.")
+    legacy_unpack_tasks = -(-weight_rows // 8) * (k // 256) + -(-(m.maximum * k) // 1024)
+    if params["unpack_tasks"] != legacy_unpack_tasks:
+        raise CodegenError("SM120 Q6_K unpack launch must cover both operands.")
+    tile = q6_k_prefill_tile(n, k, paired)
+    # Unpaired 128-row tiles spill with deeper software pipelining.
+    stages = params["stages"] if paired or tile[0] < 128 else 1
+    return {
+        "value": _pointer(value), "weight": _pointer(weight), "result": _pointer(result),
+        "dense_value": _pointer(dense_value), "dense_weight": _pointer(dense_weight),
+        "n": n, "k": k, "active_rows": active_rows, "paired_swiglu": paired, "prefill_stages": stages,
+        "q6_k_unpack_tasks": q6_k_unpack_tasks(m.maximum, n, k, paired),
+        "unpack_rows": Q6_K_UNPACK_ROWS, "cast_block": Q6_K_CAST_BLOCK,
+        "prefill_tile": tile, "weight_encoding": "Q6_K",
+        "q6_k_affine": m.maximum >= 256 and q6_k_affine_projection(n, k, paired),
+        "q6_k_max_rows": m.maximum,
+        "prefill_recipe": prefill_projection_recipe(m, n, tile, paired).to_data(),
+    }
+
+
+def _hc8_mma_call(raw):
+    from flagmega.codegen.triton.renderers.common import dense_row_abi, dense_token_abi
+
+    value, weight, scale = (_buffer(raw, "inputs", name) for name in ("value", "weight", "weight_scale"))
+    result = _buffer(raw, "outputs", "result")
+    value_dtype = value["abi"]["scalar_dtype"]
+    if value_dtype not in ("float32", "bfloat16"):
+        raise CodegenError("HC8 MMA requires dense FP32 or BF16 activation rows.")
+    rows, k = dense_token_abi(value["abi"], value_dtype)
+    abi = result["abi"]
+    m_axis, packed_n = _logical_dimensions(abi)
+    n = _scalar_logical_axis_extent(abi, -1)
+    if (rows == 1 or k % 32 or m_axis != _logical_dimensions(value["abi"])[0]
+            or abi["scalar_dtype"] != "float32"
+            or _static_shape(abi, "local_capacity_shape") != (m_axis.maximum, packed_n.fixed_value)
+            or tuple(abi["scalar_storage_strides"]) != (n, abi["scalar_lane_count"])
+            or dense_row_abi(weight["abi"], "uint8") != (n, k)
+            or dense_row_abi(scale["abi"], "float16") != (n, k // 32)):
+        raise CodegenError("HC8 MMA requires dense FP32/BF16 rows and block-32 INT8 weights.")
+    m = _logical_dimensions(value["abi"])[0].maximum
+    unpack_tasks = -(-(n * k) // 1024) + -(-(m * k) // 1024)
+    if raw["parameters"]["unpack_tasks"] != unpack_tasks:
+        raise CodegenError("HC8 unpack launch must cover both operands.")
+    dense_value = _buffer(raw, "workspaces", "dense_value")
+    dense_weight = _buffer(raw, "workspaces", "dense_weight")
+    for operand, count in ((dense_value, m), (dense_weight, n)):
+        if dense_row_abi(operand["abi"], "bfloat16") != (count, k):
+            raise CodegenError("HC8 MMA requires contiguous BF16 scratch.")
+    tile = hc8_prefill_tile(n, k)
+    affine = m >= 256 and hc8_affine_projection(n, k)
+    return {
+        "value": _pointer(value), "weight": _pointer(weight), "scale": _pointer(scale), "result": _pointer(result),
+        "dense_value": _pointer(dense_value), "dense_weight": _pointer(dense_weight),
+        "prefill_tile": tile,
+        "prefill_recipe": prefill_projection_recipe(m_axis, n, tile).to_data(),
+        "hc8_affine": affine,
+        "hc8_max_rows": m,
+        "hc8_unpack_tasks": hc8_unpack_tasks(m, n) if affine else 0,
+        "rows": rows, "k": k, "n": n, "tiles_n": -(-n // tile[1]),
+        "weight_encoding": None,
+    }
+
+
 def _block_fp8_call(raw) -> dict[str, object]:
+    if raw["variant"] == "prefill_mma":
+        return _batched_q6_k_call(raw)
+    if raw["variant"] == "hc8_mma":
+        return _hc8_mma_call(raw)
     value = _buffer(raw, "inputs", "value")
     weight = _buffer(raw, "inputs", "weight")
     scale = _buffer(raw, "inputs", "weight_scale")
@@ -155,13 +268,15 @@ def _block_fp8_call(raw) -> dict[str, object]:
     # does. The SIMT template owns that row loop, so only it may accept M>1;
     # every other variant keeps the single-row contract.
     multirow_capable = raw.get("family") == "block_fp8" and raw.get("variant") == "simt"
+    active_rows = emit_active_extent(result_abi, 0)
+    dynamic_rows = result_abi.get("active_shape_data") and active_rows != str(local_m)
     if local_m != 1 and not multirow_capable:
         raise CodegenError(
             f"TIR block-FP8 {raw.get('variant')!r} variant requires exactly one owner-local row; got {local_m}."
         )
     # IQ4_XS SIMT can replay every row when the row-limited Q8 variants are
     # inapplicable. The native one-row schedules check their shape below.
-    if local_m > _MAX_OWNER_LOCAL_ROWS and encoding != "IQ4_XS":
+    if local_m > _MAX_OWNER_LOCAL_ROWS and encoding != "IQ4_XS" and not dynamic_rows:
         raise CodegenError(f"TIR block-FP8 supports at most {_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}.")
     if local_m != 1 and prod(value_local[:-1], start=1) != local_m:
         raise CodegenError("TIR block-FP8 activation/result owner-local rows must match.")
@@ -202,6 +317,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         # own activation row otherwise.
         "value_row": (value_base if local_m == 1 else f"({_pointer(value)} + ({value_domain['offset']}))"),
         "local_m": local_m,
+        **({"active_rows": active_rows} if dynamic_rows else {}),
         "local_names": local_names,
         "weight": _pointer(weight),
         "scale": _pointer(scale),
@@ -257,8 +373,10 @@ def _block_fp8_call(raw) -> dict[str, object]:
                     or abi["scalar_dtype"] != dtype or tuple(abi["scalar_storage_strides"]) != (1,)):
                 raise CodegenError(f"Invalid INT8 head screen workspace for {name}.")
             slots[name] = _pointer(binding)
+        screen_attr = raw["semantic_attrs"].get("int8_plane_screen")
         context.update(int8_plane_screen=slots, screen_lower_size=lower,
-                       screen_partial_size=-(-lower // 1024))
+                       screen_partial_size=-(-lower // 1024),
+                       int8_plane_screen_layout=("dp4a_3_3_2" if screen_attr == "dp4a_3_3_2" else "hi4_mid2_lo2"))
     parameters = raw["parameters"]
     _configure_ascend_block_fp8(
         raw,
@@ -1046,12 +1164,14 @@ def _matmul_glu_call(raw) -> dict[str, object]:
     # Same row contract as block_fp8: the SIMT template replays decode-1's K
     # order once per owner-local row; every other variant stays single-row.
     local_m = prod(result_local[:-1], start=1)
+    active_rows = emit_active_extent(result_abi, 0)
+    dynamic_rows = result_abi.get("active_shape_data") and active_rows != str(local_m)
     multirow_capable = raw.get("family") == "matmul_glu" and raw.get("variant") == "simt"
     if local_m != 1 and not multirow_capable:
         raise CodegenError(
             f"TIR MatMulGlu {raw.get('variant')!r} variant requires exactly one owner-local row; got {local_m}."
         )
-    if local_m > _MAX_OWNER_LOCAL_ROWS:
+    if local_m > _MAX_OWNER_LOCAL_ROWS and not dynamic_rows:
         raise CodegenError(f"TIR MatMulGlu supports at most {_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}.")
     if local_m != 1 and prod(value_local[:-1], start=1) != local_m:
         raise CodegenError("TIR MatMulGlu activation/result owner-local rows must match.")
@@ -1121,6 +1241,7 @@ def _matmul_glu_call(raw) -> dict[str, object]:
         "value": _pointer(value),
         "value_row": (_pointer(value) if local_m == 1 else f"({_pointer(value)} + ({value_domain['offset']}))"),
         "local_m": local_m,
+        **({"active_rows": active_rows} if dynamic_rows else {}),
         "local_names": local_names,
         "gate_weight": _pointer(gate_weight),
         "up_weight": _pointer(up_weight),

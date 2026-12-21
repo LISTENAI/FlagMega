@@ -25,7 +25,7 @@ a different candidate. Do not rewrite the graph.
 ### 1. Stop before the commit
 
 ```sh
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
   --target nvidia-sm120 --stop-after propose-distribution \
   --output "$WORK_DIR/candidates"
 ```

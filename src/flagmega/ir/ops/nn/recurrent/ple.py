@@ -38,7 +38,7 @@ class PleGate(OpDefinition):
 class PleShortConv(OpDefinition):
     value = input_parameter(is_tensor() & has_rank(2))
     history = input_parameter(is_tensor() & has_rank(2))
-    weight = input_parameter(is_tensor() & has_rank(3))
+    weight = input_parameter(is_tensor() & (has_rank(3) | has_rank(2)))
     residuals = variadic_input_parameter(is_tensor() & has_rank(2))
     dilation = attribute_parameter()
 
@@ -61,23 +61,34 @@ class PleShortConv(OpDefinition):
         value, history, weight, *residuals = tensors
         if value.dtype not in {DType.BFLOAT16, DType.FLOAT32} or any(t.dtype != value.dtype for t in tensors[1:]):
             raise IRSchemaError("PLE convolution requires a common BF16 or F32 dtype.")
-        if not all(d.is_fixed for tensor in tensors for d in tensor.shape):
-            raise IRSchemaError("PLE convolution requires static shapes.")
-        width, one, taps = (d.fixed_value for d in weight.shape)
-        if (tuple(d.fixed_value for d in value.shape) != (1, width)
-                or tuple(d.fixed_value for d in history.shape) != ((taps - 1) * attrs["dilation"], width)
-                or taps < 2 or one != 1):
-            raise IRSchemaError("PLE convolution requires one token and a matching dilated history.")
+        tokens, channels = value.shape
+        if (tokens.minimum is None or tokens.minimum < 1 or tokens.maximum is None
+                or not all(d.is_fixed for d in (channels, *history.shape, *weight.shape))):
+            raise IRSchemaError("PLE convolution requires bounded tokens and fixed channel and history dimensions.")
+        if weight.rank == 3:
+            width, one, taps = (d.fixed_value for d in weight.shape)
+            rows = (taps - 1) * attrs["dilation"]
+            valid_layout = one == 1
+        else:
+            taps, width = (d.fixed_value for d in weight.shape)
+            rows = taps
+            valid_layout = tokens.minimum >= 2 and attrs["dilation"] == 1
+        if (channels.fixed_value != width or history.shape != tensor_type(value.dtype, (rows, width)).shape
+                or taps < 2 or not valid_layout):
+            raise IRSchemaError("PLE convolution requires matching channels, taps and history.")
         if any(residual.shape != value.shape for residual in residuals):
             raise IRSchemaError("PLE convolution residuals must match the stream value shape.")
         return TupleType((value_type, history_type))
 
 
-def _f32_shape(value):
+def _f32_shape(value, *, bounded_batch=False):
     tensor = tensor_of(value)
-    if tensor.dtype != DType.FLOAT32 or any(not d.is_fixed for d in tensor.shape):
-        raise IRSchemaError("Grouped PLE requires statically shaped FP32 tensors.")
-    return tuple(d.fixed_value for d in tensor.shape)
+    batch, *features = tensor.shape
+    if (tensor.dtype != DType.FLOAT32 or any(not d.is_fixed for d in features)
+            or (not batch.is_fixed and (not bounded_batch or batch.minimum is None
+                                        or batch.minimum < 1 or batch.maximum is None))):
+        raise IRSchemaError("Grouped PLE requires FP32 tensors with fixed features and bounded batch.")
+    return (batch.value if batch.is_fixed else batch, *(d.fixed_value for d in features))
 
 
 def _ple_result(inputs, *shapes):
@@ -117,7 +128,7 @@ class PleGroupedGate(OpDefinition):
     @classmethod
     def infer_type(cls, inputs, attrs):
         types = tuple(p.type_of(inputs) for p in (cls.key, cls.query, cls.key_scale, cls.query_scale))
-        shape, query, key_scale, query_scale = map(_f32_shape, types)
+        shape, query, key_scale, query_scale = (_f32_shape(value, bounded_batch=True) for value in types)
         batch, groups, width = shape
         allowed_scales = {(1, groups, width), shape}
         if query != shape or key_scale not in allowed_scales or query_scale not in allowed_scales:
@@ -153,7 +164,7 @@ class PleGatedNorm(OpDefinition):
     @classmethod
     def infer_type(cls, inputs, attrs):
         types = tuple(p.type_of(inputs) for p in (cls.gate, cls.value, cls.conv_scale))
-        (batch, groups), (value_batch, width), scale = map(_f32_shape, types)
+        (batch, groups), (value_batch, width), scale = (_f32_shape(value, bounded_batch=True) for value in types)
         if value_batch != batch or scale not in {(1, groups, width), (batch, groups, width)}:
             raise IRSchemaError("Grouped PLE norm gate, value and scale shapes are incompatible.")
         shape = (batch, groups * width)

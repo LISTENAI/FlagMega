@@ -1,0 +1,19 @@
+# flagmega-kernel: block_fp8/prefill_mma platform=nvidia architecture=sm120
+{% include "microkernels/quantized/platforms/nvidia/sm120/q6_k_mma.py" %}
+{% for call in render_calls if call.family == "block_fp8" and call.variant == "prefill_mma" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.q6_k_unpack | default(false) %}
+    q6_k_unpack({{ call.value }}, {{ call.weight }}, {{ call.dense_value }}, {{ call.dense_weight }},
+                {{ call.active_rows }}, {{ call.n }}, {{ call.k }}, {{ call.paired_swiglu }}, {{ call.unpack_rows }}, {{ call.cast_block }}{% if call.q6_k_affine | default(false) %},
+                AFFINE=True, MAX_TOKENS={{ call.q6_k_max_rows }}{% endif %})
+{% else %}
+    q6_k_mma(
+        {{ call.dense_value }}, {{ call.dense_weight }}, {{ call.result }}, {{ call.active_rows }}, tl.program_id(0),
+        {{ call.n }}, {{ call.k }}, {{ call.paired_swiglu }},
+        {{ call.prefill_tile | join(", ") }},
+        {{ call.prefill_stages }}, {{ call.parameters.group_m }},{% if call.q6_k_affine | default(false) %}
+        AFFINE=True, MAX_TOKENS={{ call.q6_k_max_rows }},{% endif %}
+    )
+{% endif %}
+{% endfor %}

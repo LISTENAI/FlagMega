@@ -195,7 +195,7 @@ def test_profile_projection_rounding_survives_normal_decomposition(model, projec
     for name in matmul.inputs:
         value_type = selected.node_map[name].type
         assert value_type.dtype == fm.DType.BFLOAT16
-        shape = tuple(dimension.fixed_value for dimension in value_type.shape)
+        shape = tuple(dimension.minimum for dimension in value_type.shape)
         operands[name] = torch.randn(shape, generator=generator).bfloat16()
     lhs, rhs = (operands[name] for name in matmul.inputs)
     expected = torch.nn.functional.linear(lhs, rhs).float()
@@ -245,18 +245,20 @@ def test_profile_ir_loads_and_runs_normal_passes_without_tutorial_imports(model,
          "from flagmega.passes.graph.attention.form_qkv_rope_with_cache import form_qkv_rope_with_cache; "
          f"m=load_module({str(path)!r}); assert m.semantic_hash == {selected.semantic_hash!r}; "
          "m=form_qkv_rope_with_cache(decompose_complex_ops(m)); "
-         "assert sum(n.op == 'nn.qkv_rope_with_cache' for n in m.nodes) == 1; "
+         "assert sum(n.op == 'nn.qkv_parallel_linear' for n in m.nodes) == 1; "
+         "assert sum(n.op == 'nn.rope' for n in m.nodes) == 2; "
+         "assert sum(n.op == 'nn.update_paged_attention_kv_cache' for n in m.nodes) == 2; "
          "assert sum(n.op == 'nn.dense_matmul_glu' for n in m.nodes) == 1; "
          "assert not any(n.startswith('local_optimizations') for n in sys.modules)")
     ], check=True)
 
 
-def test_prefill_slice_tracks_profile_dtype(checkpoint):
+def test_logits_gather_tracks_profile_dtype(checkpoint):
     result = import_model(
         checkpoint,
-        mode="prefill",
-        num_tokens=4,
+        max_batched_tokens=4,
+        max_num_seqs=2,
         numerical_profile=VLLM_INDUCTOR_LEVEL3,
     )
-    assert result.node_map["prefill_last_hidden"].type.dtype == fm.DType.FLOAT32
+    assert result.node_map["select_logits_hidden"].type.dtype == fm.DType.FLOAT32
     fm.verify_module(result)

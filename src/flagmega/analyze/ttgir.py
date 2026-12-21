@@ -461,6 +461,12 @@ def collect_ttgir_dumps(dump_dir: str | Path) -> tuple[TtgirDump, ...]:
 
 def _program_symbols(manifest: Mapping[str, Any]) -> tuple[str, ...]:
     codegen = manifest.get("codegen")
+    if not isinstance(codegen, Mapping) and isinstance(manifest.get("buckets"), (list, tuple)):
+        anchor_id = manifest.get("anchor_bucket_id")
+        for bucket in manifest["buckets"]:
+            if isinstance(bucket, Mapping) and bucket.get("id") == anchor_id:
+                codegen = bucket.get("codegen")
+                break
     if not isinstance(codegen, Mapping):
         return ()
     symbols: list[str] = []

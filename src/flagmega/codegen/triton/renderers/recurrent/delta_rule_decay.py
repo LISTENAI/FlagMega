@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Block log-decay scan on local heads, with per-buffer storage mapping."""
 
-from flagmega.codegen.triton.layout.physical_access import emit_local_scalar_offset
+from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_local_scalar_offset
 from flagmega.codegen.triton.renderers.tensor.tensor_transform import _tensor_type
 from flagmega.errors import CodegenError
 from flagmega.ir import Node
@@ -26,6 +26,8 @@ def delta_rule_log_prefix_call(raw):
     return {
         "alpha": _pointer(alpha),
         "result": _pointer(result),
+        "active_tokens": emit_active_extent(alpha["abi"], 0),
+        "active_blocks": emit_active_extent(result["abi"], 0),
         "tokens": shape[0],
         "heads": shape[1],
         "blocks": output_shape[0],

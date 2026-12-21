@@ -64,9 +64,9 @@ class StageEvidence:
             "companion": companion.as_posix(),
         }
 
-    def publish(self, artifact: Path) -> Path | None:
+    def publish(self, artifact: Path, *, final_ir: Path | None = None) -> Path | None:
         if self.pending is not None:
-            self._write(self.pending, final=artifact / "ir" / "final.py")
+            self._write(self.pending, final=final_ir or artifact / "ir" / "final.py")
         if not self.entries:
             return None
         digest = hash_file(artifact / "artifact.json")

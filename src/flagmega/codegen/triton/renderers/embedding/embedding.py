@@ -11,7 +11,13 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_local_scalar_offset,
     emit_logical_coordinate,
 )
-from flagmega.codegen.triton.renderers.common import _buffer, _pointer, _static_shape, _triton_dtype
+from flagmega.codegen.triton.renderers.common import (
+    _active_prefix_size,
+    _buffer,
+    _pointer,
+    _static_shape,
+    _triton_dtype,
+)
 from flagmega.codegen.triton.renderers.distributed.boxing import (
     _owner_local_operand_offset,
     _tensor_output_writer_active,
@@ -111,6 +117,7 @@ def _embedding_call(raw) -> dict[str, object]:
         "indices_offset": _owner_local_operand_offset(indices["abi"], (global_token,)),
         "rows": local_shape[0],
         "local_m": local_shape[0],
+        **({"active_rows": _active_prefix_size(result_abi, 1)} if result_abi.get("active_shape_data") else {}),
         "row_active": f"(embedding_row < ({emit_active_extent(result_abi, 0)}))",
         "weight": _pointer(weight),
         "result": _pointer(result),

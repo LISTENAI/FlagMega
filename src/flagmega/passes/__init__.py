@@ -26,12 +26,19 @@ from flagmega.passes.core.pipeline import (
 from flagmega.passes.core.prim_function_pass import FunctionalPrimFunctionPass, PrimFuncPass, PrimFunctionPass
 from flagmega.passes.core.rewriter import DataflowPass, EGraphConstructPass, EGraphExtractPass, EGraphRulesPass
 from flagmega.passes.core.shape_bucket import (
+    DECLARATION_SCHEMA_V2,
+    REFINEMENT_SCHEMA,
+    ShapeBucketSpec,
     bind_shape_buckets,
+    bucket_cost_bindings,
+    bucket_index_for,
     compute_segment_list,
     parse_shape_bucket,
+    refine_shape_bucket,
     shape_bucket_bindings,
     shape_bucket_declaration,
     shape_bucket_segments,
+    shape_bucket_specs,
 )
 from flagmega.passes.distributed import AutoDistributedPass
 from flagmega.passes.graph.matmul.combine_packed_qkv import (
@@ -80,10 +87,17 @@ __all__ = [
     "freeze_constant_islands",
     "require_constants_open",
     "current_pass_context",
+    "DECLARATION_SCHEMA_V2",
+    "REFINEMENT_SCHEMA",
+    "ShapeBucketSpec",
     "bind_shape_buckets",
+    "bucket_cost_bindings",
+    "bucket_index_for",
     "compute_segment_list",
     "parse_shape_bucket",
+    "refine_shape_bucket",
     "shape_bucket_bindings",
     "shape_bucket_declaration",
     "shape_bucket_segments",
+    "shape_bucket_specs",
 ]

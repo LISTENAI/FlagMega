@@ -123,8 +123,8 @@ def _validate_scenario_breakdown(
         if not isinstance(recorded, list) or not recorded:
             raise FigureError(f"{source}: scenario breakdown measurement {measurement_id!r} lacks runs_ms")
         per_scenario = entry.get("scenarios") if isinstance(entry, Mapping) else None
-        if not isinstance(per_scenario, Mapping) or list(per_scenario.keys()) != scenarios:
-            raise FigureError(f"{source}: scenario breakdown for {measurement_id!r} must cover {scenarios!r} in order")
+        if not isinstance(per_scenario, Mapping) or set(per_scenario.keys()) != set(scenarios):
+            raise FigureError(f"{source}: scenario breakdown for {measurement_id!r} must cover {scenarios!r}")
         matrix: list[list[float]] = []
         for scenario in scenarios:
             cell = per_scenario.get(scenario)
@@ -138,13 +138,36 @@ def _validate_scenario_breakdown(
                     f"{source}: scenario {scenario!r} for {measurement_id!r} needs {len(recorded)} positive runs_ms"
                 )
             matrix.append([float(x) for x in runs])
-        for round_idx, expected_mean in enumerate(recorded):
-            actual_mean = sum(col[round_idx] for col in matrix) / len(matrix)
-            if type(expected_mean) not in (int, float) or not gates.same_value(actual_mean, float(expected_mean)):
+        aggregation = entry.get("aggregation", "round_mean_ms") if isinstance(entry, Mapping) else "round_mean_ms"
+        if aggregation == "primary_prompt_ttft_ms":
+            primary = entry.get("primary_scenario") if isinstance(entry, Mapping) else None
+            prompt_tokens = entry.get("prompt_tokens") if isinstance(entry, Mapping) else None
+            if (
+                not isinstance(primary, str)
+                or primary not in per_scenario
+                or type(prompt_tokens) is not int
+                or prompt_tokens <= 0
+            ):
                 raise FigureError(
-                    f"{source}: scenario breakdown round {round_idx + 1} mean ({actual_mean!r}) "
-                    f"disagrees with measurement {measurement_id!r} runs_ms ({expected_mean!r})"
+                    f"{source}: primary_prompt_ttft_ms breakdown for {measurement_id!r} needs valid primary_scenario "
+                    "and positive integer prompt_tokens"
                 )
+            primary_runs = [float(x) for x in per_scenario[primary]["runs_ms"]]
+            for round_idx, expected_ttft in enumerate(recorded):
+                actual_ttft = primary_runs[round_idx] * prompt_tokens
+                if type(expected_ttft) not in (int, float) or not gates.same_value(actual_ttft, float(expected_ttft)):
+                    raise FigureError(
+                        f"{source}: scenario breakdown round {round_idx + 1} primary TTFT ({actual_ttft!r}) "
+                        f"disagrees with measurement {measurement_id!r} runs_ms ({expected_ttft!r})"
+                    )
+        else:
+            for round_idx, expected_mean in enumerate(recorded):
+                actual_mean = sum(col[round_idx] for col in matrix) / len(matrix)
+                if type(expected_mean) not in (int, float) or not gates.same_value(actual_mean, float(expected_mean)):
+                    raise FigureError(
+                        f"{source}: scenario breakdown round {round_idx + 1} mean ({actual_mean!r}) "
+                        f"disagrees with measurement {measurement_id!r} runs_ms ({expected_mean!r})"
+                    )
 
 
 def _check_derivation(
@@ -623,15 +646,15 @@ def _history(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict[st
 
     policy = gates.policy_of(state)
     direction = policy["direction"]
-    inference = policy.get("workload", {}).get("mode") == "inference"
-    metric = policy["metric"] if inference else THROUGHPUT_METRIC
-    unit = policy["unit"] if inference else THROUGHPUT_UNIT
-    description = ("Each point is its measurement's recorded statistic" if inference else
+    direct = policy.get("workload", {}).get("mode") in ("inference", "prefill")
+    metric = policy["metric"] if direct else THROUGHPUT_METRIC
+    unit = policy["unit"] if direct else THROUGHPUT_UNIT
+    description = ("Each point is its measurement's recorded statistic" if direct else
                    "Each point is its measurement's statistic of tokens per step over the recorded times")
-    tokens = None if inference else _tokens_per_step(policy)
+    tokens = None if direct else _tokens_per_step(policy)
 
     def plot_point(measurement):
-        return (float(measurement["value"]), None) if inference else _throughput_point(measurement, tokens)
+        return (float(measurement["value"]), None) if direct else _throughput_point(measurement, tokens)
     baseline = state["measurements"].get("baseline")
     if not _measured(baseline):
         return None
@@ -741,7 +764,7 @@ def _history(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict[st
         metric=metric,
         unit=unit,
         x_axis="milestone",
-        direction=direction if inference else "higher",
+        direction=direction if direct else "higher",
         uncertainty_method=(
             f"{description}; "
             f"a gain within {policy['noise_pct']:g}% of the task metric is no-gain"
@@ -914,9 +937,53 @@ def _scenario_timings_from_per_k(per_k):
     return groups
 
 
+def _extract_prompt_scenario_timings(
+    doc: Mapping[str, Any], recorded: Sequence[Any],
+) -> tuple[list[tuple[str, list[float]]], dict[str, Any]] | None:
+    prompts_map = doc.get("prompts")
+    if not isinstance(prompts_map, Mapping) or len(prompts_map) < 2:
+        return None
+    parsed: list[tuple[int, list[float]]] = []
+    for raw_len, payload in prompts_map.items():
+        text = str(raw_len).strip()
+        if not text.isdigit():
+            return None
+        plen = int(text)
+        if plen <= 0 or not isinstance(payload, Mapping):
+            return None
+        runs = payload.get("runs")
+        if not isinstance(runs, list) or len(runs) != len(recorded):
+            return None
+        per_tok_ms: list[float] = []
+        for item in runs:
+            ttft = item.get("ttft_ms") if isinstance(item, Mapping) else None
+            if type(ttft) not in (int, float) or not math.isfinite(ttft) or ttft <= 0:
+                return None
+            per_tok_ms.append(float(ttft) / plen)
+        parsed.append((plen, per_tok_ms))
+    parsed.sort(key=lambda pair: pair[0])
+    primary: tuple[str, int] | None = None
+    for plen, per_tok_ms in parsed:
+        if all(
+            type(expected) in (int, float) and gates.same_value(per_tok_ms[idx] * plen, float(expected))
+            for idx, expected in enumerate(recorded)
+        ):
+            primary = (f"P={plen}", plen)
+            break
+    if primary is None:
+        return None
+    groups = [(f"P={plen}", per_tok_ms) for plen, per_tok_ms in parsed]
+    meta = {
+        "aggregation": "primary_prompt_ttft_ms",
+        "primary_scenario": primary[0],
+        "prompt_tokens": primary[1],
+    }
+    return groups, meta
+
+
 def _job_scenario_timings(
     state: Mapping[str, Any], measurement: Mapping[str, Any] | None
-) -> list[tuple[str, list[float]]] | None:
+) -> tuple[list[tuple[str, list[float]]], dict[str, Any]] | None:
     if not isinstance(measurement, Mapping) or not _measured(measurement) or measurement.get("numerics") == "fail":
         return None
     recorded = measurement.get("runs_ms")
@@ -944,6 +1011,9 @@ def _job_scenario_timings(
             continue
         if not isinstance(doc, Mapping):
             continue
+        prompt_groups = _extract_prompt_scenario_timings(doc, recorded)
+        if prompt_groups is not None:
+            return prompt_groups
         groups = _extract_scenario_timings_from_doc(doc)
         if groups is None:
             continue
@@ -956,7 +1026,7 @@ def _job_scenario_timings(
                 consistent = False
                 break
         if consistent:
-            return groups
+            return groups, {"aggregation": "round_mean_ms"}
     return None
 
 
@@ -972,18 +1042,24 @@ def _comparison(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict
         (sota_label, sota, "no verified SOTA measurement recorded"),
         *unavailable,
     ]
-    if policy.get("workload", {}).get("mode") == "inference":
+    mode = policy.get("workload", {}).get("mode")
+    if mode == "inference":
         return _bars(
             state, snapshot, sources, title="Backend comparison", metric=policy["metric"], unit=policy["unit"],
             scenario=str(state.get("task")), entries=entries, aggregation="Recorded statistic of each measurement",
         )
-    tokens_per_step = _tokens_per_step(policy)
+    prefill_mode = mode == "prefill"
+    tokens_per_step = 1.0 if prefill_mode else _tokens_per_step(policy)
+    chart_metric = policy["metric"] if prefill_mode else THROUGHPUT_METRIC
+    chart_unit = policy["unit"] if prefill_mode else THROUGHPUT_UNIT
     aggregation = (
-        f"Each bar is the recorded statistic of one verified measurement converted to {THROUGHPUT_UNIT}; "
+        f"Each bar is the recorded statistic of one verified measurement converted to {chart_unit}; "
         "no interval is drawn"
     )
-    best_scenarios = _job_scenario_timings(state, best if isinstance(best, Mapping) else None)
-    sota_scenarios = _job_scenario_timings(state, sota if isinstance(sota, Mapping) else None)
+    best_res = _job_scenario_timings(state, best if isinstance(best, Mapping) else None)
+    sota_res = _job_scenario_timings(state, sota if isinstance(sota, Mapping) else None)
+    best_scenarios, best_meta = best_res if best_res is not None else (None, {})
+    sota_scenarios, sota_meta = sota_res if sota_res is not None else (None, {})
     if best_scenarios is not None or sota_scenarios is not None:
         scenarios: list[str] = []
         for group in (best_scenarios or [], sota_scenarios or []):
@@ -991,10 +1067,10 @@ def _comparison(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict
                 if name not in scenarios:
                     scenarios.append(name)
         breakdown_measurements: dict[str, Any] = {}
-        for item, group in ((best, best_scenarios), (sota, sota_scenarios)):
+        for item, group, meta in ((best, best_scenarios, best_meta), (sota, sota_scenarios, sota_meta)):
             if isinstance(item, Mapping) and group is not None and [name for name, _ in group] == scenarios:
                 breakdown_measurements[str(item["id"])] = {
-                    "aggregation": "round_mean_ms",
+                    **meta,
                     "scenarios": {name: {"runs_ms": runs} for name, runs in group},
                 }
         if breakdown_measurements:
@@ -1054,15 +1130,19 @@ def _comparison(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict
                 copy = data_dir / "comparison-scenarios.json"
                 if not copy.is_file() or copy.read_bytes() != breakdown_bytes:
                     copy.write_bytes(breakdown_bytes)
-                x_axis = "MTP depth" if all(name.startswith("mtp=") for name in scenarios) else "scenario"
+                x_axis = (
+                    "MTP depth" if all(name.startswith("mtp=") for name in scenarios)
+                    else "prompt length" if all(name.startswith("P=") for name in scenarios)
+                    else "scenario"
+                )
                 document = _base(
                     state,
                     "backends",
                     snapshot,
                     sources,
                     title="Backend comparison",
-                    metric=THROUGHPUT_METRIC,
-                    unit=THROUGHPUT_UNIT,
+                    metric=chart_metric,
+                    unit=chart_unit,
                     x_axis=x_axis,
                     uncertainty_method=aggregation,
                     scenarios=scenarios,
@@ -1078,12 +1158,12 @@ def _comparison(state: Mapping[str, Any], snapshot: Path, sources: Path) -> dict
         snapshot,
         sources,
         title="Backend comparison",
-        metric=THROUGHPUT_METRIC,
-        unit=THROUGHPUT_UNIT,
+        metric=chart_metric,
+        unit=chart_unit,
         scenario=str(state.get("task")),
         entries=entries,
-        aggregation=aggregation,
-        tokens_per_step=tokens_per_step,
+        aggregation="Recorded statistic of each measurement" if prefill_mode else aggregation,
+        tokens_per_step=None if prefill_mode else tokens_per_step,
     )
 
 

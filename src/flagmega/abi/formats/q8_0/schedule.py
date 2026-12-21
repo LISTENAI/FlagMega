@@ -7,6 +7,7 @@ from math import prod
 
 from flagmega.errors import ArtifactError, CodegenError
 from flagmega.ir import verify_buffer_plan
+from flagmega.ir.schemas.decode_geometry import is_exact_single_token
 
 
 def q8_k256_tile(n, k):
@@ -83,7 +84,7 @@ def verify_q8_schedule(module, abi, codegen):
         raise ArtifactError("The requested and resolved Q8_0 schedules disagree.")
     if not calls:
         return
-    if module.metadata.get("tokens_per_call") != 1:
+    if not is_exact_single_token(module):
         raise ArtifactError("Vectorized Q8_0 requires batch-one decode.")
     partition = {tuple(request["calls"]): request for request in module.metadata["kernel_program_partition"]}
     typed = {call["call"]: (call, binding) for binding in abi.runtime_bindings.values()

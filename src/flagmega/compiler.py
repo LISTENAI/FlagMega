@@ -5,27 +5,60 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from flagmega.diagnostics import DiagnosticSession, DumpFlags, StageReport
-from flagmega.errors import ReviewRequired, StageError
+from flagmega.errors import IRVerificationError, ReviewRequired, StageError
 from flagmega.hosting import CompilerHost, default_compiler_host
-from flagmega.ir import IRModule, emit_module, load_module, verify_module
+from flagmega.ir import IRModule, emit_module, load_module, logical_type, verify_module
+from flagmega.ir.bufferization.leaves import buffer_leaves
+from flagmega.ir.core.graph_walk import function_nodes, reachable_functions
+from flagmega.ir.schemas.pinned_readonly import PinnedReadonlyPlan, extract_pinned_readonly_plan
+from flagmega.ir.schemas.shape_bucket import (
+    BINDING_KEY,
+    DECLARATION_KEY,
+    DECLARATION_SCHEMA_V2,
+    ShapeBucketSpec,
+)
+from flagmega.ir.types.chip_sharding import ChipShardingSignature
+from flagmega.ir.types.dim_expr import dim_variable_bounds, iter_dim_vars
 from flagmega.options import CompileOptions
 from flagmega.passes import (
     FunctionalPass,
     PassManager,
 )
+from flagmega.passes.core.bucket_readonly import share_bucket_readonly
 from flagmega.passes.core.shape_bucket import (
     bind_shape_buckets,
     module_dimension_symbols,
+    refine_shape_bucket,
     shape_bucket_declaration,
     shape_bucket_segments,
+    shape_bucket_specs,
 )
+from flagmega.passes.distributed.pass_driver import extract_constant_chip_sbps
 from flagmega.passes.distributed.search.proposal_analysis import PROPOSAL_ANALYSIS
+from flagmega.rules import DataflowRewriter
+from flagmega.rules.neutral.algebraic.fold_singleton_gather import fold_singleton_gather_rule
 from flagmega.selection import SelectionPlan, apply_plan
+
+
+def _compile_entry(module: IRModule) -> IRModule:
+    if not module.metadata.get("model_entries") or module.stage not in {"imported", "canonical"}:
+        return module
+    functions = reachable_functions(module)
+    required = {node.id for function in functions for node in function_nodes(module, function)}
+    return replace(module, functions=functions, nodes=tuple(node for node in module.nodes if node.id in required))
+
+
+def _profile_entry(module: IRModule) -> IRModule:
+    declaration = shape_bucket_declaration(module)
+    if (declaration is not None and declaration["enable"] and declaration["schema"] == DECLARATION_SCHEMA_V2
+            and BINDING_KEY not in module.metadata and module.stage in {"imported", "canonical"}):
+        return refine_shape_bucket(module)
+    return module
 
 
 @dataclass(frozen=True)
@@ -34,6 +67,30 @@ class CompileResult:
     reports: tuple[StageReport, ...]
     checkpoint: Path | None = None
     diagnostics: DiagnosticSession | None = None
+
+
+@dataclass(frozen=True)
+class CompiledBucket:
+    spec: ShapeBucketSpec
+    result: CompileResult
+
+    @property
+    def module(self) -> IRModule:
+        return self.result.module
+
+
+@dataclass(frozen=True)
+class MultiBucketCompileResult:
+    buckets: tuple[CompiledBucket, ...]
+    declaration: Mapping[str, object] | None
+    anchor_bucket_id: str
+    locked_constant_chip_sbps: Mapping[str, ChipShardingSignature] | None
+    pinned_readonly_plan: PinnedReadonlyPlan | None
+    source_module: IRModule
+
+    @property
+    def anchor(self) -> CompiledBucket:
+        return next(bucket for bucket in self.buckets if bucket.spec.id == self.anchor_bucket_id)
 
 
 class Compiler:
@@ -66,6 +123,7 @@ class Compiler:
     ) -> CompileResult:
         verify_module(module)
         self._verify_bufferize_level(module)
+        module = self._select_shape_bucket_segment(_compile_entry(module))
         session = self.host.create_session(self.options, module=module)
         if plan is not None:
             module = apply_plan(module, plan)
@@ -115,28 +173,180 @@ class Compiler:
             raise StageError(
                 "CompileOptions.shape_bucket_segment requires a module with a "
                 "shape-bucket ('shape_bucket') metadata declaration.", stage=module.stage)
-        segments = shape_bucket_segments(declaration)
-        if index >= len(segments):
+        is_v2 = declaration["schema"] == DECLARATION_SCHEMA_V2
+        count = len(shape_bucket_specs(declaration) if is_v2 else shape_bucket_segments(declaration))
+        if index >= count:
             raise StageError(
                 f"shape_bucket_segment {index} is outside the declared range "
-                f"0..{len(segments) - 1}.")
-        binding = module.metadata.get("shape_bucket_binding")
+                f"0..{count - 1}.")
+        binding = module.metadata.get(BINDING_KEY)
         if binding is not None and int(binding["segment"]) != index:
             raise StageError(
                 f"Module is already specialized to shape-bucket segment "
                 f"{binding['segment']}; it cannot be re-specialized to {index}.",
                 stage=module.stage)
-        selected = {**dict(module.metadata["shape_bucket"]), "segment": index}
-        return replace(module, metadata={**dict(module.metadata), "shape_bucket": selected})
+        selector_key = "bucket" if is_v2 else "segment"
+        selected = {**module.metadata[DECLARATION_KEY], selector_key: index}
+        return replace(module, metadata={**module.metadata, DECLARATION_KEY: selected})
 
     def compile(
         self, module: IRModule, *, stop_after: str | None = None,
         on_boundary: Callable[[IRModule], None] | None = None,
     ) -> CompileResult:
+        return self._compile(module, stop_after=stop_after, on_boundary=on_boundary)
+
+    def compile_buckets(
+        self, module: IRModule, *, buckets: Sequence[int | str] | None = None,
+        stop_after: str | None = None,
+        on_boundary: Callable[[IRModule], None] | None = None,
+    ) -> MultiBucketCompileResult:
+        """Compile interval variants with one anchor's immutable weight layout."""
+
+        verify_module(module)
+        module = _compile_entry(module)
+        declaration = shape_bucket_declaration(module)
+        is_interval = declaration and declaration["enable"] and declaration["schema"] == DECLARATION_SCHEMA_V2
+        if not is_interval:
+            if buckets is not None:
+                raise StageError(
+                    "Bucket selection requires an enabled shape-bucket/v2 declaration.", stage=module.stage,
+                )
+            result = self.compile(module, stop_after=stop_after, on_boundary=on_boundary)
+            entry = result.module.function_map[result.module.entry]
+            bounds = dim_variable_bounds(
+                variable
+                for value in (*entry.parameters, *entry.outputs)
+                for _, leaf, _ in buffer_leaves(value, result.module.node_map[value].type)
+                for axis in logical_type(leaf).shape
+                for variable in iter_dim_vars(axis)
+            )
+            spec = ShapeBucketSpec(0, "default", bounds, {})
+            pinned = extract_pinned_readonly_plan(result.module) if "buffer_plan" in result.module.metadata else None
+            return MultiBucketCompileResult(
+                (CompiledBucket(spec, result),), declaration, spec.id, None, pinned, module,
+            )
+
+        specs = self._requested_buckets(module, shape_bucket_specs(declaration), buckets)
+        if len(specs) > 1 and (
+            BINDING_KEY in module.metadata or module.stage not in {"imported", "canonical", "shape_buckets_bound"}
+        ):
+            raise StageError(
+                "Multi-bucket fan-out requires a symbolic checkpoint before bucket-specific decomposition.",
+                stage=module.stage,
+            )
+        anchor = max(specs, key=lambda spec: (
+            not spec.is_static_point, sum(high for _, high in spec.ranges.values()), spec.index,
+        ))
+        split_fusions = (
+            len(specs) > 1 and stop_after is None and self.options.target == "nvidia-sm120"
+            and self.options.codegen_backend in (None, "triton")
+            and module.metadata.get("fp32_residual_fusions") is True
+            and any(spec.id == "prefill" and not spec.is_static_point for spec in specs)
+        )
+        if split_fusions:
+            return self._compile_prefill_fusion_buckets(module, declaration, specs, anchor, on_boundary)
+        packed = None
+        if len(specs) > 1 and stop_after is None:
+            symbolic = replace(module, metadata={
+                **module.metadata, DECLARATION_KEY: {**declaration, "enable": False}, "pinned_readonly": True,
+            })
+            packed = self._compile(symbolic, stop_after="packed", on_boundary=on_boundary).module
+        compiled = {}
+        locks = pinned = None
+        for spec in (anchor, *(spec for spec in specs if spec != anchor)):
+            selected = {**declaration, "bucket": spec.id}
+            prefix = module if packed is None else packed
+            refined = refine_shape_bucket(replace(prefix, metadata={**prefix.metadata, DECLARATION_KEY: selected}))
+            if prefix is packed and spec.is_static_point:
+                refined = DataflowRewriter((fold_singleton_gather_rule(),)).rewrite(refined)
+            work_dir = self.options.work_dir
+            options = replace(self.options, work_dir=None if work_dir is None else work_dir / f"bucket-{spec.index}",
+                              shape_bucket_segment=None)
+            compiler = type(self)(options, host=self.host)
+            constants = None
+
+            def capture_distribution(boundary, *, observe=spec == anchor):
+                nonlocal constants
+                if observe and on_boundary is not None:
+                    on_boundary(boundary)
+                if boundary.stage == "distributed":
+                    constants = extract_constant_chip_sbps(boundary)
+
+            result = compiler._compile(
+                refined, stop_after=stop_after, on_boundary=capture_distribution,
+                locked_constant_chip_sbps=locks, pinned_readonly_plan=pinned, preserve_sharded_views=True,
+            )
+            readonly = extract_pinned_readonly_plan(result.module) if "buffer_plan" in result.module.metadata else None
+            if spec == anchor:
+                locks, pinned = constants, readonly
+            else:
+                if constants != locks:
+                    raise IRVerificationError(
+                        "Bucket constant chip sharding differs from the anchor.", stage=result.module.stage,
+                    )
+                if pinned is not None:
+                    pinned.verify_matches(readonly, stage=result.module.stage)
+            compiled[spec.id] = CompiledBucket(spec, result)
+        return MultiBucketCompileResult(
+            tuple(compiled[spec.id] for spec in specs), declaration, anchor.id, locks, pinned, module,
+        )
+
+    def _compile_prefill_fusion_buckets(self, module, declaration, specs, anchor, on_boundary):
+        # Specialize before graph fusion. Static decode and interval prefill
+        # choose different fusions, then share one readonly layout.
+        stages = []
+        for spec in specs:
+            selected = {**declaration, "bucket": spec.id}
+            refined = refine_shape_bucket(replace(module, metadata={**module.metadata, DECLARATION_KEY: selected}))
+            work_dir = self.options.work_dir
+            options = replace(self.options, work_dir=None if work_dir is None else work_dir / f"bucket-{spec.index}",
+                              shape_bucket_segment=None)
+            compiler = type(self)(options, host=self.host)
+            observe = on_boundary if spec == anchor else None
+            result = compiler._compile(refined, stop_after="memory_placed_tir", on_boundary=observe,
+                                       preserve_sharded_views=True)
+            stages.append((spec, compiler, observe, result))
+        shared = share_bucket_readonly(tuple(result.module for _, _, _, result in stages))
+        buckets = []
+        pinned = None
+        for (spec, compiler, observe, first), current in zip(stages, shared, strict=True):
+            result = compiler._compile(current, stop_after=None, on_boundary=observe, pinned_readonly_plan=pinned)
+            if pinned is None:
+                pinned = extract_pinned_readonly_plan(result.module)
+            buckets.append(CompiledBucket(spec, replace(result, reports=(*first.reports, *result.reports))))
+        return MultiBucketCompileResult(tuple(buckets), declaration, anchor.id, None, pinned, module)
+
+    def _requested_buckets(self, module, specs, buckets):
+        if buckets is None and self.options.shape_bucket_segment is not None:
+            buckets = (self.options.shape_bucket_segment,)
+        if buckets is None:
+            return specs
+        by_selector = {key: spec for spec in specs for key in (spec.id, spec.index)}
+        chosen = set()
+        for selector in buckets:
+            if type(selector) not in (str, int) or selector not in by_selector:
+                raise StageError(f"Unknown shape bucket {selector!r}.", stage=module.stage)
+            chosen.add(by_selector[selector].id)
+        if not chosen:
+            raise StageError("Select at least one shape bucket.", stage=module.stage)
+        return tuple(spec for spec in specs if spec.id in chosen)
+
+    def _compile(
+        self, module, *, stop_after, on_boundary, locked_constant_chip_sbps=None, pinned_readonly_plan=None,
+        preserve_sharded_views=False,
+    ) -> CompileResult:
+        stage_options = {}
+        if preserve_sharded_views:
+            stage_options["freeze-constants"] = {"preserve_sharded_views": True}
+        if locked_constant_chip_sbps is not None:
+            distribution = {"locked_constant_chip_sbps": locked_constant_chip_sbps}
+            stage_options.update({"propose-distribution": distribution, "auto-distributed": distribution})
+        if pinned_readonly_plan is not None:
+            stage_options["bufferize"] = {"pinned_readonly_plan": pinned_readonly_plan}
         verify_module(module)
         self._verify_bufferize_level(module)
-        session = self.host.create_session(self.options, module=module)
-        module = self._select_shape_bucket_segment(module)
+        module = self._select_shape_bucket_segment(_compile_entry(module))
+        session = self.host.create_session(self.options, module=_profile_entry(module))
         pipeline_groups = session.host.pipeline_groups
         if module.stage == "packed" and self.options.shape_bucket_segment is not None:
             # This entry point has already passed the early specialization
@@ -191,7 +401,7 @@ class Compiler:
                 dumper=session.diagnostics.create_pass_manager_dumper(manager_name),
             )
             stopped, review_stage = self._schedule_pipeline_members(
-                members, session, pass_manager, stop_stages, current.stage,
+                members, session, pass_manager, stop_stages, current.stage, stage_options,
             )
             source = current
             started = time.perf_counter()
@@ -227,7 +437,7 @@ class Compiler:
             checkpoint = emit_module(current, self.options.work_dir / "final.py")
         return CompileResult(current, tuple(reports), checkpoint, session.diagnostics)
 
-    def _schedule_pipeline_members(self, members, session, pass_manager, stop_stages, simulated_stage):
+    def _schedule_pipeline_members(self, members, session, pass_manager, stop_stages, simulated_stage, stage_options):
         for member in members:
             stage = session.resolve_stage(member.stage)
             if not stage.accepts(simulated_stage):
@@ -238,6 +448,7 @@ class Compiler:
                     lambda value, selected_stage=stage: selected_stage.run(
                         value, session.target, require_adapter_free=self.options.require_adapter_free,
                         codegen_backend=session.codegen_backend,
+                        transform_options=stage_options.get(selected_stage.name),
                     ),
                     # Only the proposal annotation pass preserves this graph.
                     # An intervening agent pass invalidates it by default;

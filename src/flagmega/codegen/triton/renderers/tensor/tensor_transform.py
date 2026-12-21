@@ -9,7 +9,8 @@ movement is represented by an explicit Boxing in the input graph.
 
 from math import prod
 
-from flagmega.codegen.triton.layout.physical_access import emit_local_scalar_offset
+from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_local_scalar_offset
+from flagmega.codegen.triton.renderers.common import _active_prefix_size
 from flagmega.codegen.triton.renderers.common import _tensor_type as _tensor_type
 from flagmega.errors import CodegenError
 from flagmega.ir import SBP, DistributedType, Node, get_definition
@@ -39,6 +40,8 @@ def tensor_transform_call(raw):
     if raw["semantic_op"] == "tensors.slice":
         for axis, indices in Slice.ranges(input_tensor, attrs):
             starts[axis], steps[axis] = indices.start, indices.step
+        for axis in Slice.dynamic_last_axes(input_tensor, attrs):
+            starts[axis] = f"({emit_active_extent(input_abi, axis)} - 1)"
     forward_slice = (raw["semantic_op"] in {"tensors.slice", "tensors.slice_to_shape"}
                      and all(step >= 1 for step in steps))
     masks = []
@@ -54,9 +57,10 @@ def tensor_transform_call(raw):
                 raise CodegenError("Pad/Slice changed axes must be broadcast; insert explicit Boxing.")
         if changed:
             coordinate = f"({start} + ({coordinates[axis]}) * {step})"
-            bound = input_tensor.shape[axis].fixed_value
+            source_dim = input_tensor.shape[axis]
+            bound = source_dim.fixed_value if source_dim.is_fixed else emit_active_extent(input_abi, axis)
             extent = output_abi["local_capacity_shape"][axis]
-            if forward_slice and start >= 0 and start + (extent - 1) * step < bound:
+            if forward_slice and isinstance(bound, int) and start >= 0 and start + (extent - 1) * step < bound:
                 coordinates[axis] = coordinate
                 continue
             mask = f"(({coordinate}) >= 0) & (({coordinate}) < {bound})"
@@ -66,6 +70,7 @@ def tensor_transform_call(raw):
 
     fixed_tile = raw["parameters"].get("fixed_tensor_tile")
     return {
+        **({"tile_task": True} if "task_mapping" in raw["parameters"] else {}),
         **({"task_partition": fixed_tensor_partition(domain["capacity"], fixed_tile)} if fixed_tile else {}),
 
         "source":
@@ -74,6 +79,8 @@ def tensor_transform_call(raw):
         _pointer(result),
         "capacity":
         domain["capacity"],
+        **({"active_elements": _active_prefix_size(output_abi, None, scale=output_abi["scalar_lane_count"])}
+           if output_abi.get("active_shape_data") else {}),
         "active":
         domain["active"],
         "input_active":
@@ -147,6 +154,8 @@ def vector_relayout_call(raw):
         _pointer(result),
         "capacity":
         domain["capacity"],
+        **({"active_elements": _active_prefix_size(output_abi, None, scale=output_abi["scalar_lane_count"])}
+           if output_abi.get("active_shape_data") else {}),
         "active":
         domain["active"],
         "input_active":
@@ -208,6 +217,10 @@ def gather_call(raw):
         domain["capacity"],
         "active":
         domain["active"],
+        **({"active_elements": _active_prefix_size(result["abi"], None)}
+           if result["abi"].get("active_shape_data") else {}),
+        **({"source_extent": emit_active_extent(source["abi"], axis)}
+           if not tensor_of(source_type).shape[axis].is_fixed else {}),
         "index_offset":
         emit_local_scalar_offset(
             index_buffer["abi"], index_coordinates, lane_coordinate=domain["lane_coordinate"],
@@ -223,4 +236,19 @@ def gather_call(raw):
         _canonical_writer_active(result["abi"]),
         "tile":
         int(raw["parameters"]["elements_per_program"]),
+    }
+
+
+def gather_rows_call(raw):
+    from math import prod
+
+    from flagmega.codegen.triton.renderers.common import _buffer, _next_power_of_two, _pointer, _static_shape
+
+    source = _buffer(raw, "inputs", "value")
+    indices = _buffer(raw, "inputs", "indices")
+    result = _buffer(raw, "outputs", "result")
+    width = prod(_static_shape(result["abi"], "local_capacity_shape")[1:])
+    return {
+        "source": _pointer(source), "indices": _pointer(indices), "result": _pointer(result),
+        "width": width, "tile": min(256, _next_power_of_two(width)), "tokens": emit_active_extent(source["abi"], 0),
     }

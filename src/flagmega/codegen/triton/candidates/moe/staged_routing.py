@@ -47,6 +47,8 @@ class StagedRoutingCandidateProvider:
         single_row = all(dim.is_fixed and dim.fixed_value == 1 for dim in value_type.shape[:-1])
         warp = dynamic and single_row and node.attrs.get("arithmetic", "standard") == "standard"
         mapping = {"task_mapping": TaskLaunchRecipe(1, 1, "ordinary").to_data()} if dynamic and single_row else {}
+        if dynamic and value_type.rank == 2 and not value_type.shape[0].is_fixed:
+            mapping = {"task_mapping": TaskLaunchRecipe(value_type.shape[0], 1, "ordinary").to_data()}
         implementations = context.implementations("staged_routing", indexing="local")
         softmax = single_row and node.attrs["scoring"] == "softmax" and node.attrs["k"] <= 8 and (
             context.module.node_map[node.inputs[1]].op == "builtin.none"

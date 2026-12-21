@@ -2,17 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega.artifacts.cache_admission import rebind_rdata_cache_entry
-from flagmega.artifacts.manifest import ARTIFACT_SCHEMA, ArtifactSection, module_abi
+from flagmega.artifacts.manifest import ARTIFACT_SCHEMA, ARTIFACT_SCHEMA_V3, ArtifactSection, module_abi
 from flagmega.artifacts.rdata import (
     RDATA_INDEX_SCHEMA,
     pack_rdata,
     read_rdata_index,
     verify_rdata,
 )
-from flagmega.artifacts.reader import ARTIFACT_VERSION, load_artifact
+from flagmega.artifacts.reader import (
+    ARTIFACT_VERSION,
+    load_artifact,
+    verify_artifact,
+    verify_multi_bucket_artifact,
+)
 
 __all__ = [
     "ARTIFACT_SCHEMA",
+    "ARTIFACT_SCHEMA_V3",
     "ARTIFACT_VERSION",
     "RDATA_INDEX_SCHEMA",
     "ArtifactSection",
@@ -22,13 +28,16 @@ __all__ = [
     "read_rdata_index",
     "rebind_rdata_cache_entry",
     "refresh_artifact_codegen",
+    "verify_artifact",
+    "verify_multi_bucket_artifact",
     "verify_rdata",
     "write_artifact",
+    "write_multi_bucket_artifact",
 ]
 
 
 def __getattr__(name):
-    if name in {"refresh_artifact_codegen", "write_artifact"}:
+    if name in {"refresh_artifact_codegen", "write_artifact", "write_multi_bucket_artifact"}:
         from flagmega.artifacts import module
 
         value = getattr(module, name)

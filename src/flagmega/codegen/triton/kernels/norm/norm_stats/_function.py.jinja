@@ -11,7 +11,7 @@ import triton.experimental.tle.language as tle
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-    for norm_outer_index in tl.range(0, {{ call.outer_capacity }}):
+    for norm_outer_index in tl.range(0, {{ call.active_outer | default(call.outer_capacity) }}):
 {% if call.ordered_tree %}
         norm_group = tl.arange(0, {{ call.group_tile }})
 {% if call.tiled_fma %}

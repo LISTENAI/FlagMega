@@ -31,7 +31,33 @@ def evaluate_block_scaled_mat_mul(cls, node, arguments, context):
         )
     dtype = tensor_of(node.type).dtype
     weight = cls.weight.read(arguments)
-    if node.attrs.get("int8_plane_screen"):
+    screen_mode = node.attrs.get("int8_plane_screen")
+    if screen_mode == "dp4a_3_3_2":
+        torch = context.torch
+        n, k = weight.shape
+        nb = k // 32
+        packed = weight.flatten()
+        hi2, b5, b4, mid2, lo2 = packed.split((n * k // 4, n * k // 8, n * k // 8, n * k // 4, n * k // 4))
+        b_shifts = torch.arange(4, dtype=torch.int32, device=weight.device).reshape(1, 1, 1, 4) * 8
+        g2_shifts = torch.arange(4, dtype=torch.int32, device=weight.device).reshape(1, 1, 1, 4, 1) * 2
+        g1_shifts = torch.arange(8, dtype=torch.int32, device=weight.device).reshape(1, 1, 8, 1)
+
+        def _unpack2(seg):
+            words = seg.view(torch.int32).reshape(n, nb, 2, 1)
+            by = (words >> b_shifts) & 0xFF
+            return ((by.unsqueeze(3) >> g2_shifts) & 3).reshape(n, nb, 8, 4)
+
+        def _unpack1(seg):
+            words = seg.view(torch.int32).reshape(n, nb, 1)
+            by = (words >> b_shifts.reshape(1, 1, 4)) & 0xFF
+            return (by.unsqueeze(2) >> g1_shifts) & 1
+
+        decoded = (
+            (_unpack2(hi2) << 6) | (_unpack1(b5) << 5) | (_unpack1(b4) << 4)
+            | (_unpack2(mid2) << 2) | _unpack2(lo2)
+        ).to(torch.uint8).reshape(n, k)
+        weight = decoded
+    elif screen_mode:
         n, k = weight.shape
         packed = weight.flatten()
         segments = packed.split((n * k // 2, n * k // 4, n * k // 4))

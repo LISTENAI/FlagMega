@@ -6,6 +6,7 @@ from math import gcd
 
 from flagmega.ir import DType, tensor_type
 from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import GatedDeltaNetRecurrentCore as Recurrent
+from flagmega.ir.schemas.states.gdn import is_ragged_gdn_type
 
 
 def emit_gdn_prefill(source, inputs, emit):
@@ -13,7 +14,7 @@ def emit_gdn_prefill(source, inputs, emit):
     prefix, attrs = source.id, source.attrs
     qkv, z, projected, state = (parameter.read(inputs) for parameter in (Recurrent.qkv, Recurrent.z,
                                                                          Recurrent.projection_input, Recurrent.state))
-    tokens = qkv.type.shape[0].fixed_value
+    tokens = qkv.type.shape[0]
     key_heads, value_heads = attrs["num_key_heads"], attrs["num_value_heads"]
     key_dim, value_dim = attrs["key_head_dim"], attrs["value_head_dim"]
 
@@ -54,22 +55,20 @@ def emit_gdn_prefill(source, inputs, emit):
     coefficients = make("nn.delta_rule_coefficients", "coefficients", (key, beta), {"block_size": 64})
     prefix_log = make("nn.delta_rule_log_prefix", "log_prefix", (alpha, ),
                       {"block_size": 64, "scan_group_size": 32, "epsilon": 1e-10, "log2_mode": "fast"})
-    state_attrs = {"state_field": "recurrent", "state_layout": ("layer", "head", "value", "key"),
+    slots = ("slot",) if is_ragged_gdn_type(state.type) else ()
+    state_attrs = {"state_field": "recurrent", "state_layout": ("layer", *slots, "head", "value", "key"),
                    "state_vector_axes": ("key",)}
     update_inputs = (query, key, value, coefficients, prefix_log, state)
     update_op, update_attrs = "nn.delta_rule_block_update", {}
-    if tokens > 512:
+    if tokens.maximum > 512 and key_dim == value_dim == 128:
         transfer, local = tuple(make("nn.delta_rule_chunk_transfer", name, (key, value, coefficients, prefix_log),
                                      {"matrix_kind": kind, "chunk_size": 512})
                                 for name, kind in (("chunk_transfer", "transfer"), ("chunk_local_state", "state")))
         fixed = make("nn.delta_rule_chunk_fixup", "chunk_fixed_state", (transfer, local, state), state_attrs)
         update_inputs = (*update_inputs, fixed)
         update_op, update_attrs = "nn.delta_rule_chunked_block_update", {"chunk_size": 512}
-    update = make(
-        update_op, "block_update", update_inputs, {
-            "scale": key_dim**-.5, "state_field": "recurrent", "state_layout":
-            ("layer", "head", "value", "key"), "state_vector_axes": ("key", ), **update_attrs
-        })
+    update = make(update_op, "block_update", update_inputs,
+                  {"scale": key_dim**-.5, **state_attrs, **update_attrs})
     core, updated = tuple(
         make("builtin.get_item", name, (update, ), {"index": index}) for index, name in enumerate(("core", "state")))
     # Native stores the core and runtime norm weight as BF16, but performs

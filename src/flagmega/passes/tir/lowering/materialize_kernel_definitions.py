@@ -13,7 +13,6 @@ from flagmega.abi.programs.kernel_materialization import _kernel_definition as _
 from flagmega.abi.programs.kernel_materialization import _native_formal_alignment as _native_formal_alignment
 from flagmega.abi.programs.kernel_materialization import _parameter_info as _parameter_info
 from flagmega.abi.programs.kernel_materialization import _parameter_role as _parameter_role
-from flagmega.abi.programs.kernel_materialization import _physical_memory_effect as _physical_memory_effect
 from flagmega.abi.programs.kernel_materialization import _result_fields as _result_fields
 from flagmega.abi.programs.kernel_materialization import _result_memory_effect as _result_memory_effect
 from flagmega.abi.programs.kernel_materialization import _unique_parameter_names as _unique_parameter_names

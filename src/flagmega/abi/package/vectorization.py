@@ -19,6 +19,7 @@ from flagmega.errors import CodegenError, IRVerificationError
 from flagmega.ir import Node, TensorType, VectorType, logical_type
 from flagmega.ir.fusion.contracts import ELEMENTWISE_OP_NAMES
 from flagmega.ir.ops.tensors.pack import normalize_axes
+from flagmega.ir.types.dim_expr import Dimension, ceil_div, dim, dim_mul
 
 SCALAR_VECTORIZATION = {"kind": "scalar", "axes": (), "lanes": (), "lane_count": 1}
 _TYPED_LANE_OP_NAMES = ELEMENTWISE_OP_NAMES - {"ftt.vectorized_cast", "math.div", "math.exp", "math.sigmoid"}
@@ -175,18 +176,19 @@ def _vectorized_matmul_contract(node: Node) -> dict[str, object]:
             "lane_count": prod(lanes), "source_candidate": "vectorized-matmul-attrs"}
 
 
-def elementwise_work_size(tensor: TensorType, contract: Mapping[str, object]) -> int:
+def elementwise_work_size(tensor: TensorType, contract: Mapping[str, object]) -> int | Dimension:
     """Count the selected scalar traversal, including aligned outer tails."""
-    if any(not dim.is_fixed for dim in tensor.shape):
+    if any(dim.minimum is None or dim.maximum is None for dim in tensor.shape):
         raise IRVerificationError('Elementwise task coverage requires statically bounded dimensions.')
-    shape = [dim.fixed_value for dim in tensor.shape]
+    shape = list(tensor.shape)
     if isinstance(tensor.dtype, VectorType):
-        return prod(shape) * tensor.dtype.lane_count
-    if contract.get('kind') == 'axes':
+        shape.append(dim(tensor.dtype.lane_count))
+    elif contract.get('kind') == 'axes':
         from flagmega.ir.ops.tensors.pack import axis_lane_products
         for axis, lanes in axis_lane_products(tuple(contract['lanes']), tuple(contract['axes'])).items():
-            shape[axis] = ((shape[axis] + lanes - 1) // lanes) * lanes
-    return prod(shape)
+            shape[axis] = ceil_div(shape[axis], lanes) * lanes
+    size = dim_mul(1, *shape)
+    return size.fixed_value if size.is_fixed else size
 
 
 def configured_vector_schedule(

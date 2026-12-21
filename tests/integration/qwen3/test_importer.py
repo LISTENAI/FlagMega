@@ -17,7 +17,7 @@ def test_importer_builds_the_reference_no_lm_head_boundary():
 
     assert module.metadata["architecture"] == "Qwen3ForCausalLM"
     assert module.metadata["output_boundary"] == "final_norm_hidden_fp32"
-    assert function.parameters == ("input_ids", "paged_attention_kv_cache")
+    assert function.parameters == ("input_ids", "positions", "paged_attention_kv_cache")
     assert function.outputs == ("output", "updated_state")
     assert module.node_map["self_attention_qkv_projection"].op == ("nn.qkv_parallel_linear")
     assert module.node_map["self_attention_query_rope"].op == "nn.rope"

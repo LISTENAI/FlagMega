@@ -10,6 +10,7 @@ from flagmega.codegen.triton.layout.physical_access import emit_local_scalar_off
 from flagmega.codegen.triton.renderers.common import (
     _buffer,
     _local_domain,
+    _parameter,
     _pointer,
     _scalar_expression,
     _static_shape,
@@ -20,6 +21,8 @@ from flagmega.codegen.triton.renderers.distributed.boxing import (
     _single_partial_hierarchy_axis,
 )
 from flagmega.errors import CodegenError
+from flagmega.ir import type_from_data
+from flagmega.ir.schemas.states.paged_attention import is_ragged_paged_type
 
 _COMPACT_CONTEXT_SHARD_LIMIT = 8
 
@@ -36,6 +39,8 @@ def _paged_attention_partial_call(raw) -> dict[str, object]:
         _buffer(raw, "inputs", "state", index) for index in range(5)
     )
     layer_id = _buffer(raw, "inputs", "layer_id")
+    state_type = _parameter(raw, "inputs", "state").get("type")
+    ragged = state_type is not None and is_ragged_paged_type(type_from_data(state_type))
     partial_max = _buffer(raw, "outputs", "result_0")
     partial_sum = _buffer(raw, "outputs", "result_1")
     partial_accumulator = _buffer(raw, "outputs", "result_2")
@@ -87,6 +92,7 @@ def _paged_attention_partial_call(raw) -> dict[str, object]:
         "accumulator_dim_stride": int(partial_accumulator["abi"]["scalar_storage_strides"][dim_axis]),
         "kv_cache": _pointer(state[0]),
         "slot_mapping": _pointer(state[3]),
+        **({"sequence_lengths": _pointer(state[2])} if ragged else {}),
         "block_table": _pointer(state[4]),
         "layer_id": _scalar_expression(layer_id),
         "partial_max": head_pointer(partial_max),

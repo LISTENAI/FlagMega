@@ -46,12 +46,12 @@ def test_distributed_result_shows_dynamic_local_shape_and_partial_state():
     placement = fm.Placement((8, ), "b", "b")
     distributed_type = fm.DistributedType(
         tensor_type,
-        (fm.SBP.split_contiguous((0, )), fm.SBP.broadcast()),
+        (fm.SBP.split_block_cyclic((0, ), 1), fm.SBP.broadcast()),
         placement,
         partial=fm.SBP.partial((0, ), fm.ReduceOp.SUM),
     )
 
     source = il_source(_sharded_view_module(tensor_type, distributed_type))
 
-    assert "NewType: bf16[tokens,5120], (S(C@[0]),B), [b:8], Partial: P([0], Sum)" in source
-    assert "// {bf16[tokens,5120], (S(C@[0]),B), [ceil_div(tokens,8)@b,5120], P([0], Sum)}" in source
+    assert "NewType: bf16[tokens,5120], (S(BC(1)@[0]),B), [b:8], Partial: P([0], Sum)" in source
+    assert "// {bf16[tokens,5120], (S(BC(1)@[0]),B), [ceil_div(tokens,8)@b,5120], P([0], Sum)}" in source

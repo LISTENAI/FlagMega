@@ -25,6 +25,11 @@ def dequantize_row(payload, scale_bytes, dtype):
     return staging_row_bytes(values, dtype)
 
 
+def dequantize_fp8_rows(codes, scales, dtype):
+    """Scale a batch of packed FP8 rows in FP32 and round to the staging ABI."""
+    return staging_row_bytes(_e4m3fn_values()[codes] * scales, dtype)
+
+
 def staging_row_bytes(values, dtype):
     if dtype == "float32":
         return values.astype("<f4", copy=False).tobytes()
@@ -44,6 +49,11 @@ def dequantize_q8_0_row(payload, dtype):
 
 def dequantize_q8_0_rows(payload, rows, dtype):
     """Decode complete, equally sized rows in their input order."""
+    return staging_row_bytes(q8_0_float_rows(payload, rows), dtype)
+
+
+def q8_0_float_rows(payload, rows):
     blocks = np.frombuffer(payload, dtype=_Q8_0_BLOCK).reshape(rows, -1)
-    values = blocks["codes"].astype(np.float32) * blocks["scale"].astype(np.float32)[..., None]
-    return staging_row_bytes(values, dtype)
+    values = blocks["codes"].astype(np.float32)
+    values *= blocks["scale"].astype(np.float32)[..., None]
+    return values

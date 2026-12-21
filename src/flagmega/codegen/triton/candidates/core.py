@@ -208,6 +208,21 @@ def _proposal(
     return TritonCandidateProposal(candidates, default or candidates[0].id)
 
 
+
+def propose_ragged(node, context, family, work, *, tile=1, implementations=None):
+    if implementations is None:
+        implementations = context.implementations(family, node=node)
+    if context.codegen_backend not in (None, "triton") or not implementations:
+        raise CodegenError(f"{node.op} requires a Triton implementation for ragged execution.", node_id=node.id)
+    from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+    recipe = TaskLaunchRecipe(work, tile, "ordinary")
+    return _proposal(tuple(
+        context.configure_implementation(implementation, semantic_parameters={"task_mapping": recipe.to_data()})
+        for implementation in implementations
+    ))
+
+
 def _default_proposal(context, node, family, candidates):
     if not candidates:
         return None

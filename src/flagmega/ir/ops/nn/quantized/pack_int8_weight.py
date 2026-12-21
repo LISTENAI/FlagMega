@@ -29,9 +29,10 @@ class PackInt8Weight(OpDefinition):
             del attrs["scale_dtype"]
         elif attrs["scale_dtype"] != "float16":
             raise IRSchemaError("PackInt8Weight scale_dtype must be float32 or float16.")
-        if type(attrs["bit_planes"]) is not bool:
-            raise IRSchemaError("PackInt8Weight bit_planes must be boolean.")
-        if not attrs["bit_planes"]:
+        bit_planes = attrs["bit_planes"]
+        if type(bit_planes) is not bool and bit_planes != "dp4a_3_3_2":
+            raise IRSchemaError("PackInt8Weight bit_planes must be boolean or 'dp4a_3_3_2'.")
+        if not bit_planes:
             del attrs["bit_planes"]
         rounding = attrs["rounding"]
         if rounding == "default":

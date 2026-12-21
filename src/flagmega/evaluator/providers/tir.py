@@ -29,9 +29,10 @@ def evaluate_ref_slice(cls, node, arguments, context):
     if method is not None:
         return method(index, length)
     if isinstance(value, Mapping):
-        if any(not 0 <= index <= field.shape[0] - length for field in value.values()):
+        passthrough = frozenset(node.attrs.get("passthrough_fields", ()))
+        if any(not 0 <= index <= field.shape[0] - length for name, field in value.items() if name not in passthrough):
             raise EvaluationError("RefSlice index is outside the reference extent.")
-        return {name: field[index:index + length] for name, field in value.items()}
+        return {name: field if name in passthrough else field[index:index + length] for name, field in value.items()}
     raise EvaluationError("Reference backing must implement __flagmega_ref_slice__ or expose a field mapping.")
 
 

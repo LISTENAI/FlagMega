@@ -9,9 +9,10 @@ layer, but callers should not have to manage those individual buffers.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
+from flagmega.abi.states.ragged import validate_slot_batch
 from flagmega.errors import EvaluationError
 from flagmega.ir.schemas.states.kda import KdaStateConfig as KdaStateConfig
 from flagmega.ir.types import DType
@@ -30,10 +31,35 @@ class KdaState:
     recurrent: Any
     config: KdaStateConfig
 
+    state_slots: Any = None
+    query_start_loc: Any = None
+
+    def bind_batch(self, *, state_slots, query_start_loc) -> KdaState:
+        if not self.config.is_ragged:
+            raise EvaluationError("Binding KDA batches requires a ragged state configuration.")
+        state = replace(self, state_slots=state_slots, query_start_loc=query_start_loc)
+        state.validate()
+        return state
+
+    def tensor_fields(self):
+        fields = {"convolution": self.convolution, "recurrent": self.recurrent}
+        if self.config.is_ragged:
+            fields.update(state_slots=self.state_slots, query_start_loc=self.query_start_loc)
+        return fields
+
+    def slot_view(self, slot: int) -> KdaState:
+        if not self.config.is_ragged or type(slot) is not int or not 0 <= slot < self.config.max_state_slots:
+            raise EvaluationError("KDA slot is outside the state pool.")
+        config = replace(self.config, max_state_slots=None, max_num_seqs=None, num_seqs=None)
+        return KdaState(self.convolution[:, slot], self.recurrent[:, slot], config)
+
     def clone(self) -> KdaState:
-        return KdaState(self.convolution.clone(), self.recurrent.clone(), self.config)
+        return replace(self, **{name: tensor.clone() if tensor is not None else None
+                                for name, tensor in self.tensor_fields().items()})
 
     def _index(self, layer_id: object) -> int:
+        if self.config.is_ragged:
+            raise EvaluationError("Access a ragged KDA layer through its state slot.")
         try:
             return self.config.layer_ids.index(layer_id)
         except ValueError as error:
@@ -63,8 +89,8 @@ class KdaState:
 
     def validate(self) -> None:
         torch = _torch()
-        expected_convolution = (len(self.config.layer_ids), *self.config.convolution_shape)
-        expected_recurrent = (len(self.config.layer_ids), *self.config.recurrent_shape)
+        expected_convolution = (*self.config.pool_prefix, *self.config.convolution_shape)
+        expected_recurrent = (*self.config.pool_prefix, *self.config.recurrent_shape)
         if tuple(self.convolution.shape) != expected_convolution:
             raise EvaluationError(
                 f"KDA convolution state must have shape {expected_convolution}, got {tuple(self.convolution.shape)}.")
@@ -79,6 +105,12 @@ class KdaState:
             if value.dtype != dtype:
                 raise EvaluationError(f"KDA {name} state must use dtype {dtype}, got {value.dtype}.")
 
+        if self.config.is_ragged:
+            if (self.convolution.device != self.recurrent.device
+                    or not self.convolution.is_contiguous() or not self.recurrent.is_contiguous()):
+                raise EvaluationError("KDA state pools must be contiguous on the same device.")
+            validate_slot_batch(self, self.convolution)
+
 
 def create_kda_state(
     config: KdaStateConfig,
@@ -88,12 +120,12 @@ def create_kda_state(
     torch = _torch()
     return KdaState(
         torch.zeros(
-            (len(config.layer_ids), *config.convolution_shape),
+            (*config.pool_prefix, *config.convolution_shape),
             dtype=_torch_dtype(torch, config.convolution_type.dtype),
             device=device,
         ),
         torch.zeros(
-            (len(config.layer_ids), *config.recurrent_shape),
+            (*config.pool_prefix, *config.recurrent_shape),
             dtype=_torch_dtype(torch, config.recurrent_type.dtype),
             device=device,
         ),

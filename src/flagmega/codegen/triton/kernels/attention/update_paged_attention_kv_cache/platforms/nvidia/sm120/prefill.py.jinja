@@ -1,0 +1,120 @@
+# flagmega-kernel: update_paged_attention_kv_cache/sm120_prefill platform=nvidia architecture=sm120
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family in ("update_paged_attention_kv_cache", "update_paged_attention_kv_cache_pair") and call.variant == "sm120_prefill" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if call.cache_metadata_phase | default(false) %}
+    base = tl.load({{ call.sequence_lengths }})
+    tl.store({{ call.slot_mapping }}, base)
+    tl.store({{ call.query_start_loc }}, 0)
+    tl.store({{ call.query_start_loc }} + 1, {{ call.tokens }})
+    if {{ call.advance_sequence }}:
+        tl.store({{ call.sequence_lengths }}, base + {{ call.tokens }})
+{% elif call.pooled_ratio and call.cache_tail_phase | default(false) %}
+    base = tl.load({{ call.slot_mapping }}).to(tl.int64)
+    total = base + {{ call.tokens }}
+    rem = total % {{ call.pooled_ratio }}
+    page0 = tl.load({{ call.block_table }}).to(tl.int64)
+    d = tl.arange(0, {{ call.head_dim }})
+    tail_base = (page0 * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                 + {{ call.block_size // call.pooled_ratio }} * {{ call.cache_strides[3] }})
+    for r in tl.range(0, rem):
+        pos = total - rem + r
+        if pos >= base:
+            val = tl.load({{ call.slots }} + (pos - base) * {{ call.slot_strides[0] }} + d * {{ call.slot_dim_stride }})
+            tl.store({{ call.kv_cache }} + tail_base + r * {{ call.cache_strides[3] }} + d, val)
+{% elif call.pooled_ratio %}
+    base = tl.load({{ call.slot_mapping }}).to(tl.int64)
+    g_start = base // {{ call.pooled_ratio }}
+    g_end = (base + {{ call.tokens }}) // {{ call.pooled_ratio }}
+    g = g_start + tl.program_id(0).to(tl.int64)
+    if g < g_end:
+        d = tl.arange(0, {{ call.head_dim }})
+        page0 = tl.load({{ call.block_table }}).to(tl.int64)
+        tail_base = (page0 * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                     + {{ call.block_size // call.pooled_ratio }} * {{ call.cache_strides[3] }})
+        acc = tl.zeros(({{ call.head_dim }},), tl.float32)
+        for sub in tl.static_range({{ call.pooled_ratio }}):
+            pos = g * {{ call.pooled_ratio }} + sub
+            if pos < base:
+                val = tl.load({{ call.kv_cache }} + tail_base + sub * {{ call.cache_strides[3] }} + d).to(tl.float32)
+            else:
+                val = tl.load({{ call.slots }} + (pos - base) * {{ call.slot_strides[0] }} + d * {{ call.slot_dim_stride }}).to(tl.float32)
+            acc += val
+        pooled = (acc * {{ 1.0 / call.pooled_ratio }}).to(tl.bfloat16)
+        groups_per_page: tl.constexpr = {{ call.block_size // call.pooled_ratio }}
+        page = tl.load({{ call.block_table }} + g // groups_per_page).to(tl.int64)
+        dst = (page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+               + (g % groups_per_page) * {{ call.cache_strides[3] }} + d)
+        tl.store({{ call.kv_cache }} + dst, pooled)
+{% elif call.kv_quant == "int8_g64" %}
+    row = tl.program_id(0)
+    position = tl.load({{ call.slot_mapping }}).to(tl.int64) + row
+    page = tl.load({{ call.block_table }} + position // {{ call.block_size }}).to(tl.int64)
+    tok_in_pg = position % {{ call.block_size }}
+    d = tl.arange(0, {{ call.head_dim }})
+    sc_idx = tl.arange(0, {{ call.head_dim // 64 }})
+    kind_base = page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+    for h in tl.static_range({{ call.num_kv_heads }}):
+{% if call.paired and not call.shared_kv %}
+        for k_idx in tl.static_range(2):
+            src = {{ call.slots }} + row * {{ call.slot_strides[0] }} + h * {{ call.slot_strides[1] }} + (k_idx * {{ call.head_dim }} + d) * {{ call.slot_dim_stride }}
+            x = tl.load(src).to(tl.float32).reshape({{ call.head_dim // 64 }}, 64)
+            amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
+            scale = (amax / 127.0).to(tl.float16)
+            q = tl.inline_asm_elementwise(
+                "cvt.rni.sat.s8.f32 $0, $1;", "=r,f", [x / scale.to(tl.float32)[:, None]],
+                dtype=tl.int32, is_pure=True, pack=1,
+            ).to(tl.int8).to(tl.uint8, bitcast=True).reshape({{ call.head_dim }})
+            plane = kind_base + k_idx * {{ call.cache_strides[2] }}
+            tl.store({{ call.kv_cache }} + plane + tok_in_pg * {{ call.cache_strides[3] }} + h * {{ call.head_dim }} + d, q)
+            sc_ptr = ({{ call.kv_cache }} + plane + {{ call.scales_row_offset }}).to(tl.pointer_type(tl.float16))
+            tl.store(sc_ptr + (tok_in_pg * {{ call.num_kv_heads }} + h) * {{ call.head_dim // 64 }} + sc_idx, scale)
+{% else %}
+        src = {{ call.slots }} + row * {{ call.slot_strides[0] }} + h * {{ call.slot_strides[1] }} + d * {{ call.slot_dim_stride }}
+        x = tl.load(src).to(tl.float32).reshape({{ call.head_dim // 64 }}, 64)
+        amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
+        scale = (amax / 127.0).to(tl.float16)
+        q = tl.inline_asm_elementwise(
+            "cvt.rni.sat.s8.f32 $0, $1;", "=r,f", [x / scale.to(tl.float32)[:, None]],
+            dtype=tl.int32, is_pure=True, pack=1,
+        ).to(tl.int8).to(tl.uint8, bitcast=True).reshape({{ call.head_dim }})
+        plane = kind_base + {{ call.cache_index }} * {{ call.cache_strides[2] }}
+        tl.store({{ call.kv_cache }} + plane + tok_in_pg * {{ call.cache_strides[3] }} + h * {{ call.head_dim }} + d, q)
+        sc_ptr = ({{ call.kv_cache }} + plane + {{ call.scales_row_offset }}).to(tl.pointer_type(tl.float16))
+        tl.store(sc_ptr + (tok_in_pg * {{ call.num_kv_heads }} + h) * {{ call.head_dim // 64 }} + sc_idx, scale)
+{% if call.shared_kv %}
+        plane1 = kind_base + {{ call.cache_strides[2] }}
+        tl.store({{ call.kv_cache }} + plane1 + tok_in_pg * {{ call.cache_strides[3] }} + h * {{ call.head_dim }} + d, q)
+        sc_ptr1 = ({{ call.kv_cache }} + plane1 + {{ call.scales_row_offset }}).to(tl.pointer_type(tl.float16))
+        tl.store(sc_ptr1 + (tok_in_pg * {{ call.num_kv_heads }} + h) * {{ call.head_dim // 64 }} + sc_idx, scale)
+{% endif %}
+{% endif %}
+{% else %}
+    row = tl.program_id(0)
+    position = tl.load({{ call.slot_mapping }}).to(tl.int64) + row
+    page = tl.load({{ call.block_table }} + position // {{ call.block_size }}).to(tl.int64)
+    width: tl.constexpr = {{ call.num_kv_heads * call.head_dim }}
+    columns: tl.constexpr = {{ call.num_kv_heads * call.head_dim * (2 if call.paired and not call.shared_kv else 1) }}
+    element = tl.arange(0, triton.next_power_of_2(columns))
+    head = element // (columns // {{ call.num_kv_heads }})
+    feature = element % (columns // {{ call.num_kv_heads }})
+    source = {{ call.slots }} + row * {{ call.slot_strides[0] }} + head * {{ call.slot_strides[1] }} + feature * {{ call.slot_dim_stride }}
+    value = tl.load(source, element < columns, 0)
+{% if call.paired and not call.shared_kv %}
+    kind = feature // {{ call.head_dim }}
+{% elif call.shared_kv %}
+    kind: tl.constexpr = 0
+{% else %}
+    kind: tl.constexpr = {{ call.cache_index }}
+{% endif %}
+    destination = {{ call.kv_cache }} + ((page * {{ call.num_layers }} + {{ call.layer_id }}) * 2 + kind) * {{ call.block_size }} * width
+    destination += position % {{ call.block_size }} * width + head * {{ call.head_dim }} + feature % {{ call.head_dim }}
+    tl.store(destination, value, element < columns)
+{% if call.shared_kv %}
+    tl.store(destination + {{ call.block_size }} * width, value, element < columns)
+{% endif %}
+{% endif %}
+
+{% endfor %}

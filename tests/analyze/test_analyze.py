@@ -293,3 +293,44 @@ def test_registered_packs_are_stable():
         "kernel/standalone-elementwise",
         "kernel/standalone-reduce",
     ]
+
+
+def test_collects_facts_from_multi_bucket_v3_artifact(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+
+    from flagmega.analyze.ttgir import _program_symbols
+    from flagmega.artifacts import write_multi_bucket_artifact
+    from flagmega.compiler import CompileOptions, Compiler
+    from flagmega.io.checkpoint_storage import SafetensorsStorage
+    from tests.artifacts.test_multi_bucket_artifact_v3 import imported_model
+    from tests.runtime.test_dynamic_shape_triton_e2e import HIDDEN, VOCAB
+
+    compiled = Compiler(CompileOptions(target="nvidia-sm120", codegen_backend="triton")).compile_buckets(
+        imported_model()
+    )
+    storage = tmp_path / "weights.safetensors"
+    save_file(
+        {
+            "embedding": torch.zeros(VOCAB, HIDDEN, dtype=torch.bfloat16),
+            "scale": torch.ones(HIDDEN, dtype=torch.bfloat16),
+            "weight": torch.zeros(HIDDEN, HIDDEN, dtype=torch.bfloat16),
+        },
+        storage,
+    )
+    artifact = write_multi_bucket_artifact(
+        compiled, tmp_path / "multi_bucket", target="nvidia-sm120", checkpoint=SafetensorsStorage(storage),
+    )
+
+    facts = collect_artifact_facts(artifact)
+    static_facts = collect_artifact_facts(artifact, static_only=True)
+    manifest = json.loads((artifact / "artifact.json").read_text(encoding="utf-8"))
+
+    assert manifest["schema"] == "flagmega.artifact/v3"
+    assert facts.target == "nvidia-sm120"
+    assert facts.entry == "main"
+    assert facts.launches > 0
+    assert facts.kernels
+    assert static_facts.kernels == facts.kernels
+    assert static_facts.manifest_sha256 == facts.manifest_sha256
+    assert set(_program_symbols(manifest)) == {kernel.entry_symbol for kernel in facts.kernels}

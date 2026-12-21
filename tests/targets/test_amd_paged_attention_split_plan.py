@@ -42,7 +42,7 @@ def _partial_split(target, num_attention_heads, num_key_value_heads=4):
         num_key_value_heads=num_key_value_heads, head_dim=8, vocab=64,
     )
     module = import_qwen3_model(checkpoint)
-    options = CompileOptions(target=target)
+    options = CompileOptions(target=target, shape_bucket_segment=0)
     module = Compiler(options).compile(module, stop_after="decompose-paged-attention").module
     partials = [node for node in module.nodes if node.op == "ftt.paged_attention_partial"]
     assert partials

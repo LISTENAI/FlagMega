@@ -124,9 +124,7 @@ def _initial_state(state, state_type, attrs, value_type, key_type):
     storage = state[field] if isinstance(state, Mapping) else getattr(state, field)
     spec = state_field_layout(dict(state_type.fields)[field], attrs, value_type, key_type)
     unpacked = unpack_physical(storage, len(spec.axes), spec.lanes, spec.vector_axes) if spec.lanes else storage
-    order = tuple(spec.axes.index(axis) for axis in ("head", "value", "key"))
-    if "layer" in spec.axes:
-        order = (spec.axes.index("layer"), *order)
+    order = tuple(spec.axes.index(axis) for axis in spec.canonical_axes)
     return unpacked.permute(order).reshape(value_type.shape[1].fixed_value, 128, 128), storage, spec
 
 

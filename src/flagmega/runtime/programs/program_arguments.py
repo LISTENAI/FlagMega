@@ -47,8 +47,8 @@ class BoundProgram:
     def __getattr__(self, name):
         return getattr(self.prepared, name)
 
-    def launch(self, *arguments, stream=None):
+    def launch(self, *arguments, stream=None, **options):
         if len(arguments) != len(self._root_dynamic):
             raise RuntimeContractError("Shared GPU program requires the complete dynamic root ABI.")
         roots = dict(zip(self._root_dynamic, arguments, strict=True))
-        self.prepared.launch(*project_arguments(self._bindings, roots), stream=stream)
+        self.prepared.launch(*project_arguments(self._bindings, roots), stream=stream, **options)

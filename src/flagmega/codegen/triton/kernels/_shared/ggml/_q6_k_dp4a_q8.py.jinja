@@ -12,11 +12,12 @@ def _flagmega_q6_k_shuffle(word, lane):
 @triton.jit
 def _flagmega_q6_k_pair_word(weight, offset, active, ALIGNED_WORDS: tl.constexpr):
     if ALIGNED_WORDS:
-        return tl.load(weight.to(tl.pointer_type(tl.uint32)) + offset // 4, active, 0)
-    low = tl.load(weight + offset, active, 0).to(tl.uint32)
-    low |= tl.load(weight + offset + 1, active, 0).to(tl.uint32) << 8
-    high = tl.load(weight + offset + 2, active, 0).to(tl.uint32)
-    high |= tl.load(weight + offset + 3, active, 0).to(tl.uint32) << 8
+        return tl.load(weight.to(tl.pointer_type(tl.uint32)) + offset // 4, active, 0,
+                       eviction_policy="evict_first")
+    low = tl.load(weight + offset, active, 0, eviction_policy="evict_first").to(tl.uint32)
+    low |= tl.load(weight + offset + 1, active, 0, eviction_policy="evict_first").to(tl.uint32) << 8
+    high = tl.load(weight + offset + 2, active, 0, eviction_policy="evict_first").to(tl.uint32)
+    high |= tl.load(weight + offset + 3, active, 0, eviction_policy="evict_first").to(tl.uint32) << 8
     return low | (high << 16)
 
 
@@ -56,6 +57,7 @@ def _flagmega_q6_k_q8_block_dot(w0, w1, lane, x0, x1, b0, b1, d0, d1, acc):
 def _flagmega_q6_k_dp4a_q8_dot(
     source, weight, row_start, active_n,
     K: tl.constexpr, TILE_N: tl.constexpr, NUM_WARPS: tl.constexpr, ALIGNED_WORDS: tl.constexpr,
+    UNROLL: tl.constexpr = 1,
 ):
     """Coalesced K512 pair loads with a full warp owning each output row."""
     tl.static_assert(K % 512 == 0 and TILE_N % NUM_WARPS == 0)
@@ -70,7 +72,7 @@ def _flagmega_q6_k_dp4a_q8_dot(
     codes = source.to(tl.pointer_type(tl.int32))
     scales = (source + K).to(tl.pointer_type(tl.float32))
     acc = tle.gpu.set_layout(tl.zeros((TILE_N, 32), tl.float32), layout)
-    for pair in tl.range(0, K // 512):
+    for pair in tl.range(0, K // 512, loop_unroll_factor=UNROLL):
         x0 = tl.load(codes + pair * 128 + lane)
         x1 = tl.load(codes + pair * 128 + 32 + lane)
         d0 = tl.load(scales + pair * 16 + (lane >> 3))
@@ -110,12 +112,13 @@ def _flagmega_q6_k_dp4a_q8_tile(
     K: tl.constexpr, TILE_N: tl.constexpr, NUM_WARPS: tl.constexpr, ALIGNED_WORDS: tl.constexpr,
     SWIGLU_UP_OFFSET: tl.constexpr = 0,
 ):
+    UNROLL: tl.constexpr = 2 if SWIGLU_UP_OFFSET else 1
     row, active, result = _flagmega_q6_k_dp4a_q8_dot(
-        source, weight, row_start, active_n, K, TILE_N, NUM_WARPS, ALIGNED_WORDS,
+        source, weight, row_start, active_n, K, TILE_N, NUM_WARPS, ALIGNED_WORDS, UNROLL,
     )
     if SWIGLU_UP_OFFSET:
         _, _, up = _flagmega_q6_k_dp4a_q8_dot(
-            source, weight + SWIGLU_UP_OFFSET, row_start, active_n, K, TILE_N, NUM_WARPS, ALIGNED_WORDS,
+            source, weight + SWIGLU_UP_OFFSET, row_start, active_n, K, TILE_N, NUM_WARPS, ALIGNED_WORDS, UNROLL,
         )
         result = (result * tl.sigmoid(result)) * up
     tl.store(destination + row, result, active)

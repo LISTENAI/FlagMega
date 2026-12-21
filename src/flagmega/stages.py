@@ -62,7 +62,7 @@ from flagmega.passes.tir.lowering.materialize_execution_functions import materia
 from flagmega.rules import DataflowRewriter
 from flagmega.rules.neutral import auto_packing_neutral_rules
 
-StageTransform = Callable[[IRModule, Target], IRModule]
+StageTransform = Callable[..., IRModule]
 
 
 @dataclass(frozen=True)
@@ -83,7 +83,7 @@ class Stage:
 
     def run(
         self, module: IRModule, target: Target, *, require_adapter_free: bool = False,
-        codegen_backend: CodegenBackend | None = None,
+        codegen_backend: CodegenBackend | None = None, transform_options=None,
     ) -> IRModule:
         verify_module(module)
         if not self.accepts(module.stage):
@@ -96,7 +96,7 @@ class Stage:
         result = (
             self.backend_transform(module, target, codegen_backend)
             if self.backend_transform is not None and codegen_backend is not None
-            else self.transform(module, target)
+            else self.transform(module, target, **(transform_options or {}))
         )
         result = replace(
             result,
@@ -181,17 +181,17 @@ def run_extension_stage(target: Target, name: str, module: IRModule) -> IRModule
     return module if run is None else run(name, module)
 
 
-def _propose_distribution(module: IRModule, target: Target) -> IRModule:
+def _propose_distribution(module: IRModule, target: Target, **options) -> IRModule:
     # Direct stage invocation may resume an older ``stats_combined`` Python
     # checkpoint. The grouped pipeline exposes removal and constant outlining
     # separately; direct stage calls need the same search preparation.
-    return target.propose_distribution(_prepare_distribution(module, target))
+    return target.propose_distribution(_prepare_distribution(module, target), **options)
 
 
-def _auto_distribute(module: IRModule, target: Target) -> IRModule:
+def _auto_distribute(module: IRModule, target: Target, **options) -> IRModule:
     if module.stage == "distribution_candidates":
-        return target.apply_distribution(module)
-    return target.auto_distribute(_prepare_distribution(module, target))
+        return target.apply_distribution(module, **options)
+    return target.auto_distribute(_prepare_distribution(module, target), **options)
 
 
 def _prepare_distribution(module: IRModule, target: Target) -> IRModule:
@@ -288,8 +288,8 @@ def _constant_cse(module: IRModule, target: Target) -> IRModule:
     return ConstantCSEPass().run(apply_target_hook(target, "prepare_constant_cse", module))
 
 
-def _freeze_constants(module: IRModule, _target: Target) -> IRModule:
-    return FreezeConstantIslandsPass().run(module)
+def _freeze_constants(module: IRModule, _target: Target, *, preserve_sharded_views: bool = False) -> IRModule:
+    return FreezeConstantIslandsPass().run(module, preserve_sharded_views=preserve_sharded_views)
 
 
 def _pre_distribution_freeze(module: IRModule, target: Target) -> IRModule:
@@ -305,8 +305,8 @@ def _post_distribution_thaw(module: IRModule, _target: Target) -> IRModule:
     return thaw_constant_islands(module)
 
 
-def _bufferize(module: IRModule, target: Target) -> IRModule:
-    return target.bufferize(module)
+def _bufferize(module: IRModule, target: Target, **options) -> IRModule:
+    return target.bufferize(module, **options)
 
 
 def _plan_function_memory(module: IRModule, target: Target) -> IRModule:
@@ -342,12 +342,15 @@ register_stage(
 
 register_stage(Stage(
     "form-dense-routing", "decomposed", "dense_routing_formed",
-    lambda module, _target: form_dense_routing(module),
+    lambda module, target: form_dense_routing(module, prefill_router=getattr(target, "symbolic_prefill", False)),
 ))
 
 register_stage(Stage(
     "form-parallel-ple", "dense_routing_formed", "dense_routing_formed",
-    lambda module, _target: mark_parallel_ple_domains(form_parallel_ple(module)), target_extension=True,
+    lambda module, target: mark_parallel_ple_domains(
+        form_parallel_ple(module, prefill=getattr(target, "symbolic_prefill", False)),
+    ),
+    target_extension=True,
 ))
 
 def _fuse_routed_expert_banks(module: IRModule, target: Target) -> IRModule:

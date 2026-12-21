@@ -81,6 +81,32 @@ def test_representation_identity_ignores_layer_keys_node_names_and_recipe_output
     assert original.constant_recipes[0].fingerprint != renamed.constant_recipes[0].fingerprint
 
 
+def test_output_group_can_group_ungrouped_sources_by_operand_position():
+    builder = fm.IRBuilder(dialect="high_level", stage="selected_tir")
+    outputs = []
+    for index in range(2):
+        sources = tuple(
+            builder.weight(
+                f"layers.{index}.{name}.weight", fm.tensor_type("float32", (2, 4)), source="memory",
+                key=f"layers.{index}.{name}.weight",
+            )
+            for name in ("gate", "up")
+        )
+        outputs.append(builder.call(
+            "tensors.concat", sources, fm.tensor_type("float32", (4, 4)), attrs={"axis": 0},
+            metadata={"rdata_group": {
+                "name": "layers.fused.weight", "index": index, "count": 2, "sources_by_position": True,
+            }},
+        ))
+    builder.function("main", (), outputs)
+    frozen = freeze_constant_islands(builder.build(entry="main"))
+
+    [members] = _groups(fm.make_buffer_plan(frozen)).values()
+    assert [member.group_index for member in members] == [0, 1]
+    assert members[1].offset == members[0].offset + 256
+    assert members[0].mem_span.buffer != members[1].mem_span.buffer
+
+
 def test_representation_identity_is_preserved_by_python_resume_and_bufferization(tmp_path):
     frozen = _sliced_weights()
     restored = fm.load_module(fm.emit_module(frozen, tmp_path / "frozen.py"))

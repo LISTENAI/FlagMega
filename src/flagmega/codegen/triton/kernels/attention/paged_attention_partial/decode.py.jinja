@@ -122,6 +122,7 @@ def {{ paged_attention_partial_symbol | default("_flagmega_paged_attention_parti
     online_bf16: tl.constexpr = False,
     softmax_block_size: tl.constexpr = 64,
     reverse_softmax: tl.constexpr = False,
+    reads_sequence_length: tl.constexpr = False,
 ):
     """Portable per-context-shard online-softmax state computation."""
     dimension = tl.arange(0, head_dim)
@@ -131,7 +132,10 @@ def {{ paged_attention_partial_symbol | default("_flagmega_paged_attention_parti
         # slot_mapping. sequence_lengths advances only after the final layer,
         # so it cannot describe the just-written token for every reusable
         # decode-layer invocation.
-        context_length = tl.load(slot_mapping).to(tl.int32) + query_token + 1
+        if not reads_sequence_length:
+            context_length = tl.load(slot_mapping).to(tl.int32) + query_token + 1
+        else:
+            context_length = tl.load(slot_mapping).to(tl.int32)
         if online_bf16:
             # A separately rounded local origin changes the logical online
             # softmax. One context owner retains the declared full traversal.

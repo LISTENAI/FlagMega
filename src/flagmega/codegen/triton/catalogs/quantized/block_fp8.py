@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 
+from flagmega.abi.programs.prefill_projection import HC8_TILE, Q6_K_TILE
 from flagmega.codegen.triton.families.block_quant_matmul import block_quant_matmul_family
 from flagmega.codegen.triton.formats import get_block_format_trait
 from flagmega.codegen.triton.implementation import TritonImplementation
@@ -32,6 +33,14 @@ from flagmega.codegen.triton.programs.kernel_programs import (
     Q5_V4_SPLIT_GEOMETRIES,
 )
 
+SM120_HC8_MMA = TritonImplementation(
+    "tir.block_fp8.sm120_hc8_mma", "block_fp8", "hc8_mma",
+    {"tile_m": HC8_TILE[0], "tile_n": HC8_TILE[1], "tile_k": HC8_TILE[2], "compute_num_warps": 4},
+    {"weight_storage": "int8", "architecture": "sm120", "batched_hc8": True},
+    facts={"required_codegen_backend": "triton", "internal_grid_barriers": 0},
+)
+
+
 Q6_K_DP4A = _block_implementation(
     "tir.block_fp8.q6_k_dp4a",
     "block_fp8",
@@ -54,6 +63,25 @@ Q6_K_DP4A_Q8 = _block_implementation(
     facts={"required_codegen_backend": "triton",
            "launch_geometry": {"warp_register_pairs": ((4, 48), (4, 56), (4, 64), (2, 64), (2, 56), (8, 48))}},
 )
+
+Q6_K_DP4A_Q8_ROW4 = _block_implementation(
+    "tir.block_fp8.q6_k_dp4a_q8_row4", "block_fp8", "simt",
+    {"tile_n": 4, "q6_k_dp4a": True, "prequantize_q8_1": True, "compute_num_warps": 4},
+    {"weight_encoding": "Q6_K"},
+    facts={"required_codegen_backend": "triton",
+           "launch_geometry": {"warp_register_pairs": ((4, 48), (4, 56), (4, 64), (2, 64), (2, 56))}},
+)
+
+SM120_Q6_K_MMA = TritonImplementation(
+    "tir.block_fp8.sm120_q6_k_mma", "block_fp8", "prefill_mma",
+    {"tile_m": Q6_K_TILE[0], "tile_n": Q6_K_TILE[1], "tile_k": Q6_K_TILE[2],
+     "num_warps": 4, "stages": 3, "group_m": 4},
+    {"weight_encoding": "Q6_K"},
+    facts={"required_codegen_backend": "triton", "use_default_ptxas_occupancy": True,
+           "activation_compute_dtype": "bfloat16", "weight_compute_dtype": "bfloat16",
+           "accumulation_dtype": "float32"},
+)
+
 
 # Four warps own the eight K256 blocks of a decode projection stripe.
 Q5_K_DP4A, Q5_K_DP4A_ROW4 = (

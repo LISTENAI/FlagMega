@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from math import prod
 
 from flagmega.codegen.triton.descriptors.tensor_descriptor_planner import packed_owner_prefix_tensor_map_table_request
-from flagmega.codegen.triton.layout.physical_access import emit_storage_pointer
+from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_storage_pointer
 from flagmega.codegen.triton.renderers.common import (
     _bounded_vector_tile,
     _buffer,
@@ -34,7 +34,8 @@ def _qkv_parallel_linear_call(raw) -> dict[str, object]:
     # M==1 is decode; M>1 (prefill) wraps the fused gemv in a token-row loop
     # (qkv_local_m), each row reading its own input slice and writing its q/k/v.
     source_local_shape = _static_shape(source_abi, "local_capacity_shape")
-    local_m = prod(source_local_shape[:-1], start=1)
+    local_m = (emit_active_extent(source_abi, 0) if source_abi.get("active_shape_data")
+               else prod(source_local_shape[:-1], start=1))
     row_coordinate = "qkv_local_m" if local_m != 1 else None
     source_domain = _scalar_last_axis_domain(
         source_abi, "qkv_local_k_offsets", owner="PackedQKV input",
@@ -99,7 +100,7 @@ def _qkv_parallel_linear_call(raw) -> dict[str, object]:
         })
         group_start += group_capacity
     result = {
-        "rows": prod(_static_shape(source_abi, "local_capacity_shape")[:-1]),
+        "rows": local_m,
         "ordered_mma": raw.get("semantic_attrs", {}).get("reduction_order", "relaxed") == "mma_k16",
         "source": _pointer(source),
         "local_m": local_m,

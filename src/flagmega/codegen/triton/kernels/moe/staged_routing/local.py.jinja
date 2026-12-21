@@ -16,7 +16,11 @@ def _flagmega_staged_routing_pair_max(a, ai, b, bi):
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if call.row_task | default(false) %}
+    for _fm_row in tl.range(tl.program_id(0), tl.program_id(0) + 1):
+{% else %}
     for _fm_row in tl.range(0, {{ call.rows }}):
+{% endif %}
         _fm_offsets = tl.arange(0, {{ call.tile }})
         _fm_mask = (_fm_offsets < {{ call.capacity }}) & ({{ call.active }})
         _fm_values = tl.load({{ call.source }} + ({{ call.source_offset }}), mask=_fm_mask, other=-float("inf")).to(tl.float32)

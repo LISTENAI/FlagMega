@@ -436,13 +436,13 @@ def test_sm120_draft_norm_candidates_are_scoped_to_ordinary_decode(ordinary):
     from flagmega.ir import IRBuilder, Placement, tensor_type
     from flagmega.targets.nvidia.sm120.target import NvidiaSm120Target
 
+    rows = 1 if ordinary else 7
     builder = IRBuilder(dialect="high_level", stage="imported", metadata=dict(
-        scope="mtp-draft", mode="mtp-1" if ordinary else "prefill",
-        model_type="qwen3_5", tokens_per_call=1, hidden_size=5120))
-    value = builder.var("value", tensor_type("bfloat16", (1, 5120)), id="value")
+        scope="mtp-draft", model_type="qwen3_5", hidden_size=5120))
+    value = builder.var("value", tensor_type("bfloat16", (rows, 5120)), id="value")
     scale = builder.var("scale", tensor_type("float32", (5120,)), id="scale")
     bias = builder.var("bias", scale.type, id="bias")
-    stats = builder.call("nn.norm_stats", (value,), tensor_type("float32", (1, 1, 1)),
+    stats = builder.call("nn.norm_stats", (value,), tensor_type("float32", (1, rows, 1)),
                          id="enorm_stats", attrs={"axis": -1, "use_mean": False})
     attrs = {"axis": -1, "epsilon": 1e-6, "use_mean": False, "round_before_scale": False}
     norm = builder.call("nn.norm_apply", (value, stats, scale, bias), value.type, id="mtp_enorm", attrs=attrs)

@@ -71,6 +71,8 @@ def evaluate_gather(cls, node, arguments, context):
     axis = int(node.attrs["axis"])
     if indices.dtype in (context.torch_dtype(DType.INT32), ):
         indices = indices.to(context.torch_dtype(DType.INT64))
+    if axis in (0, -value.ndim) and indices.ndim == 1 and value.ndim > 1:
+        return value.index_select(0, indices)
     return value.gather(axis, indices)
 
 
@@ -110,7 +112,7 @@ def evaluate_reshape(cls, node, arguments, context):
     value = cls.value.read(arguments)
     input_type = tensor_of(context.types[cls.value.read(node.inputs)])
     output_type = tensor_of(node.type)
-    shape = tuple(dimension.fixed_value for dimension in output_type.shape)
+    shape = tuple(dimension.evaluate(context.dimension_bindings) for dimension in output_type.shape)
     lane_shape = (
         tuple(int(lane) for lane in input_type.dtype.lanes)
         if hasattr(input_type.dtype, "lanes")
@@ -144,6 +146,8 @@ def evaluate_top_k(cls, node, arguments, context):
     # torch.topk alone does not guarantee it.
     order = context.torch.argsort(value, dim=axis, descending=node.attrs["largest"], stable=True)
     indices = order.narrow(axis, 0, node.attrs["k"])
+    if axis in (0, -value.ndim) and indices.ndim == 1 and value.ndim > 1:
+        return value.index_select(0, indices)
     return value.gather(axis, indices), indices.to(context.torch_dtype(DType(node.attrs["index_dtype"])))
 
 

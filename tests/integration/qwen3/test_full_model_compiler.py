@@ -5,6 +5,7 @@ from flagmega.compiler import Compiler
 from flagmega.artifacts import write_artifact
 from flagmega.codegen.triton import describe_tir_package
 from flagmega.importer import import_qwen3_model
+from flagmega.options import CompileOptions
 from flagmega import ir as fm
 from flagmega.runtime import (
     GeneratedTirPagedAttentionModelModule,
@@ -17,7 +18,7 @@ from tests.integration.qwen3.helpers import full_checkpoint
 def test_two_layer_model_compiles_to_shared_decode_and_preserves_state_abi(tmp_path):
     checkpoint = full_checkpoint(num_hidden_layers=2)
     model = import_qwen3_model(checkpoint)
-    result = Compiler().compile(model).module
+    result = Compiler(CompileOptions(shape_bucket_segment=0)).compile(model).module
     assert result.stage == "bufferized_tir"
 
     descriptor = describe_tir_package(result)

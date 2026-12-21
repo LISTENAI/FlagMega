@@ -93,6 +93,8 @@ def _legal_region(result, module):
         cache = paged_attention_state_config_from_type(result["state"].type)
     except IRSchemaError:
         return None
+    if cache.is_ragged and (not cache.is_singleton_ragged or not _is_false_scalar(result["advance"])):
+        return None
     views = tuple(_layout_from_match(result, prefix, attention_layout, cache.lanes) for prefix in ("q", "k", "v"))
     if any(view is None for view in views):
         return None

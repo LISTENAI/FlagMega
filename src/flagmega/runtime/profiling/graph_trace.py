@@ -59,11 +59,11 @@ class GraphTrace:
         recorder = self
         original = self._original
 
-        def launch(kernel: Any, *arguments: Any, stream: Any = None) -> Any:
+        def launch(kernel: Any, *arguments: Any, stream: Any = None, **options: Any) -> Any:
             if recorder._anchor is None:
-                return original(kernel, *arguments, stream=stream)
+                return original(kernel, *arguments, stream=stream, **options)
             start = recorder.clock.record(stream)
-            original(kernel, *arguments, stream=stream)
+            original(kernel, *arguments, stream=stream, **options)
             end = recorder.clock.record(stream)
             name = str(getattr(getattr(kernel, "compiled_kernel", None), "name", "kernel"))
             recorder._launches.append((name, start, end))

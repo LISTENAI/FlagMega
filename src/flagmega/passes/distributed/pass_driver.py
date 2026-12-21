@@ -9,6 +9,7 @@ from dataclasses import replace
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir import IRModule, verify_module
+from flagmega.ir.types.chip_sharding import ChipShardingSignature, chip_sharding_signature
 from flagmega.passes.distributed.materialize.materializer import (
     DistributedMaterializer,
     distribution_selection_buckets,
@@ -19,17 +20,29 @@ from flagmega.passes.distributed.search.proposal_analysis import proposal_graph,
 from flagmega.passes.distributed.search.search import build_search_graph, solve_search_graph
 
 
+def extract_constant_chip_sbps(module: IRModule) -> dict[str, ChipShardingSignature]:
+    """Read the chip ownership of each materialized constant asset."""
+    return {
+        node.id: chip_sharding_signature(node.type)
+        for node in module.nodes
+        if node.op == "builtin.const_asset" or node.metadata.get("bufferized_from") == "builtin.const_asset"
+    }
+
+
 class AutoDistributedPass:
     name = "AutoDistributed"
     preserves = frozenset()
 
     @classmethod
-    def propose(cls, module: IRModule, target) -> IRModule:
+    def propose(
+        cls, module: IRModule, target, *,
+        locked_constant_chip_sbps: Mapping[str, ChipShardingSignature] | None = None,
+    ) -> IRModule:
         """Solve defaults but keep the logical graph editable and unmaterialized."""
 
-        graph = cls._build_graph(module, target)
+        graph = cls._build_graph(module, target, locked_constant_chip_sbps=locked_constant_chip_sbps)
         proposed = cls._propose_from_graph(module, target, graph)
-        remember_proposal(proposed, graph, target)
+        remember_proposal(proposed, graph, target, locked_constant_chip_sbps)
         return proposed
 
     @staticmethod
@@ -68,10 +81,13 @@ class AutoDistributedPass:
         return verify_module(proposed)
 
     @classmethod
-    def apply(cls, module: IRModule, target) -> IRModule:
+    def apply(
+        cls, module: IRModule, target, *,
+        locked_constant_chip_sbps: Mapping[str, ChipShardingSignature] | None = None,
+    ) -> IRModule:
         """Constrain CP-SAT from editable selections and materialize one graph."""
 
-        graph = proposal_graph(module, target)
+        graph = proposal_graph(module, target, locked_constant_chip_sbps)
         if graph is None:
             # A resumed/edited proposal already fixes executable choices.
             # Enumerate the full surface for validation, but do not prove
@@ -83,7 +99,8 @@ class AutoDistributedPass:
                 and point.id.removeprefix("distribution.") in module.node_map
                 and point.id in module.selection_map
             }
-            graph = cls._build_graph(module, target, fixed_selections=fixed)
+            graph = cls._build_graph(module, target, fixed_selections=fixed,
+                                     locked_constant_chip_sbps=locked_constant_chip_sbps)
         return cls._apply_from_graph(module, target, graph)
 
     @staticmethod
@@ -143,19 +160,22 @@ class AutoDistributedPass:
         return verify_module(materialized)
 
     @classmethod
-    def run(cls, module: IRModule, target) -> IRModule:
+    def run(
+        cls, module: IRModule, target, *,
+        locked_constant_chip_sbps: Mapping[str, ChipShardingSignature] | None = None,
+    ) -> IRModule:
         """Standalone default compilation: propose, then apply without a pause."""
 
         if any(point.kind == "distribution" for point in module.selection_points):
-            return cls.apply(module, target)
-        graph = cls._build_graph(module, target)
+            return cls.apply(module, target, locked_constant_chip_sbps=locked_constant_chip_sbps)
+        graph = cls._build_graph(module, target, locked_constant_chip_sbps=locked_constant_chip_sbps)
         proposed = cls._propose_from_graph(module, target, graph)
         rebound = replace(graph, module=proposed)
         rebound._realized_costs.update(graph._realized_costs)
         return cls._apply_from_graph(proposed, target, rebound)
 
     @staticmethod
-    def _build_graph(module: IRModule, target, *, fixed_selections=None):
+    def _build_graph(module: IRModule, target, *, fixed_selections=None, locked_constant_chip_sbps=None):
         placements = tuple(target.distributed_placements(module))
         if not placements:
             raise ValueError(f"Target {target.name!r} did not provide an AutoDistributed placement.")
@@ -177,7 +197,8 @@ class AutoDistributedPass:
             target.distributed_reshard_cost_model(),
             target.distributed_operation_cost_model(),
             fixed_selections=fixed_selections,
+            locked_constant_chip_sbps=locked_constant_chip_sbps,
         )
 
 
-__all__ = ["AutoDistributedPass"]
+__all__ = ["AutoDistributedPass", "ChipShardingSignature", "extract_constant_chip_sbps"]

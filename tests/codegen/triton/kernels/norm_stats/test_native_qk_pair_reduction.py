@@ -36,9 +36,9 @@ def test_native_profile_qk_warp_hierarchy(tmp_path):
         if ".self_attn." in key else source.tensor_info(key)
         for key in source.keys
     }
-    profile = import_model(MemoryCheckpoint(config, infos), mode="prefill", num_tokens=32,
+    profile = import_model(MemoryCheckpoint(config, infos), max_batched_tokens=32,
                            numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3)
-    apply = profile.node_map["prefill_attention_q_norm"]
+    apply = profile.node_map["decode_attention_q_norm"]
     attrs = profile.node_map[apply.inputs[1]].attrs
     fixture = json.loads(
         (Path(__file__).resolve().parents[4] / "data" / "native_qk_norm_hierarchical_tree.json").read_text())

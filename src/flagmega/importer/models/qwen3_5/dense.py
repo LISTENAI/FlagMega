@@ -4,42 +4,19 @@
 
 import math
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from flagmega.errors import ImporterError
 from flagmega.importer.core.checkpoint import checkpoint_from_path
 from flagmega.importer.core.model_metadata import DENSE_GDN_MODEL_TYPE
+from flagmega.importer.core.ragged import DEFAULT_RAGGED_BATCH, RaggedBatch
 from flagmega.importer.core.source import attach_import_source_locations
 from flagmega.importer.models.qwen3_5.common import Qwen35Layer0Importer, Qwen35LayerConfig, _positive_int
-from flagmega.ir import DType, F, Module, TupleType, VectorType, dim, effect, tensor_type, verify_module
+from flagmega.ir import DType, F, Module, TupleType, VectorType, effect, tensor_type, verify_module
 from flagmega.ir.schemas.decode_geometry import has_ordinary_decode_geometry
-from flagmega.ir.schemas.shape_bucket import DECLARATION_SCHEMA
 from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
 from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
-
-
-def token_extent(num_tokens):
-    """Return ``(extent, range)`` for a static count or a bucketed range.
-
-    A positive integer is a static specialization.  A ``(minimum, maximum)``
-    pair becomes the symbolic ``tokens`` dimension declared to the compiler;
-    the shape-bucket pass substitutes the selected segment before codegen.
-    """
-
-    if isinstance(num_tokens, bool):
-        raise ImporterError('Dense Qwen3.5 token extent must be an integer or a (minimum, maximum) range.')
-    if isinstance(num_tokens, int):
-        if num_tokens <= 0:
-            raise ImporterError('Dense Qwen3.5 token extent must be positive.')
-        return num_tokens, None
-    if (isinstance(num_tokens, (tuple, list)) and len(num_tokens) == 2
-            and all(type(value) is int for value in num_tokens)):
-        minimum, maximum = num_tokens
-        if not 1 <= minimum <= maximum:
-            raise ImporterError('Dense Qwen3.5 token range requires 1 <= minimum <= maximum.')
-        return dim('tokens', minimum, maximum), (minimum, maximum)
-    raise ImporterError('Dense Qwen3.5 token extent must be an integer or a (minimum, maximum) range.')
 
 
 def rms_norm(value, weight, epsilon, *, name, zero_bias=None):
@@ -71,7 +48,7 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
 
     @classmethod
     def parse(cls, source):
-        base = Qwen35Layer0Importer._parse_config(source)
+        base = Qwen35Layer0Importer._parse_config(source, allow_unquantized=True)
         text = source.get('text_config', source)
         heads = _positive_int(text, 'num_attention_heads')
         kv_heads = _positive_int(text, 'num_key_value_heads')
@@ -119,33 +96,20 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
 class Qwen35DenseImporter:
 
     def __init__(self, checkpoint, *, revision=None, layers=None, block_size=256, num_blocks=16,
-                 num_tokens=1, shape_bucket_segments_count=2, shape_bucket_segment=None,
+                 batch: RaggedBatch = DEFAULT_RAGGED_BATCH, _fixed_tokens=None,
                  _mtp=False, _mtp_kv_sync=False, _mtp_hidden_lanes=1, _expose_hidden=False,
                  _expose_gdn_trace=False, _gdn_out_of_place=False):
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.config = Qwen35DenseConfig.parse(self.checkpoint.config)
         quant = self.checkpoint.config.get("quantization_config", {})
-        if quant.get("quant_method") != "gguf":
-            raise ImporterError("Complete dense Qwen3.5 decode currently requires a native GGUF checkpoint.")
+        if quant.get("quant_method") not in (None, "gguf"):
+            raise ImporterError("Complete dense Qwen3.5 supports BF16 and native GGUF weights.")
         self.revision = revision
-        self.num_tokens, self.token_range = token_extent(num_tokens)
-        if (isinstance(shape_bucket_segments_count, bool)
-                or not isinstance(shape_bucket_segments_count, int)
-                or shape_bucket_segments_count < 1):
-            raise ImporterError('Shape-bucket segments_count must be a positive integer.')
-        if shape_bucket_segment is not None and (
-                isinstance(shape_bucket_segment, bool) or not isinstance(shape_bucket_segment, int)
-                or shape_bucket_segment < 0):
-            raise ImporterError('Shape-bucket segment must be a non-negative integer.')
-        if self.token_range is None and (shape_bucket_segments_count != 2 or shape_bucket_segment is not None):
-            raise ImporterError('Shape-bucket options require a (minimum, maximum) token range.')
-        if self.token_range is not None and shape_bucket_segments_count < 2:
-            raise ImporterError('Shape-bucket segments_count must be at least two when enabled.')
-        self.shape_bucket_segments_count = shape_bucket_segments_count
-        self.shape_bucket_segment = shape_bucket_segment
-        # Reshape keeps one inferred axis while the token extent is symbolic;
-        # a static token count is spelled literally so T=1 stays byte-identical.
-        self.token_leading = (self.num_tokens if isinstance(self.num_tokens, int) else -1)
+        self.batch = batch if _fixed_tokens is None else None
+        self.tokens = batch.tokens if self.batch is not None else _fixed_tokens
+        self.token_leading = self.tokens if self.batch is None else -1
+        self.block_size = block_size
+        self.num_blocks = num_blocks
         c = self.config
         self.mtp = _mtp
         self.mtp_kv_sync = _mtp and _mtp_kv_sync
@@ -154,17 +118,16 @@ class Qwen35DenseImporter:
         self.expose_gdn_trace = _expose_gdn_trace
         self.gdn_out_of_place = _gdn_out_of_place
         if (_expose_gdn_trace or _gdn_out_of_place) and (
-            _mtp or self.token_range is not None or self.num_tokens not in range(2, 7)
+            _mtp or self.batch is not None or self.tokens not in range(2, 7)
         ):
             raise ImporterError(
                 "GDN traces and separate state banks require a target verifier with 2 to 6 fixed token rows."
             )
-        if self.mtp_kv_sync and (self.token_range is not None or self.num_tokens not in range(1, 7)):
+        if self.mtp_kv_sync and (self.batch is not None or self.tokens not in range(1, 7)):
             raise ImporterError('MTP KV synchronization requires 1 to 6 fixed token rows.')
         if type(_mtp_hidden_lanes) is not int or _mtp_hidden_lanes not in (1, 8) or c.hidden_size % _mtp_hidden_lanes:
             raise ImporterError('MTP hidden input lanes must be one or eight and divide hidden_size.')
         if _mtp:
-            from dataclasses import replace
             if self.checkpoint.config.get('gguf', {}).get('architecture') != 'qwen35':
                 raise ImporterError('MTP currently requires qwen35 GGUF.')
             if self.checkpoint.config.get('gguf', {}).get('nextn_predict_layers') != 1:
@@ -180,11 +143,14 @@ class Qwen35DenseImporter:
             raise ImporterError('Dense Qwen3.5 checkpoint requires an unambiguous embedding namespace.')
         self.model_prefix = prefixes[0]
         counts = Counter(c.layer_types[i] for i in self.layers)
+        recurrent = {} if self.batch is None else self.batch.recurrent_options
+        paged = {} if self.batch is None else self.batch.paged_options
         self.gdn_config = GatedDeltaNetStateConfig(max(1,
                                                        counts['linear_attention']), c.num_key_heads, c.num_value_heads,
-                                                   c.key_head_dim, c.value_head_dim, c.conv_kernel_size, c.hidden_size)
+                                                   c.key_head_dim, c.value_head_dim, c.conv_kernel_size, c.hidden_size,
+                                                   **recurrent)
         self.paged_config = PagedAttentionStateConfig(max(1, counts['full_attention']), c.num_key_value_heads,
-                                                      c.head_dim, block_size=block_size, num_blocks=num_blocks)
+                                                      c.head_dim, block_size=block_size, num_blocks=num_blocks, **paged)
 
     def info(self, key, shape):
         info = self.checkpoint.tensor_info(key)
@@ -196,13 +162,9 @@ class Qwen35DenseImporter:
 
     def import_module(self):
         c = self.config
-        tokens, leading = self.num_tokens, self.token_leading
-
-        tokens_per_call = (self.token_range[1] if self.token_range is not None
-                           else int(self.num_tokens))
+        tokens, leading = self.tokens, self.token_leading
         metadata = {
-            'architecture': 'Qwen3_5ForConditionalGeneration', 'model_type': DENSE_GDN_MODEL_TYPE, 'mode': 'decode-1',
-            'execution_phase': 'decode', 'tokens_per_call': tokens_per_call,
+            'architecture': 'Qwen3_5ForConditionalGeneration', 'model_type': DENSE_GDN_MODEL_TYPE,
             'scope': 'text-decoder', 'revision': self.revision,
             'model_prefix': self.model_prefix, 'num_hidden_layers': len(self.layers), 'source_num_hidden_layers':
             c.num_hidden_layers, 'imported_layer_indices': self.layers, 'layer_types': tuple(c.layer_types[i]
@@ -212,31 +174,54 @@ class Qwen35DenseImporter:
         if self.gdn_out_of_place:
             metadata['gdn_out_of_place'] = True
         if self.mtp:
-            metadata.update(scope='mtp-draft', mode='mtp-1', execution_phase='mtp',
+            metadata.update(scope='mtp-draft',
                             numerical_contract='nncase', hidden_output='post-shared-head-norm',
                             hidden_input_lanes=self.mtp_hidden_lanes)
         if self.mtp_kv_sync:
-            metadata.update(mode='mtp-kv-sync', hidden_output='rotary-key', mtp_kv_only=True)
+            metadata.update(hidden_output='rotary-key', mtp_kv_only=True)
         if self.expose_hidden:
             metadata.update(hidden_output='post-final-norm')
         if self.expose_gdn_trace:
             metadata.update(gdn_trace='qkv-projection-input')
-        if self.token_range is not None:
-            shape_bucket = {
-                'schema': DECLARATION_SCHEMA,
-                'enable': True,
-                'range_info': {'tokens': list(self.token_range)},
-                'segments_count': self.shape_bucket_segments_count,
-                'fix_var_map': {},
-            }
-            if self.shape_bucket_segment is not None:
-                shape_bucket['segment'] = self.shape_bucket_segment
-            metadata.update(shape_bucket=shape_bucket)
-            if not self.mtp:
-                metadata['mode'] = 'decode-bucket'
+        if self.batch is not None:
+            metadata["shape_bucket"] = self.batch.declaration()
         graph = _Qwen35DenseGraph(self, tokens, leading, metadata=metadata).build()
+        if (self.batch is not None and not self.mtp
+                and self.checkpoint.config.get("gguf", {}).get("nextn_predict_layers") == 1):
+            draft = Qwen35DenseImporter(
+                self.checkpoint, revision=self.revision, block_size=self.block_size, num_blocks=self.num_blocks,
+                batch=self.batch, _mtp=True,
+            ).import_module()
+            graph = _attach_mtp_entry(graph, draft)
         return verify_module(
             attach_import_source_locations(graph, architecture=metadata['architecture'], revision=self.revision))
+
+
+def _attach_mtp_entry(module, draft):
+    """Add the NextN graph while retaining one node per shared weight."""
+    shared = {(node.attrs["key"], node.type): node.id for node in module.nodes if node.op == "builtin.weight"}
+    names = {function.name: ("mtp_draft" if function.name == draft.entry else "mtp_" + function.name)
+             for function in draft.functions}
+    ids = {}
+    nodes = list(module.nodes)
+    for node in draft.nodes:
+        key = (node.attrs.get("key"), node.type)
+        if node.op == "builtin.weight" and key in shared:
+            ids[node.id] = shared[key]
+            continue
+        attrs = node.attrs if node.op != "builtin.call" else {**node.attrs, "callee": names[node.attrs["callee"]]}
+        metadata = node.metadata
+        if "function_parameter" in metadata:
+            metadata = {**metadata, "function_parameter": names[metadata["function_parameter"]]}
+        ids[node.id] = "mtp_" + node.id
+        nodes.append(replace(node, id=ids[node.id], inputs=tuple(ids[value] for value in node.inputs),
+                             attrs=attrs, metadata=metadata))
+    functions = tuple(replace(
+        function, name=names[function.name], parameters=tuple(ids[value] for value in function.parameters),
+        outputs=tuple(ids[value] for value in function.outputs),
+    ) for function in draft.functions)
+    return replace(module, nodes=tuple(nodes), functions=(*module.functions, *functions),
+                   metadata={**module.metadata, "model_entries": (module.entry, "mtp_draft")})
 
 
 class _Qwen35DenseGraph(Module):
@@ -370,7 +355,8 @@ class _Qwen35DenseGraph(Module):
         state_out = (parameter('state_out', state_type)
                      if kind == 'linear_attention' and importer.gdn_out_of_place else None)
         if kind == 'full_attention':
-            advance = parameter('advance_sequence', tensor_type('bool', ()))
+            advance = (parameter('advance_sequence', tensor_type('bool', ())) if importer.batch is None
+                       else F.builtin.scalar_const(tensor_type('bool', ()), False))
             cosine, sine = (parameter(k, rotary_type) for k in ('rotary_cos', 'rotary_sin'))
             key_bias = None
             if importer.mtp_kv_sync:
@@ -416,7 +402,12 @@ class _Qwen35DenseGraph(Module):
         importer = self._importer
         tokens = self._tokens
         ids = self.input('input_ids', tensor_type('int32', (tokens, )), id='input_ids')
-        entry_gdn = gdn = self.input('gated_delta_net_state', importer.gdn_config.ref_type, id='gdn_state')
+        positions = self.input('positions', ids.type, id='positions') if importer.batch is not None else None
+        logits_indices = (self.input('logits_indices', tensor_type('int32', (importer.batch.logits_rows,)),
+                                     id='logits_indices') if importer.batch is not None else None)
+        token_parameters = (ids, positions, logits_indices) if importer.batch is not None else (ids,)
+        entry_gdn = gdn = (self.input('gated_delta_net_state', importer.gdn_config.ref_type, id='gdn_state')
+                           if not importer.mtp else None)
         entry_gdn_out = gdn_out = (
             self.input('gated_delta_net_state_out', importer.gdn_config.ref_type, id='gdn_state_out')
             if importer.gdn_out_of_place else None
@@ -433,9 +424,11 @@ class _Qwen35DenseGraph(Module):
         hidden = F.nn.embedding(ids, embedding, padding_idx=c.padding_idx, **attrs, name='token_embedding')
         if importer.mtp:
             hidden, h_input = self._build_mtp_input_state(importer, tokens, c, mtp_prefix, hidden)
-        positions = F.nn.rotary_embedding(hidden, paged, head_dim=c.rotary_dim, theta=c.rope_theta,
-                                          name='position_embeddings')
-        cosine, sine = F.tensors.get_items(positions, 0, 1, name_prefix='main_rotary')
+        rotary = F.nn.rotary_embedding(
+            hidden, paged if positions is None else positions, head_dim=c.rotary_dim, theta=c.rope_theta,
+            name='position_embeddings',
+        )
+        cosine, sine = F.tensors.get_items(rotary, 0, 1, name_prefix='main_rotary')
         counts = Counter(c.layer_types[i] for i in importer.layers)
         indices, decoders = Counter(), {}
         traces = []
@@ -459,8 +452,9 @@ class _Qwen35DenseGraph(Module):
             weights = {key: self.weight_at(prefix + key, shapes[key]) for key in keys}
             args = [hidden, state, F.builtin.scalar_const(tensor_type('int32', ()), local_layer)]
             if kind == 'full_attention':
-                advance = F.builtin.scalar_const(tensor_type('bool', ()), indices[kind] == counts[kind])
-                args.extend((advance, cosine, sine))
+                if importer.batch is None:
+                    args.append(F.builtin.scalar_const(tensor_type('bool', ()), indices[kind] == counts[kind]))
+                args.extend((cosine, sine))
                 if importer.mtp_kv_sync:
                     args.append(F.builtin.scalar_const(tensor_type('float32', ()), 0.0))
             elif gdn_out is not None:
@@ -495,10 +489,20 @@ class _Qwen35DenseGraph(Module):
         if importer.mtp_kv_sync:
             self.function('main', (ids, h_input, entry_paged), (hidden, paged))
             return
+        self._output_head(token_parameters, logits_indices, hidden, embedding, emb_key, mtp_prefix,
+                          entry_gdn, entry_gdn_out, entry_paged, gdn, gdn_out, paged, traces,
+                          h_input if importer.mtp else None)
+
+    def _output_head(self, token_parameters, logits_indices, hidden, embedding, emb_key, mtp_prefix,
+                     entry_gdn, entry_gdn_out, entry_paged, gdn, gdn_out, paged, traces, h_input):
+        importer, c = self._importer, self._c
         norm_key = importer.model_prefix + 'norm.weight'
         if importer.mtp and mtp_prefix + 'shared_head_norm.weight' in importer.checkpoint.keys:
             norm_key = mtp_prefix + 'shared_head_norm.weight'
         norm = self.weight_at(norm_key, (c.hidden_size, ))
+        if logits_indices is not None:
+            hidden = F.tensors.gather(hidden, logits_indices, axis=0, name="select_logits_hidden",
+                                      metadata={"valid_logits_indices": True})
         hidden = rms_norm(hidden, norm, c.epsilon, name='final_norm')
         lm_key = ('lm_head.weight' if 'lm_head.weight' in importer.checkpoint.keys else
                   importer.model_prefix + 'embed_tokens.weight')
@@ -510,9 +514,9 @@ class _Qwen35DenseGraph(Module):
                               output_dtype='float32')
         token = F.nn.greedy_sample(logits, name='next_token')
         if importer.mtp:
-            self.function('main', (ids, h_input, entry_paged), (logits, token, hidden, paged))
+            self.function('main', (*token_parameters, h_input, entry_paged), (logits, token, hidden, paged))
         else:
-            parameters = (ids, entry_gdn, entry_paged)
+            parameters = (*token_parameters, entry_gdn, entry_paged)
             if entry_gdn_out is not None:
                 parameters += (entry_gdn_out,)
             outputs = (logits, token, *((hidden,) if importer.expose_hidden else ()),

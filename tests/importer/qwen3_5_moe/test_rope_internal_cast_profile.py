@@ -12,7 +12,7 @@ from flagmega.runtime.states.gdn import create_gdn_state
 from flagmega.passes import DataflowPass
 from flagmega.rules import RewriteResult, RewriteRule
 from flagmega.rules.neutral.helpers.utility import make_node
-from tests.importer.qwen3_5_moe.helpers import checkpoint
+from tests.importer.qwen3_5_moe.helpers import checkpoint, ragged_inputs
 
 
 def _explicit_fp32_rope(module):
@@ -42,13 +42,10 @@ def test_native_rope_matches_explicit_profile_casts_across_decode_steps():
     states = [(create_gdn_state(importer.gdn_config), create_paged_attention_state(importer.paged_config))
               for _ in range(2)]
     token = 7
-    for _ in range(6):
+    for step in range(6):
         results = [
             evaluator.run(
-                graph, {
-                    "input_ids": torch.tensor([token], dtype=torch.int32), "gated_delta_net_state": gdn,
-                    "paged_attention_state": paged
-                }) for graph, (gdn, paged) in zip((module, reference), states)
+                graph, ragged_inputs([token], gdn, paged, start=step)) for graph, (gdn, paged) in zip((module, reference), states)
         ]
         torch.testing.assert_close(results[0][0], results[1][0], rtol=0, atol=0)
         assert results[0][1].item() == results[1][1].item()

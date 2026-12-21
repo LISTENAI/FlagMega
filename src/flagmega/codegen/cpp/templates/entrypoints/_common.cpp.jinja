@@ -68,10 +68,10 @@
 {% macro strided_loop(induction, capacity) -%}
 {% if cpp_task_loop | default(false) %}
     for (ftt::dim_t {{ induction }} = ftt::arch::block_id() * {{ native_task_recipe.tile_size }}LL + ftt_thread;
-         {{ induction }} < {{ capacity }}LL && {{ induction }} < (ftt::arch::block_id() + 1) * {{ native_task_recipe.tile_size }}LL;
+         {{ induction }} < {{ capacity | cppexpr if capacity is string else capacity ~ "LL" }} && {{ induction }} < (ftt::arch::block_id() + 1) * {{ native_task_recipe.tile_size }}LL;
          {{ induction }} += ftt_threads)
 {% else %}
-    for (ftt::dim_t {{ induction }} = ftt_thread; {{ induction }} < {{ capacity }}LL;
+    for (ftt::dim_t {{ induction }} = ftt_thread; {{ induction }} < {{ capacity | cppexpr if capacity is string else capacity ~ "LL" }};
          {{ induction }} += ftt_threads)
 {% endif %}
 {%- endmacro %}

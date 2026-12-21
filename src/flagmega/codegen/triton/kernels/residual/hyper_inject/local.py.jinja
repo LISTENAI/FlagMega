@@ -1,40 +1,55 @@
 # flagmega-kernel: hyper_inject/local platform=generic
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro inject_tile(call) %}
+    lane = start + tl.arange(0, {{ call.tile }})
+    active = {{ call.active }}
+    global_lane = {{ call.global_lane }}
+    value = tl.load({{ call.value }} + ({{ call.value_offset }}), active, 0.0)
+    gate = tl.load({{ call.injection }} + token * {{ call.gates }} + global_lane // {{ call.width }},
+                   active, 0.0)
+    stream = tl.load({{ call.streams }} + ({{ call.stream_offset }}), active, 0.0)
+{% if call.batched_grid and platform | default("") == "nvidia" %}
+    summed = libdevice.add_rn(stream, libdevice.mul_rn(value, gate))
+{% elif platform | default("") == "nvidia" %}
+    product = tl.inline_asm_elementwise(
+        "mul.rn.f32 $0, $1, $2;", "=f,f,f",
+        [value, gate], dtype=tl.float32, is_pure=True, pack=1,
+    )
+    summed = tl.inline_asm_elementwise(
+        "add.rn.f32 $0, $1, $2;", "=f,f,f",
+        [stream, product], dtype=tl.float32, is_pure=True, pack=1,
+    )
+{% else %}
+    summed = stream + value * gate
+{% endif %}
+{% if call.round_output_bf16 | default(false) %}
+    summed = summed.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+    tl.store({{ call.result }} + ({{ call.result_offset }}), summed, active)
+{% endmacro %}
 {% for call in render_calls if call.family == "hyper_inject" %}
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     if {{ call.writer_active }}:
+{% if call.batched_grid %}
+        task = tl.program_id(0)
+        token = task // {{ call.tiles_per_token }}
+        start = (task % {{ call.tiles_per_token }}) * {{ call.tile }}
+{% else %}
         for token in tl.range(0, {{ call.tokens }}):
 {% if call.element_tile_cta | default(false) %}
             start = tl.program_id(0) * {{ call.tile }}
 {% else %}
             for start in tl.range(0, {{ call.local_width }}, {{ call.tile }}):
 {% endif %}
-{% filter indent(0 if call.element_tile_cta | default(false) else 4, first=True) %}
-            lane = start + tl.arange(0, {{ call.tile }})
-            active = {{ call.active }}
-            global_lane = {{ call.global_lane }}
-            value = tl.load({{ call.value }} + ({{ call.value_offset }}), active, 0.0)
-            gate = tl.load({{ call.injection }} + token * {{ call.gates }} + global_lane // {{ call.width }},
-                           active, 0.0)
-            stream = tl.load({{ call.streams }} + ({{ call.stream_offset }}), active, 0.0)
-{% if platform | default("") == "nvidia" %}
-            product = tl.inline_asm_elementwise(
-                "mul.rn.f32 $0, $1, $2;", "=f,f,f",
-                [value, gate], dtype=tl.float32, is_pure=True, pack=1,
-            )
-            summed = tl.inline_asm_elementwise(
-                "add.rn.f32 $0, $1, $2;", "=f,f,f",
-                [stream, product], dtype=tl.float32, is_pure=True, pack=1,
-            )
+{% endif %}
+{% if call.batched_grid %}
+{{ inject_tile(call) | indent(4, true) }}
+{% elif call.element_tile_cta | default(false) %}
+{{ inject_tile(call) | indent(8, true) }}
 {% else %}
-            summed = stream + value * gate
+{{ inject_tile(call) | indent(12, true) }}
 {% endif %}
-{% if call.round_output_bf16 | default(false) %}
-            summed = summed.to(tl.bfloat16).to(tl.float32)
-{% endif %}
-            tl.store({{ call.result }} + ({{ call.result_offset }}), summed, active)
-{% endfilter %}
 
 {% endfor %}

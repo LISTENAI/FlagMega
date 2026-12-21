@@ -8,6 +8,7 @@ from math import prod
 
 from flagmega.abi.states.dsa_indexer import DsaIndexerState
 from flagmega.abi.states.paged_attention import PagedAttentionState, _scalar_bool, _scalar_int
+from flagmega.abi.states.ragged import query_ranges
 from flagmega.errors import EvaluationError
 from flagmega.ir.core.model import DType, TupleType, tensor_type
 from flagmega.ir.ops.compute_profile import require_host_reference
@@ -88,6 +89,9 @@ def evaluate_rms_norm_ro_pe(cls, node, arguments, context):
         context.torch,
         attrs.get("norm_dtype") or attrs.get("rope_input_dtype") or scalar_dtype(result_type.dtype).value,
     )
+    rotary_dim = attrs.get("rotary_dim") or norm.shape[-1]
+    if cos.shape[-1] * 2 == rotary_dim:
+        cos, sin = (context.torch.cat((table, table), dim=-1) for table in (cos, sin))
     result = RoPE.apply_rotary(norm.to(rope_dtype), cos, sin, attrs.get("rotary_dim"), context.torch).to(dtype)
     return repack_default_vector(result, result_type)
 
@@ -157,13 +161,33 @@ def paged_attention_scalar_value(
         raise EvaluationError("PagedAttention state must evaluate to PagedAttentionState.")
     state.validate()
     layer_id = _scalar_int(layer_id_value)
-    base_position = int(state.slot_mapping[0].item())
-    if base_position < 0:
-        raise EvaluationError("PagedAttention query chunk base must be non-negative.")
+    if state.config.is_ragged:
+        ranges = query_ranges(state.query_start_loc, state.seq_lens.numel(), query_value.shape[0])
+        batches = tuple((seq, begin, end, length) for seq, ((begin, end), length) in
+                        enumerate(zip(ranges, state.seq_lens.tolist(), strict=True)))
+    else:
+        base_position = int(state.slot_mapping[0].item())
+        if base_position < 0:
+            raise EvaluationError("PagedAttention query chunk base must be non-negative.")
+        batches = ((0, 0, query_value.shape[0], base_position + query_value.shape[0]),)
+    results = []
+    for seq, begin, end, length in batches:
+        keys, values = state.gather(layer_id=layer_id, length=length, sequence=seq)
+        results.append(_attend_query_chunk(
+            query_value[begin:end], keys, values, scale=scale, context=context,
+            probability_rounding=probability_rounding, softmax_block_size=softmax_block_size,
+            softmax_traversal=softmax_traversal,
+        ))
+    result = context.torch.cat(results) if len(results) > 1 else results[0]
+    return from_seq_head_dim(result, layout).contiguous()
+
+
+def _attend_query_chunk(query_value, key_history, value_history, *, scale, context,
+                        probability_rounding, softmax_block_size, softmax_traversal):
     tokens, query_heads, head_dim = query_value.shape
-    key_history, value_history = state.gather(layer_id=layer_id, length=base_position + tokens)
-    kv_heads = state.config.num_kv_heads
-    if query_heads % kv_heads or head_dim != state.config.head_dim:
+    base_position = key_history.shape[0] - tokens
+    kv_heads = key_history.shape[1]
+    if query_heads % kv_heads or head_dim != key_history.shape[2]:
         raise EvaluationError("PagedAttention query shape disagrees with cache config.")
     groups = query_heads // kv_heads
     head_to_kv = context.torch.arange(query_heads, device=query_value.device) // groups
@@ -227,10 +251,13 @@ def paged_attention_scalar_value(
             # Fused online GQA keeps probabilities and the PV accumulator in FP32.
             attended = context.torch.einsum("hs,hsd->hd", probabilities, values.float()).to(query.dtype)
         else:
-            attended = context.torch.einsum("hs,hsd->hd", probabilities.to(query.dtype), values)
+            probabilities = probabilities.to(query.dtype)
+            if probabilities.dtype != values.dtype:
+                attended = context.torch.einsum("hs,hsd->hd", probabilities.float(), values.float()).to(query.dtype)
+            else:
+                attended = context.torch.einsum("hs,hsd->hd", probabilities, values)
         results.append(attended)
-    result = context.torch.stack(results)
-    return from_seq_head_dim(result, layout).contiguous()
+    return context.torch.stack(results)
 
 
 def evaluate_rotary_cache_table(cls, node, arguments, context):
@@ -384,9 +411,16 @@ def evaluate_dsa_paged_attention(cls, node, arguments, context):
 def evaluate_qsa_indexer(cls, node, arguments, context):
     torch = context.torch
     query, state, layer, norm = arguments
-    ratio = node.attrs["compress_ratio"]
-    budget = node.attrs["token_budget"]
-    length = int(state.slot_mapping[0].item()) + 1
+    base = int(state.slot_mapping[0].item())
+    return torch.cat([
+        _evaluate_qsa_row(torch, row, state, layer, norm, node.attrs, base + i + 1)
+        for i, row in enumerate(query)
+    ], dim=0)
+
+
+def _evaluate_qsa_row(torch, query, state, layer, norm, attrs, length):
+    ratio = attrs["compress_ratio"]
+    budget = attrs["token_budget"]
     complete, tail = divmod(length, ratio)
     output = torch.full((1, budget + ratio - 1), -1, dtype=torch.int32, device=query.device)
     if complete * ratio <= budget:
@@ -396,18 +430,18 @@ def evaluate_qsa_indexer(cls, node, arguments, context):
     keys, _ = state.gather(layer_id=_scalar_int(layer), length=complete * ratio)
     dim = keys.shape[-1]
     pooled = keys.reshape(complete, ratio, dim).float().mean(dim=1).to(keys.dtype).float()
-    pooled = (pooled * torch.rsqrt(pooled.square().mean(-1, keepdim=True) + node.attrs["epsilon"])
+    pooled = (pooled * torch.rsqrt(pooled.square().mean(-1, keepdim=True) + attrs["epsilon"])
               * (1 + norm.float())).to(keys.dtype)
-    rotary_dim = node.attrs["rotary_dim"]
+    rotary_dim = attrs["rotary_dim"]
     starts = torch.arange(complete, device=query.device) * ratio
     # Round the inverse frequency once, before applying the position in FP32.
     exponent = -torch.arange(0, rotary_dim, 2, dtype=torch.float64, device=query.device) / rotary_dim
-    inv = (node.attrs["theta"] ** exponent).float()
+    inv = (attrs["theta"] ** exponent).float()
     phase = (starts[:, None] * inv).repeat(1, 2)
     pooled = RoPE.apply_rotary(pooled, phase.cos(), phase.sin(), rotary_dim, torch)
-    scores = (query[0].float() @ pooled.float().T).relu().sum(dim=0) * dim**-0.5
+    scores = (query.float() @ pooled.float().T).relu().sum(dim=0) * dim**-0.5
     selected = scores.argsort(descending=True, stable=True)[:budget // ratio]
-    if node.attrs.get("selection_order") == "index":
+    if attrs.get("selection_order") == "index":
         selected = selected.sort().values
     tokens = selected[:, None] * ratio + torch.arange(ratio, device=query.device)[None, :]
     output[0, :budget] = tokens.flatten()
@@ -444,30 +478,30 @@ def evaluate_rotary_embedding(cls, node, arguments, context):
         require_host_reference(node, key="math_mode", default="fast")
     reference = cls.reference.read(arguments)
     state = cls.state.read(arguments)
-    if not isinstance(state, PagedAttentionState):
-        raise EvaluationError(
-            "RotaryEmbedding state must evaluate to PagedAttentionState.")
-    state.validate()
     sequence = int(reference.shape[0])
-    if state.sequence_length + sequence > state.config.max_sequence_length:
-        raise EvaluationError("RotaryEmbedding query positions exceed the configured paged cache capacity.")
+    legacy = isinstance(state, PagedAttentionState)
+    if legacy:
+        state.validate()
+        if state.sequence_length + sequence > state.config.max_sequence_length:
+            raise EvaluationError("RotaryEmbedding query positions exceed the configured paged cache capacity.")
+        positions = context.torch.arange(state.sequence_length, state.sequence_length + sequence,
+                                         device=reference.device)
+    else:
+        positions = state
+    head_dim = int(node.attrs["head_dim"])
+    lanes = tuple(node.attrs.get("output_lanes", ()))
+    compact = node.attrs.get("compact", False)
+    width = head_dim // (2 if compact else 1)
+    shape = (sequence, *((1,) if legacy or node.attrs.get("broadcast_heads") else ()),
+             width // prod(lanes), *lanes)
     caches = cls.cache.read(arguments)
     if caches:
-        cache = caches[0]
-        if state.sequence_length + sequence > cache.shape[0]:
+        cache = caches[0].to(reference.device)
+        if bool(((positions < 0) | (positions >= cache.shape[0])).any()):
             raise EvaluationError("RotaryEmbedding query positions exceed its precomputed cache.")
-        selected = cache[state.sequence_length:state.sequence_length + sequence].to(reference.device)
-        head_dim = int(node.attrs["head_dim"])
-        lanes = tuple(node.attrs.get("output_lanes", ()))
-        shape = (sequence, 1, head_dim // prod(lanes), *lanes)
+        selected = cache.index_select(0, positions)
         return selected[:, 0].reshape(shape), selected[:, 1].reshape(shape)
-    head_dim = int(node.attrs["head_dim"])
-    positions = context.torch.arange(
-        state.sequence_length,
-        state.sequence_length + sequence,
-        dtype=context.torch.float32,
-        device=reference.device,
-    )
+    positions = positions.float()
     indices = context.torch.arange(
         0,
         head_dim,
@@ -483,10 +517,9 @@ def evaluate_rotary_embedding(cls, node, arguments, context):
     else:
         inverse_frequency = float(node.attrs["theta"]) ** (-indices / head_dim)
     angles = context.torch.outer(positions, inverse_frequency)
-    frequency = context.torch.cat((angles, angles), dim=-1).unsqueeze(1)
+    frequency = angles if compact else context.torch.cat((angles, angles), dim=-1)
+    frequency = frequency.unsqueeze(1)
     scale = float(node.attrs["attention_scaling"])
-    lanes = tuple(node.attrs.get("output_lanes", ()))
-    shape = (sequence, 1, head_dim // prod(lanes), *lanes)
     dtype = getattr(context.torch, node.attrs.get("output_dtype", "float32"))
     return ((frequency.cos() * scale).to(dtype).reshape(shape),
             (frequency.sin() * scale).to(dtype).reshape(shape))
@@ -639,7 +672,7 @@ def evaluate_update_paged_attention_kv_cache(cls, node, arguments, context):
         config = paged_attention_state_config_from_type(
             context.types[cls.state.read(node.inputs)]
         )
-        if slots_type.dtype.lanes != (config.lanes,):
+        if not config.is_ragged and slots_type.dtype.lanes != (config.lanes,):
             raise EvaluationError(
                 "UpdatePagedAttentionKVCache slot vector lanes do not match "
                 "the configured cache."
@@ -648,7 +681,7 @@ def evaluate_update_paged_attention_kv_cache(cls, node, arguments, context):
             slots,
             slots_type.rank,
             slots_type.dtype.lanes,
-            (tuple(node.attrs["layout"]).index("dim"),),
+            (tuple(node.attrs["layout"]).index("dim"),) * len(slots_type.dtype.lanes),
         )
     slots = to_seq_head_dim(slots, tuple(node.attrs["layout"]))
     state = cls.state.read(arguments)

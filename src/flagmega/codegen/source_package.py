@@ -11,6 +11,7 @@ from math import prod
 
 from flagmega.abi.diagnostics.trace_schema import LAYER_ARGUMENT
 from flagmega.abi.memory.descriptor_resources import DescriptorResources
+from flagmega.abi.package.call_abi import dynamic_grid_expressions
 from flagmega.abi.package.dim_format import emit_triton_scalar_type
 from flagmega.abi.package.package_descriptor import ExecutionPackageDescriptor
 from flagmega.abi.package.package_plan import plain_package_value
@@ -19,6 +20,7 @@ from flagmega.abi.package.runtime_binding import (
     DEVICE_CONTEXT_ARGUMENTS,
     DEVICE_CONTEXT_HANDLES,
     DEVICE_CONTEXT_MODE,
+    runtime_dimension_arguments,
 )
 from flagmega.abi.programs.counter_lifetime import (
     call_writes_published_before_next_statement,
@@ -115,13 +117,13 @@ def project_source_package(
         for pool in root_binding["pools"]
     )
     root_signature = [str(value) for value in root_binding["signature"]]
+    dimension_names = list(runtime_dimension_arguments(root_binding).values())
     generated_descriptor_specs = DescriptorResources()
     source_schedule, pipeline_schedule, entry_events = _project_entry_schedule(
         services,
         module,
         bindings,
         encoded_calls,
-        root_signature,
         generated_descriptor_specs,
         pool_function_arguments,
         cooperative,
@@ -202,7 +204,10 @@ def project_source_package(
         "symbol": str(launch["entry"]),
         "grid": [int(value) for value in plan_launch["grid"]],
         "num_warps": int(plan_launch["num_warps"]),
-        "dynamic_argument_indices": list(range(len(root_binding["arguments"]))) + dynamic_descriptors,
+        "dynamic_argument_indices": [
+            *range(len(root_binding["arguments"])), *dynamic_descriptors,
+            *range(len(signature) - len(dimension_names), len(signature)),
+        ],
         "signature_arguments": [name for name in signature],
         "pool_arguments": {str(pool["storage"]): str(pool["name"]) for pool in root_binding["pools"]},
         "typed_signature_arguments": typed_signature_arguments,
@@ -259,6 +264,14 @@ def project_source_package(
     if trace_plan is not None:
         trace_plan.finish(descriptor)
     descriptor.update(services.describe_kernel_programs(module, package_plan, descriptor))
+    if dimension_names:
+        from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+        for spec in descriptor.get("kernels", ()):
+            if "launch_recipe" in spec:
+                grid = dynamic_grid_expressions(TaskLaunchRecipe.from_data(spec["launch_recipe"]))
+                if grid is not None:
+                    spec["dynamic_grid_expressions"] = grid
     if "persistent_window_resources" in module.metadata:
         from flagmega.ir.schemas.persistent_window import plan_window_resources
 
@@ -296,7 +309,8 @@ def _project_entry_signature(
     entry_signature = [
         field for name in root_signature for field in (DEVICE_CONTEXT_ARGUMENTS if name == "device_dptr" else (name,))
     ]
-    signature = [*entry_signature, *descriptor_names, *(table["name"] for table in offset_tables)]
+    dimensions = runtime_dimension_arguments(root_binding).values()
+    signature = [*entry_signature, *descriptor_names, *(table["name"] for table in offset_tables), *dimensions]
     if len(signature) != len(set(signature)):
         raise CodegenError(
             "TIR entry ABI requires unique argument names across buffers, "
@@ -307,13 +321,15 @@ def _project_entry_signature(
         for value in root_binding["arguments"]
         if value.get("runtime_value_kind") == "scalar"
     }
+    scalar_arguments.update(dict.fromkeys(dimensions, "int32"))
     if needs_device_dptr:
         scalar_arguments.update({name: "int64" for name in DEVICE_CONTEXT_HANDLES})
     typed_signature_arguments = [
         f"{name}: tl.constexpr" if needs_device_dptr and name == DEVICE_CONTEXT_MODE else name for name in signature
     ]
     typed_signature = ",\n    ".join(
-        f"{name}: {emit_triton_scalar_type(scalar_arguments[name])}" if name in scalar_arguments else typed_name
+        f"{name}: {emit_triton_scalar_type(scalar_arguments[name])}"
+        if name in scalar_arguments and name not in dimensions else typed_name
         for name, typed_name in zip(signature, typed_signature_arguments, strict=True)
     )
     external_names = {str(value["name"]) for value in root_binding["arguments"]}
@@ -415,7 +431,6 @@ def _project_entry_schedule(
     module,
     bindings,
     encoded_calls,
-    root_signature,
     generated_descriptor_specs,
     pool_function_arguments,
     cooperative,
@@ -424,6 +439,12 @@ def _project_entry_schedule(
     architecture,
     mesh,
 ):
+    if runtime_dimension_arguments(bindings[module.entry]):
+        bindings = {
+            name: {**binding, "signature": [*binding["signature"], *runtime_dimension_arguments(binding).values()]}
+            for name, binding in bindings.items()
+        }
+    root_signature = bindings[module.entry]["signature"]
     root_actuals = {str(name): str(name) for name in root_signature}
     root_storage = {str(name): (str(name), 0) for name in root_signature}
     source_schedule = services.build_pipeline_source_schedule(
@@ -555,6 +576,7 @@ def _project_kernel_calls(module, abi, services, bindings, function_names, platf
             function_name=name,
             owned_pool_origins=owned_origins.get(name),
             platform=platform,
+            runtime_dimensions=runtime_dimension_arguments(bindings[name]),
         )
         for name in function_names
     }
@@ -569,6 +591,7 @@ def _project_kernel_calls(module, abi, services, bindings, function_names, platf
                 function_name=name,
                 readonly_device_views=nvidia_readonly_plan.views,
                 platform=platform,
+                runtime_dimensions=runtime_dimension_arguments(bindings[name]),
                 owned_pool_origins=owned_origins.get(name),
             )
             for name in function_names

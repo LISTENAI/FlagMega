@@ -43,6 +43,7 @@ from flagmega.ir.formats.block_formats import (
 from flagmega.ir.formats.block_formats import (
     q5_v4_geometry_supports_k as q5_v4_geometry_supports_k,
 )
+from flagmega.ir.schemas.decode_geometry import is_exact_single_token
 from flagmega.ir.schemas.launch_geometry import is_register_budget as is_register_budget
 
 
@@ -109,12 +110,6 @@ def _entry_item_id(event, function):
     return f"{function}.{event['loop_var']}" if event["kind"] == "loop" else str(event["call"])
 
 
-
-
-
-
-
-
 def native_gemv_task_geometry(
     encoding,
     rows,
@@ -135,12 +130,13 @@ def native_gemv_task_geometry(
         if (
             encoding == "Q6_K"
             and rows == 1
-            and serial_tile == 8
-            and width > 8
-            and width % 8 == 0
+            and serial_tile in (4, 8)
+            and width > serial_tile
+            and width % serial_tile == 0
             and prepared_warps in (2, 4, 8)
+            and serial_tile % prepared_warps == 0
         ):
-            return width // 8, prepared_warps
+            return width // serial_tile, prepared_warps
         return None
     if encoding not in ("Q8_0", "Q6_K", "Q5_K", "IQ4_XS") or rows != 1 or serial_tile != 16:
         return None
@@ -360,7 +356,7 @@ def _verify_whole_head_partition(request, selected, tasks, grid):
 
 
 def _verify_owner_local_task_writes(request, logical, selected, tasks, vectorized):
-    routers = [call for call in selected if call["family"] == "fp32_router_logits"]
+    routers = [call for call in selected if call["family"] == "fp32_router_logits" and call["variant"] == "row_k256_v1"]
     if routers and (
         len(selected) != 1
         or logical != [1, 1, 1]
@@ -433,6 +429,7 @@ def _verify_owner_local_task_writes(request, logical, selected, tasks, vectorize
             call["local_m"], width, call["k"], logical[0], shape_tuning=call.get("int8_shape_tuning", False),
             legacy_hc=request["num_warps"] == 1,
             reuse_rows=call["parameters"].get("int8_reuse_rows", False),
+            block_k=call.get("block_k", 128),
         ) if int8 else None
         nvfp4 = call.get("nvfp4_weight_only", False)
         if nvfp4:
@@ -861,6 +858,8 @@ def _fuse_structured_hc_epilogues(module, projected):
                         metadata["k_unroll"] = 2
                         geometry["num_warps"] = 8
                     pa = {**pa, **geometry}
+                elif int8 and ca["parameters"].get("int8_reuse_rows") and ca["k"] == 8192 and tile == 1:
+                    metadata["k_unroll"] = 2
                 programs[a] = _hc_epilogue_program(pa, ca, pb, cb, fused_down_gate=metadata)
                 gates[b] = (a, source, intermediate, outputs)
             else:
@@ -941,7 +940,7 @@ def _fuse_hc_collapse(
     tasks = width // tile_c
     geometry = {"grid": [tasks, 1, 1]}
     if quantized:
-        geometry["num_warps"] = 4
+        geometry["num_warps"] = 8
     pa = {**pa, **geometry, "tasks_per_owner": tasks}
     collapse_fields = ("norm", "result", "width", "hc_count", "stream_scale")
     if quantized:
@@ -1318,7 +1317,7 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
     if vectorized:
         from flagmega.ir import verify_buffer_plan
 
-        if module.metadata.get("tokens_per_call") != 1:
+        if not is_exact_single_token(module):
             raise CodegenError("Vectorized Q8_0 requires batch-one decode.")
         buffer_plan = verify_buffer_plan(module)
     vectorized_set = set(vectorized)
@@ -1405,7 +1404,9 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
             completion_elisions,
         )
     _verify_program_stream_channels(streams, program_ancestors, raw, device_channels, seen_vectorized, vectorized)
-    programs, launches = _expand_phased_programs(programs, streams, module, launches)
+    programs, launches = _expand_phased_programs(
+        programs, streams, module, launches, descriptor.get("target_architecture"),
+    )
     if module.metadata.get("sm120_ordinary_decode"):
         tile_convolution = not module.metadata.get("untiled_gdn_convolution", False)
         tiled = [_tile_decode_elementwise(program, launch, tile_gdn_convolution=tile_convolution)
@@ -1705,6 +1706,13 @@ def _build_program_launch(
     _q8_program_options(list(selected.values()), launch)
     if contiguous_gdn:
         launch["compile_options"] = {"num_stages": contiguous_gdn["num_stages"]}
+    stages = {
+        call["parameters"]["num_stages"] for call in selected.values()
+        if call.get("facts", {}).get("independent_prefill") and "num_stages" in call["parameters"]
+    }
+    if stages:
+        (stage_count,) = stages
+        launch["compile_options"] = {"num_stages": stage_count}
     return launch
 
 
@@ -1801,7 +1809,7 @@ def _emit_program_definition(
 
 
 
-def _expand_phased_programs(programs, streams, module, launches):
+def _expand_phased_programs(programs, streams, module, launches, architecture):
     from flagmega.codegen.triton.renderers.matmul.platforms.nvidia.sm90.pdl_gemv import (
         expand_rms_lm_head_argmax_phases,
     )
@@ -1813,8 +1821,10 @@ def _expand_phased_programs(programs, streams, module, launches):
     overlap_hits = module.metadata.get("sm120_nvfp4_overlap_hits") is True
     if any(_is_phased_greedy_sample(program) or any(
             call.get("phased_whole_head") or call.get("phased_qsa") or call.get("int8_plane_screen")
+            or call.get("pooled_prefill") or call.get("pooled_decode")
             or call.get("ascend_split_k_vocab")
             or call.get("routed_partials")
+            or call.get("grouped_phases")
             or call.get("swiglu_split_k")
             or call.get("gdn_split_v")
              or call.get("family") == "sm90_pdl_gemv"
@@ -1829,6 +1839,7 @@ def _expand_phased_programs(programs, streams, module, launches):
         if streams is not None or "kernel_program_execution" not in module.metadata:
             raise CodegenError("Phased kernels require serial structured program execution.")
         from flagmega.codegen.triton.renderers.moe.routed import expert_cache_phases
+        from flagmega.codegen.triton.renderers.moe.routed_grouped import expand_grouped
 
         expanded = [
             phase
@@ -1847,10 +1858,123 @@ def _expand_phased_programs(programs, streams, module, launches):
                 module.metadata.get("sm120_nvfp4_overlap_gather") is True,
                 overlap_hits, module.metadata.get("nvfp4_dynamic_slots"), "nvfp4_cache_victims" in module.metadata,
                 module.metadata.get("sm120_decode_tuning"))
-            for phase in expand_rms_lm_head_argmax_phases(cache_program, cache_launch)
+            for grouped_program, grouped_launch in expand_grouped(cache_program, cache_launch)
+            for phase in expand_rms_lm_head_argmax_phases(grouped_program, grouped_launch)
         ]
         programs, launches = (list(values) for values in zip(*expanded, strict=True))
+    if any(call.get("prefill_cache_update") for program in programs for call in program["render_calls"]):
+        if streams is not None:
+            raise CodegenError("Prefill cache update phases require ordered program launches.")
+        expanded = [
+            phase for program, launch in zip(programs, launches, strict=True)
+            for phase in _expand_prefill_cache_update(program, launch)
+        ]
+        programs, launches = (list(values) for values in zip(*expanded, strict=True))
+    if any(call.get("has_union_sparse") for program in programs for call in program["render_calls"]):
+        from flagmega.codegen.triton.renderers.attention.phased_qsa import expand_sm120_paged_flash
+
+        if streams is not None:
+            raise CodegenError("SM120 sparse union flash attention requires ordered program launches.")
+        expanded = [
+            phase for program, launch in zip(programs, launches, strict=True)
+            for phase in expand_sm120_paged_flash(program, launch)
+        ]
+        programs, launches = (list(values) for values in zip(*expanded, strict=True))
+    if any(call.get("variant") == "sm120_chunked_wy" for program in programs
+           for call in program["render_calls"]):
+        if streams is not None:
+            raise CodegenError("SM120 chunked WY requires ordered program launches.")
+        expanded = [
+            phase for program, launch in zip(programs, launches, strict=True)
+            for phase in _expand_sm120_wy(program, launch)
+        ]
+        programs, launches = (list(values) for values in zip(*expanded, strict=True))
+    if any(call.get("prefill_recipe")
+           for program in programs for call in program["render_calls"]):
+        if streams is not None:
+            raise CodegenError("SM120 prefill projections require ordered program launches.")
+        expanded = [
+            phase for program, launch in zip(programs, launches, strict=True)
+            for phase in _expand_sm120_prefill_projection(program, launch)
+        ]
+        programs, launches = (list(values) for values in zip(*expanded, strict=True))
+    if architecture == "sm120" and "kernel_program_execution" in module.metadata:
+        tiled = [_tile_prefill_slice(program, launch) for program, launch in zip(programs, launches, strict=True)]
+        programs, launches = (list(values) for values in zip(*tiled, strict=True))
     return programs, launches
+
+
+def _tile_prefill_slice(program, launch):
+    from flagmega.abi.programs.prefill_projection import prefill_slice_recipe
+
+    calls = program["render_calls"]
+    if (len(calls) != 1 or calls[0]["family"] != "slice" or not calls[0].get("tile_task")
+            or len(program["entry_events"]) != 1 or program["device_functions"]
+            or program["pipeline_schedule"] is not None or launch["requires_grid_wide_sync"]):
+        return program, launch
+    recipe = prefill_slice_recipe(launch.get("launch_recipe"))
+    if recipe is None:
+        return program, launch
+    geometry = {"grid": list(recipe.grid_upper_bound)}
+    return ({**program, **geometry, "render_calls": [{**calls[0], "tile": recipe.tile_size}]},
+            {**launch, **geometry, "launch_recipe": recipe.to_data()})
+
+
+def _expand_sm120_wy(program, launch):
+    from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+    calls = program["render_calls"]
+    if not any(call.get("variant") == "sm120_chunked_wy" for call in calls):
+        yield program, launch
+        return
+    if (len(calls) != 1 or len(program["entry_events"]) != 1 or program["device_functions"]
+            or program["pipeline_schedule"] is not None or launch["requires_grid_wide_sync"]):
+        raise CodegenError("SM120 chunked WY requires one isolated recurrent call.")
+    call, = calls
+    parent = program["symbol"]
+    chunk_recipe = TaskLaunchRecipe.from_data(call["parameters"]["wy_chunk_recipe"])
+    update_tasks = 32 * (128 // call["value_tile"])
+    for phase, symbol in (("prepare", f"{parent}_prepare"), ("update", parent), ("finish", f"{parent}_finish")):
+        grid = (update_tasks, 1, 1) if phase == "update" else chunk_recipe.grid_upper_bound
+        geometry = {"symbol": symbol, "grid": list(grid)}
+        phase_launch = {**launch, **geometry}
+        phase_launch.pop("launch_recipe", None)
+        phase_launch.pop("task_owner_partition", None)
+        if phase != "update":
+            phase_launch["launch_recipe"] = chunk_recipe.to_data()
+        yield ({**program, **geometry, "phased_parent": parent,
+                "render_calls": [{**call, "wy_phase": phase}]}, phase_launch)
+
+
+def _expand_sm120_prefill_projection(program, launch):
+    from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+    calls = program["render_calls"]
+    if not any(call.get("prefill_recipe") for call in calls):
+        yield program, launch
+        return
+    if (len(calls) != 1 or len(program["entry_events"]) != 1 or program["device_functions"]
+            or program["pipeline_schedule"] is not None or launch["requires_grid_wide_sync"]
+            or "launch_recipe" not in launch):
+        raise CodegenError("SM120 prefill projection requires an isolated kernel.")
+    call, = calls
+    parent = program["symbol"]
+    for tasks_key, flag_key in (("q6_k_unpack_tasks", "q6_k_unpack"), ("hc8_unpack_tasks", "hc8_unpack")):
+        if tasks := call.get(tasks_key):
+            geometry = {"symbol": f"{parent}_unpack", "grid": [tasks, 1, 1], "num_warps": 8}
+            unpack = {**launch, **geometry}
+            del unpack["launch_recipe"]
+            unpack.pop("task_owner_partition", None)
+            yield ({**program, **geometry, "phased_parent": parent,
+                    "render_calls": [{**call, flag_key: True}]}, unpack)
+            break
+    recipe = TaskLaunchRecipe.from_data(call["prefill_recipe"])
+    geometry = {"grid": list(recipe.grid_upper_bound)}
+    if call.get("q6_k_affine") or (
+        call.get("weight_encoding") == "Q6_K" and tuple(call.get("prefill_tile", ())) == (64, 128, 64)
+    ):
+        geometry["num_warps"] = 8
+    yield {**program, **geometry}, {**launch, **geometry, "launch_recipe": recipe.to_data()}
 
 
 def _reuse_screened_candidates(programs, launches):
@@ -1870,7 +1994,7 @@ def _reuse_screened_candidates(programs, launches):
             continue
         head, = producer_calls
         sample, = consumer_calls
-        if (head.get("screen_phase") != "refine" or sample["family"] != "greedy_sample"
+        if (head.get("screen_phase") not in ("refine", "refine3") or sample["family"] != "greedy_sample"
                 or sample["variant"] != "distributed_argmax" or not sample["single_owner"]
                 or len(consumer["entry_events"]) != 1 or consumer["device_functions"]
                 or consumer["pipeline_schedule"] is not None or launches[index]["requires_grid_wide_sync"]
@@ -1946,29 +2070,30 @@ def _expand_int8_head_phases(program, launch, cascade=False):
             or launch.get("program_kind") != "ordinary" or "launch_recipe" in launch):
         raise CodegenError("INT8 head screening requires one isolated ordinary projection.")
     call, = calls
-    parent = program["symbol"]
-    n = call["local_n_capacity"]
-    tighten_ctas = 256
-    compact_ctas = -(-n // 1024)
-    seeded = cascade == "seeded"
-    if seeded:
+    parent, n = program["symbol"], call["local_n_capacity"]
+    dp4a3 = call.get("int8_plane_screen_layout") == "dp4a_3_3_2"
+    tighten_ctas, compact_ctas, seeded = (128 if dp4a3 else 256), -(-n // 1024), cascade == "seeded"
+    if dp4a3 and seeded:
         phases = (
-            ("screen", n // 8, 2), ("select_seeds", compact_ctas, 4),
-            ("seed", -(-compact_ctas // 8), 2), ("threshold", 1, 1),
-            ("compact", compact_ctas, 4), ("tighten", tighten_ctas, 2),
+            ("prep_x", 1, 2), ("screen3", n // 8, 8), ("select_seeds", compact_ctas, 4),
+            ("seed3", -(-compact_ctas // 8), 8), ("threshold", 1, 1), ("compact", compact_ctas, 4),
+            ("tighten6", tighten_ctas, 8), ("tightened_threshold", 1, 4), ("compact_final", compact_ctas, 4),
+            ("refine3", 32, 8),
+        )
+    elif seeded:
+        phases = (
+            ("screen", n // 8, 2), ("select_seeds", compact_ctas, 4), ("seed", -(-compact_ctas // 8), 2),
+            ("threshold", 1, 1), ("compact", compact_ctas, 4), ("tighten", tighten_ctas, 2),
             ("tightened_threshold", 1, 4), ("compact_final", compact_ctas, 4), ("refine", 64, 2),
         )
     else:
+        tail = (("tighten", tighten_ctas, 2), ("tightened_threshold", 1, 4), ("refine", 256, 2))
         phases = (
             ("screen", n // 8, 2), ("max", call["screen_partial_size"], 4),
-            ("threshold", 1, 1), ("compact", compact_ctas, 4),
+            ("threshold", 1, 1), ("compact", compact_ctas, 4), *(tail if cascade else (("refine", 64, 2),)),
         )
-    if cascade and not seeded:
-        phases += (("tighten", tighten_ctas, 2), ("tightened_threshold", 1, 4), ("refine", 256, 2))
-    elif not cascade:
-        phases += (("refine", 64, 2),)
     for phase, grid, warps in phases:
-        symbol = parent if phase == "screen" else f"{parent}_{phase}"
+        symbol = parent if phase in ("screen", "screen3") else f"{parent}_{phase}"
         geometry = {"symbol": symbol, "grid": [grid, 1, 1], "num_warps": warps}
         phase_launch = {**launch, **geometry}
         phase_launch.pop("task_owner_partition", None)
@@ -1976,7 +2101,7 @@ def _expand_int8_head_phases(program, launch, cascade=False):
                 "render_calls": [{**call, "screen_phase": phase,
                                   **({"screen_tighten_ctas": tighten_ctas} if cascade else {}),
                                   **({"screen_seed_count": compact_ctas} if seeded else {}),
-                                  "screen_refine_ctas": grid if phase == "refine" else 0}]}, phase_launch)
+                                  "screen_refine_ctas": grid if phase in ("refine", "refine3") else 0}]}, phase_launch)
 
 
 def _expand_routed_bank_phases(program, launch):
@@ -2140,8 +2265,42 @@ def _expand_greedy_sample_phases(program, launch):
     )
 
 
+def _expand_prefill_cache_update(program, launch):
+    calls = program["render_calls"]
+    if not any(call.get("prefill_cache_update") for call in calls):
+        yield program, launch
+        return
+    if (len(calls) != 1 or len(program["entry_events"]) != 1 or program["device_functions"]
+            or program["pipeline_schedule"] is not None or launch["requires_grid_wide_sync"]
+            or "launch_recipe" not in launch):
+        raise CodegenError("SM120 prefill cache update requires one isolated task launch.")
+    (call,) = calls
+    parent = program["symbol"]
+    metadata = {"symbol": f"{parent}_metadata", "grid": [1, 1, 1]}
+    metadata_launch = {**launch, **metadata}
+    del metadata_launch["launch_recipe"]
+    yield (
+        {**program, **metadata, "phased_parent": parent, "render_calls": [{**call, "cache_metadata_phase": True}]},
+        metadata_launch,
+    )
+    yield program, launch
+    if call.get("pooled_ratio"):
+        tail = {"symbol": f"{parent}_tail", "grid": [1, 1, 1]}
+        tail_launch = {**launch, **tail}
+        del tail_launch["launch_recipe"]
+        yield (
+            {**program, **tail, "phased_parent": parent, "render_calls": [{**call, "cache_tail_phase": True}]},
+            tail_launch,
+        )
+
+
 def _expand_qsa_phases(program, launch):
     calls = program["render_calls"]
+    if any(call.get("pooled_prefill") or call.get("pooled_decode") for call in calls):
+        from flagmega.codegen.triton.renderers.attention.phased_qsa import expand_pooled_qsa_phases
+
+        yield from expand_pooled_qsa_phases(program, launch)
+        return
     if not any(call.get("phased_qsa") for call in calls):
         yield program, launch
         return

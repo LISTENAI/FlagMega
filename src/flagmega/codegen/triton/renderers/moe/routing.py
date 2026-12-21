@@ -85,7 +85,10 @@ def routing_call(raw):
     coordinates = list(domain["coordinates"])
     coordinates[axis] = "_fm_selected_offsets"
     return {
-        **domain, **router, "k": attrs["k"], "scoring": attrs["scoring"], "normalize": attrs["normalize"],
+        **domain, **router,
+        **({"row_task": True} if "task_mapping" in raw["parameters"]
+           and raw["variant"] == "local" and source["abi"].get("active_shape_data") else {}),
+        "k": attrs["k"], "scoring": attrs["scoring"], "normalize": attrs["normalize"],
         "scaling": repr(float(attrs["scaling"])),
         "arithmetic": attrs["arithmetic"],
         "score_groups": domain["tile"] // 8,

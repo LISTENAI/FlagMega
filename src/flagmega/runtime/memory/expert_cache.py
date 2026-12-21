@@ -3,8 +3,9 @@
 """Layout of the runtime-only suffix of an NVFP4 expert offset table."""
 
 import struct
+from pathlib import Path
 
-from flagmega.errors import ArtifactError
+from flagmega.errors import ArtifactError, RuntimeContractError
 
 MAX_SLOTS = 256
 REFERENCE_WORDS = MAX_SLOTS // 64
@@ -47,8 +48,421 @@ def extend_resident_experts(layout, tables, layers):
     return dict(layer_desc=bytes(descriptors), expert_offsets=bytes(offsets)), resident_end, resident_ranges, promotions
 
 
+def _profile_ranks(path, num_layers, num_experts):
+    """Return {(layer, expert): rank} (0 = hottest) from a v1 expert profile, or None."""
+    if not path:
+        return None
+    target = Path(path)
+    if not target.is_file():
+        return None
+    raw = target.read_bytes()
+    header = struct.Struct("<5I")
+    record = struct.Struct("<HH")
+    if len(raw) < header.size:
+        return None
+    version, layers, experts, slots, entries = header.unpack_from(raw)
+    if (version, layers, experts, slots) != (1, num_layers, num_experts, num_layers * num_experts):
+        return None
+    end = header.size + entries * record.size
+    if len(raw) < end:
+        return None
+    return {pair: rank for rank, pair in enumerate(record.iter_unpack(memoryview(raw)[header.size:end]))}
+
+
+def _ordered_coldest_eligible(layout, descriptors, layer_resident, protected, profile_path):
+    """Return eligible (layer, expert, old_abs_off) sorted globally coldest-first."""
+    ranks = _profile_ranks(profile_path, layout.num_layers, layout.num_experts)
+    per_layer = []
+    for layer in range(layout.num_layers):
+        old_res_base = descriptors[layer][2]
+        eligible = [
+            (layer, exp, old_res_base + off)
+            for off, exp in layer_resident[layer]
+            if exp not in protected[layer]
+        ]
+        max_take = max(0, len(layer_resident[layer]) - max(layout.top_k, len(protected[layer])))
+        if ranks is not None:
+            eligible.sort(key=lambda item: ranks.get((item[0], item[1]), 1 << 30), reverse=True)
+        else:
+            eligible.reverse()
+        per_layer.append(eligible[:max_take])
+    if ranks is not None:
+        ordered = [item for bucket in per_layer for item in bucket]
+        ordered.sort(key=lambda item: ranks.get((item[0], item[1]), 1 << 30), reverse=True)
+        return ordered
+    ordered = []
+    max_depth = max((len(bucket) for bucket in per_layer), default=0)
+    for depth in range(max_depth):
+        for layer in range(layout.num_layers - 1, -1, -1):
+            if depth < len(per_layer[layer]):
+                ordered.append(per_layer[layer][depth])
+    return ordered
+
+
+def _select_promoted_cold_experts(layout, descriptors, pairs, promote_slots, profile_path):
+    """Select up to promote_slots hottest cold experts grouped by layer."""
+    promoted_by_layer = [[] for _ in range(layout.num_layers)]
+    if promote_slots <= 0:
+        return promoted_by_layer
+    slot_bytes = layout.slot_bytes
+    ranks = _profile_ranks(profile_path, layout.num_layers, layout.num_experts)
+    cold_candidates = []
+    for layer in range(layout.num_layers):
+        start = layer * layout.num_experts
+        cold_base, cold_size = descriptors[layer][4:6]
+        for exp, (res_off, cold_off) in enumerate(pairs[start:start + layout.num_experts]):
+            if res_off < 0 and 0 <= cold_off <= cold_size - slot_bytes and cold_off % slot_bytes == 0:
+                cold_candidates.append((layer, exp, cold_base + cold_off, cold_off))
+    if ranks is not None:
+        cold_candidates.sort(key=lambda item: ranks.get((item[0], item[1]), 1 << 30))
+    for layer, exp, cold_abs, cold_off in cold_candidates[:int(promote_slots)]:
+        promoted_by_layer[layer].append((exp, cold_abs, cold_off))
+    return promoted_by_layer
+
+
+def repack_resident_for_kv_borrowing(
+    layout,
+    tables,
+    *,
+    trim_slots,
+    reclaim_slots,
+    cold_bytes,
+    promote_slots=0,
+    dynamic_slots=None,
+    victim_layers=None,
+    profile_path=None,
+):
+    """Repack resident experts into [hot core | reclaimable tail] + pinned shadows."""
+    slot_bytes = layout.slot_bytes
+    layer_record = struct.Struct("<18q")
+    expert_record = struct.Struct("<2q")
+    descriptors = [list(rec) for rec in layer_record.iter_unpack(tables["layer_desc"])]
+    pairs = list(expert_record.iter_unpack(tables["expert_offsets"]))
+
+    protected = [set() for _ in range(layout.num_layers)]
+    layer_resident = []
+    for layer in range(layout.num_layers):
+        start = layer * layout.num_experts
+        res = sorted((off, exp) for exp, (off, _) in enumerate(pairs[start:start + layout.num_experts]) if off >= 0)
+        layer_resident.append(res)
+        if victim_layers is not None:
+            protected[layer] = set(victim_layers[layer])
+        elif dynamic_slots:
+            count = min(dynamic_slots, len(res))
+            if count >= layout.top_k and len(res) < layout.num_experts:
+                protected[layer] = {exp for _, exp in res[len(res) - count:]}
+
+    promoted_by_layer = _select_promoted_cold_experts(
+        layout, descriptors, pairs, promote_slots if trim_slots <= 0 else 0, profile_path,
+    )
+
+    ordered_coldest = _ordered_coldest_eligible(layout, descriptors, layer_resident, protected, profile_path)
+    take_trim = min(max(0, int(trim_slots)), len(ordered_coldest))
+    trimmed_list = ordered_coldest[:take_trim]
+    remaining_eligible = ordered_coldest[take_trim:]
+    take_reclaim = min(max(0, int(reclaim_slots)), len(remaining_eligible))
+    reclaim_list = list(reversed(remaining_eligible[:take_reclaim]))
+
+    trimmed_set = {(layer, exp) for layer, exp, _ in trimmed_list}
+    reclaim_set = {(layer, exp) for layer, exp, _ in reclaim_list}
+
+    new_pairs = list(pairs)
+    resident_ranges = []
+    promotions = []
+    trimmed_copies = []
+    reclaim_shadows = []
+    reclaim_plan = []
+    shadow_cursor = cold_bytes
+
+    # 1. Pack hot core per layer at [0 .. core_bytes), including promoted hot cold experts.
+    core_cursor = 0
+    for layer in range(layout.num_layers):
+        old_res_base = descriptors[layer][2]
+        start = layer * layout.num_experts
+        layer_new_base = core_cursor
+        layer_new_size = 0
+        for off, exp in layer_resident[layer]:
+            if (layer, exp) in trimmed_set or (layer, exp) in reclaim_set:
+                continue
+            src_abs = old_res_base + off
+            dst_abs = layer_new_base + layer_new_size
+            resident_ranges.append((src_abs, dst_abs, slot_bytes))
+            _, cold_off = pairs[start + exp]
+            new_pairs[start + exp] = (layer_new_size, cold_off)
+            layer_new_size += slot_bytes
+        for exp, cold_abs, cold_off in promoted_by_layer[layer]:
+            dst_abs = layer_new_base + layer_new_size
+            promotions.append((cold_abs, dst_abs))
+            new_pairs[start + exp] = (layer_new_size, cold_off)
+            layer_new_size += slot_bytes
+        descriptors[layer][2] = layer_new_base
+        descriptors[layer][3] = layer_new_size
+        core_cursor += layer_new_size
+
+    # 2. Demote trimmed slots directly into pinned host shadow arena (not on GPU).
+    for layer, exp, src_abs in trimmed_list:
+        start = layer * layout.num_experts
+        cold_base = descriptors[layer][4]
+        _, existing_cold = pairs[start + exp]
+        if existing_cold >= 0:
+            new_pairs[start + exp] = (-1, existing_cold)
+        else:
+            trimmed_copies.append((src_abs, shadow_cursor))
+            new_pairs[start + exp] = (-1, shadow_cursor - cold_base)
+            shadow_cursor += slot_bytes
+
+    # 3. Pack reclaimable tail contiguously at [core_cursor .. new_resident_bytes) + shadow in pinned RAM.
+    tail_cursor = core_cursor
+    for layer, exp, src_abs in reclaim_list:
+        start = layer * layout.num_experts
+        layer_new_base = descriptors[layer][2]
+        cold_base = descriptors[layer][4]
+        dst_abs = tail_cursor
+        res_off = dst_abs - layer_new_base
+        resident_ranges.append((src_abs, dst_abs, slot_bytes))
+        _, existing_cold = pairs[start + exp]
+        if existing_cold >= 0:
+            shadow_off = cold_base + existing_cold
+            new_pairs[start + exp] = (res_off, existing_cold)
+        else:
+            shadow_off = shadow_cursor
+            reclaim_shadows.append((dst_abs, shadow_off))
+            new_pairs[start + exp] = (res_off, shadow_off - cold_base)
+            shadow_cursor += slot_bytes
+        reclaim_plan.append((dst_abs, layer, exp, res_off, shadow_off))
+        tail_cursor += slot_bytes
+
+    # Coalesce contiguous source->dest ranges sorted by src_abs for streaming load.
+    resident_ranges.sort()
+    coalesced = []
+    for src, dst, length in resident_ranges:
+        if coalesced and coalesced[-1][0] + coalesced[-1][2] == src and coalesced[-1][1] + coalesced[-1][2] == dst:
+            coalesced[-1] = (coalesced[-1][0], coalesced[-1][1], coalesced[-1][2] + length)
+        else:
+            coalesced.append((src, dst, length))
+
+    new_tables = {
+        "layer_desc": b"".join(layer_record.pack(*rec) for rec in descriptors),
+        "expert_offsets": b"".join(expert_record.pack(*pair) for pair in new_pairs),
+    }
+    return {
+        "tables": new_tables,
+        "resident_bytes": tail_cursor,
+        "core_bytes": core_cursor,
+        "resident_ranges": coalesced,
+        "promotions": promotions,
+        "trimmed_copies": sorted(trimmed_copies),
+        "reclaim_shadows": sorted(reclaim_shadows),
+        "reclaim_plan": reclaim_plan,
+        "next_shadow_offset": shadow_cursor,
+    }
+
+
+def _coalesced_shadow_runs(entries, slot_bytes: int):
+    """Merge contiguous (dst_abs, shadow_off) tail slots into bulk H2D spans."""
+    runs = []
+    for dst_abs, _layer, _expert, _res_off, shadow_off in entries:
+        if runs and runs[-1][0] + runs[-1][2] == dst_abs and runs[-1][1] + runs[-1][2] == shadow_off:
+            runs[-1] = (runs[-1][0], runs[-1][1], runs[-1][2] + slot_bytes)
+        else:
+            runs.append((dst_abs, shadow_off, slot_bytes))
+    return runs
+
+
+class TailBorrowController:
+    """Borrow tail VRAM from resident_base for long-context KV and prefill scratch."""
+
+    def __init__(self, resident_tensor, expert_offsets_tensor, mapping, slot_bytes, reclaim_plan):
+        self._resident = resident_tensor
+        self._offsets = expert_offsets_tensor
+        self._mapping = mapping
+        self._slot_bytes = int(slot_bytes)
+        self._plan = tuple(reclaim_plan)
+        self._total_bytes = int(resident_tensor.numel())
+        self._kv_slots = 0
+        self._ws_slots = 0
+        self._ws_restore_range: tuple[int, int] | None = None
+        self._restore_stream = None
+        self._restore_event = None
+
+    @property
+    def max_borrow_bytes(self) -> int:
+        return len(self._plan) * self._slot_bytes
+
+    @property
+    def active_borrowed_slots(self) -> int:
+        return self._kv_slots + self._ws_slots
+
+    def owns_tensor(self, tensor) -> bool:
+        if tensor is None or not tensor.is_cuda:
+            return False
+        base = self._resident.data_ptr()
+        ptr = tensor.data_ptr()
+        return base <= ptr < base + self._total_bytes
+
+    def placeholder_workspace(self, workspace_nbytes: int):
+        """Return the fixed, aligned tail view at the start of the reclaimable zone."""
+        ws_slots = (workspace_nbytes + self._slot_bytes - 1) // self._slot_bytes
+        if ws_slots > len(self._plan):
+            raise RuntimeContractError(
+                f"Prefill workspace ({workspace_nbytes} B) exceeds reclaimable tail capacity "
+                f"({self.max_borrow_bytes} B)."
+            )
+        start = self._plan[0][0]
+        return self._resident.narrow(0, start, workspace_nbytes)
+
+    def _evict_range(self, start: int, end: int) -> None:
+        if start >= end:
+            return
+        import torch
+
+        device = self._offsets.device
+        layers = torch.tensor([self._plan[k][1] for k in range(start, end)], dtype=torch.int64, device=device)
+        experts = torch.tensor([self._plan[k][2] for k in range(start, end)], dtype=torch.int64, device=device)
+        expected = torch.tensor([self._plan[k][3] for k in range(start, end)], dtype=torch.int64, device=device)
+        current = self._offsets[layers, experts, 0]
+        # Only evict experts still residing at their tail slot (not promoted into a dynamic core slot).
+        self._offsets[layers, experts, 0] = torch.where(current == expected, -1, current)
+
+    def _reattach_range(self, start: int, end: int) -> None:
+        if start >= end:
+            return
+        import torch
+
+        device = self._offsets.device
+        layers = torch.tensor([self._plan[k][1] for k in range(start, end)], dtype=torch.int64, device=device)
+        experts = torch.tensor([self._plan[k][2] for k in range(start, end)], dtype=torch.int64, device=device)
+        res_offs = torch.tensor([self._plan[k][3] for k in range(start, end)], dtype=torch.int64, device=device)
+        current = self._offsets[layers, experts, 0]
+        # Only re-attach experts that are still cold (preserve any promoted into dynamic core slots).
+        self._offsets[layers, experts, 0] = torch.where(current < 0, res_offs, current)
+
+    def _copy_range_async(self, start: int, end: int) -> None:
+        if start >= end:
+            return
+        import torch
+
+        for dst_abs, shadow_off, nbytes in _coalesced_shadow_runs(self._plan[start:end], self._slot_bytes):
+            host_view = torch.frombuffer(self._mapping.view(shadow_off, nbytes), dtype=torch.uint8)
+            self._resident.narrow(0, dst_abs, nbytes).copy_(host_view, non_blocking=True)
+
+    def borrow(self, paged_nbytes: int, index_nbytes: int):
+        """Evict only the coldest tail slots needed for KV and return non-overlapping byte views."""
+        paged_aligned = -(-paged_nbytes // 256) * 256
+        index_aligned = -(-index_nbytes // 256) * 256
+        need_bytes = paged_aligned + index_aligned
+        need_slots = (need_bytes + self._slot_bytes - 1) // self._slot_bytes
+        ws_occupied = max(
+            self._ws_slots,
+            self._ws_restore_range[1] if self._ws_restore_range is not None else 0,
+        )
+        if need_slots + ws_occupied > len(self._plan):
+            if self._ws_restore_range is not None:
+                self.finish_workspace_restore()
+                ws_occupied = self._ws_slots
+            if need_slots + ws_occupied > len(self._plan):
+                raise RuntimeContractError(
+                    f"Requested {need_bytes} KV borrow bytes ({need_slots} slots), "
+                    f"but only {len(self._plan) - ws_occupied} reclaimable slots are available."
+                )
+        if need_slots > self._kv_slots:
+            total = len(self._plan)
+            self._evict_range(total - need_slots, total - self._kv_slots)
+            self._kv_slots = need_slots
+        region_start = self._total_bytes - need_slots * self._slot_bytes
+        return (
+            self._resident.narrow(0, region_start, paged_nbytes),
+            self._resident.narrow(0, region_start + paged_aligned, index_nbytes),
+        )
+
+    def borrow_workspace(self, workspace_nbytes: int):
+        """Borrow the fixed low-end tail slots for one prefill invocation."""
+        self.finish_workspace_restore()
+        ws_slots = (workspace_nbytes + self._slot_bytes - 1) // self._slot_bytes
+        if self._kv_slots + ws_slots > len(self._plan):
+            raise RuntimeContractError(
+                f"Requested {workspace_nbytes} prefill workspace bytes ({ws_slots} slots) beside "
+                f"{self._kv_slots} KV slots, exceeding {len(self._plan)} reclaimable slots."
+            )
+        if ws_slots > self._ws_slots:
+            self._evict_range(self._ws_slots, ws_slots)
+            self._ws_slots = ws_slots
+        return self._resident.narrow(0, self._plan[0][0], workspace_nbytes)
+
+    def release_workspace_async(self, *, wait_stream=None) -> None:
+        """Start restoring borrowed prefill workspace slots asynchronously in the background."""
+        if not self._ws_slots:
+            return
+        import torch
+
+        end = self._ws_slots
+        self._ws_slots = 0
+        device = self._offsets.device
+        if self._restore_stream is None:
+            self._restore_stream = torch.cuda.Stream(device=device)
+            self._restore_event = torch.cuda.Event()
+        if wait_stream is not None:
+            self._restore_stream.wait_stream(wait_stream)
+        with torch.cuda.stream(self._restore_stream):
+            self._copy_range_async(0, end)
+            self._restore_event.record(self._restore_stream)
+        self._ws_restore_range = (0, end)
+
+    def poll_workspace_restore(self, *, stream=None) -> bool:
+        """Re-attach restored workspace experts once the background DMA completes."""
+        if self._ws_restore_range is None:
+            return False
+        if not self._restore_event.query():
+            return False
+        start, end = self._ws_restore_range
+        self._ws_restore_range = None
+        if stream is not None:
+            import torch
+
+            with torch.cuda.stream(stream):
+                self._reattach_range(start, end)
+        else:
+            self._reattach_range(start, end)
+        return True
+
+    def finish_workspace_restore(self, *, stream=None) -> None:
+        """Wait for any in-flight background workspace restore and re-attach experts."""
+        if self._ws_restore_range is None:
+            return
+        start, end = self._ws_restore_range
+        self._ws_restore_range = None
+        if stream is not None:
+            import torch
+
+            stream.wait_event(self._restore_event)
+            with torch.cuda.stream(stream):
+                self._reattach_range(start, end)
+        else:
+            self._restore_event.synchronize()
+            self._reattach_range(start, end)
+
+    def restore_all(self) -> None:
+        """Restore all evicted tail slots from pinned host RAM back into resident_base."""
+        self.finish_workspace_restore()
+        total = len(self._plan)
+        if self._kv_slots <= 0 and self._ws_slots <= 0:
+            return
+        import torch
+
+        if self._ws_slots > 0:
+            self._copy_range_async(0, self._ws_slots)
+            self._reattach_range(0, self._ws_slots)
+            self._ws_slots = 0
+        if self._kv_slots > 0:
+            start = total - self._kv_slots
+            self._copy_range_async(start, total)
+            self._reattach_range(start, total)
+            self._kv_slots = 0
+        torch.cuda.synchronize(self._offsets.device)
+
+
 def cache_tables(layout, offsets, resident_address, cold_bytes, *, extended_descriptors=None, dynamic_slots=None,
-                 victim_layers=None):
+                 victim_layers=None, shadow_base=None):
     """Return the amended table, metadata, and resident-to-host shadow copies.
 
     Offsets in the prefix use the corresponding per-layer descriptors.
@@ -62,28 +476,33 @@ def cache_tables(layout, offsets, resident_address, cold_bytes, *, extended_desc
     metadata = [resident_address]
     copies = []
     resident_base = cold_base = 0
-    shadow_base = cold_bytes
+    shadow_base = cold_bytes if shadow_base is None else shadow_base
     descriptors = tuple(struct.iter_unpack("<18q", extended_descriptors)) if extended_descriptors else ()
     for layer in range(layout.num_layers):
         start = layer * layout.num_experts
         resident = [(offset, expert) for expert, (offset, _) in
                     enumerate(pairs[start:start + layout.num_experts]) if offset >= 0]
         resident.sort()
+        layer_res_size = None
         if descriptors:
-            resident_base, _, cold_base, _ = descriptors[layer][2:6]
+            resident_base, layer_res_size, cold_base, _ = descriptors[layer][2:6]
+        core_resident = (
+            [(offset, expert) for offset, expert in resident if offset < layer_res_size]
+            if layer_res_size is not None else resident
+        )
         if dynamic_slots is not None:
-            count = min(dynamic_slots, len(resident))
+            count = min(dynamic_slots, len(core_resident))
         elif descriptors:
-            count = min(16, len(resident))
+            count = min(16, len(core_resident))
         else:
-            count = min(128, len(resident) * 2 // 3)
+            count = min(128, len(core_resident) * 2 // 3)
         if count < layout.top_k or len(resident) == layout.num_experts:
             count = 0
-        dynamic = resident[len(resident) - count:]
+        dynamic = core_resident[len(core_resident) - count:]
         if victim_layers is not None:
             victims = victim_layers[layer]
-            by_expert = {expert: offset for offset, expert in resident}
-            if (len(victims) != min(dynamic_slots, len(resident))
+            by_expert = {expert: offset for offset, expert in core_resident}
+            if (len(victims) != min(dynamic_slots, len(core_resident))
                     or len(set(victims)) != len(victims)
                     or any(type(expert) is not int or expert not in by_expert for expert in victims)):
                 raise ArtifactError("Ranked expert victims must name the resident tail.")
@@ -104,3 +523,13 @@ def cache_tables(layout, offsets, resident_address, cold_bytes, *, extended_desc
         cold_base += (layout.num_experts - len(resident)) * layout.slot_bytes
     prefix = b"".join(struct.pack("<2q", *pair) for pair in pairs)
     return prefix + struct.pack(f"<{len(metadata)}q", *metadata), sorted(copies)
+
+
+def cold_slot_sources(layout, offsets, descriptors):
+    """Cache the backing slot of every expert that can be cold, including cache victims."""
+    pairs = iter(struct.iter_unpack("<2q", offsets[:layout.num_layers * layout.num_experts * 16]))
+    return tuple(
+        {expert: record[4] + cold for expert, (_, cold) in
+         enumerate(next(pairs) for _ in range(layout.num_experts)) if cold >= 0}
+        for record in struct.iter_unpack("<18q", descriptors)
+    )

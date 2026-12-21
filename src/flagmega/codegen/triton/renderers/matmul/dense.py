@@ -13,6 +13,7 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_storage_pointer,
 )
 from flagmega.codegen.triton.renderers.common import (
+    _active_prefix_size,
     _bounded_vector_tile,
     _buffer,
     _buffer_from_formals,
@@ -173,6 +174,7 @@ def _dense_matmul_core(raw) -> dict[str, object]:
         "local_k_capacity": source_domain["capacity"],
         "local_n_capacity": result_domain["capacity"],
         "local_m_capacity": local_m,
+        **({"active_m": _active_prefix_size(result_abi, -1)} if result_abi.get("active_shape_data") else {}),
         "source_active": source_domain["active"],
         "source_owner_active": source_domain["owner_active"],
         "source_active_extent": source_domain["physical_active_extent"],

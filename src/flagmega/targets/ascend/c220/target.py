@@ -52,11 +52,11 @@ class Ascend910Target(PyFttTarget):
         )
         return replace(module, nodes=nodes)
 
-    def propose_distribution(self, module):
-        return super().propose_distribution(self._ordinary_domains(module))
+    def propose_distribution(self, module, **options):
+        return super().propose_distribution(self._ordinary_domains(module), **options)
 
-    def auto_distribute(self, module):
-        return super().auto_distribute(self._ordinary_domains(module))
+    def auto_distribute(self, module, **options):
+        return super().auto_distribute(self._ordinary_domains(module), **options)
 
     def form_dsa_attention(self, module):
         from flagmega.passes.graph.attention.form_dsa_attention import form_dsa_attention_blocks

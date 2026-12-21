@@ -46,8 +46,9 @@ def {{ call.symbol }}({{ call.signature }}):
         _fm_paired = tl.gather(_fm_norm, _fm_partner, 0)
         _fm_paired = tl.where(_fm_dim < _fm_half, -_fm_paired, _fm_paired)
 {% endif %}
-        _fm_cos = tl.load({{ call.cos }} + _fm_head * {{ call.cos_head_stride }} + _fm_dim * {{ call.cos_dim_stride }}, _fm_rotary, 0)
-        _fm_sin = tl.load({{ call.sin }} + _fm_head * {{ call.sin_head_stride }} + _fm_dim * {{ call.sin_dim_stride }}, _fm_rotary, 0)
+{% set table_dim = "(_fm_dim % _fm_half)" if call.compact_table else "_fm_dim" %}
+        _fm_cos = tl.load({{ call.cos }} + _fm_head * {{ call.cos_head_stride }} + {{ table_dim }} * {{ call.cos_dim_stride }}, _fm_rotary, 0)
+        _fm_sin = tl.load({{ call.sin }} + _fm_head * {{ call.sin_head_stride }} + {{ table_dim }} * {{ call.sin_dim_stride }}, _fm_rotary, 0)
         _fm_res = tl.where(_fm_rotary, _fm_norm * _fm_cos.to(tl.float32) + _fm_paired * _fm_sin.to(tl.float32), _fm_norm)
 {% if call.rope_type != call.result_type and call.rope_type == "tl.bfloat16" %}
         _fm_res = _fm_res.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)

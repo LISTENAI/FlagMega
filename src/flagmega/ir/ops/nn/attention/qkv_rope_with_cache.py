@@ -142,6 +142,8 @@ class QKVRoPEWithCache(OpDefinition):
         cache_config = paged_attention_state_config_from_type(
             cls.state.type_of(inputs)
         )
+        if cache_config.is_ragged and not cache_config.is_singleton_ragged:
+            raise IRSchemaError("Ragged QKVRoPEWithCache requires one sequence and one token.")
         profile = attrs.get("norm_compute_profile", "default")
         if profile != "default":
             if cache_config.cache_dtype != DType.FLOAT16:

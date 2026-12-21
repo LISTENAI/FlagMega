@@ -5,6 +5,7 @@
 from collections import defaultdict
 from dataclasses import replace
 
+from flagmega.errors import IRSchemaError
 from flagmega.ir import DType, IRModule, Node, TensorType, get_definition, verify_module
 from flagmega.ir.core.graph_walk import function_nodes
 from flagmega.ir.types.axis import normalize_axis
@@ -76,7 +77,23 @@ def _renormalized(scores, users, nodes, protected, private_to):
     return None
 
 
-def form_dense_routing(module: IRModule) -> IRModule:
+def _prefill_router_projection(logits, nodes):
+    attrs = logits.attrs
+    if (logits.op != "math.matmul" or logits.type.rank != 2 or logits.type.shape[0].is_fixed
+            or attrs.get("transpose_a") or not attrs.get("transpose_b") or attrs.get("round_product")
+            or attrs.get("pre_ops") or attrs.get("post_ops") or attrs.get("reduction_order", "relaxed") != "relaxed"):
+        return logits
+    activation, weight = (nodes[value] for value in logits.inputs)
+    if weight.op == "tensors.cast" and weight.attrs["dtype"] == "float32" and not weight.attrs.get("post_ops"):
+        weight = nodes[weight.inputs[0]]
+    try:
+        projection = _call("nn.fp32_router_logits", logits.id, (activation, weight), metadata=logits.metadata)
+    except IRSchemaError:
+        return logits
+    return projection if projection.type == logits.type else logits
+
+
+def form_dense_routing(module: IRModule, *, prefill_router=False) -> IRModule:
     nodes = module.node_map
     protected = {value for fn in module.functions for value in (*fn.parameters, *fn.outputs)}
     users = defaultdict(list)
@@ -115,6 +132,8 @@ def form_dense_routing(module: IRModule) -> IRModule:
                           if len(scores) == 1 else None)
             original = nodes[softmax.inputs[0]]
             logits = _recover_projection(original, softmax, nodes, private_to)
+            if prefill_router:
+                logits = _prefill_router_projection(logits, nodes)
             if logits is not original:
                 replacements[logits.id] = logits
             none_id = f"{top.id}_routing_bias"

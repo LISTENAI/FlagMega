@@ -6,19 +6,22 @@ import torch
 
 from flagmega import ir as fm
 from flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
+from flagmega.passes.core.shape_bucket import refine_shape_bucket
 from flagmega.importer import Qwen35MoeImporter
 from flagmega.runtime.states.gdn import create_gdn_state
 from flagmega.runtime.states.paged_attention import create_paged_attention_state
 from flagmega.ir.serde.print_weights import WeightPrintAnalysis
-from tests.importer.qwen3_5_moe.helpers import checkpoint
+from tests.importer.qwen3_5_moe.helpers import checkpoint, ragged_inputs
 from tests.devices import is_nvidia_sm90
 
 
 @pytest.mark.parametrize("tokens", [1, 3])
 def test_import_exposes_native_qkv_and_gate_without_activation_slices(tokens, tmp_path):
-    importer = Qwen35MoeImporter(checkpoint(), layer=1, execution_phase="decode" if tokens == 1 else "prefill",
-                                 num_tokens=tokens)
-    module = importer.import_module()
+    from flagmega.importer import import_model_layer
+
+    module = refine_shape_bucket(import_model_layer(
+        checkpoint(), layer=1, buckets=[("point", tokens, tokens)], max_num_seqs=1,
+    ))
     projections = [node for node in module.nodes if node.op == "nn.qkv_parallel_linear"]
     assert len(projections) == 1
     assert [tuple(d.fixed_value for d in field.shape) for field in projections[0].type.fields] == [
@@ -28,7 +31,8 @@ def test_import_exposes_native_qkv_and_gate_without_activation_slices(tokens, tm
     ]
     constants = WeightPrintAnalysis.analyze(module).values
     slices = [node for node in module.nodes if node.op == "tensors.slice" and node.id not in constants]
-    assert all(node.id == "prefill_last_hidden" for node in slices)
+    assert not slices
+    assert module.node_map["select_logits_hidden"].inputs[-1] == "logits_indices"
     assert fm.load_module(fm.emit_module(module, tmp_path / "module.py")) == module
 
 
@@ -38,11 +42,8 @@ def test_query_gate_weight_deinterleave_preserves_values_and_state():
     module = importer.import_module()
     assert any(node.op == "nn.qkv_parallel_linear" for node in module.nodes)
     _, trace = TorchEvaluator(CheckpointWeightResolver(source)).run_with_trace(
-        module, {
-            "input_ids": torch.tensor([7], dtype=torch.int32),
-            "gated_delta_net_state": create_gdn_state(importer.gdn_config),
-            "paged_attention_state": create_paged_attention_state(importer.paged_config),
-        })
+        module, ragged_inputs([7], create_gdn_state(importer.gdn_config),
+                                  create_paged_attention_state(importer.paged_config)))
     hidden = trace["decode_attention_input_norm"]
     weight = source.load_tensor("model.language_model.layers.1.self_attn.q_proj.weight")
     expected = (hidden @ weight.T).reshape(1, 2, 2, 8)
@@ -63,20 +64,17 @@ def test_native_projection_matches_four_way_reference_across_state_updates(profi
     modules = [apply_numerical_profile(importer.import_module(), profile) for importer in importers]
     states = [(create_gdn_state(importer.gdn_config), create_paged_attention_state(importer.paged_config))
               for importer in importers]
-    for token in (1, 4, 2, 5):
+    for step, token in enumerate((1, 4, 2, 5)):
         results = [
             evaluator.run(
-                module, {
-                    "input_ids": torch.tensor([token], dtype=torch.int32), "gated_delta_net_state": gdn,
-                    "paged_attention_state": paged
-                }) for evaluator, module, (gdn, paged) in zip(evaluators, modules, states)
+                module, ragged_inputs([token], gdn, paged, start=step)) for evaluator, module, (gdn, paged) in zip(evaluators, modules, states)
         ]
         torch.testing.assert_close(results[0][0], results[1][0], rtol=0, atol=0)
         torch.testing.assert_close(results[0][1], results[1][1], rtol=0, atol=0)
         for layer in range(2):
-            torch.testing.assert_close(states[0][0].convolution_layer(layer), states[1][0].convolution_layer(layer),
+            torch.testing.assert_close(states[0][0].slot_view(0).convolution_layer(layer), states[1][0].slot_view(0).convolution_layer(layer),
                                        rtol=0, atol=0)
-            torch.testing.assert_close(states[0][0].recurrent_layer(layer), states[1][0].recurrent_layer(layer), rtol=0,
+            torch.testing.assert_close(states[0][0].slot_view(0).recurrent_layer(layer), states[1][0].slot_view(0).recurrent_layer(layer), rtol=0,
                                        atol=0)
 
 

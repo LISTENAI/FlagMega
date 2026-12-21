@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local head shards with independent operand physical-address mappings."""
 
-from flagmega.codegen.triton.layout.physical_access import emit_local_scalar_offset
+from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_local_scalar_offset
 from flagmega.codegen.triton.renderers.tensor.tensor_transform import _tensor_type
 from flagmega.errors import CodegenError
 from flagmega.ir import Node
@@ -36,6 +36,8 @@ def delta_rule_coefficients_call(raw):
         _pointer(beta),
         "result":
         _pointer(result),
+        "active_tokens": emit_active_extent(key["abi"], 0),
+        "active_blocks": emit_active_extent(result["abi"], 0),
         "tokens":
         tokens,
         "heads":

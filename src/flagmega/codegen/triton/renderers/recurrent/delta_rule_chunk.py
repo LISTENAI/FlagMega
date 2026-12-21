@@ -36,6 +36,8 @@ def delta_rule_chunk_transfer_call(raw):
     return {
         **{name: _pointer(b) for name, b in zip(names, bindings, strict=True)},
         "result_pointers": _replicated_result_pointers(result),
+        "active_tokens": emit_active_extent(value["abi"], 0),
+        "active_chunks": emit_active_extent(result["abi"], 0),
         "tokens": vshape[0],
         "heads": vshape[1],
         "chunk_blocks": attrs["chunk_size"] // 64,
@@ -76,6 +78,7 @@ def delta_rule_chunk_fixup_call(raw):
         "state_offset": offset,
         "result_pointers": _replicated_result_pointers(result),
         "chunks": shape[0],
+        "active_chunks": emit_active_extent(result["abi"], 0),
         "heads": shape[1],
         "active_heads": emit_active_extent(result["abi"], 1),
         "transfer_offset": emit_local_scalar_offset(

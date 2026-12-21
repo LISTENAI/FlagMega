@@ -80,6 +80,15 @@ def test_sm90_does_not_resolve_sm120_template(variant):
         TritonTemplateRegistry().resolve(KernelTemplateSpec("gqa_decode_attn", variant, "nvidia", "sm90"))
 
 
+def test_sm120_resolves_explicit_sm90_ptx_template():
+    assert (
+        TritonTemplateRegistry().resolve(
+            KernelTemplateSpec("gdn_recurrent", "whole_head_sm90_phased_v5", "nvidia", "sm120")
+        )
+        == "kernels/recurrent/gdn_recurrent/platforms/nvidia/sm90/whole_head_phased_v5.py.jinja"
+    )
+
+
 def test_custom_root_orders_candidates_by_specialization_before_layout(tmp_path):
     registry = TritonTemplateRegistry(tmp_path)
     spec = KernelTemplateSpec("embedding", "decode", "nvidia", "sm90")

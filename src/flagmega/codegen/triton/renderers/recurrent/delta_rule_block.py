@@ -49,7 +49,10 @@ def delta_rule_block_update_call(raw):
     if vshape[1] % qshape[1]:
         raise CodegenError("DeltaRuleBlockUpdate local grouped heads are not aligned.")
     head = emit_logical_coordinate(value["abi"], 1, ("0", "_fm_head", "0"))
-    logical = {"layer": "0", "head": head, "value": "_fm_value_row[:, None]", "key": "_fm_key_col[None, :]"}
+    logical = {
+        "layer": "0", "slot": "0", "head": head,
+        "value": "_fm_value_row[:, None]", "key": "_fm_key_col[None, :]",
+    }
     coordinates = [logical[axis] for axis in spec.axes]
     remaining = [
         prod(lane
@@ -95,6 +98,8 @@ def delta_rule_block_update_call(raw):
         emit_local_scalar_offset(prefix["abi"], ("_fm_block", "_fm_head", "_fm_row")),
         "heads":
         vshape[1],
+        "active_tokens": emit_active_extent(value["abi"], 0),
+        "active_blocks": emit_active_extent(coefficients["abi"], 0),
         "tokens":
         vshape[0],
         "key_dim":
@@ -119,7 +124,8 @@ def delta_rule_block_update_call(raw):
     if chunk_size is not None:
         fixed = _buffer(raw, "inputs", "fixed_state")
         rendered.update({
-            "fixed_state": _pointer(fixed), "chunk_blocks": chunk_size // cshape[2],
+            "fixed_state": _pointer(fixed), "active_chunks": emit_active_extent(fixed["abi"], 0),
+            "chunk_blocks": chunk_size // cshape[2],
             "chunks": (cshape[0] + chunk_size // cshape[2] - 1) // (chunk_size // cshape[2]),
             "fixed_state_offset": emit_local_scalar_offset(fixed["abi"], (
                 "_fm_chunk - 1", "_fm_head",
@@ -141,7 +147,7 @@ def state_matrix_access(raw, attrs, heads_type, *, head, row, column):
     logical = tensor_of(heads_type)
     tensor = tensor_type("bfloat16", (1, logical.shape[1], 128))
     spec = state_field_layout(_tensor_type(state["abi"]), attrs, tensor, tensor)
-    coordinate = {"layer": "0", "head": head, "value": row, "key": column}
+    coordinate = {"layer": "0", "slot": "0", "head": head, "value": row, "key": column}
     values = [coordinate[axis] for axis in spec.axes]
     remaining = [prod(lane for position, lane in zip(spec.vector_axes, spec.lanes, strict=True) if position == axis)
                  for axis in range(len(spec.axes))]

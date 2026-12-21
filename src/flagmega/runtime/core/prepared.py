@@ -106,11 +106,16 @@ class PreparedKernel:
                else self.contract.diagnostic_resources.policy_report),
         }
 
-    def launch(self, *dynamic_arguments: object, stream=None) -> None:
+    def launch(self, *dynamic_arguments: object, stream=None, grid=None) -> None:
         if len(dynamic_arguments) != len(self._dynamic_indices):
             raise RuntimeContractError(
                 f"Prepared kernel expects {len(self._dynamic_indices)} dynamic arguments, "
                 f"got {len(dynamic_arguments)}.")
+        if grid is not None:
+            grid = _normalize_grid(grid)
+            if (self.contract.requires_grid_wide_sync or self._launch_admission is not None
+                    or any(axis > upper for axis, upper in zip(grid, self.grid, strict=True))):
+                raise RuntimeContractError("Launch grid exceeds its prepared ordinary resource contract.")
         arguments = list(self._arguments)
         for index, value in zip(self._dynamic_indices, dynamic_arguments, strict=True):
             alignment = self._pointer_alignments.get(index, 1)
@@ -126,12 +131,13 @@ class PreparedKernel:
 
             namespace = device_namespace(torch, self._allocation_device)
             with namespace.device(self._allocation_device):
-                self._launch(arguments, stream=stream)
+                self._launch(arguments, stream=stream, grid=grid)
         else:
-            self._launch(arguments, stream=stream)
+            self._launch(arguments, stream=stream, grid=grid)
 
-    def _launch(self, arguments: Sequence[object], *, stream=None) -> None:
+    def _launch(self, arguments: Sequence[object], *, stream=None, grid=None) -> None:
         compiled = self.compiled_kernel
+        grid = self.grid if grid is None else grid
         if stream is None:
             from triton.runtime.driver import driver
 
@@ -150,7 +156,7 @@ class PreparedKernel:
         from triton import knobs
         from triton.runtime._distributed import DistributedRtContext
 
-        launch_metadata = compiled.launch_metadata(self.grid, stream, *arguments)
+        launch_metadata = compiled.launch_metadata(grid, stream, *arguments)
         distributed_arguments = []
         distributed = DistributedRtContext()
         if distributed.is_lite_mode:
@@ -163,9 +169,7 @@ class PreparedKernel:
         launcher = compiled.run if self._launcher is None else self._launcher
         try:
             launcher(
-                self.grid[0],
-                self.grid[1],
-                self.grid[2],
+                *grid,
                 stream,
                 compiled.function,
                 compiled.packed_metadata,

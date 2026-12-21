@@ -24,7 +24,15 @@ def test_aggregate_respects_exclusive_owners_and_partial_replicas(ownership, exp
     assert aggregate_active_elements(value) == expected
 
 
-def test_dynamic_active_traffic_is_unknown_not_capacity_estimate():
+def test_dynamic_active_traffic_uses_bound_cost_point():
     value = fm.DistributedType(fm.tensor_type("float32", (fm.dim("tokens", minimum=1, maximum=16), )),
                                (fm.SBP.split_block_cyclic((0, ), 2), ), fm.Placement((4, ), "x", "b"))
+    assert aggregate_active_elements(value) == 4
+    assert aggregate_active_elements(value, dim_bindings={"tokens": 9}) == 9
+    assert aggregate_active_elements(value) == 4
+
+
+def test_unbounded_active_traffic_is_unknown():
+    value = fm.DistributedType(fm.tensor_type("float32", (fm.DimVar("tokens", 1),)),
+                               (fm.SBP.broadcast(),), fm.Placement((4,), "x", "b"))
     assert aggregate_active_elements(value) is None

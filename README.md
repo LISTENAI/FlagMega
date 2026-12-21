@@ -96,7 +96,7 @@ export CUDA_VISIBLE_DEVICES=0
 CHECKPOINT=/path/to/Llama-3.2-1B-Instruct
 WORK_DIR="$(mktemp -d)"
 
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
     --target nvidia-sm90 --emit-executable --output "$WORK_DIR/artifact"
 flagmega artifact verify "$WORK_DIR/artifact"
 
@@ -191,14 +191,16 @@ what is measured. [`examples/README.md`](examples/README.md) is the index.
 **Models** — importers resolve by `config.json` (`architectures` / `model_type`). Format
 support is `safetensors` (directory) or `GGUF`, installed as extras.
 
-| Family | Importer | Modes |
+| Family | Importer | Entry |
 | --- | --- | --- |
-| Llama 3.x | `llama3` | decode-1, prefill |
-| Qwen3 | `qwen3` | decode-1, prefill |
-| Qwen3.5 dense | `qwen3.5` | decode-1 (layer 0) |
-| Qwen3.5 / Qwen3.8 MoE | `qwen3.5_moe` | decode-1, prefill |
-| GLM5 MoE | `glm5_moe` | decode-1 |
-| DFlash | `dflash` | decode-1 |
+| Llama 3.x | `llama3` | `main` |
+| Qwen3 | `qwen3` | `main` |
+| Qwen3.5 dense | `qwen3.5` | `main`, optional `mtp_draft` for NextN GGUF |
+| Qwen3.5 / Qwen3.8 MoE | `qwen3.5_moe` | `main` |
+| Qwen Image 2.1 transformer | `qwen_image_21_dit` | `encode_condition`, `denoise_step` |
+
+Text decoders use bounded Ragged token, sequence, and logits dimensions. Select `--bucket decode`
+for a single-token artifact, or compile the enabled interval buckets into one executable.
 
 **Targets** — `nvidia-sm90`, `nvidia-sm89`, `nvidia-sm120`, `amd-gfx1100`,
 `amd-gfx1201`, `iluvatar-bi-v150`, `ascend-910`, `espressif-esp32p4`. See [Targets](docs/design/03-targets-and-codegen.md).

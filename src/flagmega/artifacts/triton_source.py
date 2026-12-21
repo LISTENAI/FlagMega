@@ -4,6 +4,8 @@
 
 import ast
 
+from flagmega.abi.package.dim_format import emit_host_grid
+from flagmega.abi.package.runtime_binding import runtime_dimension_arguments
 from flagmega.abi.programs.shared_validation import SharedProgramBindings
 from flagmega.artifacts.manifest import resolve_artifact_path
 from flagmega.errors import ArtifactError
@@ -64,6 +66,24 @@ def _verify_signature(entry, expected):
         raise ArtifactError(f"Generated entry {entry.name!r} differs from the verified runtime signature.")
 
 
+def _verify_runtime_parameters(entry, names):
+    parameters = {arg.arg: arg for arg in entry.args.args}
+    if any(name not in parameters or parameters[name].annotation is not None for name in names):
+        raise ArtifactError(f"Generated entry {entry.name!r} requires plain runtime dimension parameters.")
+    for decorator in entry.decorator_list:
+        if (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute)
+                and isinstance(decorator.func.value, ast.Name) and decorator.func.value.id == "triton"
+                and decorator.func.attr == "jit"):
+            for keyword in decorator.keywords:
+                if (keyword.arg == "do_not_specialize" and isinstance(keyword.value, (ast.List, ast.Tuple))
+                        and set(names).issubset(
+                            value.value for value in keyword.value.elts
+                            if isinstance(value, ast.Constant) and isinstance(value.value, str)
+                        )):
+                    return
+    raise ArtifactError(f"Generated entry {entry.name!r} must disable runtime dimension specialization.")
+
+
 def _verify_q8_literals(codegen, tree, launches):
     schedule = codegen.get("q8_schedule")
     if schedule is None:
@@ -86,11 +106,14 @@ def _read_source(artifact, path):
 def _verify_source(tree, codegen, launches, *, local=None, shared=None):
     assignments = _assignments(tree)
     definitions = _entry_definitions(tree)
+    dimensions = runtime_dimension_arguments(codegen["runtime_binding"])
     tables = codegen.get("function_offset_tables") or None
     _literal(assignments, "FLAGMEGA_FUNCTION_OFFSET_TABLES", tables)
     if launches is None:
         entry = _entry(codegen["symbol"], assignments, definitions)
         _verify_signature(entry, codegen["signature_arguments"])
+        if dimensions:
+            _verify_runtime_parameters(entry, tuple(dimensions.values()))
         return
     _literal(assignments, "FLAGMEGA_KERNEL_PROGRAMS", launches)
     _literal(assignments, "FLAGMEGA_PROGRAM_EXECUTION", codegen.get("program_execution"))
@@ -110,6 +133,30 @@ def _verify_source(tree, codegen, launches, *, local=None, shared=None):
                 raise ArtifactError(f"Generated program {symbol!r} has a different physical argument count.")
             if shared is not None:
                 shared.verify(launch, formals)
+        if dimensions:
+            names = tuple(dimensions.values())
+            if "argument_bindings" in launch:
+                root_indices = {codegen["signature_arguments"].index(name): name for name in names}
+                bindings = launch["argument_bindings"]
+                projected = tuple(
+                    (formal, binding["kind"], root_indices[binding["source"]])
+                    for formal, binding in zip(formals, bindings, strict=True)
+                    if binding.get("source") in root_indices
+                )
+                if any(kind != "argument" or formal != name for formal, kind, name in projected):
+                    raise ArtifactError("Generated program has an invalid runtime dimension binding.")
+                names = tuple(name for name, _, _ in projected)
+            if names:
+                _verify_runtime_parameters(entry, names)
+            grid = launch.get("dynamic_grid_expressions")
+            if grid is not None and launch.get("program_kind") == "ordinary":
+                try:
+                    expected = ast.parse(emit_host_grid(symbol, grid, dimensions)).body[0]
+                except (ValueError, SyntaxError) as error:
+                    raise ArtifactError("Invalid generated runtime grid expression.") from error
+                actual = definitions.get(expected.name)
+                if actual is None or ast.dump(actual) != ast.dump(expected) or expected.name in assignments:
+                    raise ArtifactError("Generated runtime grid differs from the verified task expression.")
     _verify_q8_literals(codegen, tree, launches)
 
 

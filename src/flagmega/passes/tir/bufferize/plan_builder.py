@@ -32,6 +32,15 @@ from flagmega.ir.bufferization import (
 from flagmega.ir.bufferization.loop_carry import LoopCarryBinding
 from flagmega.ir.bufferization.memory_pool import ExpertBank
 from flagmega.ir.core.model import DistributedType, Function, IRModule, RefType, TupleType, VectorType, logical_type
+from flagmega.ir.schemas.pinned_readonly import (
+    PinnedReadonlyPlan as PinnedReadonlyPlan,
+)
+from flagmega.ir.schemas.pinned_readonly import (
+    extract_pinned_readonly_plan as extract_pinned_readonly_plan,
+)
+from flagmega.ir.schemas.pinned_readonly import (
+    readonly_plan,
+)
 from flagmega.ir.types.distributed_storage import DistributedBufferStorageKind
 from flagmega.ir.types.distributed_type import launch_chip_count
 from flagmega.passes.tir.bufferize.allocation import BufferLifetime
@@ -80,6 +89,7 @@ class BufferizationOptions:
     # This is supplied before bufferization, when launch_contract metadata has
     # not yet been finalized.
     rdata_chip_sharding: bool = False
+    pinned_readonly_plan: PinnedReadonlyPlan | None = None
 
     def __post_init__(self):
         if self.optimization_level not in {"fast", "optimized"}:
@@ -283,6 +293,12 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
     def run(self) -> BufferPlan:
         self._plan_prim_function_shared_workspaces()
         self._plan_rdata()
+        pinned = self.options.pinned_readonly_plan
+        if pinned is not None:
+            pinned.verify_matches(readonly_plan(
+                self.module, self.descriptors.values(),
+                segment_nbytes=pinned.segment_nbytes, alignment=self.rdata_space.granularity,
+            ), stage=self.module.stage)
         for function in callee_first_functions(self.module):
             self._plan_function(function)
         entry_plan = self.function_plans[self.module.entry]
@@ -294,7 +310,8 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
             memory_spaces=(*self.options.memory_spaces, *self.bank_spaces),
             functions=tuple(self.function_plans[value.name] for value in self.module.functions),
             workspace_bytes=entry_workspace.scope_bytes,
-            rdata_bytes=self.rdata_space.allocation_bytes(self.rdata_offset),
+            rdata_bytes=(pinned.segment_nbytes if pinned is not None
+                         else self.rdata_space.allocation_bytes(self.rdata_offset)),
             alignment=entry_workspace.alignment,
             entry_inputs=tuple((node_id, self.bindings[node_id]) for node_id in entry.parameters),
             entry_outputs=tuple((node_id, self.bindings[node_id]) for node_id in entry.outputs),
@@ -332,6 +349,8 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
         )
 
     def _plan_rdata(self) -> None:
+        pinned = self.options.pinned_readonly_plan
+        self.pinned_readonly_allocations = None if pinned is None else pinned.physical_by_owner
         nodes = tuple(
             node for node in self.module.nodes if node.op in {"builtin.weight", "builtin.const_asset", "tir.buffer"}
         )
@@ -399,8 +418,8 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
                             rdata_chip_sharding=self.rdata_chip_sharding,
                         )
                     )
-                    self._allocate_rdata_physical(
-                        physical_id,
+                    self._allocate_readonly_owner(
+                        buffer_id, physical_id,
                         _physical_nbytes(
                             value_type,
                             shape,
@@ -476,8 +495,8 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
                         "readonly_data_group_member",
                         storage_kind=storage_kind,
                     )
-                    self._allocate_rdata_physical(
-                        physical_id,
+                    self._allocate_readonly_owner(
+                        buffer_id, physical_id,
                         member_nbytes,
                         alignment=required_alignment,
                     )
@@ -522,6 +541,20 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
             bank: {index: tuple(values) for index, values in fields.items()}
             for bank, fields in self.bank_group_members.items()
         }
+
+    def _allocate_readonly_owner(self, buffer_id, physical_id, nbytes, *, alignment):
+        if self.pinned_readonly_allocations is None:
+            self._allocate_rdata_physical(physical_id, nbytes, alignment=alignment)
+            return
+        allocation = self.pinned_readonly_allocations.get(buffer_id)
+        if (allocation is None or allocation.nbytes != nbytes
+                or allocation.memory_space != self.rdata_space.name
+                or allocation.alignment != max(self.rdata_space.granularity, alignment)):
+            raise IRVerificationError(
+                f"Pinned readonly allocation does not match owner {buffer_id!r}.",
+                stage=self.module.stage, node_id=buffer_id,
+            )
+        self.physical_buffers[physical_id] = replace(allocation, id=physical_id)
 
     def _plan_function(self, function: Function) -> None:
         nodes = function_nodes(self.module, function)
@@ -1772,6 +1805,7 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
                     byte_size=source.nbytes,
                     source_node=node.id,
                     role="parameter_bank_row",
+                    logical_shape=source.logical_shape,
                 )
                 self.descriptors[buffer_id] = view
                 self.alias_analysis.add_alias(

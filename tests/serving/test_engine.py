@@ -94,3 +94,33 @@ def test_external_backend_mutation_is_detected(backend):
     backend.append(1)
     with pytest.raises(RuntimeError, match="disagree"):
         engine.generate([1], max_new_tokens=1)
+
+
+def test_streaming_callback_overlaps_with_next_token_append(backend):
+    events = []
+    original_append = backend.append
+
+    def tracked_append(token):
+        events.append(("append", token))
+        original_append(token)
+
+    backend.append = tracked_append
+    engine = TextGenerationEngine(backend)
+    result = engine.generate(
+        [1, 2, 3],
+        max_new_tokens=3,
+        on_token=lambda tok: events.append(("on_token", tok)),
+    )
+    assert result.token_ids == (6, 12, 24)
+    # After prompt tokens 1, 2, 3: the first token (6) is emitted before append so
+    # TTFT excludes the next-step launch; subsequent decode tokens (12) are appended
+    # BEFORE on_token runs so GPU decode overlaps with detokenization/IO; the final
+    # token (24) is never appended.
+    decode_events = events[3:]
+    assert decode_events == [
+        ("on_token", 6),
+        ("append", 6),
+        ("append", 12),
+        ("on_token", 12),
+        ("on_token", 24),
+    ]

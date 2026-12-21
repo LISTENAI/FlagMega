@@ -4,7 +4,7 @@
   "model": {
     "name": "Qwen4-35B-A3B",
     "family": "qwen4",
-    "task": "llm-decode",
+    "task": "llm-prefill-decode",
     "checkpoint": "RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103d041"
   },
   "hardware": {
@@ -19,55 +19,40 @@
   },
   "backend": "triton-tle",
   "performance": {
-    "metric": "Median decode throughput",
-    "value": "120.1040",
+    "metric": "Median prefill throughput",
+    "value": "4,662.61",
     "unit": "tokens/s",
-    "boundary": "Host-visible batch-1 greedy decode without MTP (`temperature=0`, no speculative/suffix drafting), `64` generated tokens = `63` timed decode intervals after prefill (`(last_token_ns - first_token_ns) / 63`), excluding model load, JIT, CUDA-graph capture, warmup, and prefill; primary scoring workload `prompt_len = 128`, with `32 / 1024 / 2048` reported separately",
+    "boundary": "Host-visible batch-1 greedy prefill + decode without MTP or prompt cache, excluding model load, JIT, graph capture, and warmup. The primary workload uses `prompt_len = 1024` and `gen_len = 64`.",
     "flagtree_ref": "649f646c0dc5ef4c563f153425113215be359304",
-    "workload": "Prompt 128",
+    "workload": "Prompt 1024 (3 runs, 256K INT8 KV)",
     "baseline": {
       "name": "Basalt base-q8ple@8a71034",
-      "value": "109.6894",
-      "speedup": "109.49%"
+      "value": "3,440.68",
+      "speedup": "+35.51%"
     },
     "additional_baselines": [
       {
-        "name": "FlagMega Out-of-the-Box Baseline (baseline-f21a56)",
-        "value": "4.3734",
-        "speedup": "27.46x"
-      },
-      {
-        "name": "SGLang PR #55182",
-        "value": "8.8801",
-        "speedup": "13.53x"
-      },
-      {
-        "name": "llama.cpp@e0c4891 (nvfp4-auto)",
-        "value": "56.0942",
-        "speedup": "2.14x"
-      },
-      {
-        "name": "llama.cpp@e0c4891 (nvfp4-q6k)",
-        "value": "84.1079",
-        "speedup": "+42.80%"
-      },
-      {
-        "name": "Basalt i8-iq4ple",
-        "value": "105.2677",
-        "speedup": "+14.10%"
+        "name": "FlagMega Single-Token Scan Baseline (baseline-6d2c95)",
+        "value": "119.17",
+        "speedup": "39.13x"
       }
     ]
   },
   "commands": {
     "setup": "export CUDA_VISIBLE_DEVICES=0\nWORK_DIR=\"examples/04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4\"\nCHECKPOINT=\"/path/to/RadixArk-Qwen4-35B-A3B-NVFP4\"\nEXPERT_PROFILE=\"/path/to/qwen4exp-40x256.prof\"\nOUT_ROOT=\"/path/to/scratch-volume\"",
-    "compile": "FLAGMEGA_HOST_Q8_CACHE_DIR=\"$OUT_ROOT/host-q8-tables\" \\\n  python \"$WORK_DIR/compile.py\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --expert-profile \"$EXPERT_PROFILE\" \\\n  --hybrid-q6k-q8 \\\n  --output \"$OUT_ROOT/qwen4-sm120-hybrid\"\n\npython -m flagmega artifact verify \"$OUT_ROOT/qwen4-sm120-hybrid\" --json",
-    "run": "python \"$WORK_DIR/benchmark/numerics.py\" \\\n  \"$OUT_ROOT/qwen4-sm120-hybrid\" \\\n  --device cuda:0 \\\n  --output \"$OUT_ROOT/numerics.json\"\n\n# 4. Run the 6-round host-visible batch-1 greedy decode benchmark across Prompts 128 / 32 / 1024 / 2048\npython \"$WORK_DIR/benchmark/benchmark.py\" \\\n  \"$OUT_ROOT/qwen4-sm120-hybrid\" \\\n  --prompts \"$WORK_DIR/benchmark/prompts.json\" \\\n  --device cuda:0 \\\n  --runs 6 \\\n  --output \"$OUT_ROOT/benchmark.json\" \\\n  --runs-json \"$OUT_ROOT/runs.json\""
+    "compile": "FLAGMEGA_QWEN4_KV_QUANT=int8_g64 \\\nFLAGMEGA_QWEN4_MAX_CONTEXT=262400 \\\nFLAGMEGA_QWEN4_PREFILL_MAX_TOKENS=8192 \\\nFLAGMEGA_HOST_Q8_CACHE_DIR=\"$OUT_ROOT/host-q8-tables\" \\\n  python3 \"$WORK_DIR/compile.py\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --expert-profile \"$EXPERT_PROFILE\" \\\n  --hybrid-q6k-q8 \\\n  --enable-prefill \\\n  --prefill-short-max 256 \\\n  --screen-dp4a3 \\\n  --output \"$OUT_ROOT/qwen4-sm120-256k\"\n\npython3 -m flagmega artifact verify \"$OUT_ROOT/qwen4-sm120-256k\" --json",
+    "run": "FLAGMEGA_EXPERT_PROFILE=\"$EXPERT_PROFILE\" \\\n  python3 \"$WORK_DIR/benchmark/benchmark_prefill.py\" \\\n  \"$OUT_ROOT/qwen4-sm120-256k\" \\\n  --device cuda:0 \\\n  --runs 3 \\\n  --output \"$OUT_ROOT/benchmark.json\" \\\n  --runs-json \"$OUT_ROOT/runs.json\""
   },
   "figures": [
     "figures/comparison.svg",
     "figures/history.svg",
     "figures/operator-latency.svg",
-    "figures/graph-trace.svg"
+    "figures/graph-trace.svg",
+    "figures/kernel-prefill-gdn-chunked-wy.svg",
+    "figures/kernel-prefill-hc8-residual-mma.svg",
+    "figures/kernel-prefill-nvfp4-moe-and-dual-bucket.svg",
+    "figures/kernel-prefill-q6k-mma.svg",
+    "figures/kernel-prefill-qsa-flash-attn.svg"
   ],
   "published_artifact": "artifacts/published.json",
   "flagrelease": {

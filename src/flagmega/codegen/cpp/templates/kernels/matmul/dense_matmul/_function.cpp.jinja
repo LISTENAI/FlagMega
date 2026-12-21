@@ -41,7 +41,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_result = {{ call.result | cppexpr }};
 {% if call.local_m_capacity != 1 %}
     for (ftt::dim_t dense_local_m = 0;
-         dense_local_m < {{ call.local_m_capacity }}LL; ++dense_local_m) {
+         dense_local_m < {{ call.active_m | cppexpr if call.active_m is defined else call.local_m_capacity ~ "LL" }}; ++dense_local_m) {
 {% endif %}
 {% if tiled %}
 {% set chunks = (call.local_n_capacity * lane) // chunk %}

@@ -75,7 +75,13 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
     """Describe implemented SM90 variants without putting machine knobs in rules."""
 
     rms_glu = rms_glu_pipelines()
+    ragged = tuple(
+        TritonImplementation(f"tir.{family}.local", family, "local", facts={"required_codegen_backend": "triton"})
+        for family in ("rotary_positions", "ragged_kv_update", "ragged_paged_attention",
+                       "ragged_gdn_convolution", "ragged_gdn_recurrent", "gather_rows")
+    )
     implementations = (
+        *ragged,
         *gdn_state_pipeline_implementations(),
         *gdn_large_key_implementations(),
         *gdn_scalar_head_gate_implementations(),

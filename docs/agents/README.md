@@ -24,7 +24,7 @@ which is the short contract: commands, guardrails, and the definition of done.
 
 ```sh
 flagmega --help
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
   --target nvidia-sm90 --emit-executable --output "$ARTIFACT"
 flagmega artifact verify "$ARTIFACT"
 ```

@@ -27,6 +27,7 @@ class Gather(OpDefinition):
     primitive noaux_tc routing needs to recover unbiased sigmoid scores at
     bias-selected expert ids; the distributed contract below requires
     broadcast operands, which is exactly that replicated-routing shape.
+    A one-dimensional index along axis 0 selects whole rows from a higher-rank tensor.
     """
 
     const_evaluable = True
@@ -49,9 +50,11 @@ class Gather(OpDefinition):
         if value.dtype not in {DType.BFLOAT16, DType.FLOAT32} or indices.dtype not in {DType.INT32, DType.INT64}:
             raise IRSchemaError("Gather requires floating values and int32/int64 indices.")
         axis = normalize_axis(attrs["axis"], value.rank)
-        if indices.rank != value.rank:
+        row_selection = axis == 0 and value.rank > 1 and indices.rank == 1
+        result_shape = (*indices.shape, *value.shape[1:]) if row_selection else indices.shape
+        if not row_selection and indices.rank != value.rank:
             raise IRSchemaError(f"Gather indices must have rank {value.rank}, got {indices.rank}.")
-        for dim in range(value.rank):
+        for dim in range(value.rank) if not row_selection else ():
             if dim == axis:
                 continue
             if indices.shape[dim] != value.shape[dim]:
@@ -67,8 +70,8 @@ class Gather(OpDefinition):
                     or any(policy != SBP.broadcast() for policy in source.axis_policies)
                     or any(policy != SBP.broadcast() for policy in index_source.axis_policies)):
                 raise IRSchemaError("Gather requires broadcast value and indices; insert explicit Boxing.")
-            return DistributedType(tensor_type(value.dtype, indices.shape), source.axis_policies, source.placement)
-        return tensor_type(value.dtype, indices.shape)
+            return DistributedType(tensor_type(value.dtype, result_shape), source.axis_policies, source.placement)
+        return tensor_type(value.dtype, result_shape)
 
     @classmethod
     def cost(cls, node):

@@ -18,13 +18,13 @@ from typing import Any
 
 from flagmega.errors import ImporterError
 from flagmega.importer.core.checkpoint import Checkpoint, DirectoryCheckpoint, TensorInfo
+from flagmega.importer.core.ragged import DEFAULT_RAGGED_BATCH, RaggedBatch
 from flagmega.importer.core.source import attach_import_source_locations
 from flagmega.importer.models.qwen3.importer import (
     _build_attention_dataflow,
     _build_rotary_embedding,
     _optional_int,
     _positive_int,
-    _validate_execution,
 )
 from flagmega.ir import (
     DType,
@@ -169,13 +169,11 @@ class Llama3LayerImporter:
         block_size: int = 256,
         num_blocks: int = 16,
         revision: str | None = None,
-        execution_phase: str = "decode-1",
-        num_tokens: int = 1,
+        batch: RaggedBatch = DEFAULT_RAGGED_BATCH,
     ) -> None:
         if layer != 0:
             raise ImporterError("Llama single-layer import currently imports exactly layer 0.")
-        self.execution_phase = execution_phase
-        self.num_tokens = _validate_execution(execution_phase, num_tokens)
+        self.batch = batch
         self.checkpoint = DirectoryCheckpoint(checkpoint) if isinstance(checkpoint, str) else checkpoint
         self.layer = layer
         self.block_size = block_size
@@ -191,6 +189,7 @@ class Llama3LayerImporter:
             self.config.head_dim,
             block_size=block_size,
             num_blocks=num_blocks,
+            **batch.paged_options,
         )
 
     def import_module(self) -> IRModule:
@@ -203,8 +202,7 @@ class Llama3LayerImporter:
                 "model_type": "llama",
                 "layer": self.layer,
                 "num_layers": 1,
-                "mode": self.execution_phase,
-                "tokens_per_call": self.num_tokens,
+                "shape_bucket": self.batch.declaration(logits=False),
                 "output_boundary": "final_norm_hidden_fp32",
                 "revision": self.revision,
                 "layer_prefix": self.layer_prefix,
@@ -236,12 +234,13 @@ class Llama3LayerImporter:
                 },
             },
         )
-        tokens = self.num_tokens
+        tokens = self.batch.tokens
         hidden_type = tensor_type(DType.BFLOAT16, [tokens, config.hidden_size])
         intermediate_type = tensor_type(DType.BFLOAT16, [tokens, config.intermediate_size])
         output_type = tensor_type(DType.FLOAT32, [tokens, config.hidden_size])
         state_type = self.state_config.ref_type
         input_ids = builder.var("input_ids", tensor_type(DType.INT32, [tokens]), id="input_ids")
+        positions = builder.var("positions", tensor_type(DType.INT32, [tokens]), id="positions")
         state = builder.var("paged_attention_kv_cache", state_type, id="paged_attention_kv_cache")
 
         def weight_at(name: str, key: str, shape: tuple[int, ...]):
@@ -269,8 +268,6 @@ class Llama3LayerImporter:
         o_weight = weight("self_attn.o_proj.weight", (config.hidden_size, config.query_size))
         layer_id = builder.call("builtin.scalar_const", [], tensor_type(DType.INT32, []), id="layer_id",
                                 attrs={"value": self.layer})
-        advance_sequence = builder.call("builtin.scalar_const", [], tensor_type(DType.BOOL, []), id="advance_sequence",
-                                        attrs={"value": True})
         attention_output, updated_state = _build_attention_dataflow(
             builder,
             prefix="self_attention",
@@ -283,7 +280,7 @@ class Llama3LayerImporter:
             k_norm_weight=None,
             output_weight=o_weight,
             layer_id=layer_id,
-            advance_sequence=advance_sequence,
+            positions=positions,
             config=config,
             output_id="attention_output",
             updated_state_id="updated_state",
@@ -309,7 +306,7 @@ class Llama3LayerImporter:
                                     attrs={"epsilon": config.epsilon, "weight_bias": 0.0})
         output = builder.call("tensors.cast", [final_hidden], output_type, id="output",
                               attrs={"dtype": DType.FLOAT32.value})
-        builder.function("main", [input_ids, state], [output, updated_state])
+        builder.function("main", [input_ids, positions, state], [output, updated_state])
         return verify_module(
             attach_import_source_locations(
                 builder.build(entry="main"),
@@ -333,11 +330,9 @@ class Llama3ModelImporter:
         block_size: int = 256,
         num_blocks: int = 16,
         revision: str | None = None,
-        execution_phase: str = "decode-1",
-        num_tokens: int = 1,
+        batch: RaggedBatch = DEFAULT_RAGGED_BATCH,
     ) -> None:
-        self.execution_phase = execution_phase
-        self.num_tokens = _validate_execution(execution_phase, num_tokens)
+        self.batch = batch
         self.checkpoint = (DirectoryCheckpoint(checkpoint) if isinstance(checkpoint, str) else checkpoint)
         self.block_size = block_size
         self.num_blocks = num_blocks
@@ -356,6 +351,7 @@ class Llama3ModelImporter:
             self.config.head_dim,
             block_size=block_size,
             num_blocks=num_blocks,
+            **batch.paged_options,
         )
 
     def import_module(self) -> IRModule:
@@ -367,11 +363,10 @@ class Llama3ModelImporter:
                 "architecture": "LlamaForCausalLM",
                 "model_type": "llama",
                 "layer": None,
+                "scope": "text-decoder",
+                "shape_bucket": self.batch.declaration(),
                 "num_layers": config.num_hidden_layers,
-                "mode": self.execution_phase,
-                "tokens_per_call": self.num_tokens,
-                "output_boundary":
-                ("logits_fp32" if self.execution_phase == "prefill" else "logits_fp32_and_greedy_token"),
+                "output_boundary": "logits_fp32_and_greedy_token",
                 "revision": self.revision,
                 "layer_prefixes": self.layer_prefixes,
                 "model_prefix": self.model_prefix,
@@ -403,14 +398,17 @@ class Llama3ModelImporter:
                 },
             },
         )
-        tokens = self.num_tokens
+        tokens = self.batch.tokens
         hidden_type = tensor_type(DType.BFLOAT16, [tokens, config.hidden_size])
         intermediate_type = tensor_type(DType.BFLOAT16, [tokens, config.intermediate_size])
-        logits_bf16_type = tensor_type(DType.BFLOAT16, [tokens, config.vocab_size])
-        logits_type = tensor_type(DType.FLOAT32, [tokens, config.vocab_size])
-        token_type = tensor_type(DType.INT32, [1])
+        rows = self.batch.logits_rows
+        head_logits_bf16_type = tensor_type(DType.BFLOAT16, [rows, config.vocab_size])
+        head_logits_type = tensor_type(DType.FLOAT32, [rows, config.vocab_size])
+        token_type = tensor_type(DType.INT32, [rows])
+        logits_indices = builder.var("logits_indices", token_type, id="logits_indices")
         state_type = self.state_config.ref_type
         input_ids = builder.var("input_ids", tensor_type(DType.INT32, [tokens]), id="input_ids")
+        positions = builder.var("positions", tensor_type(DType.INT32, [tokens]), id="positions")
         state = builder.var("paged_attention_kv_cache", state_type, id="paged_attention_kv_cache")
         entry_state = state
 
@@ -454,13 +452,11 @@ class Llama3ModelImporter:
                 metadata={"function_parameter": "decode_layer"},
             )
 
-        # Positions belong to the token step and are shared across layers;
-        # cache writes do not advance the step until the final decoder call.
         position_embeddings = _build_rotary_embedding(
             builder,
             prefix="main",
             value=hidden,
-            state=state,
+            positions=positions,
             config=config,
             inverse_frequencies=self.inverse_frequencies,
         )
@@ -494,7 +490,6 @@ class Llama3ModelImporter:
             tensor_type(DType.BFLOAT16, [config.hidden_size, config.intermediate_size]),
         )
         decode_layer_id = decode_parameter("layer_id", tensor_type(DType.INT32, []))
-        decode_advance_sequence = decode_parameter("advance_sequence", tensor_type(DType.BOOL, []))
         decode_parameters = (
             decode_hidden,
             decode_state,
@@ -508,7 +503,6 @@ class Llama3ModelImporter:
             decode_up_weight,
             decode_down_weight,
             decode_layer_id,
-            decode_advance_sequence,
             decode_cos,
             decode_sin,
         )
@@ -532,7 +526,6 @@ class Llama3ModelImporter:
             k_norm_weight=None,
             output_weight=decode_o_weight,
             layer_id=decode_layer_id,
-            advance_sequence=decode_advance_sequence,
             config=config,
             output_id="decode_layer_attention_output",
             updated_state_id="decode_layer_updated_state",
@@ -605,13 +598,6 @@ class Llama3ModelImporter:
                 id=f"{prefix}_id",
                 attrs={"value": layer},
             )
-            advance_sequence = builder.call(
-                "builtin.scalar_const",
-                [],
-                tensor_type(DType.BOOL, []),
-                id=f"{prefix}_advance_sequence",
-                attrs={"value": layer + 1 == config.num_hidden_layers},
-            )
             call = builder.call(
                 "builtin.call",
                 [
@@ -627,7 +613,6 @@ class Llama3ModelImporter:
                     up_weight,
                     down_weight,
                     layer_id,
-                    advance_sequence,
                     *position_embeddings,
                 ],
                 TupleType((hidden_type, state_type)),
@@ -657,22 +642,11 @@ class Llama3ModelImporter:
             (config.hidden_size, ),
             node_id="w_norm_weight",
         )
-        head_input = hidden
-        head_hidden_type = hidden_type
-        head_logits_bf16_type = logits_bf16_type
-        head_logits_type = logits_type
-        if self.execution_phase == "prefill" and tokens > 1:
-            # Only the last token's logits drive next-token prediction.
-            head_hidden_type = tensor_type(DType.BFLOAT16, [1, config.hidden_size])
-            head_logits_bf16_type = tensor_type(DType.BFLOAT16, [1, config.vocab_size])
-            head_logits_type = tensor_type(DType.FLOAT32, [1, config.vocab_size])
-            head_input = builder.call(
-                "tensors.slice",
-                [hidden],
-                head_hidden_type,
-                id="prefill_last_hidden",
-                attrs={"starts": (tokens - 1, ), "ends": (tokens, ), "axes": (0, ), "steps": (1, )},
-            )
+        head_hidden_type = tensor_type(DType.BFLOAT16, [rows, config.hidden_size])
+        head_input = builder.call(
+            "tensors.gather", [hidden, logits_indices], head_hidden_type,
+            id="select_logits_hidden", attrs={"axis": 0}, metadata={"valid_logits_indices": True},
+        )
         final_hidden = builder.call(
             "nn.rms_norm",
             [head_input, final_norm_weight],
@@ -703,11 +677,8 @@ class Llama3ModelImporter:
             id="logits",
             attrs={"dtype": DType.FLOAT32.value},
         )
-        if self.execution_phase == "prefill":
-            builder.function("main", [input_ids, entry_state], [logits, state])
-        else:
-            next_token = builder.call("nn.greedy_sample", [logits], token_type, id="next_token")
-            builder.function("main", [input_ids, entry_state], [logits, next_token, state])
+        next_token = builder.call("nn.greedy_sample", [logits], token_type, id="next_token")
+        builder.function("main", [input_ids, positions, logits_indices, entry_state], [logits, next_token, state])
         builder.function(
             "decode_layer",
             decode_parameters,
@@ -744,16 +715,14 @@ def import_llama3_model(
     block_size: int = 256,
     num_blocks: int = 16,
     revision: str | None = None,
-    execution_phase: str = "decode-1",
-    num_tokens: int = 1,
+    batch: RaggedBatch = DEFAULT_RAGGED_BATCH,
 ) -> IRModule:
     return Llama3ModelImporter(
         checkpoint,
         block_size=block_size,
         num_blocks=num_blocks,
         revision=revision,
-        execution_phase=execution_phase,
-        num_tokens=num_tokens,
+        batch=batch,
     ).import_module()
 
 

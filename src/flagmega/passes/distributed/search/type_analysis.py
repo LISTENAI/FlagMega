@@ -32,7 +32,7 @@ def infer_candidate(context, definition, input_types):
         except (IRSchemaError, AssertionError, ValueError):
             memo[key] = None
         else:
-            memo[key] = (result_type, definition.cost_factors(inputs, attrs, result_type))
+            memo[key] = (result_type, context.operation_cost_model.cost_factors(definition, inputs, attrs, result_type))
     return memo[key]
 
 

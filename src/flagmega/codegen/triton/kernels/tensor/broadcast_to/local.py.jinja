@@ -6,7 +6,9 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-{% if platform | default("") == "ascend" and tasks_per_owner | default(1) > 1 %}
+{% if call.tile_task | default(false) %}
+    for _fm_start in tl.range(tl.program_id(0) * {{ call.tile }}, (tl.program_id(0) + 1) * {{ call.tile }}, {{ call.tile }}):
+{% elif platform | default("") == "ascend" and tasks_per_owner | default(1) > 1 %}
     for _fm_start in tl.range(_flagmega_task_index.to(tl.int32) * {{ call.tile }}, {{ call.capacity }}, {{ tasks_per_owner * call.tile }}):
 {% else %}
     for _fm_start in tl.range(0, {{ call.capacity }}, {{ call.tile }}):

@@ -4,7 +4,7 @@
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
-{{ entry.strided_loop("offsets", call.capacity) }} {
+{{ entry.strided_loop("offsets", call.active_elements | default(call.capacity)) }} {
         if (!({{ call.active | cppexpr }})) {
             continue;
         }

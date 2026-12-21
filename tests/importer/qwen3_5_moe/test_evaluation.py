@@ -9,7 +9,7 @@ from flagmega.importer import Qwen35MoeImporter
 from flagmega.importer.models.qwen3_5.decoder import rms_norm
 from flagmega.runtime.states.gdn import create_gdn_state
 from flagmega.runtime.states.paged_attention import create_paged_attention_state
-from tests.importer.qwen3_5_moe.helpers import checkpoint
+from tests.importer.qwen3_5_moe.helpers import checkpoint, ragged_inputs
 
 
 def test_mixed_decoder_multistep_updates_every_independent_layer():
@@ -20,19 +20,16 @@ def test_mixed_decoder_multistep_updates_every_independent_layer():
     gdn, paged = create_gdn_state(importer.gdn_config), create_paged_attention_state(importer.paged_config)
     for step, token in enumerate((1, 4, 2, 5)):
         logits, sampled, updated_gdn, updated_paged = evaluator.run(
-            module, {
-                "input_ids": torch.tensor([token], dtype=torch.int32),
-                "gated_delta_net_state": gdn,
-                "paged_attention_state": paged,
-            })
+            module, ragged_inputs([token], gdn, paged, start=step),
+        )
         assert updated_gdn is gdn and updated_paged is paged
         assert paged.sequence_length == step + 1
         assert logits.shape == (1, 32) and logits.dtype == torch.float32 and torch.isfinite(logits).all()
         assert sampled.item() == logits.argmax(-1).item()
         for layer in range(2):
-            assert torch.count_nonzero(gdn.convolution_layer(layer))
-            assert torch.count_nonzero(gdn.recurrent_layer(layer))
-        assert not torch.equal(gdn.convolution_layer(0), gdn.convolution_layer(1))
+            assert torch.count_nonzero(gdn.slot_view(0).convolution_layer(layer))
+            assert torch.count_nonzero(gdn.slot_view(0).recurrent_layer(layer))
+        assert not torch.equal(gdn.slot_view(0).convolution_layer(0), gdn.slot_view(0).convolution_layer(1))
 
 
 def test_attention_query_and_gate_are_split_within_each_head():
@@ -40,11 +37,8 @@ def test_attention_query_and_gate_are_split_within_each_head():
     importer = Qwen35MoeImporter(source, layer=1, block_size=2, num_blocks=2, fused_qkvg_projection=True)
     module = importer.import_module()
     _, trace = TorchEvaluator(CheckpointWeightResolver(source)).run_with_trace(
-        module, {
-            "input_ids": torch.tensor([7], dtype=torch.int32),
-            "gated_delta_net_state": create_gdn_state(importer.gdn_config),
-            "paged_attention_state": create_paged_attention_state(importer.paged_config),
-        })
+        module, ragged_inputs([7], create_gdn_state(importer.gdn_config),
+                                  create_paged_attention_state(importer.paged_config)))
     # The importer regroups the checkpoint's per-head [query, gate] rows into
     # contiguous blocks before the fused q/k/v/gate projection, so the query
     # trace must equal the per-head de-interleaving of the old q_proj

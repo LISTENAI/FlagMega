@@ -39,6 +39,7 @@ from flagmega.passes.tir.bufferize.allocation import (
 from flagmega.passes.tir.bufferize.analysis.alignment import effective_alignment
 from flagmega.passes.tir.bufferize.analysis.graph import callee_first_functions, function_nodes
 from flagmega.passes.tir.bufferize.analysis.liveness import _distributed_storage_kind as _distributed_storage_kind
+from flagmega.passes.tir.bufferize.analysis.liveness import _dynamic_logical_shape
 from flagmega.passes.tir.bufferize.analysis.liveness import _finite_dimension as _finite_dimension
 from flagmega.passes.tir.bufferize.analysis.liveness import _tensor_type as _tensor_type
 
@@ -117,6 +118,8 @@ class ArenaAllocator:
                     id=descriptor_id,
                     dtype=value.elem_type,
                     shape=shape,
+                    logical_shape=(tuple(value.dimensions) if any(not axis.is_fixed for axis in value.dimensions)
+                                   else None),
                     strides=_dense_strides(shape),
                     storage="shared",
                     alignment=physical.alignment,
@@ -362,6 +365,7 @@ class ArenaAllocator:
             id=buffer_id,
             dtype=tensor.dtype,
             shape=shape,
+            logical_shape=_dynamic_logical_shape(value_type),
             strides=_dense_strides(component_shape),
             storage=storage,
             alignment=(gcd(descriptor_alignment, nbytes if owner_stride_bytes is None else owner_stride_bytes)

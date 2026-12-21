@@ -7,7 +7,7 @@
 @triton.jit(noinline=True)
 def {{ call.symbol }}__write({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-    qkv_cache_position = tl.load({{ call.sequence_lengths }}).to(tl.int64)
+    qkv_cache_position = tl.load({{ call.slot_mapping if call.ragged_cache | default(false) else call.sequence_lengths }}).to(tl.int64)
 {% if call.headwise_partial %}
 {{ headwise.run(call) }}
 {% else %}
@@ -196,10 +196,12 @@ def {{ call.symbol }}__write({{ call.signature }}):
             mask=qkv_v_mask & ({{ call.v.writer_active }}),
         )
 {% endif %}
+{% if not call.ragged_cache | default(false) %}
     if shard_index == 0:
         tl.store({{ call.slot_mapping }}, qkv_cache_position)
         tl.store({{ call.query_start_loc }}, 0)
         tl.store({{ call.query_start_loc }} + 1, {{ call.num_tokens }})
+{% endif %}
 
 
 @triton.jit(noinline=True)

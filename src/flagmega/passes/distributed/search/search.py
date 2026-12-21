@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import product
 
@@ -23,6 +23,10 @@ from flagmega.ir import (
     TupleType,
     get_definition,
 )
+from flagmega.ir.schemas.shape_bucket import module_dimension_variables
+from flagmega.ir.types.chip_sharding import ChipShardingSignature, chip_sharding_signature
+from flagmega.ir.types.dim_cost import interval_cost_point
+from flagmega.ir.types.dim_expr import dim_variable_bounds
 from flagmega.ir.types.distributed_inference import broadcast_ir_type
 from flagmega.passes.core.constants import ConstnessAnalysis
 from flagmega.passes.distributed.cost.fusion_cost import CandidateFusion, candidate_fusions
@@ -180,12 +184,25 @@ def build_search_graph(
     operation_cost_model: DistributedOperationCostModel | None = None,
     *,
     fixed_selections: Mapping[str, str] | None = None,
+    locked_constant_chip_sbps: Mapping[str, ChipShardingSignature] | None = None,
 ) -> SearchGraph:
     """Build the full candidate surface and adapters allowed by hard choices.
 
     A graph constructed with fixed choices must be solved under at least those
     same choices. Proposal generation continues to use the unconstrained graph.
     """
+    declared_costs = module.metadata.get("shape_bucket_binding", {}).get("cost_bindings", {})
+    cost_bindings = {
+        name: interval_cost_point(low, high)
+        for name, (low, high) in dim_variable_bounds(module_dimension_variables(module)).items()
+        if low is not None and high is not None
+    }
+    cost_bindings.update(declared_costs)
+    operation_cost_model = operation_cost_model or DistributedOperationCostModel()
+    reshard_cost_model = reshard_cost_model or DistributedReshardCostModel()
+    if cost_bindings:
+        operation_cost_model = replace(operation_cost_model, dim_bindings=cost_bindings)
+        reshard_cost_model = replace(reshard_cost_model, dim_bindings=operation_cost_model.dim_bindings)
     buckets: list[CandidateBucket] = []
     reshard_memo = {}
     type_inference_memo = {}
@@ -231,8 +248,8 @@ def build_search_graph(
     # arbitrary Cartesian product of layouts unrelated to a consumer.
     from flagmega.passes.distributed.search.propagation import complete_candidate_relations
     buckets = list(complete_candidate_relations(
-        module, tuple(buckets), placement, registry, reshard_cost_model or DistributedReshardCostModel(),
-        operation_cost_model or DistributedOperationCostModel(), type_inference_memo))
+        module, tuple(buckets), placement, registry, reshard_cost_model,
+        operation_cost_model, type_inference_memo))
     from flagmega.ir.core.region import is_region
     from flagmega.passes.distributed.search.loops import add_binding_candidates
     buckets = add_binding_candidates(module, buckets)
@@ -250,8 +267,10 @@ def build_search_graph(
         # Project tuple results and propagate the new parameter and call layouts
         # through the same operation-owned relations as ordinary DAG edges.
         buckets = complete_candidate_relations(
-            module, tuple(buckets), placement, registry, reshard_cost_model or DistributedReshardCostModel(),
-            operation_cost_model or DistributedOperationCostModel(), type_inference_memo)
+            module, tuple(buckets), placement, registry, reshard_cost_model,
+            operation_cost_model, type_inference_memo)
+    if locked_constant_chip_sbps is not None:
+        buckets = _lock_constant_candidates(module, buckets, locked_constant_chip_sbps)
     bucket_map = {bucket.node_id: bucket for bucket in buckets}
     from flagmega.passes.distributed.search.search_domains import fixed_candidate_domains
     fixed = dict(fixed_selections or {})
@@ -285,14 +304,37 @@ def build_search_graph(
         realization_policy,
         node_invocations,
         constant_ids,
-        reshard_cost_model or DistributedReshardCostModel(),
-        operation_cost_model or DistributedOperationCostModel(),
+        reshard_cost_model,
+        operation_cost_model,
         tuple(sorted(fixed.items())),
     )
     # Keep planning's exact type/ownership proofs for costing and extraction.
     # Replacing/reconstructing a graph creates a fresh analysis snapshot.
     object.__setattr__(graph, "realization_analysis", realization_analysis)
     return graph
+
+
+def _lock_constant_candidates(module, buckets, locks):
+    constants = {node.id for node in module.nodes if node.op == "builtin.const_asset"}
+    if constants != locks.keys():
+        raise IRVerificationError(
+            f"Locked constant chip SBPs require identical constant assets "
+            f"(missing={sorted(constants - locks.keys())}, unexpected={sorted(locks.keys() - constants)}).",
+            stage=module.stage,
+        )
+    result = []
+    for bucket in buckets:
+        if bucket.node_id in locks:
+            candidates = tuple(candidate for candidate in bucket.candidates
+                               if chip_sharding_signature(candidate.return_type) == locks[bucket.node_id])
+            if not candidates:
+                raise IRVerificationError(
+                    f"No constant candidate for {bucket.node_id!r} matches its locked chip SBP.",
+                    stage=module.stage, node_id=bucket.node_id,
+                )
+            bucket = replace(bucket, candidates=candidates)
+        result.append(bucket)
+    return result
 
 
 def _node_distribution_candidates(

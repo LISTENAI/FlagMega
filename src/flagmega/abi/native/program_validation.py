@@ -7,11 +7,20 @@ from dataclasses import replace
 from math import prod
 
 from flagmega.abi.native.config import CppCodegenConfig
-from flagmega.abi.native.program_abi import PROGRAM_SCHEMA, SCALAR_TAGS, ArgTag, identity, slot
+from flagmega.abi.native.program_abi import (
+    PROGRAM_SCHEMA,
+    SCALAR_TAGS,
+    ArgTag,
+    external_span_expression,
+    identity,
+    runtime_dimension_formal,
+    slot,
+)
 from flagmega.abi.native.program_profile import MODE, RECORD_BYTES, SCHEMA
+from flagmega.abi.package.call_abi import dynamic_grid_expressions
 from flagmega.abi.package.launch_attestation import verify_launch_identity
 from flagmega.abi.package.package_plan import plain_package_value
-from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
+from flagmega.abi.package.runtime_binding import describe_function_runtime_binding, runtime_dimension_arguments
 from flagmega.abi.programs.validation import verify_runtime_binding, verify_structured_schedule
 from flagmega.errors import ArtifactError, CodegenError, IRSchemaError, IRVerificationError, RuntimeContractError
 from flagmega.ir import verify_buffer_plan
@@ -73,31 +82,20 @@ def _verify_native_programs(codegen, module, package, config):
     plan = verify_buffer_plan(module)
     args = {arg["name"]: plan.buffer_map[arg["buffer"]] for arg in binding["arguments"]}
     roots = tuple(args.get(name) for name in binding["signature"])
-    root_count = len(roots)
+    dimensions = tuple(runtime_dimension_arguments(binding).items())
+    root_dimensions = dict(enumerate(dimensions, start=len(roots)))
+    root_count = len(roots) + len(dimensions)
     manifest_binding = codegen.get("runtime_binding")
     if manifest_binding is not None:
         verify_runtime_binding(manifest_binding, binding, message=_PLAN_ERROR)
 
     entries = actual["entries"]
-    _require(isinstance(entries, (tuple, list)) and bool(entries))
-    for index, entry in enumerate(entries):
-        launch = request_by_call.get(tuple(entry["calls"]))
-        _require(entry["entry_id"] == index and entry["warp_size"] == 32)
-        if config.block_threads is not None:
-            _require(entry["block_threads"] == config.block_threads)
-        elif launch is not None:
-            _require(entry["block_threads"] == launch["num_warps"] * entry["warp_size"])
-        _require(type(entry["block_threads"]) is int and entry["block_threads"] > 0
-                 and entry["block_threads"] % entry["warp_size"] == 0)
-        grid = entry["grid"]
-        _require(len(grid) == 3 and all(type(axis) is int and axis > 0 for axis in grid))
-        recipe = entry.get("launch_recipe")
-        if recipe is not None:
-            _require(tuple(grid) == TaskLaunchRecipe.from_data(recipe).grid_upper_bound)
+    _verify_native_entries(entries, request_by_call, config)
 
     invocations = actual["invocations"]
     _require(isinstance(invocations, (tuple, list)) and bool(invocations))
     seen = set()
+    external = {edge["name"]: edge for edge in binding.get("external_dim_bindings", ())}
     for index, invocation in enumerate(invocations):
         entry_id = invocation["entry_id"]
         _require(type(entry_id) is int and 0 <= entry_id < len(entries) and invocation["ordinal"] == index)
@@ -114,7 +112,16 @@ def _verify_native_programs(codegen, module, package, config):
                 continue
             source = arg["source"]
             _require(type(source) is int and 0 <= source < root_count)
+            if source in root_dimensions:
+                symbol, name = root_dimensions[source]
+                _require(kind == "argument" and formal == runtime_dimension_formal(name, binding["dim_bounds"][symbol]))
+                continue
+            _require("runtime_dim_bounds" not in formal)
             buffer = roots[source]
+            if dimensions and kind == "argument" and buffer is not None and buffer.storage != "scalar":
+                edge = external[binding["signature"][source]]
+                expected_span = external_span_expression(edge, buffer.dtype.itemsize)
+                _require(formal.get("min_nbytes_expression") == expected_span)
             scalar = buffer is not None and buffer.storage == "scalar"
             if kind in {"argument", "scalar_argument"} and scalar:
                 dtype = buffer.dtype.value
@@ -136,6 +143,36 @@ def _verify_native_programs(codegen, module, package, config):
         typed = CounterEpochPlan.from_data(recorded_epoch)
         verify_counter_epoch_plan(typed, actual, recorded_epoch["device_source_sha256"])
     return actual
+
+
+def _verify_native_entries(entries, request_by_call, config):
+    _require(isinstance(entries, (tuple, list)) and bool(entries))
+    for index, entry in enumerate(entries):
+        launch = request_by_call.get(tuple(entry["calls"]))
+        _require(entry["entry_id"] == index and entry["warp_size"] == 32)
+        if config.block_threads is not None:
+            _require(entry["block_threads"] == config.block_threads)
+        elif launch is not None:
+            _require(entry["block_threads"] == launch["num_warps"] * entry["warp_size"])
+        _require(type(entry["block_threads"]) is int and entry["block_threads"] > 0
+                 and entry["block_threads"] % entry["warp_size"] == 0)
+        grid = entry["grid"]
+        _require(len(grid) == 3 and all(type(axis) is int and axis > 0 for axis in grid))
+        recipe = entry.get("launch_recipe")
+        if recipe is not None:
+            typed_recipe = TaskLaunchRecipe.from_data(recipe)
+            _require(tuple(grid) == typed_recipe.grid_upper_bound)
+            dynamic_grid = dynamic_grid_expressions(typed_recipe)
+            if dynamic_grid is not None:
+                _require(launch is not None and plain_package_value(launch["launch_recipe"]) == recipe
+                         and entry["launch_kind"] == "ordinary")
+        else:
+            dynamic_grid = None
+        _require(entry.get("dynamic_grid_expressions") == dynamic_grid)
+        if launch is not None and launch.get("launch_recipe") is not None and dynamic_grid_expressions(
+            TaskLaunchRecipe.from_data(launch["launch_recipe"])
+        ) is not None:
+            _require(recipe is not None)
 
 
 def _verify_profile(profile, programs):

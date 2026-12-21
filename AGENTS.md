@@ -49,18 +49,18 @@ flagmega query deps targets.nvidia.sm120 --json
 flagmega query symbols targets.nvidia.sm120.target --json
 
 # Import and inspect
-flagmega import --model "$CHECKPOINT" --full-model --mode decode-1 --output "$WORK/imported.py"
+flagmega import --model "$CHECKPOINT" --full-model --output "$WORK/imported.py"
 flagmega verify "$WORK/imported.py" --expect-stage imported
 flagmega inspect "$WORK/imported.py" --json
 
 # Compile, verify, run
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
   --target "$TARGET" --emit-executable --output "$WORK/artifact"
 flagmega artifact verify "$WORK/artifact"
 flagmega artifact run "$WORK/artifact" --input input.pt --device cuda:0 --output output.pt
 
 # Stop, decide, resume
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
   --target "$TARGET" --stop-after propose-distribution --output "$WORK/candidates"
 flagmega candidates "$WORK/candidates/ir/final.py"
 flagmega select "$WORK/candidates/ir/final.py" --point "$POINT" --candidate "$CAND" \

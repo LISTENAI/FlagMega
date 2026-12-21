@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from flagmega.abi.memory.pool_abi import emit_pool_scope_base
-from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
+from flagmega.abi.package.runtime_binding import describe_function_runtime_binding, runtime_dimension_arguments
 from flagmega.codegen.triton.layout.physical_access import (
     emit_scalar_immediate,
     emit_storage_pointer,
@@ -85,10 +85,11 @@ def emit_function_call_arguments(
             expression = caller_pool_name
         expressions[str(pool["name"])] = expression
 
+    callee_dims = runtime_dimension_arguments(callee_binding)
     try:
         result = tuple(
             expressions[str(name)] for name in callee_binding["signature"]
-            if name not in {"device_dptr", COUNTER_SLOT_ARGUMENT}
+            if name not in {"device_dptr", COUNTER_SLOT_ARGUMENT} and name not in callee_dims.values()
         )
     except KeyError as error:
         raise CodegenError(
@@ -103,6 +104,12 @@ def emit_function_call_arguments(
     # Template counters reach only the functions that lead to their users.
     if COUNTER_SLOT_ARGUMENT in callee_binding["signature"]:
         result = (*result, COUNTER_SLOT_ARGUMENT)
+    caller_dims = runtime_dimension_arguments(caller_binding)
+    for symbol, name in callee_dims.items():
+        if name in callee_binding["signature"]:
+            if symbol not in caller_dims:
+                raise CodegenError(f"Call {call_event['call']!r} has no source for runtime dimension {symbol!r}.")
+            result = (*result, caller_dims[symbol])
     return result
 
 

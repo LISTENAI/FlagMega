@@ -12,8 +12,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from flagmega.errors import IRSchemaError
-from flagmega.ir.core.model import DistributedType, TensorType
-from flagmega.ir.types import VectorType
+from flagmega.ir.core.model import DistributedType, RefType, TensorType, tensor_type
+from flagmega.ir.schemas.states.ragged import batch_axis, field_shape, slot_metadata
+from flagmega.ir.types import DType, VectorType
+from flagmega.ir.types.dim_expr import Dimension
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,10 @@ class KdaStateConfig:
     # Keep their logical ownership and, after device loading, their chip.
     logical_types: tuple[TensorType | DistributedType, TensorType | DistributedType] | None = None
     chip_index: int | None = None
+
+    max_state_slots: int | None = None
+    max_num_seqs: int | None = None
+    num_seqs: Dimension | None = None
 
     def __post_init__(self) -> None:
         if not self.layer_ids or len(set(self.layer_ids)) != len(self.layer_ids):
@@ -58,6 +64,39 @@ class KdaStateConfig:
             if self.chip_index >= chips:
                 raise IRSchemaError("KDA state chip_index is outside its placement.")
 
+        if self.is_ragged:
+            seqs = batch_axis("num_seqs", self.max_num_seqs, self.num_seqs)
+            if type(self.max_state_slots) is not int or self.max_state_slots < seqs.maximum:
+                raise IRSchemaError("KDA slot pool must accommodate the maximum active sequence count.")
+            if any(type(layer) is not int or layer < 0 for layer in self.layer_ids):
+                raise IRSchemaError("Ragged KDA requires non-negative integer layer ids.")
+            object.__setattr__(self, "num_seqs", seqs)
+        elif self.max_num_seqs is not None or self.num_seqs is not None:
+            raise IRSchemaError("Ragged KDA requires a state slot pool.")
+
+    @property
+    def is_ragged(self):
+        return self.max_state_slots is not None
+
+    @property
+    def pool_prefix(self):
+        return (len(self.layer_ids), *((self.max_state_slots,) if self.is_ragged else ()))
+
+    @property
+    def ref_type(self):
+        fields = tuple(
+            (name, tensor_type(value.dtype, (*self.pool_prefix, *value.shape), layout=value.layout))
+            for name, value in (("convolution", self.convolution_type), ("recurrent", self.recurrent_type))
+        )
+        if self.is_ragged:
+            fields += slot_metadata(self.num_seqs)
+        parameters = [("layer_ids", self.layer_ids)]
+        if self.logical_types is not None:
+            parameters.extend(zip(("logical_convolution", "logical_recurrent"), self.logical_types, strict=True))
+        if self.chip_index is not None:
+            parameters.append(("chip_index", (self.chip_index,)))
+        return RefType("kda_state", fields, tuple(parameters))
+
     @property
     def convolution_shape(self) -> tuple[int, ...]:
         return tuple(dimension.fixed_value for dimension in self.convolution_type.shape)
@@ -65,3 +104,32 @@ class KdaStateConfig:
     @property
     def recurrent_shape(self) -> tuple[int, ...]:
         return tuple(dimension.fixed_value for dimension in self.recurrent_type.shape)
+
+
+def kda_state_config_from_type(value_type) -> KdaStateConfig:
+    if not isinstance(value_type, RefType) or value_type.name != "kda_state":
+        raise IRSchemaError("Expected a configured KDA state reference.")
+    fields = dict(value_type.fields)
+    parameters = dict(value_type.parameters)
+    ids = parameters.get("layer_ids", ())
+    logical_types = None
+    if "logical_convolution" in parameters or "logical_recurrent" in parameters:
+        logical_types = (parameters.get("logical_convolution"), parameters.get("logical_recurrent"))
+    chip_index, = parameters.get("chip_index", (None,))
+    ragged = "state_slots" in fields
+    prefix = 2 if ragged else 1
+    values = tuple(fields.get(name) for name in ("convolution", "recurrent"))
+    if any(not isinstance(value, TensorType) or value.rank <= prefix or
+           any(not axis.is_fixed for axis in value.shape[:prefix]) for value in values):
+        raise IRSchemaError("KDA state requires static layer and slot axes.")
+    options = {}
+    if ragged:
+        seqs, = field_shape(fields, "state_slots", DType.INT32, 1)
+        options = dict(max_state_slots=values[0].shape[1].fixed_value, max_num_seqs=seqs.maximum, num_seqs=seqs)
+    convolution, recurrent = (
+        tensor_type(value.dtype, value.shape[prefix:], layout=value.layout) for value in values
+    )
+    config = KdaStateConfig(ids, convolution, recurrent, logical_types=logical_types, chip_index=chip_index, **options)
+    if config.ref_type != value_type:
+        raise IRSchemaError("KDA state reference fields do not match its encoded configuration.")
+    return config

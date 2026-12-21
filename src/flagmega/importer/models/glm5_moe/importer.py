@@ -62,16 +62,10 @@ class Glm5MoeImporter:
 
     kind = "mla_attention"
 
-    def __init__(self, checkpoint, *, layer=None, revision=None, block_size=256, num_blocks=16,
-                 execution_phase="decode", num_tokens=1):
+    def __init__(self, checkpoint, *, layer=None, revision=None, block_size=256, num_blocks=16):
         self.checkpoint = DirectoryCheckpoint(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.config = Glm5MoeConfig.parse(self.checkpoint.config)
-        if execution_phase not in ("decode", "prefill"):
-            raise ImporterError("GLM-5.3 Flash execution_phase must be decode or prefill.")
-        if execution_phase != "decode" or num_tokens != 1:
-            raise ImporterError("GLM-5.3 Flash importer currently requires decode with one token.")
-        self.execution_phase = execution_phase
-        self.num_tokens = num_tokens
+        self.tokens = 1
         self.revision = revision
         c = self.config
         if layer is None:
@@ -109,9 +103,6 @@ class Glm5MoeImporter:
         metadata = {
             "architecture": "Glm5NextForConditionalGeneration",
             "model_type": "glm5_next_text",
-            "mode": "decode-1",
-            "execution_phase": self.execution_phase,
-            "tokens_per_call": self.num_tokens,
             "scope": "text-decoder",
             "revision": self.revision,
             "model_prefix": self.model_prefix,
@@ -159,7 +150,7 @@ class Glm5MoeImporter:
                     params.append(node)
                     return node
 
-                hidden = parameter("hidden", tensor_type("bfloat16", (importer.num_tokens, c.hidden_size)))
+                hidden = parameter("hidden", tensor_type("bfloat16", (importer.tokens, c.hidden_size)))
                 states = [parameter(f"state_{index}", state_type)
                           for index, state_type in enumerate(state_types)]
                 types = c.weight_types(importer.kind)
@@ -214,7 +205,7 @@ class Glm5MoeImporter:
                 return name, tuple(types)
 
             def forward(self):
-                ids = self.input("input_ids", tensor_type("int32", (importer.num_tokens, )), id="input_ids")
+                ids = self.input("input_ids", tensor_type("int32", (importer.tokens, )), id="input_ids")
                 if importer.kind == "mla_attention":
                     paged = self.input("paged_attention_state", importer.paged_config.ref_type, id="paged_state")
                     state_args = [paged]
@@ -328,16 +319,10 @@ class Glm5MoeModelImporter:
     also makes reduced fixtures exercise the same graph shape.
     """
 
-    def __init__(self, checkpoint, *, revision=None, block_size=256, num_blocks=16,
-                 execution_phase="decode", num_tokens=1):
+    def __init__(self, checkpoint, *, revision=None, block_size=256, num_blocks=16):
         self.checkpoint = DirectoryCheckpoint(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.config = Glm5MoeConfig.parse(self.checkpoint.config, allow_mhc=True)
-        if execution_phase not in ("decode", "prefill"):
-            raise ImporterError("GLM-5.3 Flash execution_phase must be decode or prefill.")
-        if type(num_tokens) is not int or num_tokens <= 0 or execution_phase == "decode" and num_tokens != 1:
-            raise ImporterError("GLM-5.3 Flash decode requires one token; prefill requires a positive token count.")
-        self.execution_phase = execution_phase
-        self.num_tokens = num_tokens
+        self.tokens = 1
         self.revision = revision
         c = self.config
         self.layers = tuple(range(c.num_hidden_layers))
@@ -399,9 +384,6 @@ class Glm5MoeModelImporter:
         metadata = {
             "architecture": "Glm5NextForConditionalGeneration",
             "model_type": "glm5_next_text",
-            "mode": "decode-1" if self.execution_phase == "decode" else "prefill",
-            "execution_phase": self.execution_phase,
-            "tokens_per_call": self.num_tokens,
             "scope": "text-decoder",
             "revision": self.revision,
             "model_prefix": self.model_prefix,
@@ -473,14 +455,14 @@ class _Glm5MoeGraph(Module):
             params.append(node)
             return node
 
-        hidden_shape = ((importer.num_tokens, c.hc_mult, c.hidden_size)
-                        if c.mhc else (importer.num_tokens, c.hidden_size))
+        hidden_shape = ((importer.tokens, c.hc_mult, c.hidden_size)
+                        if c.mhc else (importer.tokens, c.hidden_size))
         hidden = parameter("hidden", tensor_type("bfloat16", hidden_shape))
         states = [parameter(f"state_{index}", state_type) for index, state_type in enumerate(state_types)]
         topk = None
         if decoder_kind == "mla_attention" and c.indexer_types and indexer_kind == "shared":
             output_width = c.index_topk + (c.index_kpool - 1 if c.index_kpool_always_select_tail else 0)
-            topk = parameter("topk", tensor_type("int32", (importer.num_tokens, output_width)))
+            topk = parameter("topk", tensor_type("int32", (importer.tokens, output_width)))
         types = c.weight_types(decoder_kind, mlp_kind, indexer_type=indexer_kind)
         if mlp_kind == "sparse":
             del types["mlp.experts.gate_up_proj"]
@@ -579,7 +561,7 @@ class _Glm5MoeGraph(Module):
     def forward(self):
         c = self._c
         importer = self._importer
-        ids = self.input("input_ids", tensor_type("int32", (importer.num_tokens,)), id="input_ids")
+        ids = self.input("input_ids", tensor_type("int32", (importer.tokens,)), id="input_ids")
         kda_states = {}
         state_input_ids = {}
         for layer in importer.kda_layers:
@@ -605,9 +587,9 @@ class _Glm5MoeGraph(Module):
         hidden = F.nn.embedding(ids, embedding, padding_idx=c.padding_idx, name="token_embedding")
         if c.mhc:
             hidden = F.tensors.broadcast_to(
-                F.tensors.reshape(hidden, (importer.num_tokens, 1, c.hidden_size),
+                F.tensors.reshape(hidden, (importer.tokens, 1, c.hidden_size),
                                   name="initial_stream"),
-                shape=(importer.num_tokens, c.hc_mult, c.hidden_size),
+                shape=(importer.tokens, c.hc_mult, c.hidden_size),
                 name="initial_streams")
         decoder_keys = {}
         category_counts = Counter(
@@ -624,7 +606,7 @@ class _Glm5MoeGraph(Module):
         self._prepare_decoder_signatures(c, importer, kda_states, paged, dsa, decoder_keys)
         mla_local = 0
         topk = (F.builtin.splat_const(
-            tensor_type("int32", (importer.num_tokens, c.index_topk + c.index_kpool - 1
+            tensor_type("int32", (importer.tokens, c.index_topk + c.index_kpool - 1
                                    if c.indexer_types and c.index_kpool_always_select_tail
                                    else c.index_topk)), -1, name="initial_dsa_topk")
                 if c.indexer_types and "shared" in c.indexer_types else None)
@@ -674,7 +656,7 @@ class _Glm5MoeGraph(Module):
                 mla_local += 1
                 if importer.dsa_config:
                     dsa_topk_type = tensor_type(
-                        "int32", (importer.num_tokens, c.index_topk + c.index_kpool - 1
+                        "int32", (importer.tokens, c.index_topk + c.index_kpool - 1
                                    if c.index_kpool_always_select_tail else c.index_topk))
                     result_type = TupleType((hidden.type, paged.type, dsa_topk_type))
                 else:
@@ -703,7 +685,7 @@ class _Glm5MoeGraph(Module):
         if c.mhc:
             hidden = F.math.mul(
                 F.math.reduce_sum(hidden, axes=(1,), keep_dims=False, name="collapse_head_streams"),
-                F.builtin.splat_const(tensor_type("bfloat16", (importer.num_tokens, c.hidden_size)),
+                F.builtin.splat_const(tensor_type("bfloat16", (importer.tokens, c.hidden_size)),
                                      1.0 / c.hc_mult),
                 name="collapse_head_mean")
         norm_weight = self.weight_at(importer.model_prefix + "norm.weight",

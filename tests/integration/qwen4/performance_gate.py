@@ -54,7 +54,7 @@ def build_artifact(work, target):
     artifact = work / "artifact"
     cli = [sys.executable, "-m", "flagmega"]
     for command in (
-        ["compile", "--model", str(checkpoint), "--full-model", "--mode", "decode-1", "--target", target, *topology,
+        ["compile", "--model", str(checkpoint), "--full-model", "--target", target, *topology,
          "--emit-executable", "--no-rdata-cache", "--dump-stages", "none", "--output", str(artifact)],
         ["verify", str(artifact / "ir" / "final.py"), "--expect-stage", "bufferized_tir",
          "--expect-dialect", "bufferized_tir"],

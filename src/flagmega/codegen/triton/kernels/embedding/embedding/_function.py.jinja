@@ -18,7 +18,7 @@ def {{ call.symbol }}({{ call.signature }}):
     embedding_row = _flagmega_task_index.to(tl.int32)
 {% endif %}
 {% else %}
-    for embedding_row in range({{ call.rows }}):
+    for embedding_row in range({{ call.active_rows | default(call.rows) }}):
 {% endif %}
 {% filter indent(0 if row_tasks else 4, first=True) %}
     if {{ call.row_active }}:

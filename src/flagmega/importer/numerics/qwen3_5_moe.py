@@ -20,12 +20,13 @@ from flagmega.importer.numerics.partitioned_projection import (
     qwen35_native_projection_parts,
 )
 from flagmega.importer.numerics.rotary_cache import native_rope_inverse_frequencies
-from flagmega.ir import DType, TupleType, tensor_type, verify_module
+from flagmega.ir import DType, RefType, TupleType, tensor_type, verify_module
 from flagmega.ir.core.builder import make_node
 from flagmega.ir.core.model import remove_unused_nodes
 from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
 from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import GatedDeltaNetRecurrentCore
 from flagmega.ir.schemas.constant_recipe import require_constants_open
+from flagmega.ir.schemas.states.gdn import gdn_state_config_from_type, is_ragged_gdn_type
 from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
 from flagmega.ir.types.distributed_inference import tensor_of
 
@@ -33,17 +34,27 @@ from flagmega.ir.types.distributed_inference import tensor_of
 def apply_qwen35_moe_vllm_profile(module):
     if module.stage != "imported":
         raise ImporterError("The Qwen3.5 vLLM numerical contract requires imported IR.")
-    phase = module.metadata.get("execution_phase", "decode")
-    if phase not in ("decode", "prefill"):
-        raise ImporterError("The pinned numerical contract requires an explicit decode or prefill phase.")
+    legacy_prefill = bool(set(module.function_map) & {"prefill_linear", "prefill_attention"})
+    decoder_prefix = "prefill" if legacy_prefill else "decode"
     if module.metadata.get("numerical_contract") == VLLM_AE10_INDUCTOR_LEVEL3:
         return verify_module(module)
     if module.metadata.get("numerical_contract", "nncase") not in {"default", "nncase"}:
         raise ImporterError("Select the Qwen3.5 numerical contract from a fresh nncase import.")
-    decoder_names = set(module.function_map) & {phase + "_linear", phase + "_attention"}
+    decoder_names = set(module.function_map) & {decoder_prefix + "_linear", decoder_prefix + "_attention"}
     if not decoder_names:
         raise ImporterError("The Qwen3.5 numerical contract requires reusable decoder functions.")
     original = module.node_map
+    recurrent_states = tuple(
+        original[GatedDeltaNetRecurrentCore.state.read(node.inputs)].type
+        for node in module.nodes if node.op == GatedDeltaNetRecurrentCore.op_name
+    )
+    # The explicit block scan spans the whole token axis. A single state slot
+    # guarantees that no block can straddle two sequences.
+    chunk_scan = legacy_prefill or bool(recurrent_states) and all(
+        is_ragged_gdn_type(state) and gdn_state_config_from_type(state).max_state_slots == 1
+        for state in recurrent_states
+    )
+    phase = "prefill" if chunk_scan else "decode"
     hidden_parameters = {module.function_map[name].parameters[0] for name in decoder_names}
     # These are the reusable attention function's cos/sin parameters. Their
     # storage dtype carries the source's table rounding across the call ABI.
@@ -82,7 +93,7 @@ def apply_qwen35_moe_vllm_profile(module):
                 decoder_names,
                 wide,
                 emit,
-                phase,
+                chunk_scan,
                 cast,
                 qk_stats,
                 module,
@@ -148,7 +159,7 @@ def _rewrite_qwen35_state_and_attention(
     decoder_names,
     wide,
     emit,
-    phase,
+    chunk_scan,
     cast,
     qk_stats,
     module,
@@ -173,7 +184,7 @@ def _rewrite_qwen35_state_and_attention(
             }, source.metadata)
         return result, True
     if source.op == "nn.gdn_recurrent_core":
-        if phase == "prefill":
+        if chunk_scan:
             result = emit_gdn_prefill(source, inputs, emit)
             return result, False
         operands = list(inputs)
@@ -188,8 +199,11 @@ def _rewrite_qwen35_state_and_attention(
         return result, True
     if source.op == "nn.rotary_embedding":
         frequencies = native_rope_inverse_frequencies(source.attrs["head_dim"], source.attrs["theta"])
+        position_source = inputs[1].type
+        capacity = (paged_attention_state_config_from_type(position_source).max_sequence_length
+                    if isinstance(position_source, RefType) else module.metadata["max_sequence_length"])
         cache = emit("nn.rotary_cache_table", source.id + ".cache", attrs={
-            "positions": paged_attention_state_config_from_type(inputs[1].type).max_sequence_length,
+            "positions": capacity,
             "inverse_frequencies": frequencies,
             "attention_scaling": source.attrs.get("attention_scaling", 1.), "output_dtype": "bfloat16"})
         result = emit(source.op, source.id, (*inputs, cache),
@@ -251,7 +265,8 @@ def _rewrite_qwen35_routing(source, inputs, decoder_names, emit):
         return result, True
     if source.id in {name + "_router_weights" for name in decoder_names}:
         result = emit("tensors.reshape", source.id, (inputs[0],),
-                      {"shape": tuple(dim.fixed_value for dim in source.type.shape)}, source.metadata)
+                      {"shape": tuple(dim.fixed_value if dim.is_fixed else dim for dim in source.type.shape)},
+                      source.metadata)
         return result, True
     return None
 

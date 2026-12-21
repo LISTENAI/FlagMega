@@ -109,3 +109,25 @@ def test_tuned_h800_compile_explains_how_to_supply_missing_ir(monkeypatch, tmp_p
         runpy.run_path(str(script))["main"]()
     assert error.value.code == 2
     assert f"missing decision input {ir}" in capsys.readouterr().err
+
+
+def test_h800_baseline_compile_uses_decode_bucket(monkeypatch, tmp_path):
+    script = EXAMPLE / "compile.py"
+    output = tmp_path / "artifact"
+    monkeypatch.setattr(sys, "argv", [
+        str(script), "--checkpoint", "model.gguf", "--output", str(output), "--decisions", "none",
+    ])
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command[3:])
+        return subprocess.CompletedProcess(command, returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert runpy.run_path(str(script))["main"]() == 0
+    compile_command, verify_command = commands
+    assert compile_command[0] == "compile"
+    assert "--mode" not in compile_command
+    assert compile_command[compile_command.index("--bucket") + 1] == "decode"
+    assert verify_command == ["artifact", "verify", str(output)]

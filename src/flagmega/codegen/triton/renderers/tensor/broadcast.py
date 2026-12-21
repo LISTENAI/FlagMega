@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit owner-local broadcasting, preserving outer/vector units."""
 
+from collections.abc import Mapping
 from math import prod
 
 from flagmega.codegen.triton.layout.fusion import decode_fusion_attrs, emit_body, raw_semantics, triton_type
 from flagmega.codegen.triton.layout.physical_access import emit_local_scalar_offset, emit_scalar_immediate
 from flagmega.codegen.triton.renderers.tensor.tensor_transform import _tensor_type
 from flagmega.errors import CodegenError
-from flagmega.ir import Node
+from flagmega.ir import Dimension, Node
 from flagmega.ir.fusion.op_fusion import has_ops
 from flagmega.ir.ops.tensors.broadcast_to import BroadcastTo
 from flagmega.ir.types.distributed_inference import tensor_of
@@ -22,6 +23,8 @@ def broadcast_to_call(raw):
     result = _buffer(raw, "outputs", "result")
     input_type, output_type = _tensor_type(source["abi"]), _tensor_type(result["abi"])
     attrs = decode_fusion_attrs(raw["semantic_attrs"])
+    attrs = {**attrs, "shape": tuple(Dimension.from_data(axis) if isinstance(axis, Mapping) else axis
+                                    for axis in attrs["shape"])}
     if BroadcastTo.infer_call_type((Node("source", "builtin.var", (), input_type), ), attrs) != output_type:
         raise CodegenError("BroadcastTo ABI does not match the operation's owner mapping.")
     input_tensor, output_tensor = tensor_of(input_type), tensor_of(output_type)
@@ -53,6 +56,7 @@ def broadcast_to_call(raw):
         program = {"fusion_lines": (*pre, *post), "fusion_result": value}
     return {
         **program,
+        **({"tile_task": True} if "task_mapping" in raw["parameters"] else {}),
         "writer_active":
         _canonical_writer_active(result["abi"]),
         "source":

@@ -50,16 +50,27 @@ class Slice(OpDefinition):
             raise IRSchemaError("Slice steps must be nonzero.")
         return attrs
 
+    @staticmethod
+    def dynamic_last_axes(tensor, attrs):
+        return tuple(
+            axis % tensor.rank for axis, start, end, step in
+            zip(attrs["axes"], attrs["starts"], attrs["ends"], attrs["steps"], strict=True)
+            if start == -1 and end is None and step == 1
+            and not tensor.shape[axis % tensor.rank].is_fixed
+            and (tensor.shape[axis % tensor.rank].minimum or 0) >= 1
+        )
+
     @classmethod
     def ranges(cls, tensor, attrs):
         axes = tuple(axis + tensor.rank if axis < 0 else axis for axis in attrs["axes"])
         if len(set(axes)) != len(axes) or any(not 0 <= axis < tensor.rank for axis in axes):
             raise IRSchemaError("Slice axes must be distinct and within the tensor rank.")
         result = []
+        trailing = cls.dynamic_last_axes(tensor, attrs)
         for axis, start, end, step in zip(axes, attrs["starts"], attrs["ends"], attrs["steps"], strict=True):
             extent = tensor.shape[axis]
             if not extent.is_fixed:
-                if start in (None, 0) and end is None and step == 1:
+                if axis in trailing or start in (None, 0) and end is None and step == 1:
                     continue
                 raise IRSchemaError(
                     "Slice requires a static extent on sliced axes; untouched dimensions may be dynamic.")
@@ -74,9 +85,14 @@ class Slice(OpDefinition):
         ranges = cls.ranges(value, attrs)
         for axis, indices in ranges:
             shape[axis] = len(indices)
+        trailing = cls.dynamic_last_axes(value, attrs)
+        for axis in trailing:
+            shape[axis] = 1
         output = tensor_type(value.dtype, shape)
         if not isinstance(source, DistributedType):
             return output
+        if any(source.axis_policies[axis] != SBP.broadcast() for axis in trailing):
+            raise IRSchemaError("Slice on a split axis requires explicit resharding.")
         for axis, indices in ranges:
             identity = indices == range(value.shape[axis].fixed_value)
             if not identity and source.axis_policies[axis] != SBP.broadcast():

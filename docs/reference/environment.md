@@ -46,6 +46,12 @@ ordinary single-device execution and eligible scratch storage. The first `run_in
 with a buffer binding submits kernels directly. Reusing that binding allows CUDA Graph
 capture and replay. `run()` submits kernels directly with freshly allocated outputs.
 
+## SM120 NVFP4 prefill
+
+| Variable | Value | Effect |
+| --- | --- | --- |
+| `FLAGMEGA_DISABLE_ASYNC_COLD_STAGE` | `1` | Uses direct mapped-host reads for grouped prefill. Set before runtime preparation to compare against copy-stream staging. |
+
 ## CPU test reproducibility
 
 The CPU suite is run with GPUs hidden and single-threaded math libraries:

@@ -52,9 +52,9 @@ class DsaPagedAttentionGated(DsaPagedAttention):
         attention = super().infer_type(inputs, attrs)
         gate = head_window_type(cls.gate.type_of(inputs), attrs.get("gate_window"))
         if scalar_tensor(attention).shape != scalar_tensor(gate).shape or any(
-            scalar_dtype(tensor_of(ty).dtype) != DType.FLOAT32 for ty in (attention, gate)
+            scalar_dtype(tensor_of(ty).dtype) not in (DType.FLOAT32, DType.BFLOAT16) for ty in (attention, gate)
         ):
-            raise IRSchemaError("Gated DSA requires FP32 query and gate with matching scalar shapes.")
+            raise IRSchemaError("Gated DSA requires FP32 or BF16 query and gate with matching scalar shapes.")
         if isinstance(gate, DistributedType) != isinstance(attention, DistributedType):
             raise IRSchemaError("Gated DSA requires matching query and gate ownership.")
         if isinstance(gate, DistributedType) and (
@@ -97,6 +97,7 @@ class DsaPagedAttentionGated(DsaPagedAttention):
         # exp(-abs(x)) stays bounded for all finite gate values.
         if node.attrs.get("gate_window") is not None:
             gate = head_window_view(gate, node.attrs["gate_window"])
+        gate = np.asarray(gate, dtype=np.float32)
         magnitude = np.exp(-np.abs(gate))
         sigmoid = np.where(gate >= 0, 1.0, magnitude) / (1.0 + magnitude)
         output = np.stack(results).reshape(gate.shape) * sigmoid

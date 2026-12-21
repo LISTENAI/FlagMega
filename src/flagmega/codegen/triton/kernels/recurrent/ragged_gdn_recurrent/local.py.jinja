@@ -1,0 +1,107 @@
+# flagmega-kernel: ragged_gdn_recurrent/local platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% set ragged_calls = render_calls | default([]) | selectattr("family", "eq", "ragged_gdn_recurrent") | list %}
+{% if (ragged_calls | selectattr("a_encoding") | list) or (ragged_calls | selectattr("b_encoding") | list) %}
+{% set gdn_projection_only = true %}
+{% include "kernels/recurrent/gdn_recurrent/_helpers.py.jinja" %}
+{% endif %}
+{% for call in ragged_calls %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+    task = tl.program_id(0)
+    sequence = task // {{ call.value_heads }}
+    head = task % {{ call.value_heads }}
+{% if call.tiled_heads %}
+    key_head = head % {{ call.key_heads }}
+{% else %}
+    key_head = head // {{ call.value_heads // call.key_heads }}
+{% endif %}
+    slot = tl.load({{ call.slots }} + sequence)
+    begin = tl.load({{ call.offsets }} + sequence)
+    end = tl.load({{ call.offsets }} + sequence + 1)
+    k = tl.arange(0, {{ call.key_tile }})
+    v = tl.arange(0, {{ call.value_tile }})
+    state_offset = (((slot * {{ call.value_heads }} + head) * {{ call.value_dim }} + v[None, :])
+                    * {{ call.key_dim }} + k[:, None])
+    valid = (k[:, None] < {{ call.key_dim }}) & (v[None, :] < {{ call.value_dim }})
+    recurrent = tl.load({{ call.state }} + state_offset, valid, other=0)
+    decay_rate = -tl.exp(tl.load({{ call.a_log }} + head))
+    bias = tl.load({{ call.dt_bias }} + head)
+    norm = tl.load({{ call.norm_weight }} + v{% if call.norm_per_head %} + head * {{ call.value_dim }}{% endif %},
+                   v < {{ call.value_dim }}, other=0).to(tl.float32)
+    for token in tl.range(begin, end):
+        qkv_offset = token * {{ 2 * call.key_heads * call.key_dim + call.value_heads * call.value_dim }}
+        key_offset = qkv_offset + key_head * {{ call.key_dim }} + k
+        q = tl.load({{ call.qkv }} + key_offset, k < {{ call.key_dim }}, other=0).to(tl.float32)
+        key = tl.load({{ call.qkv }} + key_offset + {{ call.key_heads * call.key_dim }},
+                      k < {{ call.key_dim }}, other=0).to(tl.float32)
+        value = tl.load({{ call.qkv }} + qkv_offset + {{ 2 * call.key_heads * call.key_dim }}
+                        + head * {{ call.value_dim }} + v, v < {{ call.value_dim }}, other=0).to(tl.float32)
+        q_norm = tl.sum(q * q, 0)
+        k_norm = tl.sum(key * key, 0)
+{% if call.qk_norm_add %}
+        q = q * tl.rsqrt(q_norm + {{ call.qk_epsilon }})
+        key = key * tl.rsqrt(k_norm + {{ call.qk_epsilon }})
+{% else %}
+        q = q / tl.maximum(tl.sqrt(q_norm), {{ call.qk_epsilon }})
+        key = key / tl.maximum(tl.sqrt(k_norm), {{ call.qk_epsilon }})
+{% endif %}
+{% if call.round_qk %}
+        q = q.to({{ call.qkv_dtype }}).to(tl.float32)
+        key = key.to({{ call.qkv_dtype }}).to(tl.float32)
+{% endif %}
+{% if call.preprojected %}
+        projection_b = tl.load({{ call.b_weight }} + token * {{ call.value_heads }} + head).to(tl.float32)
+        projection_a = tl.load({{ call.a_weight }} + token * {{ call.value_heads }} + head).to(tl.float32)
+{% else %}
+        project = {{ call.projection_input }} + token * {{ call.projection_width }}
+{% for gate, encoding in (("a", call.a_encoding), ("b", call.b_encoding)) %}
+{% if encoding %}
+        projection_{{ gate }} = _flagmega_dense_rows(
+            project, {{ call[gate ~ "_weight"] }}, head, head < {{ call.value_heads }},
+            {{ call.projection_width }}, {{ call.projection_tile }}, ENCODING={{ encoding | tojson }})
+{% else %}
+        partial_{{ gate }} = tl.full((), 0, tl.float32)
+        for start in tl.range(0, {{ call.projection_width }}, {{ call.projection_tile }}):
+            channel = start + tl.arange(0, {{ call.projection_tile }})
+            active = channel < {{ call.projection_width }}
+            row = tl.load(project + channel, active, other=0).to(tl.float32)
+            weight = tl.load({{ call[gate ~ "_weight"] }} + head * {{ call.projection_width }} + channel,
+                             active, other=0).to({{ call.projection_dtype }}).to(tl.float32)
+            partial_{{ gate }} += tl.sum(row * weight, 0)
+        projection_{{ gate }} = partial_{{ gate }}.to({{ call.projection_dtype }}).to(tl.float32)
+{% endif %}
+{% endfor %}
+{% endif %}
+        beta = 1.0 / (1.0 + tl.exp(-projection_b))
+{% if call.round_beta %}
+        beta = beta.to({{ call.gate_dtype if call.preprojected else call.projection_dtype }}).to(tl.float32)
+{% endif %}
+        gate_input = projection_a + bias
+{% if call.fast_gate %}
+        softplus = tl.where(gate_input > 20.0, gate_input, tl.log(1.0 + tl.exp(gate_input)))
+{% elif platform == "nvidia" %}
+        softplus = tl.where(gate_input > 20.0, gate_input, libdevice.log1p(libdevice.exp(gate_input)))
+{% else %}
+        softplus = tl.maximum(gate_input, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(gate_input)))
+{% endif %}
+        recurrent = recurrent * tl.exp(decay_rate * softplus)
+        recall = tl.sum(recurrent * key[:, None], 0)
+        delta = (value - recall) * beta
+        recurrent = recurrent + key[:, None] * delta[None, :]
+        core = tl.sum(recurrent * (q[:, None] * {{ call.key_dim ** -0.5 }}), 0)
+{% if call.round_core %}
+        core = core.to({{ call.output_dtype }}).to(tl.float32)
+{% endif %}
+        core = core * tl.rsqrt(tl.sum(core * core, 0) / {{ call.value_dim }} + {{ call.epsilon }}) * norm
+        offset = (token * {{ call.value_heads }} + head) * {{ call.value_dim }} + v
+        z = tl.load({{ call.z }} + offset, v < {{ call.value_dim }}, other=0).to(tl.float32)
+        gate = 1.0 / (1.0 + tl.exp(-z))
+{% if not call.sigmoid_output %}
+        gate = z * gate
+{% endif %}
+        tl.store({{ call.output }} + offset, core * gate, v < {{ call.value_dim }})
+    tl.store({{ call.state_out }} + state_offset, recurrent, valid)
+
+
+{% endfor %}

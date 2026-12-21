@@ -1,0 +1,38 @@
+# flagmega-kernel: rotary_positions/local platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls | default([]) %}
+{% if call.family == "rotary_positions" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+    row = tl.program_id(0)
+    column = tl.arange(0, {{ call.tile }})
+    position = tl.load({{ call.positions }} + row)
+{% if call.table %}
+    valid = (position >= 0) & (position < {{ call.positions_in_table }})
+    tl.device_assert(valid, "rotary position outside cache")
+    offset = position.to(tl.int64) * {{ 2 * call.width }} + column
+    cosine = tl.load({{ call.table }} + offset, (column < {{ call.width }}) & valid, other=0)
+    sine = tl.load({{ call.table }} + offset + {{ call.width }}, (column < {{ call.width }}) & valid, other=0)
+{% else %}
+    index = column % {{ call.width // 2 }}
+{% if call.frequencies %}
+    frequency = tl.full(({{ call.tile }},), 0, tl.float32)
+{% for frequency in call.frequencies %}
+    frequency = tl.where(index == {{ loop.index0 }}, {{ frequency }}, frequency)
+{% endfor %}
+{% elif call.accurate %}
+    frequency = 1.0 / tl.exp(tl.log({{ call.theta }}) * (index.to(tl.float32) * {{ 2 / call.width }}))
+{% else %}
+    frequency = tl.exp(tl.log({{ call.theta }}) * (index.to(tl.float32) * {{ -2 / call.width }}))
+{% endif %}
+    angle = position.to(tl.float32) * frequency
+    cosine = tl.cos(angle) * {{ call.scale }}
+    sine = tl.sin(angle) * {{ call.scale }}
+{% endif %}
+    output = row * {{ call.width }} + column
+    tl.store({{ call.cos }} + output, cosine, column < {{ call.width }})
+    tl.store({{ call.sin }} + output, sine, column < {{ call.width }})
+
+
+{% endif %}
+{% endfor %}

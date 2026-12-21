@@ -29,6 +29,8 @@ def main() -> int:
                         help="Path to the ModelOpt Qwen4-35B-A3B NVFP4 checkpoint directory.")
     parser.add_argument("--output", type=Path, required=True,
                         help="Output executable artifact directory.")
+    parser.add_argument("--enable-prefill", action="store_true",
+                        help="Compile single-token decode and 2–2048-token prefill into one executable.")
     parser.add_argument("--placement", help="Override the nvidia-sm120 target's default placement.")
     parser.add_argument("--expert-profile", type=Path,
                         help="Frequency-ranked expert profile used for GPU resident tier assignment.")
@@ -49,8 +51,12 @@ def main() -> int:
                         help="Pack GDN and QSA input/output projections in Q6_K with --int8-fp32-streams.")
     parser.add_argument("--int8-fp32-streams", action="store_true",
                         help="Use FP32 streams and fused FP16-scale INT8 projections with x=1/b.")
-    parser.add_argument("--dynamic-expert-slots", type=int, choices=(0, 8, 16, 24, 32),
+    parser.add_argument("--dynamic-expert-slots", type=int, choices=(0, 8, 16, 24, 32, 48, 64, 96, 128),
                         help="Use this many evictable resident slots per layer in the INT8 FP32 profile (default 16).")
+    parser.add_argument("--screen-dp4a3", action="store_true",
+                        help="Pack the LM head in DP4A 3+3+2 bit planes for lossless 3-bit SM120 screening.")
+    parser.add_argument("--prefill-short-max", type=int,
+                        help="Split prefill into prefill_short [2, N] and prefill [N+1, max] buckets.")
     parser.add_argument("--sm120-decode-tuning", action="store_true",
                         help="Enable SM120 cascade head screening and fused residual/routed schedules.")
     parser.add_argument("--nvfp4-dense-policy",
@@ -78,13 +84,14 @@ def main() -> int:
         args.hybrid_q6k_q8 = True
 
     if args.hybrid_q6k_q8:
-        if args.placement not in (None, "x=1/b") or args.dynamic_expert_slots not in (None, 24):
-            parser.error("--hybrid-q6k-q8 requires x=1/b and 24 dynamic expert slots.")
+        if args.placement not in (None, "x=1/b") or args.dynamic_expert_slots not in (None, 24, 32, 48, 64, 96, 128):
+            parser.error("--hybrid-q6k-q8 requires x=1/b and >= 24 dynamic expert slots.")
         args.pack_dense_int8 = args.int8_fp32_streams = args.sm120_decode_tuning = True
         args.placement = "x=1/b"
-        args.dynamic_expert_slots = 24
+        if args.dynamic_expert_slots is None:
+            args.dynamic_expert_slots = 24
         if args.weight_budget_mib is None:
-            args.weight_budget_mib = 15560
+            args.weight_budget_mib = 15100 if args.enable_prefill else 15560
     if args.weight_budget_mib is not None and args.weight_budget_mib <= 0:
         parser.error("--weight-budget-mib must be positive.")
     if args.int8_fp32_streams and (not args.pack_dense_int8 or args.placement != "x=1/b"):
@@ -112,12 +119,17 @@ def main() -> int:
     if expert_profile is not None:
         env["FLAGMEGA_QWEN4_EXPERT_PROFILE"] = str(expert_profile)
     env["FLAGMEGA_QWEN4_WEIGHT_BUDGET_MIB"] = str(args.weight_budget_mib or 13100)
+    if args.enable_prefill:
+        env["FLAGMEGA_QWEN4_ENABLE_PREFILL"] = "1"
+    if args.prefill_short_max is not None:
+        env["FLAGMEGA_QWEN4_PREFILL_SHORT_MAX"] = str(args.prefill_short_max)
+    if args.screen_dp4a3:
+        env["FLAGMEGA_QWEN4_SCREEN_INT8_HEAD_DP4A3"] = "1"
     if args.pack_dense_int8:
         env["FLAGMEGA_QWEN4_PACK_DENSE_INT8"] = "1"
         env.pop("FLAGMEGA_QWEN4_PACK_DENSE_NVFP4", None)
     if args.hybrid_q6k_q8:
         env["FLAGMEGA_QWEN4_HYBRID_Q6K_Q8"] = "1"
-        env.setdefault("FLAGMEGA_HOST_Q8_CACHE_DIR", str(output.parent / "host-q8-tables"))
     if args.dense_q6_k:
         env["FLAGMEGA_QWEN4_PACK_DENSE_Q6_K"] = "1"
     repack_dense = args.hybrid_q6k_q8 or env.get("FLAGMEGA_QWEN4_PACK_DENSE_Q6_K") == "1"
@@ -127,6 +139,13 @@ def main() -> int:
         # Changed constant recipes require fresh rdata. The independent expert
         # and host-table snapshots can still be hard-linked into the new build.
         args.reuse_expert_bank_from, args.reuse_weights_from = args.reuse_weights_from, None
+    if args.hybrid_q6k_q8:
+        host_cache = output.parent / "host-q8-tables"
+        if args.reuse_expert_bank_from is not None:
+            source_cache = args.reuse_expert_bank_from.resolve().parent / host_cache.name
+            if source_cache.is_dir():
+                host_cache = source_cache
+        env.setdefault("FLAGMEGA_HOST_Q8_CACHE_DIR", str(host_cache))
     if args.int8_fp32_streams:
         for feature in ("INT8_FP32_STREAMS", "FUSE_INT8_PROJECTIONS", "PREACTIVATE_NVFP4", "QSA_BF16_NORMS",
                         "OVERLAP_GATHER", "SCREEN_INT8_HEAD", "BF16_RESIDUALS", "INT8_REUSE_ROWS"):
@@ -138,11 +157,13 @@ def main() -> int:
     placement = ["--placement", args.placement] if args.placement is not None else []
     dump_stages = ["--dump-stages", args.dump_stages] if args.dump_stages is not None else []
     compile_model = [sys.executable, "-m", "flagmega", "compile", "--model", str(args.checkpoint.resolve()),
-                     "--full-model", "--mode", "decode-1", "--target", "nvidia-sm120", "--topology",
+                     "--full-model", "--target", "nvidia-sm120", "--topology",
                      "nvidia-rtx5060ti", *placement, *dump_stages, "--codegen-backend", "triton", "--json"]
     if args.checkpoint_integrity_report is not None:
         compile_model += ["--checkpoint-integrity-report", str(args.checkpoint_integrity_report.resolve())]
     if args.reuse_weights_from is not None:
+        if args.enable_prefill:
+            parser.error("--enable-prefill requires a fresh compile. Use --reuse-expert-bank-from to reuse snapshots.")
         if output.exists():
             parser.error("--reuse-weights-from requires a new artifact output directory.")
         if args.int8_fp32_streams and args.input_ir is not None:
@@ -178,12 +199,12 @@ def main() -> int:
             with TemporaryDirectory(prefix=".compile-ir-", dir=output.parent) as scratch:
                 module = str(Path(scratch) / "imported.py")
                 status = run([sys.executable, "-m", "flagmega", "import", "--model", str(args.checkpoint.resolve()),
-                              "--full-model", "--mode", "decode-1", "--output", module, "--json"], root, env)
+                              "--full-model", "--output", module, "--json"], root, env)
                 if not status:
                     status = run([sys.executable, "-m", "flagmega", "verify", module, "--expect-stage", "imported",
                                   "--expect-dialect", "high_level", "--json"], root, env)
                 if not status:
-                    status = run([sys.executable, "-m", "flagmega", "compile", "--input", module, "--mode", "decode-1",
+                    status = run([sys.executable, "-m", "flagmega", "compile", "--input", module,
                                   "--target", "nvidia-sm120", "--topology", "nvidia-rtx5060ti", *placement,
                                   "--codegen-backend", "triton", "--dump-stages", "none", "--output", scratch,
                                   "--json"], root, env)
@@ -210,41 +231,48 @@ def main() -> int:
             if output.exists() or expert_profile is None:
                 parser.error("--reuse-expert-bank-from requires a new output directory and a ranked expert profile.")
             verify = [sys.executable, "-m", "flagmega", "artifact", "verify", str(source), "--json"]
-            print(shlex.join(verify), flush=True)
-            status = subprocess.run(verify, cwd=root, env=env, check=False).returncode
+            status = run(verify, root, env)
             if status:
                 return status
             manifest = json.loads((source / "artifact.json").read_text())
-            metadata = manifest["metadata"]
+            metadata = (
+                next(bucket["metadata"] for bucket in manifest["buckets"] if bucket["id"] == manifest["anchor_bucket_id"])
+                if manifest["schema"] == "flagmega.artifact/v3" else manifest["metadata"]
+            )
             if (manifest["target"] != "nvidia-sm120"
                     or Path(metadata["checkpoint_path"]).resolve() != args.checkpoint.resolve()):
                 parser.error("Expert snapshot target and checkpoint must match the new build.")
-            bank = metadata["expert_bank"]
-            experts = bank["nvfp4"]["resident_ids"]
+            bank = metadata.get("expert_bank", {})
+            experts = bank.get("nvfp4", {}).get("resident_ids")
             if experts is None:
                 parser.error("--reuse-expert-bank-from requires a ranked NVFP4 expert bank.")
             env["FLAGMEGA_QWEN4_PACKED_EXPERT_COUNT"] = str(sum(map(len, experts)))
             env["FLAGMEGA_QWEN4_PACKED_EXPERT_LAYOUT_SHA256"] = bank["manifest_sha256"]
             snapshots = ("expert-bank", "sources") if args.hybrid_q6k_q8 else ("expert-bank", "host_tables", "sources")
             for name in snapshots:
-                shutil.copytree(source / "assets" / name, output / "assets" / name, copy_function=os.link)
+                snapshot = source / "assets" / name
+                if snapshot.is_dir():
+                    shutil.copytree(snapshot, output / "assets" / name, copy_function=os.link)
+            cache_dir = source.parent / ".flagmega-rdata-cache"
+            if args.hybrid_q6k_q8 and cache_dir.is_dir():
+                env.setdefault("FLAGMEGA_OPT_RDATA_CACHE_DIR", str(cache_dir))
         cache = ["--no-rdata-cache"] if args.no_rdata_cache or (
             args.reuse_expert_bank_from and not args.hybrid_q6k_q8
         ) else []
         status = run([*compile_model, *cache, "--emit-executable", "--output", str(output)], root, env)
     if status:
         return status
-    final_ir = output / json.loads((output / "artifact.json").read_text())["final_ir"]
-    commands = (
-        [sys.executable, "-m", "flagmega", "verify", str(final_ir),
-         "--expect-stage", "bufferized_tir", "--expect-dialect", "bufferized_tir", "--json"],
-        [sys.executable, "-m", "flagmega", "artifact", "verify", str(output), "--json"],
+    manifest = json.loads((output / "artifact.json").read_text())
+    ir_paths = (
+        [bucket["ir_path"] for bucket in manifest["buckets"]]
+        if manifest.get("schema") == "flagmega.artifact/v3" else [manifest["final_ir"]]
     )
-    for command in commands:
-        status = run(command, root, env)
+    for path in ir_paths:
+        status = run([sys.executable, "-m", "flagmega", "verify", str(output / path),
+                      "--expect-stage", "bufferized_tir", "--expect-dialect", "bufferized_tir", "--json"], root, env)
         if status:
             return status
-    return 0
+    return run([sys.executable, "-m", "flagmega", "artifact", "verify", str(output), "--json"], root, env)
 
 
 if __name__ == "__main__":

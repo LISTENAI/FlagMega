@@ -798,7 +798,9 @@ def build_program(buffer, nodes, output, range_getter):
             "axis": axis, "operands": operands, "transforms": transforms}
 
 
-def prepare_programs(module, checkpoint, buffers, destination, *, readonly_source=None, require_reflink=False):
+def prepare_programs(
+    module, checkpoint, buffers, destination, *, readonly_source=None, require_reflink=False, source_snapshot_dir=None,
+):
     if readonly_source is not None:
         from flagmega.artifacts.materialized_source import prove_output_reuse
         proof = prove_output_reuse(module, readonly_source)
@@ -822,10 +824,11 @@ def prepare_programs(module, checkpoint, buffers, destination, *, readonly_sourc
         program = build_program(buffer, recipe.node_map, buffer.weight_key, getter)
         if program is not None:
             programs.append(program)
-    return _snapshot_programs(programs, checkpoint, destination, require_reflink=require_reflink)
+    return _snapshot_programs(programs, checkpoint, destination, require_reflink=require_reflink,
+                              source_snapshot_dir=source_snapshot_dir)
 
 
-def _snapshot_programs(programs, checkpoint, destination, *, require_reflink=False):
+def _snapshot_programs(programs, checkpoint, destination, *, require_reflink=False, source_snapshot_dir=None):
     paths = sorted({operand["path"] for p in programs for operand in p["operands"]})
     if not paths:
         return [], []
@@ -843,7 +846,16 @@ def _snapshot_programs(programs, checkpoint, destination, *, require_reflink=Fal
             snapshot, identity = target, existing
         else:
             snapshot = staging / target.name
-            _clone_file(source, snapshot, require_reflink=require_reflink)
+            seed, seed_identity = source, before
+            if not require_reflink and source_snapshot_dir is not None:
+                candidate = source_snapshot_dir / relative
+                if candidate.is_file():
+                    existing = file_identity(candidate)
+                    if existing[2] == before[2] and verified_source_digest(candidate, digest, hash_file) == digest:
+                        seed, seed_identity = candidate, existing
+            _clone_file(seed, snapshot, require_reflink=require_reflink)
+            if file_identity(seed) != seed_identity:
+                raise ArtifactError(f"Source {seed} changed while snapshotting readonly data.")
             identity = file_identity(snapshot)
         if file_identity(source) != before:
             raise ArtifactError(f"Source {source} changed while snapshotting readonly data.")

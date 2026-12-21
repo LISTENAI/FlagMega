@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Physical binding and SM120 lowering of the decode-one router projection."""
+"""Physical binding for SM120 decode and batched router projections."""
 
 from flagmega.codegen.triton.layout.physical_access import emit_buffer_pointer
 from flagmega.errors import CodegenError
@@ -34,7 +34,27 @@ def _bind_group(values, specs):
         yield binding, offset, offset + shape[0] * shape[1] * abi["scalar_itemsize"]
 
 
+def _fp32_router_mma_call(raw):
+    from flagmega.codegen.triton.renderers.common import _buffer, _pointer, dense_row_abi, dense_token_abi
+
+    activation = _buffer(raw, "inputs", "activation")
+    weights = _buffer(raw, "inputs", "weights")
+    result = _buffer(raw, "outputs", "result")
+    rows, k = dense_token_abi(activation["abi"], "float32")
+    n, weight_k = dense_row_abi(weights["abi"], "bfloat16")
+    if rows == 1 or k != weight_k or dense_token_abi(result["abi"], "float32") != (rows, n):
+        raise CodegenError("Batched FP32 router logits require dense FP32 rows and BF16 weights.")
+    return {
+        "activation": _pointer(activation), "weights": _pointer(weights), "result": _pointer(result),
+        "rows": rows, "k": k, "n": n, "tiles_n": (n + raw["parameters"]["tile_n"] - 1) // raw["parameters"]["tile_n"],
+        "vector_k": min(256, 1 << (k - 1).bit_length()),
+    }
+
+
 def fp32_router_logits_call(raw):
+    if raw["variant"] == "mma":
+        return _fp32_router_mma_call(raw)
+
     from flagmega.codegen.triton.candidates.moe.fp32_router_logits import SM120_IMPLEMENTATION
 
     parameters, facts = raw["parameters"], raw["facts"]
@@ -71,7 +91,7 @@ def fp32_router_logits_call(raw):
     bindings = (inputs[0][0], inputs[1][0], result)
     pointers = [emit_buffer_pointer(binding["abi"], binding["runtime_argument"]) for binding in bindings]
     rows_per_cta = (4 if bindings[1]["abi"]["scalar_dtype"] == "bfloat16" and hidden % 256 == 0
-                    and tile_k == 256 and experts % 4 == 0 else 1)
+                    and tile_k == 256 and experts >= 128 and experts % 4 == 0 else 1)
     return {
         "schema": "flagmega.fp32-router-logits/v1",
         "pointers": pointers,

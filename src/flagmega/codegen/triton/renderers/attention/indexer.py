@@ -105,14 +105,17 @@ def _qsa_indexer_call(raw) -> dict[str, object]:
     attrs = raw["semantic_attrs"]
     tokens, heads, dim = _static_shape(query["abi"], "logical_shape")
     strides = tuple(int(x) for x in state[0]["abi"]["scalar_storage_strides"])
-    pages, _, _, page_size, _, _ = _static_shape(state[0]["abi"], "logical_shape")
+    pages, _, cache_planes, storage_rows, _, _ = _static_shape(state[0]["abi"], "logical_shape")
     for value in (query, norm, result):
         abi = value["abi"]
         if _static_shape(abi, "logical_shape") != _static_shape(abi, "local_capacity_shape"):
             raise CodegenError("QSA index selection requires complete owner-local tensors.")
-    if tokens != 1:
+    prefill = raw["variant"] == "sm120_prefill"
+    if tokens != 1 and not prefill:
         raise CodegenError("QSA index selection requires one query token.")
     ratio = int(attrs["compress_ratio"])
+    pooled_index = cache_planes == 1
+    page_size = (storage_rows - ratio) * ratio if pooled_index else storage_rows
     budget = int(attrs["token_budget"])
     width = budget + ratio - 1
     score_tile = int(raw["parameters"]["groups_per_tile"])
@@ -155,9 +158,26 @@ def _qsa_indexer_call(raw) -> dict[str, object]:
         and budget // ratio < parallel_rank_tile
         and ratio == _next_power_of_two(ratio) and ratio <= 8
     )
+    from flagmega.codegen.triton.layout.physical_access import emit_active_extent
+
+    active_tokens = emit_active_extent(query["abi"], 0) if prefill else "1"
+    pooled_strip = min(tokens, 512) if (pooled_index and prefill) else 1
+    pooled_strips = (tokens + pooled_strip - 1) // pooled_strip if (pooled_index and prefill) else 1
     warps = int(raw["parameters"].get("compute_num_warps", 4))
     return {
         "phased_qsa": phased and not parallel_merge,
+        "pooled_index": pooled_index,
+        "pooled_prefill": pooled_index and prefill,
+        "pooled_decode": pooled_index and not prefill,
+        "pooled_strip": pooled_strip,
+        "pooled_strips": pooled_strips,
+        "num_pages": pages,
+        "active_tokens": active_tokens,
+        "max_tokens": tokens,
+        "query_stride": int(query["abi"]["scalar_storage_strides"][0]),
+        "query_head_stride": int(query["abi"]["scalar_storage_strides"][1]),
+        "output_stride": int(result["abi"]["scalar_storage_strides"][0]),
+        "groups": groups,
         "parallel_merge": parallel_merge,
         **({
             "phased_whole_head": True,

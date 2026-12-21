@@ -38,6 +38,7 @@ from flagmega.codegen.triton.renderers.common import (
     _bounded_vector_tile,
     _buffer,
     _next_power_of_two,
+    _parameter,
     _pointer,
     _scalar_expression,
     _static_shape,
@@ -49,6 +50,7 @@ from flagmega.ir import (
     TupleType,
     type_from_data,
 )
+from flagmega.ir.schemas.states.paged_attention import is_ragged_paged_type
 
 
 def _gather_reduce_qkv_statistics_call(raw):
@@ -96,6 +98,8 @@ def _encode_qkv_rope_with_cache(
     cosine = _buffer(raw, "inputs", "cos")
     sine = _buffer(raw, "inputs", "sin")
     state = tuple(_buffer(raw, "inputs", "state", index) for index in range(5))
+    state_type = _parameter(raw, "inputs", "state").get("type")
+    ragged = state_type is not None and is_ragged_paged_type(type_from_data(state_type))
     layer_id = _buffer(raw, "inputs", "layer_id")
     advance = _buffer(raw, "inputs", "advance_sequence")
     q_result = _buffer(raw, "outputs", "result_0")
@@ -251,6 +255,7 @@ def _encode_qkv_rope_with_cache(
         "kv_cache": _pointer(state[0]),
         "sequence_lengths": _pointer(state[2]),
         "slot_mapping": _pointer(state[3]),
+        "ragged_cache": ragged,
         "query_start_loc": _pointer(state[1]),
         "block_table": _pointer(state[4]),
         "layer_id": layer_expression,

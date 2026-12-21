@@ -14,7 +14,7 @@ def {{ call.symbol }}({{ call.signature }}):
             _fm_state_row = (_fm_work % 8) * 16 + _fm_lane
             _fm_head_valid = _fm_head < {{ call.active_heads }}
             _fm_state = tl.load({{ call.state }} + ({{ call.state_offset }}), _fm_head_valid, other=0.)
-            for _fm_chunk in range({{ call.chunks }}):
+            for _fm_chunk in range({{ call.active_chunks | default(call.chunks) }}):
                 _fm_m = tl.load({{ call.transfer }} + ({{ call.transfer_offset }}), _fm_head_valid, other=0.)
                 _fm_n = tl.load({{ call.local_state }} + ({{ call.local_offset }}), _fm_head_valid, other=0.)
                 # Native fixup consumes truncated TF32 operands and retains

@@ -21,6 +21,7 @@ from flagmega.evaluator import (
 )
 from flagmega.importer import DirectoryCheckpoint, MemoryCheckpoint, Qwen35Layer0Importer, TensorInfo
 from flagmega.ir import DType, verify_buffer_plan
+from flagmega.options import CompileOptions
 from flagmega.passes import decompose_gated_delta_net
 from flagmega.runtime import (
     GeneratedTirGatedDeltaNetModule,
@@ -232,7 +233,7 @@ def test_gdn_decomposition_preserves_two_state_effect_boundaries_and_values():
 def test_qwen_layer_compiles_to_single_entry_bufferized_tir_without_agent():
     module = Qwen35Layer0Importer(_memory_checkpoint()).import_module()
 
-    result = Compiler().compile(module)
+    result = Compiler(CompileOptions(shape_bucket_segment=0)).compile(module)
     plan = verify_buffer_plan(result.module)
 
     assert result.module.stage == "bufferized_tir"
@@ -262,10 +263,12 @@ def test_qwen_layer_compiles_to_single_entry_bufferized_tir_without_agent():
     )
     assert isinstance(runtime, GeneratedTirGatedDeltaNetModule)
     external = [argument["buffer"] for argument in runtime.external_arguments]
-    assert external[:3] == [
+    assert external[:5] == [
         "input_ids",
         "gdn_state.convolution",
         "gdn_state.recurrent",
+        "gdn_state.state_slots",
+        "gdn_state.query_start_loc",
     ]
     output_id = result.module.function_map[result.module.entry].outputs[0]
     assert external[-1] == dict(plan.entry_outputs)[output_id][0]
@@ -302,7 +305,8 @@ def test_qwen_executable_requires_explicit_checkpoint_for_rdata(tmp_path):
 
 
 def test_tir_renderer_rejects_an_unmaterialized_agent_override():
-    module = Compiler().compile(Qwen35Layer0Importer(_memory_checkpoint()).import_module()).module
+    compiler = Compiler(CompileOptions(shape_bucket_segment=0))
+    module = compiler.compile(Qwen35Layer0Importer(_memory_checkpoint()).import_module()).module
     # The down projection's point is tir.mlp_down, or tir.mlp_down.packed when it produces packed lanes.
     point = next(record.point_id for record in module.selections if record.point_id.startswith("tir.mlp_down"))
     overridden = replace(

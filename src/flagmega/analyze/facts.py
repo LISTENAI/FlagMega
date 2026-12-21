@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from flagmega.analyze.model import jsonable
-from flagmega.artifacts import ARTIFACT_SCHEMA, load_artifact
+from flagmega.artifacts import ARTIFACT_SCHEMA, ARTIFACT_SCHEMA_V3, load_artifact
 from flagmega.artifacts.manifest import parse_sections, verify_sections
 from flagmega.artifacts.program_sources import PROGRAM_SOURCE_KIND
 from flagmega.artifacts.reader import read_artifact_manifest
@@ -249,10 +249,23 @@ def _call_identities(module) -> dict[str, tuple[str | None, str | None]]:
     return calls_by_node
 
 
+def _manifest_analysis_scope(manifest: Mapping[str, Any]) -> Mapping[str, Any]:
+    if manifest.get("schema") != ARTIFACT_SCHEMA_V3:
+        return manifest
+    anchor_id = manifest.get("anchor_bucket_id")
+    buckets = manifest.get("buckets")
+    if isinstance(buckets, (list, tuple)):
+        for bucket in buckets:
+            if isinstance(bucket, Mapping) and bucket.get("id") == anchor_id:
+                return bucket
+    raise ArtifactError(f"Multi-bucket artifact is missing anchor bucket {anchor_id!r}.")
+
+
 def _assemble_facts(artifact, manifest, dispatches, calls_by_node, manifest_sha256) -> ArtifactFacts:
     if manifest.get("status") != "executable":
         raise ArtifactError("Analysis requires an executable artifact, not compiler IR.")
-    codegen = manifest.get("codegen")
+    scope = _manifest_analysis_scope(manifest)
+    codegen = scope.get("codegen")
     if not isinstance(codegen, Mapping):
         raise ArtifactError("Executable artifact records no codegen descriptor to analyze.")
     records = codegen.get("kernels")
@@ -291,7 +304,7 @@ def _assemble_facts(artifact, manifest, dispatches, calls_by_node, manifest_sha2
         ))
         records = (record,)
         if not functions:
-            entry = str(manifest.get("entry", ""))
+            entry = str(scope.get("entry") or manifest.get("default_entry") or manifest.get("entry") or "")
             functions = (entry,) if entry else ()
             functions_by_entry[symbol] = list(functions)
 
@@ -356,8 +369,8 @@ def _assemble_facts(artifact, manifest, dispatches, calls_by_node, manifest_sha2
     return ArtifactFacts(
         artifact=str(artifact),
         target=str(manifest.get("target", "")),
-        entry=str(manifest.get("entry", "")),
-        semantic_hash=str(manifest.get("semantic_hash", "")),
+        entry=str(scope.get("entry") or manifest.get("default_entry") or manifest.get("entry") or ""),
+        semantic_hash=str(scope.get("semantic_hash") or manifest.get("semantic_hash") or ""),
         manifest_sha256=manifest_sha256,
         codegen_backend=str(manifest.get("codegen_backend")),
         functions=functions,
@@ -405,16 +418,17 @@ def _string_literal(node: ast.AST | None) -> str | None:
 
 def _static_manifest(artifact: Path) -> tuple[dict, tuple[str, ...], str | None, str]:
     manifest = read_artifact_manifest(artifact)
-    if manifest.get("schema") != ARTIFACT_SCHEMA:
-        raise ArtifactError(f"Expected an artifact with schema {ARTIFACT_SCHEMA}.")
-    sections = parse_sections(manifest.get("sections"))
+    if manifest.get("schema") not in {ARTIFACT_SCHEMA, ARTIFACT_SCHEMA_V3}:
+        raise ArtifactError(f"Expected an artifact with schema {ARTIFACT_SCHEMA} or {ARTIFACT_SCHEMA_V3}.")
+    scope = _manifest_analysis_scope(manifest)
+    sections = parse_sections(scope.get("sections"))
     sources = tuple(section.path for kind in ("codegen.triton-python/v1", PROGRAM_SOURCE_KIND)
                     for section in sections if section.kind == kind)
     ir = next((section.path for section in sections if section.name == "ir.python"), None)
     if ir and not resolve_artifact_path(artifact, ir).is_file():
         ir = None
     verify_sections(artifact, tuple(section for section in sections if section.path == ir or section.path in sources))
-    codegen = manifest.get("codegen")
+    codegen = scope.get("codegen")
     if isinstance(codegen, Mapping):
         records = codegen.get("program_sources", ())
         if isinstance(records, (list, tuple)) and any(

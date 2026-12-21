@@ -55,13 +55,12 @@ it by editing the checkpoint.
 
 ### `Importer ... supports layer import but has no full-model importer`
 
-That family implements layer import only (Qwen3.5 dense). Use `--layer`, or choose a family
-with a full-model importer.
+Use `--layer` for a checkpoint supported by a layer importer. Check the model configuration
+and its weight format for full-model support.
 
-### `--mode does not match the saved IR` / `--numerical-profile does not match the saved IR`
+### `--numerical-profile does not match the saved IR`
 
-These are properties of the imported checkpoint. Re-import with the intended mode/profile;
-they cannot be changed on `compile --input`.
+Re-import the checkpoint with the intended numerical profile before compiling it.
 
 ### GGUF checkpoint is rejected
 

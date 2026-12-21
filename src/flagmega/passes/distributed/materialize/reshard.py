@@ -6,9 +6,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from math import prod
 
 from flagmega.ir import SBP, DistributedType, IRType, TensorType
+from flagmega.ir.types.dim_cost import shape_cost_elements
 from flagmega.ir.types.distributed_type import chip_shared_backing_type
 from flagmega.passes.distributed.materialize.reshard_decomposition import get_partial_reduce_scatter_intermediates
 
@@ -96,7 +96,7 @@ class DistributedReshardPlanner:
         return tuple(plans)
 
 
-def reshard_step_cost(source_type: IRType, target_type: IRType) -> int:
+def reshard_step_cost(source_type: IRType, target_type: IRType, *, dim_bindings=None) -> int:
     if source_type == target_type:
         return 0
     if isinstance(source_type, DistributedType) and isinstance(target_type, DistributedType):
@@ -104,18 +104,20 @@ def reshard_step_cost(source_type: IRType, target_type: IRType) -> int:
             return 0
         if source_type.exclusive is not None or target_type.exclusive is not None:
             tensor = source_type.tensor
-            if not tensor.shape or any(not dimension.is_fixed for dimension in tensor.shape):
+            elements = shape_cost_elements(tensor.shape, dim_bindings)
+            if not tensor.shape or elements is None:
                 return 100_000_000
-            bytes_ = prod(dimension.fixed_value for dimension in tensor.shape) * tensor.dtype.itemsize
+            bytes_ = elements * tensor.dtype.itemsize
             # E/B publication or selection touches one logical value and is
             # deliberately charged separately from ordinary layout boxing.
             return min(max(bytes_ * 100, 1), 2_000_000_000)
     if not isinstance(source_type, DistributedType) and isinstance(target_type, DistributedType):
         return 1
     tensor = source_type.tensor if isinstance(source_type, DistributedType) else source_type
-    if not isinstance(tensor, TensorType) or any(not dimension.is_fixed for dimension in tensor.shape):
+    elements = shape_cost_elements(tensor.shape, dim_bindings) if isinstance(tensor, TensorType) else None
+    if elements is None:
         return 100_000_000
-    size = prod(dimension.fixed_value for dimension in tensor.shape) * tensor.dtype.itemsize
+    size = elements * tensor.dtype.itemsize
     return min(max(size * 100, 1), 2_000_000_000)
 
 

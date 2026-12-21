@@ -1,0 +1,37 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: fp32_router_logits/mma platform=nvidia architecture=sm120
+{% for call in render_calls if call.family == "fp32_router_logits" and call.variant == "mma" %}
+{% set bm = call.parameters.tile_m %}
+{% set bn = call.parameters.tile_n %}
+{% set bk = call.parameters.tile_k %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    task = tl.program_id(0)
+{% if call.n < 16 %}
+    m = task // {{ call.n }}
+    n = task % {{ call.n }}
+    lanes_k = tl.arange(0, {{ call.vector_k }})
+    acc = tl.zeros(({{ call.vector_k }},), tl.float32)
+    for block in range(tl.cdiv({{ call.k }}, {{ call.vector_k }})):
+        k = block * {{ call.vector_k }} + lanes_k
+        a = tl.load({{ call.activation }} + m * {{ call.k }} + k,
+                    (m < {{ call.rows }}) & (k < {{ call.k }}), 0.)
+        w = tl.load({{ call.weights }} + n * {{ call.k }} + k, k < {{ call.k }}, 0.).to(tl.float32)
+        acc = tl.fma(a, w, acc)
+    tl.store({{ call.result }} + task, tl.sum(acc, 0), m < {{ call.rows }})
+{% else %}
+    m = (task // {{ call.tiles_n }}) * {{ bm }} + tl.arange(0, {{ bm }})
+    n = (task % {{ call.tiles_n }}) * {{ bn }} + tl.arange(0, {{ bn }})
+    lanes_k = tl.arange(0, {{ bk }})
+    acc = tl.zeros(({{ bm }}, {{ bn }}), tl.float32)
+    for block in range(tl.cdiv({{ call.k }}, {{ bk }})):
+        k = block * {{ bk }} + lanes_k
+        a = tl.load({{ call.activation }} + m[:, None] * {{ call.k }} + k[None, :],
+                    (m[:, None] < {{ call.rows }}) & (k[None, :] < {{ call.k }}), 0.).to(tl.bfloat16)
+        w = tl.load({{ call.weights }} + n[None, :] * {{ call.k }} + k[:, None],
+                    (k[:, None] < {{ call.k }}) & (n[None, :] < {{ call.n }}), 0.)
+        acc = tl.dot(a, w, acc, out_dtype=tl.float32)
+    tl.store({{ call.result }} + m[:, None] * {{ call.n }} + n[None, :], acc,
+             (m[:, None] < {{ call.rows }}) & (n[None, :] < {{ call.n }}))
+{% endif %}
+{% endfor %}

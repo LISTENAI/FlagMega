@@ -7,7 +7,14 @@ from math import isfinite, prod
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.model import DistributedType, NoneType, TupleType, logical_type, tensor_type
 from flagmega.ir.formats.quantized import BLOCK_BYTES, decode_native_rows
-from flagmega.ir.ops.core import OpDefinition, PythonCall, attribute_parameter, input_parameter, op_definition
+from flagmega.ir.ops.core import (
+    OpDefinition,
+    PythonCall,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    variadic_input_parameter,
+)
 from flagmega.ir.types import DType
 from flagmega.ir.types.distributed_inference import all_broadcast, broadcast_ir_type, placement_of, tensor_of
 from flagmega.ir.types.type_pattern import has_rank, is_none, is_tensor
@@ -61,14 +68,17 @@ def _numpy_sigmoid(value, np):
 @op_definition("nn.hc_pre_norm", namespace="nn", functional_name="hc_pre_norm", display_name="NN.HcPreNorm")
 class HcPreNorm(OpDefinition):
     @classmethod
-    def construct_functional(cls, streams, residual, norm_weight, **kwargs):
+    def construct_functional(cls, streams, residual, norm_weight, *injection, **kwargs):
         from flagmega.ir.ops.builtin.none import NoneValue
 
-        return cls.construct(streams, NoneValue.construct() if residual is None else residual, norm_weight, **kwargs)
+        return cls.construct(
+            streams, NoneValue.construct() if residual is None else residual, norm_weight, *injection, **kwargs,
+        )
 
-    streams = input_parameter(is_tensor() & has_rank(2))
-    residual = input_parameter((is_tensor() & has_rank(2)) | is_none())
+    streams = input_parameter(is_tensor() & (has_rank(2) | has_rank(3)))
+    residual = input_parameter((is_tensor() & (has_rank(2) | has_rank(3))) | is_none())
     norm_weight = input_parameter(is_tensor())
+    injection = variadic_input_parameter(is_tensor() & has_rank(2))
     hc_count = attribute_parameter()
     epsilon = attribute_parameter()
     weight_bias = attribute_parameter(default=0.0)
@@ -87,15 +97,28 @@ class HcPreNorm(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs, attrs):
-        streams = _f32_matrix(cls.streams.type_of(inputs))
+        streams = tensor_of(cls.streams.type_of(inputs))
+        count = attrs["hc_count"]
+        tokens, *features = streams.shape
+        if (streams.dtype != DType.FLOAT32 or not all(axis.is_fixed for axis in features)
+                or (streams.rank == 3 and (features[0].fixed_value != count
+                                           or tokens.minimum is None or tokens.minimum < 2))):
+            raise IRSchemaError("HcPreNorm requires FP32 streams with fixed feature dimensions.")
         residual_type = cls.residual.type_of(inputs)
         residual = not isinstance(residual_type, NoneType)
-        if residual and tensor_of(residual_type) != streams:
+        width = prod(axis.fixed_value for axis in features)
+        inj_types = cls.injection.type_of(inputs)
+        if len(inj_types) > 1:
+            raise IRSchemaError("HcPreNorm accepts at most one injection tensor.")
+        if inj_types:
+            inj = tensor_of(inj_types[0])
+            if (not residual or inj.dtype != DType.FLOAT32
+                    or inj.shape[0] != tokens or inj.shape[1].value != count
+                    or tensor_of(residual_type) != tensor_type(DType.FLOAT32, (tokens, width // count))):
+                raise IRSchemaError("HcPreNorm hyper-injection requires FP32 value and injection rows.")
+        elif residual and tensor_of(residual_type) != streams:
             raise IRSchemaError("HcPreNorm residual must match streams.")
         weight = tensor_of(cls.norm_weight.type_of(inputs))
-        tokens, extent = streams.shape
-        width = extent.fixed_value
-        count = attrs["hc_count"]
         sizes = {width}
         if tokens.is_fixed:
             sizes.add(tokens.fixed_value * width)
@@ -103,19 +126,25 @@ class HcPreNorm(OpDefinition):
                 or not all(d.is_fixed for d in weight.shape)
                 or prod(d.fixed_value for d in weight.shape) not in sizes):
             raise IRSchemaError("HcPreNorm weights must cover the packed stream width.")
-        output = tensor_type(attrs["output_dtype"], streams.shape)
+        output = tensor_type(attrs["output_dtype"], (tokens, width))
         return _broadcast_result(inputs, TupleType((streams, output)) if residual else output)
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):
-        streams, residual, weight = arguments
+        streams, residual, weight, *injection = arguments
         attrs, np = node.attrs, context.numpy
-        updated = streams if residual is None else streams + residual
+        if injection:
+            updated = (
+                streams.reshape(streams.shape[0], attrs["hc_count"], -1)
+                + injection[0][:, :, None] * residual[:, None, :]
+            ).reshape(streams.shape)
+        else:
+            updated = streams if residual is None else streams + residual
         groups = updated.reshape(updated.shape[0], attrs["hc_count"], -1)
         variance = np.sum(groups * groups, axis=-1, keepdims=True) / groups.shape[-1]
         normalized = groups * np.reciprocal(np.sqrt(variance + attrs["epsilon"]))
-        affine = _numpy_f32(weight, np).reshape(-1, updated.shape[-1]) + attrs["weight_bias"]
-        output = normalized.reshape(updated.shape) * affine
+        affine = _numpy_f32(weight, np).reshape(-1, groups.shape[1] * groups.shape[2]) + attrs["weight_bias"]
+        output = normalized.reshape(updated.shape[0], -1) * affine
         if attrs["output_dtype"] == "bfloat16":
             bits = output.view(np.uint32)
             output = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
@@ -183,17 +212,21 @@ class HcPreCollapse(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs, attrs):
-        norm, up = (_f32_matrix(node.type) for node in inputs)
+        norm = tensor_of(inputs[0].type)
+        up = _f32_matrix(inputs[1].type)
+        if norm.rank != 2 or norm.dtype not in (DType.FLOAT32, DType.BFLOAT16) or not norm.shape[1].is_fixed:
+            raise IRSchemaError("HcPreCollapse requires FP32 or BF16 norm_x with fixed feature width.")
         tokens, extent = norm.shape
         width = extent.fixed_value
         count = attrs["hc_count"]
-        if norm != up or width < count or width % count:
+        if norm.shape != up.shape or width < count or width % count:
             raise IRSchemaError("HcPreCollapse requires matching inputs with one equal-width group per stream.")
         return _broadcast_result(inputs, tensor_type("float32", (tokens, width // count)))
 
     @classmethod
     def materialize_numpy(cls, node, arguments, context):
         norm, up = arguments
+        norm = _numpy_f32(norm, context.numpy)
         shape = (norm.shape[0], node.attrs["hc_count"], -1)
         return (norm * _numpy_sigmoid(up, context.numpy)).reshape(shape).sum(axis=1) * node.attrs["stream_scale"]
 
@@ -300,3 +333,53 @@ class HcUpCollapse(_HcProjection):
                 or weight != tensor_type("uint8", (_HC_PACKED, _packed_row_bytes(_HC_RANK, attrs["weight_layout"])))):
             raise IRSchemaError("HC up projection and collapse require the packed single-row decode ABI.")
         return _broadcast_result(inputs, tensor_type("float32", (1, _HC_WIDTH)))
+
+
+@op_definition(
+    "nn.hc8_up_collapse", namespace="nn", functional_name="hc8_up_collapse", display_name="NN.Hc8UpCollapse"
+)
+class Hc8UpCollapse(OpDefinition):
+    norm_x = input_parameter(is_tensor() & has_rank(2))
+    head = input_parameter(is_tensor() & has_rank(2))
+    up_weight = input_parameter(is_tensor() & has_rank(2))
+    up_scale = input_parameter(is_tensor() & has_rank(2))
+    hc_count = attribute_parameter()
+    stream_scale = attribute_parameter()
+    const_evaluable = True
+    numpy_materializable = True
+
+    @classmethod
+    def normalize_attrs(cls, attributes):
+        attrs = _finite(super().normalize_attrs(attributes), ("stream_scale",))
+        _positive_int(attrs["hc_count"], "hc_count")
+        return attrs
+
+    @classmethod
+    def infer_type(cls, inputs, attrs):
+        norm = tensor_of(inputs[0].type)
+        head = _f32_matrix(inputs[1].type)
+        weight = tensor_of(inputs[2].type)
+        scale = tensor_of(inputs[3].type)
+        count = attrs["hc_count"]
+        if (norm.rank != 2 or norm.dtype not in (DType.FLOAT32, DType.BFLOAT16)
+                or not norm.shape[1].is_fixed or norm.shape[0] != head.shape[0]):
+            raise IRSchemaError("Hc8UpCollapse requires matched norm_x and head token dimensions.")
+        tokens, packed_dim = norm.shape
+        packed = packed_dim.fixed_value
+        rank = head.shape[1].fixed_value
+        if (packed < count or packed % count or rank % 32
+                or weight != tensor_type("uint8", (packed, rank))
+                or scale != tensor_type("float16", (packed, rank // 32))):
+            raise IRSchemaError("Hc8UpCollapse requires block-32 INT8 up weights with FP16 scales.")
+        return _broadcast_result(inputs, tensor_type("float32", (tokens, packed // count)))
+
+    @classmethod
+    def materialize_numpy(cls, node, arguments, context):
+        norm, head, weight, scale = arguments
+        np = context.numpy
+        norm_f32 = _numpy_f32(norm, np)
+        codes = weight.view(np.int8).astype(np.float32).reshape(weight.shape[0], -1, 32)
+        w = (codes * scale.astype(np.float32)[:, :, None]).reshape(weight.shape)
+        up = head.astype(np.float32) @ w.T
+        shape = (norm_f32.shape[0], node.attrs["hc_count"], -1)
+        return (norm_f32 * _numpy_sigmoid(up, np)).reshape(shape).sum(axis=1) * node.attrs["stream_scale"]

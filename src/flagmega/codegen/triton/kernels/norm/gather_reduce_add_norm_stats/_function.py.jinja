@@ -5,7 +5,7 @@
 def {{ call.symbol }}__partials({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% if call.local_m != 1 %}
-    for gather_row in tl.range(0, {{ call.local_m }}):
+    for gather_row in tl.range(0, {{ call.active_m | default(call.local_m) }}):
 {% endif %}
 {% filter indent(4 if call.local_m != 1 else 0, first=True) %}
     gather_square_sum = tl.zeros(({{ call.tile }},), tl.float32)
@@ -106,7 +106,7 @@ def {{ call.symbol }}__finalize({{ call.signature }}):
 {% endif %}
     if {{ call.stats_store_active }}:
 {% if call.stats_local_m != 1 %}
-        for gather_stats_row in tl.range(0, {{ call.stats_local_m }}):
+        for gather_stats_row in tl.range(0, {{ call.stats_active_m | default(call.stats_local_m) }}):
 {% endif %}
 {% filter indent(4 if call.stats_local_m != 1 else 0, first=True) %}
         gather_stats = 0.0

@@ -143,16 +143,16 @@ def _kernel_definition(
         "nn.gdn_convolution", "nn.gdn_recurrent_core", "nn.gdn_fused_q8",
     }
 
-    def operand_effect(parameter, name):
-        declared = _physical_memory_effect(parameter)
+    def operand_effect(parameter, name, input_id):
+        declared = definition.input_memory_effect(parameter, module.node_map[input_id].type)
         if has_state_out and name == "state":
             return MemoryEffect.for_fields(**{field: MemoryEffect.READ for field, _ in declared.field_effects})
         return declared
 
     parameter_effects = tuple(
-        _implementation_memory_effect(operand_effect(value, name), node, module,
+        _implementation_memory_effect(operand_effect(value, name, input_id), node, module,
                                       parameter_name=name, input_names=parameter_names)
-        for value, name in zip(parameter_infos, parameter_names, strict=True)
+        for value, name, input_id in zip(parameter_infos, parameter_names, node.inputs, strict=True)
     )
     roles = tuple(
         _parameter_role(effect, module.node_map[input_id].type)
@@ -223,7 +223,8 @@ def _kernel_definition(
     workspaces = tuple(_workspace_requirement(value) for value in raw_workspaces)
     if definition.op_name == "nn.qsa_indexer":
         state_type = module.node_map[definition.state.read(node.inputs)].type
-        workspaces += definition.rank_workspace(state_type, node.attrs["semantic_attrs"])
+        tokens = logical_type(node.type).shape[0].maximum
+        workspaces += definition.rank_workspace(state_type, node.attrs["semantic_attrs"], tokens)
     common_dispatch = {
         "semantic_op": str(node.attrs["semantic_op"]),
         "arguments": parameter_names,
@@ -405,12 +406,6 @@ def _parameter_info(parameters: tuple[ParameterInfo, ...], index: int) -> Parame
         if parameter.input_index == index:
             return parameter
     raise IRVerificationError(f"Selected kernel operand {index} has no ParameterInfo.")
-
-
-def _physical_memory_effect(parameter: ParameterInfo) -> MemoryEffect:
-    """Return the op-local effect declared by its ParameterInfo schema."""
-
-    return parameter.memory_effect
 
 
 def _implementation_memory_effect(

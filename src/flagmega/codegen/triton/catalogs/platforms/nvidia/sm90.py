@@ -39,6 +39,7 @@ def _sm90_implementation_model(*, hopper_decode=True):
         Q5_K_DP4A_WARP,
         Q6_K_DP4A,
         Q6_K_DP4A_Q8,
+        Q6_K_DP4A_Q8_ROW4,
         Q6_K_Q8_PREPARE,
         iq4_xs_dp4a_implementations,
         iq4_xs_row_task_implementations,
@@ -161,7 +162,7 @@ def _sm90_implementation_model(*, hopper_decode=True):
         "dense_matmul_glu": (*base.preferences["dense_matmul_glu"], *(value.id for value in glu)),
         "gdn_recurrent": (*(impl.id for impl in reversed(SM90_PHASED_IMPLEMENTATIONS)),
                           *(impl.id for impl in SM90_DIRECT_IMPLEMENTATIONS), *base.preferences["gdn_recurrent"]),
-        "block_fp8": ("tir.block_fp8.mma", Q6_K_DP4A_Q8.id, Q6_K_DP4A.id,
+        "block_fp8": ("tir.block_fp8.mma", Q6_K_DP4A_Q8.id, Q6_K_DP4A_Q8_ROW4.id, Q6_K_DP4A.id,
                       *(impl.id for impl in Q5_K_DP4A_V4),
                       *(impl.id for impl in iq4_xs_row_task_implementations() if impl.family == "block_fp8"),
                       "tir.block_fp8.gguf_simt", "tir.block_fp8.simt"),
@@ -194,7 +195,7 @@ def _sm90_implementation_model(*, hopper_decode=True):
         'split_k_dense_glu': tuple(value.id for value in split_glu),
     }
     row_tasks = (
-        Q6_K_DP4A, Q6_K_DP4A_Q8, Q5_K_DP4A, Q5_K_DP4A_ROW4,
+        Q6_K_DP4A, Q6_K_DP4A_Q8, Q6_K_DP4A_Q8_ROW4, Q5_K_DP4A, Q5_K_DP4A_ROW4,
         *Q5_K_DP4A_WARP, *Q5_K_DP4A_V3, *Q5_K_DP4A_V4,
         *iq4_xs_dp4a_implementations(), *iq4_xs_row_task_implementations(),
     )

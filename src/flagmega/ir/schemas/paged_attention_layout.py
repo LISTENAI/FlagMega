@@ -96,6 +96,8 @@ def ordinary_paged_attention_supported(node, module):
         cache = paged_attention_state_config_from_type(state)
     except IRSchemaError:
         return False
+    if cache.is_ragged:
+        return False
     lanes = query.dtype.lane_count if isinstance(query.dtype, VectorType) else 1
     return heads.fixed_value % cache.num_kv_heads == 0 and dim.fixed_value * lanes == cache.head_dim
 

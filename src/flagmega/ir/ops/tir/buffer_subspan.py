@@ -96,6 +96,8 @@ def slice_subspan_attrs(node, module):
         return None
     offsets = [0] * tensor.rank
     if node.op == "tensors.slice":
+        if Slice.dynamic_last_axes(tensor, node.attrs):
+            return None
         for axis, indices in Slice.ranges(tensor, node.attrs):
             if len(indices) > 1 and indices.step != 1:
                 return None

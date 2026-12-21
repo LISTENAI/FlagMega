@@ -33,7 +33,7 @@ from flagmega.importer.models.qwen4_moe.modelopt import (
     validate_quantization,
 )
 from flagmega.importer.models.qwen4_moe.ple_staging import build_ple_host_staging_metadata, packed_ple_row_bytes
-from flagmega.ir import DType, F, Module, TupleType, effect, tensor_type, verify_module
+from flagmega.ir import DimVar, DType, F, Module, TupleType, effect, tensor_type, verify_module
 from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout, nvfp4_bank
 from flagmega.ir.formats.quantized import BLOCK_BYTES
 from flagmega.ir.ops.nn.quantized.pack_nvfp4_weight import nvfp4_weight_types
@@ -102,7 +102,7 @@ NUMERICAL_ACCEPTANCE = {
     "finite_fp32_self_argmax": {"prompt_lengths": [32, 128, 1024, 2048], "steps": 3484},
     "cross_engine_trajectory": (
         "Different engines use batched prefill or host-side execution for cold experts, whereas FlagMega "
-        "uses sequential decode-1 prefill and GPU Triton-TLE for mapped cold experts. Rounding and "
+        "uses a sequential token scan and GPU Triton-TLE for mapped cold experts. Rounding and "
         "accumulation differences can change a near-tied argmax, and each subsequent greedy step "
         "conditions on that choice. First-token agreement and logit cosine use fixed FlagMega references, "
         "and teacher-forced perplexity measures next-token likelihood on identical inputs. "
@@ -129,19 +129,56 @@ _INT8_HC_GROUPS = tuple(
 )
 
 
+QWEN4_BUCKETS = (
+    ("decode", 1, 1),
+    ("prefill", 2, 2048),
+)
+
+
 class Qwen4MoeImporter:
 
     int8_scale_dtype = "float32"
     hybrid_q6k_q8 = False
     pack_dense_q6_k = False
 
-    def __init__(self, checkpoint, *, layer=None, revision=None, block_size=256, num_blocks=16, use_hc_pre=False):
+    @staticmethod
+    def _parse_longctx_options(buckets, num_blocks, block_size, modelopt):
+        prefill_max_env = os.environ.get("FLAGMEGA_QWEN4_PREFILL_MAX_TOKENS")
+        prefill_max = int(prefill_max_env) if prefill_max_env is not None else 2048
+        if prefill_max < 2:
+            raise ImporterError("FLAGMEGA_QWEN4_PREFILL_MAX_TOKENS must be at least 2.")
+        if buckets is not None:
+            ranges = tuple((low, high) for _, low, high in buckets)
+            if len(ranges) != 2 or ranges[0] != (1, 1) or ranges[1][0] != 2 or ranges[1][1] < 2:
+                raise ImporterError("Qwen4 dual-bucket import requires decode [1,1] and prefill [2,max].")
+            prefill_max = ranges[1][1]
+        max_context_env = os.environ.get("FLAGMEGA_QWEN4_MAX_CONTEXT")
+        if max_context_env is not None:
+            max_context = int(max_context_env)
+            if max_context < 256:
+                raise ImporterError("FLAGMEGA_QWEN4_MAX_CONTEXT must be at least 256.")
+            num_blocks = max(num_blocks, (max_context + block_size - 1) // block_size)
+        elif modelopt:
+            num_blocks = max(num_blocks, (prefill_max + 64 + block_size - 1) // block_size)
+        kv_quant = os.environ.get("FLAGMEGA_QWEN4_KV_QUANT") or None
+        if kv_quant not in {None, "int8_g64"}:
+            raise ImporterError(f"Unsupported FLAGMEGA_QWEN4_KV_QUANT {kv_quant!r}.")
+        return prefill_max, num_blocks, kv_quant
+
+    def __init__(self, checkpoint, *, layer=None, revision=None, block_size=256, num_blocks=16, use_hc_pre=False,
+                 enable_prefill=None, buckets=None):
+        if enable_prefill is not None and type(enable_prefill) is not bool:
+            raise ImporterError("Qwen4 enable_prefill must be a boolean.")
+        self.enable_prefill = (buckets is not None or os.environ.get("FLAGMEGA_QWEN4_ENABLE_PREFILL") == "1"
+                               if enable_prefill is None else enable_prefill)
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.gguf = self.checkpoint.config.get("gguf")
         modelopt = not self.gguf and bool(quantized_layers(self.checkpoint))
         self.config = c = Qwen4MoeConfig.parse(self.checkpoint.config, modelopt=modelopt)
-        if modelopt:
-            num_blocks = max(num_blocks, (2048 + 64 + block_size - 1) // block_size)
+        self.prefill_max_tokens, num_blocks, self.kv_quant = self._parse_longctx_options(
+            buckets, num_blocks, block_size, modelopt,
+        )
+        self.tokens = DimVar("tokens", 1, self.prefill_max_tokens) if self.enable_prefill else 1
         self.activation_dtype = DType.FLOAT32 if self.gguf else DType.BFLOAT16
         if layer is not None and (type(layer) is not int or not 0 <= layer < c.num_hidden_layers):
             raise ImporterError("Qwen4 requested layer is out of range.")
@@ -182,16 +219,29 @@ class Qwen4MoeImporter:
             if self.pack_dense_q6_k and not self.int8_fp32_streams:
                 raise ImporterError("Dense Q6_K requires the packed INT8 FP32 streams profile.")
             self.expert_bank = self.modelopt_expert_bank()
+        if self.enable_prefill:
+            if self.expert_bank is None or use_hc_pre:
+                raise ImporterError("Qwen4 prefill requires ModelOpt NVFP4 experts and primitive HC import.")
+            if self.host_token_embedding is None:
+                self.host_token_embedding = {
+                    "key": self.model_prefix + "embed_tokens.weight", "padding_idx": c.padding_idx,
+                    "width": c.hidden_size,
+                }
         self.counts = counts = Counter(c.layer_types[layer] for layer in self.layers)
         self.gdn_config = GatedDeltaNetStateConfig(max(1, counts["linear_attention"]), c.num_key_heads,
                                                   c.num_value_heads, c.key_head_dim, c.value_head_dim,
                                                   c.conv_kernel_size, c.hidden_size,
                                                   activation_dtype=self.activation_dtype)
+        kv_cache_dtype = (DType.UINT8 if self.kv_quant == "int8_g64"
+                          else (DType.FLOAT16 if self.gguf else DType.BFLOAT16))
         self.paged_config = PagedAttentionStateConfig(max(1, counts["full_attention"]), c.num_key_value_heads,
                                                       c.head_dim, block_size=block_size, num_blocks=num_blocks,
-                                                      cache_dtype=DType.FLOAT16 if self.gguf else DType.BFLOAT16)
-        self.index_config = PagedAttentionStateConfig(self.paged_config.num_layers, 1, c.indexer_head_dim,
-                                                      block_size=block_size, num_blocks=num_blocks)
+                                                      cache_dtype=kv_cache_dtype, kv_quant=self.kv_quant)
+        self.index_config = PagedAttentionStateConfig(
+            self.paged_config.num_layers, 1, c.indexer_head_dim,
+            block_size=block_size, num_blocks=num_blocks,
+            pooled_ratio=(c.indexer_compress_ratio if self.kv_quant == "int8_g64" else None),
+        )
 
     def _configure_dense_packing(self, c, use_hc_pre):
         self.pack_nvfp4 = os.environ.get("FLAGMEGA_QWEN4_PACK_DENSE_NVFP4") == "1"
@@ -356,15 +406,42 @@ class Qwen4MoeImporter:
                 types[combined] = tensor_type("bfloat16", (c.hc_lowrank + c.hc_count, c.hc_width))
         return types
 
+    def _build_shape_bucket_metadata(self):
+        short_raw = os.environ.get("FLAGMEGA_QWEN4_PREFILL_SHORT_MAX")
+        buckets_spec = [{"id": "decode", "ranges": {"tokens": [1, 1]}, "execution_mode": "cuda_graph"}]
+        if short_raw is not None:
+            try:
+                short_max = int(short_raw)
+                if not 2 <= short_max < self.prefill_max_tokens:
+                    raise ValueError
+            except ValueError as error:
+                raise ImporterError(
+                    "FLAGMEGA_QWEN4_PREFILL_SHORT_MAX must be an integer in [2, prefill_max_tokens)."
+                ) from error
+            buckets_spec.extend((
+                {"id": "prefill_short", "ranges": {"tokens": [2, short_max]}, "execution_mode": "eager_dynamic"},
+                {
+                    "id": "prefill",
+                    "ranges": {"tokens": [short_max + 1, self.prefill_max_tokens]},
+                    "execution_mode": "eager_dynamic",
+                },
+            ))
+        else:
+            buckets_spec.append({
+                "id": "prefill", "ranges": {"tokens": [2, self.prefill_max_tokens]}, "execution_mode": "eager_dynamic",
+            })
+        return {
+            "schema": "flagmega.shape-bucket/v2", "enable": True,
+            "variables": {"tokens": {"min": 1, "max": self.prefill_max_tokens}},
+            "buckets": buckets_spec,
+        }
+
     def import_module(self):
         c = self.config
 
         metadata = {
             "architecture": "Qwen4MoeForConditionalGeneration",
             "model_type": "qwen4_moe",
-            "mode": "decode-1",
-            "execution_phase": "decode",
-            "tokens_per_call": 1,
             "scope": "text-decoder",
             "revision": self.revision,
             "model_prefix": self.model_prefix,
@@ -382,11 +459,15 @@ class Qwen4MoeImporter:
             "num_experts_per_tok": c.num_experts_per_tok,
             "numerical_contract": "qwen4-gguf-decode" if self.gguf else "qwen4-bf16-decode",
         }
+        if self.enable_prefill:
+            metadata["shape_bucket"] = self._build_shape_bucket_metadata()
         self._describe_expert_bank(metadata)
         overlap_gather = self.int8_fp32_streams and os.environ.get("FLAGMEGA_QWEN4_OVERLAP_GATHER") == "1"
-        screen_head = self.int8_fp32_streams and os.environ.get("FLAGMEGA_QWEN4_SCREEN_INT8_HEAD") == "1"
+        screen_head = (self.int8_fp32_streams and (c.vocab_size, c.hidden_size) == (248320, 2048)
+                       and os.environ.get("FLAGMEGA_QWEN4_SCREEN_INT8_HEAD") == "1")
         if screen_head:
-            metadata["int8_head_weight_layout"] = "int8_hi4_mid2_lo2"
+            dp4a3 = os.environ.get("FLAGMEGA_QWEN4_SCREEN_INT8_HEAD_DP4A3") == "1"
+            metadata["int8_head_weight_layout"] = "int8_dp4a_3_3_2" if dp4a3 else "int8_hi4_mid2_lo2"
         if screen_head and os.environ.get("FLAGMEGA_QWEN4_SM120_DECODE_TUNING") == "1":
             metadata["sm120_decode_tuning"] = "seeded"
         if overlap_gather:
@@ -407,7 +488,7 @@ class Qwen4MoeImporter:
                     total += sum(map(len, self.extra_resident_experts or ()))
                     ranked = ranked_resident_experts(profile, layout.num_layers, layout.num_experts, total,
                                                      preserve_rank=True)
-                    metadata["nvfp4_cache_victims"] = tuple(layer[-slots:] for layer in ranked)
+                    metadata["nvfp4_cache_victims"] = tuple(tuple(reversed(layer[-slots:])) for layer in ranked)
         if self.int8_fp32_streams and os.environ.get("FLAGMEGA_QWEN4_BF16_RESIDUALS") == "1":
             metadata["sm120_bf16_residual_rounding"] = True
         if self.int8_fp32_streams and os.environ.get("FLAGMEGA_QWEN4_INT8_REUSE_ROWS") == "1":
@@ -449,6 +530,11 @@ class _Qwen4MoeGraph(Module):
         self.importer = importer
         self.config = importer.config
         self._screen_head = "int8_head_weight_layout" in metadata
+        self._screen_head_mode = (
+            "dp4a_3_3_2"
+            if metadata.get("int8_head_weight_layout") == "int8_dp4a_3_3_2"
+            else bool(self._screen_head)
+        )
         self._bf16_qsa_norms = (
             importer.int8_fp32_streams and os.environ.get("FLAGMEGA_QWEN4_QSA_BF16_NORMS") == "1"
         )
@@ -495,7 +581,7 @@ class _Qwen4MoeGraph(Module):
         if importer.q6_k_projection(name):
             metadata = {"gguf_encoding": "Q6_K"}
             if group is not None:
-                metadata["rdata_group"] = group
+                metadata["rdata_group"] = {**group, "sources_by_position": True}
             return F.nn.pack_q6_k_weight(source, name=f"{key}.q6_k",
                                          metadata=metadata)
         if importer.nvfp4_projection(name, value_type):
@@ -507,11 +593,12 @@ class _Qwen4MoeGraph(Module):
                 rounding = "ggml_q8_0" if head else "hc8"
             packed = F.nn.pack_int8_weight(
                 source, block_k=32 if importer.hybrid_q6k_q8 else INT8_BLOCK_K,
-                scale_dtype=importer.int8_scale_dtype, rounding=rounding, bit_planes=self._screen_head and head)
+                scale_dtype=importer.int8_scale_dtype, rounding=rounding,
+                bit_planes=self._screen_head_mode if head else False)
         fields = []
         for i, component in enumerate(("codes", "scales")):
             metadata = None if group is None else {"rdata_group": {
-                **group, "name": f"{group['name']}.{component}",
+                **group, "name": f"{group['name']}.{component}", "sources_by_position": True,
             }}
             fields.append(F.tensors.get_item(packed, i, name=f"{key}.{component}", metadata=metadata))
         return tuple(fields)
@@ -534,7 +621,7 @@ class _Qwen4MoeGraph(Module):
             params.append(node)
             return node
 
-        streams = parameter("streams", tensor_type(importer.activation_dtype, (1, c.hc_width)))
+        streams = parameter("streams", tensor_type(importer.activation_dtype, (importer.tokens, c.hc_width)))
         state = parameter("state", importer.gdn_config.ref_type if is_linear else importer.paged_config.ref_type)
         layer_id = parameter("layer_id", tensor_type("int32", ()))
         if not is_linear:
@@ -622,7 +709,7 @@ class _Qwen4MoeGraph(Module):
         importer, c = self.importer, self.config
         ple_inputs = {}
         for layer in importer.ple_layers:
-            rows_type = tensor_type("bfloat16", (1, c.ple_embed_dim))
+            rows_type = tensor_type("bfloat16", (importer.tokens, c.ple_embed_dim))
             encoding = None
             if importer.gguf:
                 key = f"{prefix}layers.{layer}.ple.ple_embedding.weight"
@@ -643,7 +730,7 @@ class _Qwen4MoeGraph(Module):
     def forward(self):
         importer = self.importer
         c = self.config
-        ids = self.input("input_ids", tensor_type("int32", (1,)), id="input_ids")
+        ids = self.input("input_ids", tensor_type("int32", (importer.tokens,)), id="input_ids")
         gdn = self.input("gated_delta_net_state", importer.gdn_config.ref_type, id="gdn_state")
         paged = self.input("paged_attention_state", importer.paged_config.ref_type, id="paged_state")
         index = self.input("qsa_index_state", importer.index_config.ref_type, id="qsa_index_state")
@@ -653,7 +740,7 @@ class _Qwen4MoeGraph(Module):
         params.extend(value for rows, history, _ in ple_inputs.values() for value in (rows, history))
 
         if importer.host_token_embedding:
-            hidden = self.input("token_embedding_row", tensor_type("bfloat16", (1, c.hidden_size)),
+            hidden = self.input("token_embedding_row", tensor_type("bfloat16", (importer.tokens, c.hidden_size)),
                                 id="token_embedding_row")
             params.append(hidden)
 
@@ -673,10 +760,10 @@ class _Qwen4MoeGraph(Module):
                                     output_data_type=(importer.activation_dtype
                                                       if embedding.metadata.get("gguf_encoding") else None))
         streams = F.tensors.reshape(
-            F.tensors.broadcast_to(F.tensors.reshape(hidden, (1, 1, c.hidden_size)),
-                                   shape=(1, c.hc_count, c.hidden_size),
+            F.tensors.broadcast_to(F.tensors.reshape(hidden, (importer.tokens, 1, c.hidden_size)),
+                                   shape=(importer.tokens, c.hc_count, c.hidden_size),
                                    output_dtype=DType.FLOAT32 if importer.int8_fp32_streams else None),
-            (1, c.hc_width), name="initial_streams")
+            (importer.tokens, c.hc_width), name="initial_streams")
         cos, sin = None, None
         if importer.counts["full_attention"]:
             cos, sin = F.tensors.get_items(
@@ -756,6 +843,8 @@ class _Qwen4MoeGraph(Module):
             else:
                 paged, index = states
 
+        if importer.enable_prefill:
+            streams = F.tensors.slice(streams, starts=(-1,), ends=(None,), axes=(0,), name="last_streams")
         logits, token = self._decode_head(streams, prefix)
         self.function("main", params, (logits, token, gdn, paged, index, *next_history))
 
@@ -777,8 +866,8 @@ class _Qwen4MoeGraph(Module):
         if self._screen_head:
             logits = F.math.block_scaled_matmul(
                 hidden, *head, weight_block_n=1, weight_block_k=int8_block_k(*head),
-                activation_quantization="none", output_data_type="float32", int8_plane_screen=True,
-                name="logits")
+                activation_quantization="none", output_data_type="float32",
+                int8_plane_screen=self._screen_head_mode, name="logits")
         else:
             logits = linear(hidden, head, output_dtype="float32", name="logits")
         token = F.nn.greedy_sample(logits, name="next_token")
@@ -804,7 +893,7 @@ class _Qwen4MoeGraph(Module):
                 weights[key] = F.tensors.concat(*fields, axis=0, name=layer_prefix + key, metadata={
                     "bf16_weight_fp32_gemv": True,
                     "rdata_group": {"name": f"decoder.{kind}.{key}", "index": ordinal,
-                                    "count": importer.counts[kind]},
+                                    "count": importer.counts[kind], "sources_by_position": True},
                 })
                 continue
             q6_k = importer.q6_k_projection(key)
@@ -825,7 +914,7 @@ class _Qwen4MoeGraph(Module):
             packed = tuple(
                 F.tensors.concat(*operands, axis=0, name=f"{layer_prefix}{key}.{component}", metadata={
                     "rdata_group": {"name": f"decoder.{kind}.{key}.{component}", "index": ordinal,
-                                    "count": importer.counts[kind]},
+                                    "count": importer.counts[kind], "sources_by_position": True},
                     **({"gguf_encoding": "Q6_K"} if q6_k else {}),
                 })
                 for component, operands in zip(components, zip(*fields, strict=True), strict=True)

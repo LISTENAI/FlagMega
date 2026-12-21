@@ -388,3 +388,44 @@ def test_verify_published_rejects_supersession_without_matching_kernel_hash(tmp_
     assert any("supersedes_kernels_sha256" in problem for problem in problems)
     assert any("missing final best artifact" in problem for problem in problems)
 
+
+def test_publish_and_verify_multi_bucket_v3_artifact(tmp_path):
+    artifact = tmp_path / "v3-art"
+    (artifact / "programs").mkdir(parents=True)
+    (artifact / "buckets" / "decode" / "ir").mkdir(parents=True)
+    (artifact / "buckets" / "prefill" / "ir").mkdir(parents=True)
+    (artifact / "programs" / "prefill_main.py").write_text("# prefill kernels\n", encoding="utf-8")
+    (artifact / "buckets" / "decode" / "ir" / "final.script").write_text("// decode tir\n", encoding="utf-8")
+    (artifact / "buckets" / "prefill" / "ir" / "final.script").write_text("// prefill tir\n", encoding="utf-8")
+    manifest = {
+        "schema": "flagmega.artifact/v3",
+        "status": "executable",
+        "target": "nvidia-sm120",
+        "anchor_bucket_id": "prefill",
+        "buckets": [
+            {
+                "id": "decode",
+                "final_text": "buckets/decode/ir/final.script",
+                "codegen": {"source": "programs/decode_main.py"},
+            },
+            {
+                "id": "prefill",
+                "final_text": "buckets/prefill/ir/final.script",
+                "codegen": {"source": "programs/prefill_main.py"},
+            },
+        ],
+    }
+    manifest_bytes = json.dumps(manifest).encode("utf-8")
+    (artifact / "artifact.json").write_bytes(manifest_bytes)
+    digest = hashlib.sha256(manifest_bytes).hexdigest()
+
+    bundle = tmp_path / "published"
+    result = artifacts_mod.publish(tmp_path, artifact=artifact, output=bundle)
+
+    assert result["artifact_sha256"] == digest
+    assert "generated/generated_kernels.py" in result["files"]
+    assert "ir/bufferized_tir/final.script" in result["files"]
+    assert "ir/buckets/decode/bufferized_tir/final.script" in result["files"]
+    assert "ir/buckets/prefill/bufferized_tir/final.script" in result["files"]
+    assert artifacts_mod.verify_published(bundle, expected_best_sha256=digest) == []
+

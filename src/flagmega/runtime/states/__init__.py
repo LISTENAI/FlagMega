@@ -3,6 +3,7 @@
 """Tensor state exports for runtime callers."""
 
 from flagmega.ir.schemas.states.dsa_indexer import DsaIndexerStateConfig as DsaIndexerStateConfig
+from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig as GatedDeltaNetStateConfig
 from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig as PagedAttentionStateConfig
 from flagmega.runtime.states.composite import CompositeModelState as CompositeModelState
 from flagmega.runtime.states.dsa_indexer import DsaIndexerState as DsaIndexerState

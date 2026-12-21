@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from flagmega.codegen.triton.layout.physical_access import emit_local_scalar_offset
+from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_local_scalar_offset
 from flagmega.codegen.triton.renderers.common import (
     _buffer,
     _next_power_of_two,
@@ -69,10 +69,27 @@ def _cache_update_call(raw) -> dict[str, object]:
             slots_offset = f"cache_token * {strides[seq_axis]} + cache_offsets"
         token_row = {"width": width, "slots_offset": slots_offset, "tile": _next_power_of_two(width)}
     cache_dtype = state[0]["abi"]["scalar_dtype"]
+    kv_quant = "int8_g64" if cache_dtype == "uint8" else None
+    pooled_ratio = 4 if cache_shape[2] == 1 else None
+    storage_rows = cache_shape[3]
+    if kv_quant == "int8_g64":
+        block_size = storage_rows * 32 // 33
+    elif pooled_ratio is not None:
+        block_size = (storage_rows - pooled_ratio) * pooled_ratio
+    else:
+        block_size = storage_rows
+    cache_strides = tuple(int(v) for v in state[0]["abi"]["scalar_storage_strides"])
     round_cache = (raw.get("platform") == "ascend" and slots_abi["scalar_dtype"] == "float32"
                    and cache_dtype in ("bfloat16", "float16"))
     return {
         "slots": _pointer(slots),
+        **({
+            "prefill_cache_update": True,
+            "tokens": emit_active_extent(slots_abi, seq_axis),
+            "slot_strides": tuple(int(v) for v in slots_abi["scalar_storage_strides"]),
+            "slot_dim_stride": int(slots_abi["scalar_storage_strides"][-1]) // lane_count,
+            "paired": pair,
+        } if raw["variant"] == "sm120_prefill" else {}),
         "kv_cache": _pointer(state[0]),
         "query_start_loc": _pointer(state[1]),
         "sequence_lengths": _pointer(state[2]),
@@ -81,15 +98,21 @@ def _cache_update_call(raw) -> dict[str, object]:
         "layer_id": _scalar_expression(layer_id),
         "advance_sequence": _scalar_expression(advance),
         "shared_kv": shared_kv,
+        "kv_quant": kv_quant,
+        "pooled_ratio": pooled_ratio,
+        "storage_rows": storage_rows,
+        "storage_planes": cache_shape[2],
+        "cache_strides": cache_strides,
+        "scales_row_offset": block_size * shape[head_axis] * cache_head_dim if kv_quant == "int8_g64" else 0,
         "cache_index": 0
-        if shared_kv
+        if (shared_kv or pooled_ratio is not None)
         else f"(({dimension}) // {cache_head_dim})"
         if pair
         else (0 if attrs.get("cache_kind") == "key" else 1),
         "num_layers": cache_shape[1],
         "num_kv_heads": cache_shape[-2],
         "head_dim": cache_head_dim,
-        "block_size": cache_shape[3],
+        "block_size": block_size,
         "local_capacity": domain["capacity"],
         "active": domain["active"],
         "writer_active": "True" if local else _chip_local_unique_writer_active(slots_abi),

@@ -22,7 +22,7 @@ extension can insert a stage on a branch (marked **ext**).
 
 | Stage | States | Purpose |
 | --- | --- | --- |
-| `bind-shape-buckets` | `imported → shape_buckets_bound` | Specialize declared shape buckets. |
+| `bind-shape-buckets` | `imported → shape_buckets_bound` | Refine symbolic bounds for v2 interval buckets and specialize v1 buckets. |
 | `decompose-gdn` | `shape_buckets_bound → decomposed` | Lower gated delta-net blocks. |
 | `form-dense-routing` | `decomposed → dense_routing_formed` | Form dense routing from compatible routing primitives. |
 | `form-parallel-ple` **(ext)** | `dense_routing_formed → dense_routing_formed` | Form parallel per-layer embedding operations. |
@@ -143,3 +143,7 @@ requirements again when resuming an edited checkpoint.
 - [CLI reference](cli.md) — `stage`, `--stop-after`, and `--decisions`.
 - [Pipeline](../design/02-pipeline-and-selection.md) — the reading map and the guarantees.
 - [Edit and resume](../guides/edit-and-resume.md) — using a boundary in practice.
+
+
+Use `--bucket ID` with `compile --stop-after` to inspect one interval. The emitted binding
+keeps the interval bounds for resume. A point bucket folds to fixed dimensions.

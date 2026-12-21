@@ -74,6 +74,24 @@ class SharedReadonlyPool:
         self.device = torch.device(device)
         self.tensor = None
         self._regions = {}
+        self._artifact = None
+
+    @classmethod
+    def _from_artifact_tensor(cls, artifact, tensor):
+        """Retain the verified image mapped once by a v3 artifact's anchor."""
+        result = cls(tensor.numel(), device=tensor.device)
+        result._artifact = artifact
+        result.tensor = tensor
+        return result
+
+    def _bind_artifact_tensor(self, artifact, device, expected_nbytes):
+        if self._artifact is None:
+            return None
+        import torch
+
+        if artifact != self._artifact or torch.device(device) != self.device or expected_nbytes != self.nbytes:
+            raise ArtifactError("Shared readonly image does not match the bucket artifact, device or byte extent.")
+        return self.tensor
 
     def _bind_verified(self, root, index, module, *, chip, device, expected_nbytes):
         import torch

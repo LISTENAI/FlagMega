@@ -5,17 +5,17 @@
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% if call.task_partition is defined and tasks_per_owner | default(1) > 1 %}
-    for local_start in tl.range(_flagmega_task_index * {{ call.tile }}, {{ call.local_capacity }}, {{ tasks_per_owner * call.tile }}):
+    for local_start in tl.range(_flagmega_task_index * {{ call.tile }}, {{ call.active_elements | default(call.local_capacity) }}, {{ tasks_per_owner * call.tile }}):
 {% elif call.task_launch_recipe | default(none) %}
 {% if call.task_launch_recipe.program_kind == 'persistent' %}
-    for local_start in tl.range(tl.program_id(0) * {{ call.tile }}, {{ call.local_capacity }}, tl.num_programs(0) * {{ call.tile }}):
+    for local_start in tl.range(tl.program_id(0) * {{ call.tile }}, {{ call.active_elements | default(call.local_capacity) }}, tl.num_programs(0) * {{ call.tile }}):
 {% else %}
     for local_start in tl.range(tl.program_id(0) * {{ call.tile }}, (tl.program_id(0) + 1) * {{ call.tile }}, {{ call.tile }}):
 {% endif %}
 {% elif platform | default("") == "ascend" and tasks_per_owner | default(1) > 1 %}
-    for local_start in tl.range(_flagmega_task_index.to(tl.int32) * {{ call.tile }}, {{ call.local_capacity }}, {{ tasks_per_owner * call.tile }}):
+    for local_start in tl.range(_flagmega_task_index.to(tl.int32) * {{ call.tile }}, {{ call.active_elements | default(call.local_capacity) }}, {{ tasks_per_owner * call.tile }}):
 {% else %}
-    for local_start in tl.range(0, {{ call.local_capacity }}, {{ call.tile }}):
+    for local_start in tl.range(0, {{ call.active_elements | default(call.local_capacity) }}, {{ call.tile }}):
 {% endif %}
         local_offsets = local_start + tl.arange(0, {{ call.tile }})
         local_mask = (local_offsets < {{ call.local_capacity }}){{ entry.and_mask(call.active) }}

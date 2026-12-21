@@ -359,19 +359,29 @@ def is_distributable(tensor: TensorType, policies: Sequence[SBP], placement: Pla
         return False
     split_axes: list[int] = []
     for tensor_axis, policy in enumerate(policies):
+        dimension = tensor.shape[tensor_axis]
         if isinstance(policy, SBPSplit):
             split_axes.extend(policy.hierarchy_axes)
             divisor = 1
             for stage in policy.stages:
+                distribution = stage.distribution
+                if not dimension.is_fixed:
+                    if isinstance(distribution, ContiguousSplit):
+                        granularity = distribution.granularity
+                        if granularity is None or not granularity.is_fixed or granularity.fixed_value <= 0:
+                            return False
+                    elif not (isinstance(distribution, BlockCyclicSplit)
+                              and type(distribution.block_size) is int and distribution.block_size > 0):
+                        return False
                 for hierarchy_axis in stage.hierarchy_axes:
                     if hierarchy_axis >= placement.rank:
                         return False
-                    if isinstance(stage.distribution, ContiguousSplit):
+                    if isinstance(distribution, ContiguousSplit):
                         divisor *= placement.hierarchy[hierarchy_axis]
-            dimension = tensor.shape[tensor_axis]
             if dimension.is_fixed and dimension.fixed_value % divisor:
                 return False
-        elif isinstance(policy, SBPPartial) and any(axis >= placement.rank for axis in policy.axes):
+        elif ((not dimension.is_fixed and not isinstance(policy, SBPBroadCast))
+              or (isinstance(policy, SBPPartial) and any(axis >= placement.rank for axis in policy.axes))):
             return False
     return len(split_axes) == len(set(split_axes))
 

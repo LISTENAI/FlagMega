@@ -475,3 +475,14 @@ def {{ symbol }}(
 {{ pdl.launch_dependents() }}
 {% endif %}
 {% endif %}
+{% if render_calls | length == 1 and render_calls[0].cold_stage_phase is defined and not scoped_entry_arguments | default(()) %}
+{% set call = render_calls[0] %}
+{% set phase = call.cold_stage_phase %}
+{% for mode in ((1,) if phase == 1 else (1, 2)) %}
+@triton.jit(do_not_specialize={{ scalar_arguments }})
+def {{ symbol }}_stage_{{ mode }}({{ signature }}, _fm_stage_map{% if phase in (4, 6) %}, _fm_stage_weights, _fm_slot_bytes: tl.constexpr{% endif %}):
+    {{ call.symbol }}_stage_{{ mode }}({{ entry_events[0].arguments }}, _fm_stage_map{% if phase in (4, 6) %}, _fm_stage_weights, _fm_slot_bytes{% endif %})
+{% endfor %}
+{{ symbol }}.flagmega_cold_stage = ({{ phase }}, {{ call.grouped_layer }}, {{ call.grouped_experts }},
+    {{ symbol }}_stage_1, {% if phase == 1 %}None{% else %}{{ symbol }}_stage_2{% endif %})
+{% endif %}

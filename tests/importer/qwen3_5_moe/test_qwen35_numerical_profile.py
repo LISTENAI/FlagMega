@@ -11,7 +11,7 @@ from flagmega.errors import ImporterError, StageError
 from flagmega.importer import apply_numerical_profile, import_model
 from flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
 from flagmega.ir.ops.nn.recurrent.gdn_recurrent_core import GatedDeltaNetRecurrentCore
-from tests.importer.qwen3_5_moe.helpers import checkpoint
+from tests.importer.qwen3_5_moe.helpers import checkpoint, ragged_inputs
 
 
 def test_prefill_norm_parameter_rounding_survives_decomposition():
@@ -19,7 +19,7 @@ def test_prefill_norm_parameter_rounding_survives_decomposition():
     from flagmega.evaluator import DictWeightResolver, TorchEvaluator
     from flagmega.passes.core.target_independent import decompose_complex_ops
 
-    module = import_model(checkpoint(), numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3, mode="prefill", num_tokens=32)
+    module = import_model(checkpoint(), numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3, max_batched_tokens=32, max_num_seqs=1)
     rounded = next(n for n in module.nodes if n.id.endswith("recurrent.norm_weight_bf16"))
 
     class Parameter(fm.Module):
@@ -44,7 +44,7 @@ def test_prefill_norm_parameter_rounding_survives_decomposition():
 
 @pytest.mark.parametrize('mode', ('decode', 'prefill'))
 def test_native_expert_projections_keep_ordered_mma_contract(mode):
-    options = {'mode': mode, 'num_tokens': 32} if mode == 'prefill' else {}
+    options = {'max_batched_tokens': 32} if mode == 'prefill' else {}
     module = import_model(checkpoint(), numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3, **options)
     experts = tuple(n for n in module.nodes if n.op == 'nn.sparse_experts')
     assert experts
@@ -53,7 +53,7 @@ def test_native_expert_projections_keep_ordered_mma_contract(mode):
 
 @pytest.mark.parametrize("mode", ("decode", "prefill"))
 def test_native_qkv_retains_full_k_mma_contract(mode):
-    options = {"mode": mode, "num_tokens": 32} if mode == "prefill" else {}
+    options = {"max_batched_tokens": 32} if mode == "prefill" else {}
     module = import_model(checkpoint(), numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3, **options)
     projections = tuple(n for n in module.nodes if n.op == "nn.qkv_parallel_linear")
     assert projections
@@ -62,7 +62,7 @@ def test_native_qkv_retains_full_k_mma_contract(mode):
 
 @pytest.mark.parametrize("mode", ("decode", "prefill"))
 def test_native_attention_keeps_fa3_probability_store_and_block_order(mode):
-    options = {"mode": mode, "num_tokens": 32} if mode == "prefill" else {}
+    options = {"max_batched_tokens": 32} if mode == "prefill" else {}
     module = import_model(checkpoint(), numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3, **options)
     attention = tuple(n for n in module.nodes if n.op == "nn.paged_attention")
     assert attention
@@ -72,10 +72,10 @@ def test_native_attention_keeps_fa3_probability_store_and_block_order(mode):
 
 @pytest.mark.parametrize("mode", ("decode", "prefill"))
 def test_native_router_owns_scoring_and_ordered_normalization(mode):
-    options = {"mode": mode, "num_tokens": 32} if mode == "prefill" else {}
+    options = {"max_batched_tokens": 32} if mode == "prefill" else {}
     module = import_model(checkpoint(), numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3, **options)
     for suffix in ("linear", "attention"):
-        prefix = mode + "_" + suffix
+        prefix = "decode_" + suffix
         routing = module.node_map[prefix + "_router_top_k"]
         assert routing.op == "nn.staged_routing"
         assert routing.attrs["arithmetic"] == "exp_grouped_reciprocal"
@@ -178,7 +178,7 @@ def test_profile_recognizes_gate_dependencies_in_older_anonymous_python_ir():
 
 @pytest.mark.parametrize("tokens", (1, 3, 65, 512))
 def test_native_prefill_uses_explicit_block_stages_instead_of_decode_recurrence(tokens):
-    module = import_model(checkpoint(), mode="prefill", num_tokens=tokens, numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3)
+    module = import_model(checkpoint(), max_batched_tokens=tokens, max_num_seqs=1, numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3)
     assert module.metadata["numerical_profile_reference"]["phase"] == "prefill"
     assert not any(node.op == "nn.gdn_recurrent_core" for node in module.nodes)
     assert {node.op
@@ -186,10 +186,11 @@ def test_native_prefill_uses_explicit_block_stages_instead_of_decode_recurrence(
                 "nn.l2_normalization", "nn.delta_rule_gates", "nn.delta_rule_coefficients", "nn.delta_rule_log_prefix",
                 "nn.delta_rule_block_update"
             }
-    assert module.node_map["prefill_linear_recurrent"].op == "builtin.tuple"
-    assert module.node_map["prefill_linear_recurrent.core"].type.dtype == fm.DType.BFLOAT16
-    assert module.node_map["prefill_linear_recurrent.norm_apply"].type.dtype == fm.DType.FLOAT32
-    assert set(module.function_map) == {"main", "prefill_linear", "prefill_attention"}
+    assert module.node_map["decode_linear_recurrent"].op == "builtin.tuple"
+    assert module.node_map["decode_linear_recurrent.core"].type.dtype == fm.DType.BFLOAT16
+    assert module.node_map["decode_linear_recurrent.norm_apply"].type.dtype == fm.DType.FLOAT32
+    assert set(module.function_map) == {"main", "decode_linear", "decode_attention"}
+    assert module.node_map["input_ids"].type.shape == (fm.DimVar("tokens", 1, tokens),)
     namespace = {}
     exec(fm.module_source(module), namespace)
     assert namespace["MODULE"].semantic_hash == module.semantic_hash
@@ -215,9 +216,9 @@ def test_cp_prefill_contract_exposes_cross_chunk_transfer(tokens):
             if suffix in shapes:
                 info = replace(info, shape=shapes[suffix])
         infos[key] = info
-    module = import_model(MemoryCheckpoint(config, infos, {}), mode="prefill", num_tokens=tokens,
+    module = import_model(MemoryCheckpoint(config, infos, {}), max_batched_tokens=tokens, max_num_seqs=1,
                           numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3)
-    prefix = "prefill_linear_recurrent."
+    prefix = "decode_linear_recurrent."
     assert module.node_map[prefix + "chunk_transfer"].attrs["matrix_kind"] == "transfer"
     assert module.node_map[prefix + "chunk_local_state"].attrs["matrix_kind"] == "state"
     fixed = module.node_map[prefix + "chunk_fixed_state"]
@@ -225,7 +226,8 @@ def test_cp_prefill_contract_exposes_cross_chunk_transfer(tokens):
     update = module.node_map[prefix + "block_update"]
     assert update.op == "nn.delta_rule_chunked_block_update"
     assert update.inputs[-1] == fixed.id and update.attrs["chunk_size"] == 512
-    assert fixed.type.shape[0].fixed_value == (tokens + 511) // 512
+    assert fixed.type.shape[0].minimum == 1
+    assert fixed.type.shape[0].maximum == (tokens + 511) // 512
     namespace = {}
     exec(fm.module_source(module), namespace)
     assert namespace["MODULE"].semantic_hash == module.semantic_hash
@@ -241,11 +243,8 @@ def test_wide_residual_and_moe_additions_follow_independent_arithmetic():
     importer = Qwen35MoeImporter(source)
     module = apply_numerical_profile(importer.import_module(), VLLM_AE10_INDUCTOR_LEVEL3)
     _, trace = TorchEvaluator(CheckpointWeightResolver(source)).run_with_trace(
-        module, {
-            "input_ids": torch.tensor([7], dtype=torch.int32),
-            "gated_delta_net_state": create_gdn_state(importer.gdn_config),
-            "paged_attention_state": create_paged_attention_state(importer.paged_config),
-        })
+        module, ragged_inputs([7], create_gdn_state(importer.gdn_config),
+                                  create_paged_attention_state(importer.paged_config)))
     for name in ("decode_linear", "decode_attention"):
         residual = trace[name + "_hidden"].bfloat16().float() + trace[name + "_attention_output"].float()
         torch.testing.assert_close(trace[name + "_attention_residual"], residual, rtol=0, atol=0)

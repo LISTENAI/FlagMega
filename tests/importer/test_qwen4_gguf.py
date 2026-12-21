@@ -137,7 +137,7 @@ def test_qwen4_imports_and_evaluates_mixed_q4_0_q8_0_gguf(tmp_path, capsys, ple_
     shards, sidecar, _ = build_split_checkpoint(tmp_path, finite_weights=True, stem="Qwen4-fixture-Q4_0",
                                                 mixed_k32=True, ple_quant=ple_quant)
     imported = tmp_path / "imported.py"
-    assert cli.main(["import", "--model", str(shards[0]), "--full-model", "--mode", "decode-1",
+    assert cli.main(["import", "--model", str(shards[0]), "--full-model",
                      "--output", str(imported), "--json"]) == 0, capsys.readouterr()
     assert cli.main(["verify", str(imported), "--expect-stage", "imported", "--expect-dialect", "high_level",
                      "--json"]) == 0, capsys.readouterr()
@@ -296,7 +296,7 @@ def test_qwen4_cli_stops_and_resumes_with_host_staging(split_checkpoint, tmp_pat
         assert report["schema"] == "flagmega.cli/v1" and report["ok"]
         return report
 
-    report = command("compile", "--model", shards[0], "--full-model", "--mode", "decode-1",
+    report = command("compile", "--model", shards[0], "--full-model",
                      "--target", target, "--stop-after", "propose-distribution", "--output", stopped)
     boundary = report["module"]
     assert boundary["stage"] == "distribution_candidates"

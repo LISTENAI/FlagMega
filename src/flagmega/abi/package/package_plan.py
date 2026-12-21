@@ -84,8 +84,6 @@ def task_recipe(parameters, result_type, *, node_id=None):
             or mapping.get('schema') != 'flagmega.independent-linear-tiles/v1'):
         raise IRVerificationError('Selected task mapping has an unsupported contract.', node_id=node_id)
     tensor = local_tensor_type(result_type) if isinstance(result_type, DistributedType) else result_type
-    if any(not dim.is_fixed for dim in tensor.shape):
-        raise IRVerificationError('Selected linear tiles require statically bounded task coverage.', node_id=node_id)
     from flagmega.abi.package.vectorization import elementwise_work_size
     work_size = elementwise_work_size(tensor, parameters['vector_schedule']['contract'])
     tile = parameters['vector_schedule']['physical']['elements_per_program']

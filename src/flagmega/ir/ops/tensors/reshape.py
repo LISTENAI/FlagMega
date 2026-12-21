@@ -1,6 +1,6 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Static logical tensor reshape."""
+"""Logical tensor reshape with exact element-count checking."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
-from flagmega.ir.types.dim_expr import dim_mul, equivalent_dim, try_div_exactly
+from flagmega.ir.types.dim_expr import Dimension, dim_mul, equivalent_dim, try_div_exactly
 from flagmega.ir.types.distributed_inference import tensor_of
 from flagmega.ir.types.distributed_type import (
     SBP,
@@ -47,11 +47,14 @@ class Reshape(OpDefinition):
         shape = attrs["shape"]
         if not isinstance(shape, (tuple, list)) or not shape:
             raise IRSchemaError("F.tensors.reshape shape must be a non-empty integer sequence.")
-        values = tuple(shape)
-        if any(isinstance(value, bool) or not isinstance(value, int) or value == 0 or value < -1 for value in values):
-            raise IRSchemaError("F.tensors.reshape dimensions must be positive integers or one -1.")
-        if values.count(-1) > 1:
-            raise IRSchemaError("F.tensors.reshape accepts at most one inferred dimension.")
+        values = tuple(value.fixed_value if isinstance(value, Dimension) and value.is_fixed else value
+                       for value in shape)
+        if any(not (type(value) is int and (value == -1 or value > 0)
+                    or isinstance(value, Dimension) and value.minimum is not None and value.minimum > 0)
+               for value in values):
+            raise IRSchemaError("F.tensors.reshape dimensions must be positive dimensions or one -1.")
+        if values.count(-1) > 1 or -1 in values and any(isinstance(value, Dimension) for value in values):
+            raise IRSchemaError("F.tensors.reshape requires fixed extents around an inferred dimension.")
         return {"shape": values}
 
     @classmethod
@@ -130,12 +133,12 @@ class Reshape(OpDefinition):
             source.dtype != target.dtype
             or source.layout != TensorLayout()
             or target.layout != TensorLayout()
-            or any(not dimension.is_fixed for tensor in (source, target) for dimension in tensor.shape)
         ):
             return None
-        if prod(d.fixed_value for d in source.shape) != prod(d.fixed_value for d in target.shape):
+        if (any(not dimension.is_fixed for tensor in (source, target) for dimension in tensor.shape[1:])
+                or not equivalent_dim(dim_mul(*source.shape), dim_mul(*target.shape))):
             return None
-        # Verified reshape inference already proves the distributed owners.
+        # Dense leading-axis views share both their capacity and active byte prefix.
         return 0
 
 
@@ -146,8 +149,10 @@ def _reshape_tensor_type(value: TensorType, requested_shape) -> TensorType:
     input_elements = (
         prod(dimension.fixed_value for dimension in value.shape) if static_input else dim_mul(*value.shape)
     )
-    shape = list(int(dimension) for dimension in requested_shape)
-    known = prod(dimension for dimension in shape if dimension != -1)
+    shape = list(requested_shape)
+    explicit = tuple(dimension for dimension in shape if dimension != -1)
+    known = (dim_mul(*explicit) if any(isinstance(dimension, Dimension) for dimension in explicit)
+             else prod(explicit))
     if -1 in shape:
         if static_input:
             if input_elements % known:
@@ -160,10 +165,6 @@ def _reshape_tensor_type(value: TensorType, requested_shape) -> TensorType:
                     "F.tensors.reshape cannot prove the inferred dimension of a "
                     f"dynamic input shape {value.shape} is integral for {tuple(shape)}.")
             shape[shape.index(-1)] = quotient
-    elif static_input:
-        if known != input_elements:
-            raise IRSchemaError(
-                f"F.tensors.reshape changes logical element count from {input_elements} to {known}.")
     elif not equivalent_dim(input_elements, known):
         raise IRSchemaError(
             f"F.tensors.reshape changes logical element count from {input_elements} to {known}.")
@@ -182,14 +183,16 @@ def _reshape_axis_policies(
     stages produced by PyFTT's hierarchy-aware split provider.
     """
 
+    if source.tensor.shape == output.shape:
+        return source.axis_policies
+    if all(isinstance(policy, SBPBroadCast) for policy in source.axis_policies):
+        return tuple(SBP.broadcast() for _ in output.shape)
+    if any(not axis.is_fixed for axis in (*source.tensor.shape, *output.shape)):
+        raise _distributed_reshape_error(source, output)
     input_shape = tuple(dimension.fixed_value for dimension in source.tensor.shape)
     output_shape = tuple(dimension.fixed_value for dimension in output.shape)
-    if input_shape == output_shape:
-        return source.axis_policies
     matrix = _reshape_shape_map_matrix(input_shape, output_shape)
     if matrix is None:
-        if all(isinstance(policy, SBPBroadCast) for policy in source.axis_policies):
-            return tuple(SBP.broadcast() for _ in output_shape)
         raise _distributed_reshape_error(source, output)
 
     forward, backward = _complete_shape_map(matrix)

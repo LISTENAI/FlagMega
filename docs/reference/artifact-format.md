@@ -1,9 +1,9 @@
 # Artifact format
 
 An artifact is a directory with a manifest (`artifact.json`), the final IR, generated source,
-and packed read-only data. This page describes the format at `flagmega.artifact/v2`
-(artifact version 2). Treat the manifest as the authority; the set of files depends on the
-backend and the model.
+and packed read-only data. Single-package artifacts use `flagmega.artifact/v2`.
+See [multi-bucket executables](#multi-bucket-executables) for `flagmega.artifact/v3`.
+The manifest records the files required by the backend and model.
 
 ## Directory
 
@@ -45,7 +45,7 @@ artifact contains the C++ source and a compiled shared library, both recorded as
 | `final_ir` | Relative path to the Python checkpoint. |
 | `final_text` | Relative path to the text companion. |
 | `selections` | Chosen candidates and rationales. |
-| `metadata` | Import mode, token extent, numerical contract, and stage metadata. |
+| `metadata` | Shape-bucket binding, numerical contract, and stage metadata. |
 | `rdata` | Packed image descriptor: index, image, size, digest kind. |
 | `host_staging` | `flagmega.host-staging/v1` descriptor required for host-staged decode. |
 | `codegen` | Backend descriptor: source, program sources, library, optional trace. |
@@ -85,6 +85,64 @@ backend launch facts together with the final IR semantic hash. The reader checks
 launch geometry, runtime bindings, and program scheduling against the final IR.
 Triton also verifies the launch declarations in the generated source. Split
 Triton sources use `flagmega.triton-program-sources/v2`.
+
+## Bounded dynamic shapes
+
+An executable with free dimensions records ordered `runtime_dim_symbols`, their
+`dim_bounds`, and `external_dim_bindings` in the function runtime ABI. The
+external bindings describe the logical axes, capacity, and physical strides.
+The runtime obtains symbols from external tensor shapes and checks derived axes
+using the same values. A compact tensor with a dynamic leading axis binds
+directly when its strides match the compiled layout. The runtime sizes allocated
+outputs from the resolved logical shape. Workspace offsets and capacities come
+from the compiled buffer plan.
+
+Independent programs with symbolic task counts store `dynamic_grid_expressions`
+in the launch ABI. Their host launchers evaluate the grid for each invocation
+and pass runtime integer dimensions to the kernel. Triton disables argument
+specialization for those dimensions. CUDA Graph capture for runtime steps
+requires a fixed-shape entry.
+
+### Ragged state bindings
+
+Ragged references have fixed cache or recurrent state pools and compact scheduler
+tensors for the current batch. Allocate a pool once with the state factory, then
+call `bind_batch` with the scheduler tensors for each step. The bound state
+shares the original pool. For a dynamic call-graph entry, pass named model inputs
+and bound state objects to `runtime.bind_inputs(inputs)`, then pass the returned
+tuple to `runtime.run(*args)`. The scheduler supplies post-update `seq_lens`
+and per-token `slot_mapping` for paged states, and unique `state_slots` for
+recurrent states. Each state uses `query_start_loc` to delimit the active token
+rows for every sequence.
+
+## Multi-bucket executables
+
+`flagmega compile --emit-executable` emits v3 when the imported declaration has multiple
+enabled buckets and the compile selects the full declaration. `--bucket decode` emits the
+single-token package. `--no-shape-bucket` emits one bounded dynamic package.
+
+`Compiler.compile_buckets` compiles the intervals declared by `flagmega.shape-bucket/v2`.
+Select a subset by bucket ID or index. The compiler refines the original symbolic checkpoint
+at the shape-binding boundary, before singleton-specific rewrites. It compiles an anchor
+bucket first and uses its chip-level constant sharding and readonly offsets for the other
+buckets. Block-level sharded views can vary by bucket. Each interval retains its free
+runtime dimensions and plans scratch for its own upper bounds.
+
+`write_multi_bucket_artifact` emits a `flagmega.artifact/v3` executable. Its manifest records
+the ordered buckets, the anchor, and the memory envelope. `assets/rdata.bin` and
+`assets/rdata.index.json` describe the single readonly image. Each `buckets/<id>/` directory
+holds that bucket's final IR and ABI files. Generated source is content-addressed under
+`programs/`. `multi_bucket_abi.json` records the shared external shapes.
+`flagmega artifact verify` checks every bucket's sections, source and launch ABI, then checks
+readonly layouts, offsets, and constant recipe fingerprints against the anchor.
+
+`flagmega.runtime.load` returns a `MultiBucketCallGraphRuntime` for v3. Pass tensors in
+entry parameter order to `run(*inputs)`, which returns a tuple of outputs. Use
+`run_into(*inputs, *outputs)` to supply output buffers. Shapes select the matching bucket
+and set its runtime dimensions. For a singleton bucket in CUDA Graph mode, reuse the same
+input and output allocations with `run_into` to replay the captured launch. The children
+share one device readonly image and one scratch allocation sized to the largest bucket's
+combined workspace pools.
 
 ## Read-only data
 

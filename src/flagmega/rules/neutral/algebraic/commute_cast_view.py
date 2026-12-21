@@ -83,6 +83,11 @@ def _rule(view_op, cast_op):
                         metadata,
                     )
                 else:
+                    # The moved scalar cast is now the executable value, even
+                    # if the original cast and view were vectorization helpers.
+                    metadata = {key: item for key, item in metadata.items()
+                                if not key.startswith(("vectorization_", "vector_"))
+                                and key != "vectorized_from"}
                     replacement = make_node("tensors.cast", view.id, (source_view,),
                                             {"dtype": result_type.dtype, **rounding_attrs(cast.attrs)}, metadata)
         except IRSchemaError:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from flagmega.codegen.triton.candidates.core import _default_proposal, _proposal
 from flagmega.codegen.triton.renderers.residual.hyper_inject import ascend_hyper_inject_tiles
+from flagmega.ir.types.dim_expr import dim_min
 from flagmega.ir.types.distributed_inference import tensor_of
 
 
@@ -13,11 +14,38 @@ class HcPreCandidateProvider:
         "nn.hc_norm_down_gate": ("hc_pre_norm", "norm_down_gate"),
         "nn.hc_up_collapse": ("hc_pre_collapse", "up_collapse"),
     }
-    op_names = frozenset({"nn.hc_pre_norm", "nn.hc_pre_down_gate", "nn.hc_pre_collapse", *_cofused})
+    op_names = frozenset({
+        "nn.hc_pre_norm", "nn.hc_pre_down_gate", "nn.hc_pre_collapse", "nn.hc8_up_collapse", *_cofused,
+    })
+
+    @staticmethod
+    def _propose_hc8_up_collapse(node, context):
+        from flagmega.ir import ceil_div
+        from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
+        from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+        if effective_execution_mesh(context.module, node) != ExecutionMesh.dynamic():
+            return None
+        norm = tensor_of(context.module.node_map[node.inputs[0]].type)
+        tokens = norm.shape[0]
+        width = norm.shape[1].fixed_value // int(node.attrs["hc_count"])
+        candidates = []
+        for impl in context.implementations("hc_pre_collapse"):
+            if impl.variant != "sm120_hc8_up_collapse":
+                continue
+            tile_m, tile_n = int(impl.parameters["tile_m"]), int(impl.parameters["tile_n"])
+            recipe = TaskLaunchRecipe(ceil_div(tokens, tile_m) * ((width + tile_n - 1) // tile_n), 1, "ordinary")
+            candidates.append(context.configure_implementation(
+                impl, semantic_parameters={"task_mapping": recipe.to_data()},
+            ))
+        return _proposal(tuple(candidates)) if candidates else None
 
     def propose(self, node, context):
         from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
         from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+        if node.op == "nn.hc8_up_collapse":
+            return self._propose_hc8_up_collapse(node, context)
 
         if node.op in self._cofused:
             family, variant = self._cofused[node.op]
@@ -33,31 +61,46 @@ class HcPreCandidateProvider:
             return _proposal(candidates) if candidates else None
 
         tokens = None
-        if (node.op != "nn.hc_pre_down_gate"
-                and effective_execution_mesh(context.module, node) == ExecutionMesh.dynamic()):
+        if effective_execution_mesh(context.module, node) == ExecutionMesh.dynamic():
+            from math import prod
+
             streams = tensor_of(context.module.node_map[node.inputs[0]].type)
-            rows, packed = streams.shape
-            tokens = rows.fixed_value if rows.is_fixed else context.module.metadata.get("tokens_per_call")
-            count = int(node.attrs["hc_count"])
-            width = packed.fixed_value // count
+            rows, *features = streams.shape
+            if node.op != "nn.hc_pre_down_gate":
+                tokens = rows
+                count = int(node.attrs["hc_count"])
+                width = prod(axis.fixed_value for axis in features) // count
+            elif rows.minimum is not None and rows.minimum >= 2:
+                tokens = rows
 
         candidates = []
         for impl in context.implementations(node.op.removeprefix("nn.")):
-            if impl.variant in ("norm_down_gate", "up_collapse"):
+            if impl.variant in ("norm_down_gate", "up_collapse", "sm120_hc8_up_collapse"):
                 continue
             semantic = {}
-            if type(tokens) is int and tokens > 0:
+            if tokens is not None and tokens.maximum is not None:
                 tile = int(impl.parameters["elements_per_program"])
-                tasks_per_token = count if node.op == "nn.hc_pre_norm" else (width + tile - 1) // tile
+                if node.op == "nn.hc_pre_norm":
+                    tasks_per_token = count
+                elif node.op == "nn.hc_pre_collapse":
+                    tasks_per_token = (width + tile - 1) // tile
+                else:
+                    tasks_per_token = 1
                 tasks = tokens * tasks_per_token
                 if impl.contract.get("cap_vector_tasks"):
                     # AIVs own disjoint hidden tiles and can stride over extra rows.
-                    tasks = min(tasks, context.target.capability.vector_core_num)
+                    tasks = dim_min(tasks, context.target.capability.vector_core_num)
                 recipe = TaskLaunchRecipe(tasks, 1, "ordinary")
                 semantic["task_mapping"] = recipe.to_data()
             elif impl.contract.get("cap_vector_tasks"):
                 continue
             candidates.append(context.configure_implementation(impl, semantic_parameters=semantic))
+        if (node.op == "nn.hc_pre_collapse" and tokens is not None
+                and tokens.minimum is not None and tokens.minimum >= 2
+                and getattr(context.target, "codegen_architecture", None) == "sm120"):
+            preferred = "tir.hc_pre_collapse.local_t1024"
+            if any(candidate.id == preferred for candidate in candidates):
+                return _proposal(tuple(candidates), preferred)
         return _default_proposal(context, node, node.op.removeprefix("nn."), tuple(candidates))
 
 
@@ -65,16 +108,37 @@ class HyperInjectCandidateProvider:
     op_names = frozenset({"nn.hyper_inject"})
 
     def propose(self, node, context):
-        from flagmega.ir.schemas.execution_mesh import effective_execution_mesh
+        from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
+        from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 
         mesh = effective_execution_mesh(context.module, node)
         operands = tuple(context.module.node_map[name].type for name in node.inputs)
-        candidates = tuple(
-            context.configure_implementation(impl)
-            for impl in context.implementations("hyper_inject")
-            if impl.variant != "ascend_tiles" or (
+        rows, width = tensor_of(operands[0]).shape
+        candidates = []
+        batched = (mesh == ExecutionMesh.dynamic() and rows.minimum is not None and rows.minimum >= 2
+                   and rows.maximum is not None and width.is_fixed)
+        preferred = None
+        for impl in context.implementations("hyper_inject"):
+            if impl.contract.get("batched_streams"):
+                if not batched:
+                    continue
+                preferred = impl.id
+            if impl.variant == "local" and batched:
+                from math import prod
+
+                stream = tensor_of(operands[0])
+                tile = impl.parameters["elements_per_program"]
+                lanes = prod(getattr(stream.dtype, "lanes", ()))
+                tiles_per_row = (width.fixed_value * lanes + tile - 1) // tile
+                recipe = TaskLaunchRecipe(rows * tiles_per_row, 1, "ordinary")
+                candidates.append(context.configure_implementation(
+                    impl, semantic_parameters={"task_mapping": recipe.to_data()},
+                ))
+            elif impl.variant != "ascend_tiles" or (
                 mesh is not None and mesh.fixed_size == 1 and mesh.mapping == "row_major"
                 and ascend_hyper_inject_tiles(operands, impl.parameters["elements_per_program"]) > 1
-            )
-        )
-        return _default_proposal(context, node, "hyper_inject", candidates)
+            ):
+                candidates.append(context.configure_implementation(impl))
+        if preferred is not None:
+            return _proposal(tuple(candidates), preferred)
+        return _default_proposal(context, node, "hyper_inject", tuple(candidates))

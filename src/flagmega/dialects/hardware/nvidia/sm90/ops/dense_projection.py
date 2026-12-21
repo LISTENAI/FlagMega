@@ -12,11 +12,13 @@ from flagmega.ir.types.distributed_type import SBPBroadCast, SBPSplit, local_sha
 
 def _supports_local_rows(implementation, value_type):
     shape = local_shape(value_type) if isinstance(value_type, DistributedType) else logical_type(value_type).shape
-    if not shape or any(not dimension.is_fixed for dimension in shape[:-1]):
+    if not shape or any(dimension.minimum is None or dimension.maximum is None for dimension in shape[:-1]):
         return False
-    return (prod(d.fixed_value for d in shape[:-1]) == 1
-            or implementation.contract.get("supports_local_row_loop", False)
-            or implementation.contract.get("supports_local_row_tile", False))
+    if implementation.contract.get("supports_local_row_loop", False):
+        return True
+    return (all(d.is_fixed for d in shape[:-1])
+            and (prod(d.fixed_value for d in shape[:-1]) == 1
+                 or implementation.contract.get("supports_local_row_tile", False)))
 
 def supports_descriptor_weight_storage(implementation, value_type) -> bool:
     """Reject a single tensor map over a weight this chip does not fully hold.

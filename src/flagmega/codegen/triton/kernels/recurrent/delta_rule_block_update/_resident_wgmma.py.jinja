@@ -28,15 +28,15 @@ def {{ call.symbol }}({{ call.signature }}):
             _fm_state = tl.load(_fm_state_base + ({{ call.state_offset }}), _fm_state_mask, other=0.)
 {% set chunks = call.chunks | default(1) %}
 {% set chunk_blocks = call.chunk_blocks | default(call.blocks) %}
-            for _fm_chunk in range({{ chunks }}):
+            for _fm_chunk in range({{ call.active_chunks | default(chunks) }}):
 {% if chunks > 1 %}
                 if _fm_chunk > 0:
                     _fm_state = tl.load({{ call.fixed_state }} + ({{ call.fixed_state_offset }}), _fm_state_mask, other=0.)
 {% endif %}
                 for _fm_local_block in range({{ chunk_blocks }}):
                     _fm_block = _fm_chunk * {{ chunk_blocks }} + _fm_local_block
-{% if call.blocks % chunk_blocks != 0 %}
-                    if _fm_block < {{ call.blocks }}:
+{% if call.active_blocks is defined or call.blocks % chunk_blocks != 0 %}
+                    if _fm_block < {{ call.active_blocks | default(call.blocks) }}:
 {% filter indent(24, true) %}
 {% include "kernels/recurrent/delta_rule_block_update/_resident_body.py.jinja" %}
 {% endfilter %}

@@ -6,16 +6,18 @@ from math import prod
 from types import SimpleNamespace
 
 from flagmega.abi.programs.routed_experts import (
-    NATIVE_FAMILIES as NATIVE_FAMILIES,
-)
-from flagmega.abi.programs.routed_experts import (
+    GROUPED_FAMILY,
     NVFP4_COPY_TILE_BYTES,
     NVFP4_TILE_ROWS,
     PROJECTIONS,
     encoding_for,
     routed_launch,
 )
+from flagmega.abi.programs.routed_experts import (
+    NATIVE_FAMILIES as NATIVE_FAMILIES,
+)
 from flagmega.codegen.triton.implementation import TritonImplementation
+from flagmega.codegen.triton.renderers.moe.routed_grouped import VARIANT, encode_grouped, validate_grouped
 from flagmega.errors import CodegenError, IRSchemaError
 from flagmega.ir.core.model import tensor_type
 from flagmega.ir.ops.nn.moe.routed_experts import (
@@ -39,6 +41,11 @@ PROGRAMS = {
 
 
 def implementations():
+    yield TritonImplementation(
+        f"tir.{GROUPED_FAMILY}.{VARIANT}", GROUPED_FAMILY, VARIANT,
+        {"num_warps": 4, "enable_fp_fusion": False}, {"encoding": None},
+        facts={"required_codegen_backend": "triton", "internal_grid_barriers": 0},
+    )
     for family, (variant, _) in PROGRAMS.items():
         encodings = PROJECTIONS[family][1] if family in PROJECTIONS else (None,)
         for encoding in encodings:
@@ -128,6 +135,8 @@ def _encode(raw):
     from flagmega.codegen.triton.renderers.common import _pointer
 
     family = raw["family"]
+    if family == GROUPED_FAMILY:
+        return encode_grouped(raw, SCHEMA)
     _, entry = PROGRAMS[family]
     attrs = NATIVE_FAMILIES[family].normalize_attrs(raw["semantic_attrs"])
     inputs = {arg["formal"]: arg for arg in raw["inputs"]}
@@ -209,4 +218,5 @@ def register():
     from flagmega.codegen.triton.renderers.common import register_family_encoder
 
     for family in NATIVE_FAMILIES:
-        register_family_encoder(family, _encode, schema=SCHEMA, validate_raw=_validate)
+        validator = validate_grouped if family == GROUPED_FAMILY else _validate
+        register_family_encoder(family, _encode, schema=SCHEMA, validate_raw=validator)

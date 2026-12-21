@@ -1,0 +1,19 @@
+# flagmega-kernel: gather_rows/local platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls | default([]) %}
+{% if call.family == "gather_rows" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+    row = tl.program_id(0)
+    index = tl.load({{ call.indices }} + row)
+    valid = (index >= 0) & (index < {{ call.tokens }})
+    tl.device_assert(valid, "gather index outside active input")
+    for begin in tl.range(0, {{ call.width }}, {{ call.tile }}):
+        column = begin + tl.arange(0, {{ call.tile }})
+        value = tl.load({{ call.source }} + index.to(tl.int64) * {{ call.width }} + column,
+                        valid & (column < {{ call.width }}), other=0)
+        tl.store({{ call.result }} + row * {{ call.width }} + column, value, column < {{ call.width }})
+
+
+{% endif %}
+{% endfor %}

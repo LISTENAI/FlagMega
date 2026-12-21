@@ -5,11 +5,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from inspect import signature
 from math import isfinite, prod
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.memory_effect import MemoryEffect
-from flagmega.ir.core.model import DType, Effect, IRType, Node, TupleType, effect, tensor_type
+from flagmega.ir.core.model import PURE, DType, Effect, IRType, Node, RefType, TupleType, effect, tensor_type
 from flagmega.ir.ops.core import (
     OpCost,
     OpCostFactors,
@@ -22,9 +23,10 @@ from flagmega.ir.ops.core import (
     tensor_nbytes,
     variadic_input_parameter,
 )
+from flagmega.ir.schemas.states.paged_attention import is_ragged_paged_type
 from flagmega.ir.types import VectorType
 from flagmega.ir.types.distributed_inference import tensor_of
-from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
+from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
 
 @op_definition(
@@ -47,9 +49,12 @@ class RotaryEmbedding(OpDefinition):
 
 
     reference = input_parameter(
-        is_tensor() & has_rank(2), memory_effect=MemoryEffect.NONE
+        is_tensor() & (has_rank(1) | has_rank(2)), memory_effect=MemoryEffect.NONE
     )
-    state = input_parameter(is_ref(), memory_effect=MemoryEffect.CHIP_READ)
+    state = input_parameter(
+        is_ref() | (is_tensor() & has_rank(1) & (has_dtype(DType.INT32) | has_dtype(DType.INT64))),
+        memory_effect=MemoryEffect.CHIP_READ,
+    )
     cache = variadic_input_parameter(is_tensor() & has_rank(3), memory_effect=MemoryEffect.CHIP_READ)
     head_dim = attribute_parameter()
     theta = attribute_parameter()
@@ -58,6 +63,29 @@ class RotaryEmbedding(OpDefinition):
     output_dtype = attribute_parameter(default=DType.FLOAT32)
     math_mode = attribute_parameter(default="fast")
     inverse_frequencies = attribute_parameter(default=())
+    broadcast_heads = attribute_parameter(default=False)
+    compact = attribute_parameter(default=False)
+
+    @classmethod
+    def construct_functional(cls, reference: Node | None = None, state: Node | None = None, *cache: Node,
+                             positions: Node | None = None, head_dim, theta, attention_scaling=1.0,
+                             output_lanes=(), output_dtype=DType.FLOAT32, math_mode="fast",
+                             inverse_frequencies=(), broadcast_heads=False, compact=False, name: str | None = None,
+                             metadata=None) -> Node:
+        if positions is not None:
+            if state is not None:
+                raise IRSchemaError("RotaryEmbedding accepts a single position source.")
+            state = positions
+            reference = positions if reference is None else reference
+        elif state is None and reference is not None and tensor_of(reference.type).rank == 1:
+            state = reference
+        return cls.construct(reference, state, *cache, head_dim=head_dim, theta=theta,
+                             attention_scaling=attention_scaling, output_lanes=output_lanes, output_dtype=output_dtype,
+                             math_mode=math_mode, inverse_frequencies=inverse_frequencies,
+                             broadcast_heads=broadcast_heads, compact=compact, name=name, metadata=metadata)
+
+    functional_signature = signature(construct_functional.__func__)
+    functional_signature = functional_signature.replace(parameters=tuple(functional_signature.parameters.values())[1:])
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
@@ -74,8 +102,12 @@ class RotaryEmbedding(OpDefinition):
         lanes = tuple(attrs["output_lanes"])
         if any(isinstance(lane, bool) or not isinstance(lane, int) or lane <= 0 for lane in lanes):
             raise IRSchemaError("RotaryEmbedding output_lanes must contain positive integers.")
-        if head_dim % prod(lanes):
-            raise IRSchemaError("RotaryEmbedding head_dim must be divisible by output_lanes.")
+        compact = attrs["compact"]
+        if type(compact) is not bool:
+            raise IRSchemaError("RotaryEmbedding compact must be a boolean.")
+        width = head_dim // 2 if compact else head_dim
+        if width % prod(lanes):
+            raise IRSchemaError("RotaryEmbedding table width must be divisible by output_lanes.")
         try:
             output_dtype = DType(attrs["output_dtype"])
         except (ValueError, TypeError) as error:
@@ -101,10 +133,16 @@ class RotaryEmbedding(OpDefinition):
             "output_lanes": lanes,
             "output_dtype": output_dtype.value,
         }
+        if compact:
+            result["compact"] = True
         if math_mode != "fast":
             result["math_mode"] = math_mode
         if frequencies:
             result["inverse_frequencies"] = frequencies
+        if type(attrs["broadcast_heads"]) is not bool:
+            raise IRSchemaError("RotaryEmbedding broadcast_heads must be a boolean.")
+        if attrs["broadcast_heads"]:
+            result["broadcast_heads"] = True
         return result
 
     @classmethod
@@ -117,7 +155,18 @@ class RotaryEmbedding(OpDefinition):
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
         reference = tensor_of(cls.reference.type_of(inputs))
+        source = cls.state.type_of(inputs)
+        explicit = not isinstance(source, RefType)
+        if is_ragged_paged_type(source):
+            raise IRSchemaError("Ragged RotaryEmbedding requires explicit per-token positions.")
         caches = cls.cache.read(inputs)
+        if not explicit and reference.rank != 2:
+            raise IRSchemaError("Legacy RotaryEmbedding requires a rank-two reference.")
+        if explicit:
+            if tensor_of(source).shape != (reference.shape[0],):
+                raise IRSchemaError("RotaryEmbedding positions must match the reference token axis.")
+            if attrs.get("math_mode") == "ggml":
+                raise IRSchemaError("Explicit RotaryEmbedding positions require fast or accurate math.")
         if attrs.get("math_mode") == "ggml" and caches:
             raise IRSchemaError("RotaryEmbedding ggml mode requires direct angle recurrence.")
         if len(caches) > 1:
@@ -130,16 +179,29 @@ class RotaryEmbedding(OpDefinition):
                     or cache.shape[2].fixed_value * cache_lanes != int(attrs["head_dim"])
                     or cache_dtype != DType(attrs.get("output_dtype", "float32"))):
                 raise IRSchemaError("RotaryEmbedding cache must have [positions, 2, head_dim] and the output dtype.")
+        compact = attrs.get("compact", False)
+        if compact and (explicit or caches or attrs.get("math_mode") == "ggml"):
+            raise IRSchemaError("Compact rotary tables require direct paged positions and fast or accurate math.")
+        width = int(attrs["head_dim"]) // (2 if compact else 1)
         lanes = tuple(attrs.get("output_lanes", ()))
         dtype = DType(attrs.get("output_dtype", DType.FLOAT32))
         result = tensor_type(
             VectorType(dtype, lanes) if lanes else dtype,
-            (reference.shape[0], 1, int(attrs["head_dim"]) // prod(lanes)),
+            (reference.shape[0], *((1,) if not explicit or attrs.get("broadcast_heads") else ()),
+             width // prod(lanes)),
         )
         return TupleType((result, result))
 
     @classmethod
+    def input_memory_effect(cls, parameter, value_type):
+        if parameter is cls.state and not isinstance(value_type, RefType):
+            return MemoryEffect.READ
+        return super().input_memory_effect(parameter, value_type)
+
+    @classmethod
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> Effect:
+        if not isinstance(cls.state.type_of(inputs), RefType):
+            return PURE
         return effect("read", "paged_attention_kv_cache")
 
     @classmethod

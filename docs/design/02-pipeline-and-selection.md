@@ -69,7 +69,7 @@ Given a trusted model path in `CHECKPOINT` and a writable `WORK_DIR`, stop at di
 proposal and inspect the resulting boundary.
 
 ```sh
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
   --target nvidia-sm120 --stop-after propose-distribution --output "$WORK_DIR/candidates"
 flagmega candidates "$WORK_DIR/candidates/ir/final.py" --json
 ```

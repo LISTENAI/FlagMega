@@ -8,7 +8,7 @@
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% set block_m = call.local_m_padded if target_architecture is undefined else call.block_m %}
-    for dense_local_m_start in tl.range(0, {{ call.local_m_capacity }}, {{ block_m }}):
+    for dense_local_m_start in tl.range(0, {{ call.active_m | default(call.local_m_capacity) }}, {{ block_m }}):
         dense_m_offsets = dense_local_m_start + tl.arange(0, {{ block_m }})
         m_mask = (dense_m_offsets < {{ call.local_m_capacity }}) & (dense_m_offsets < ({{ call.m_active_extent }}))
         for dense_local_n_start in tl.range(0, {{ call.local_n_capacity }}, {{ call.tile_n }}):

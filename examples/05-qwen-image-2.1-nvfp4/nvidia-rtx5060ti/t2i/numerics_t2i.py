@@ -106,6 +106,10 @@ def prepare_pipeline(root, workload, device, *, verbose=False):
         height, width = shape[-2:]
         dim, theta = text.manifest["metadata"]["head_dim"], text.manifest["metadata"]["rope_theta"]
         axes = denoise.manifest["metadata"]["axes_dims_rope"]
+        token_major_cache = bool(denoise.manifest["metadata"].get("model_entries"))
+
+        def reference_cache(tensor):
+            return tensor.transpose(0, 1).contiguous() if token_major_cache else tensor
 
         def text_inputs():
             ids = torch.tensor(workload["token_ids"], dtype=torch.int32, device=device)
@@ -158,7 +162,7 @@ def prepare_pipeline(root, workload, device, *, verbose=False):
             if capture:
                 trace.update(token_ids=torch.tensor([workload["token_ids"]], dtype=torch.int64),
                              initial_latent=noise, sigmas=sigmas.cpu(), conditioning=conditioning.cpu(),
-                             cond_k=k.cpu(), cond_v=v.cpu())
+                             cond_k=reference_cache(k).cpu(), cond_v=reference_cache(v).cpu())
             latents = denoise_latents(latents, image_rope, sigmas, k, v, trace=trace if capture else None)
             if mark is not None:
                 mark(3)
@@ -176,12 +180,12 @@ def prepare_pipeline(root, workload, device, *, verbose=False):
 
         def cond_prefill_reference(conditioning):
             k, v = cond_prefill(conditioning.to(device), cond_rope)
-            return k.cpu(), v.cpu()
+            return reference_cache(k).cpu(), reference_cache(v).cpu()
 
         def denoise_reference(k, v):
             latents = latent_tokens(initial_noise(workload)).to(device)
             trace = {}
-            latents = denoise_latents(latents, image_rope, sigmas, k.to(device), v.to(device), trace=trace)
+            latents = denoise_latents(latents, image_rope, sigmas, reference_cache(k).to(device), reference_cache(v).to(device), trace=trace)
             return trace["step_1_latent"], latents.T.reshape(shape).cpu()
 
         def decode_reference(latents):

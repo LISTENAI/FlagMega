@@ -8,6 +8,7 @@ import json
 import struct
 
 from flagmega.errors import RuntimeContractError
+from flagmega.ir.types.dim_expr import Dimension, dim_min, dim_select
 
 PROGRAM_SCHEMA = 'flagmega.cpp-programs/v1'
 ABI_VERSION = 3
@@ -74,6 +75,36 @@ def slot(tag, value):
     return ArgSlot(int(tag), 0, bits)
 
 
+def runtime_dimension_formal(name, bounds):
+    """Transport dimensions in signed host slots and narrow at the device boundary."""
+    low, high = bounds
+    return dict(name=name, tag=int(ArgTag.I64), c_type="int32_t", pointer=False,
+                runtime_dim_bounds=[max(0, low or 0), min(high if high is not None else 2**31 - 1, 2**31 - 1)])
+
+
+def external_span_expression(edge, itemsize):
+    """Describe the addressable bytes of a compact runtime view in scalar bytes."""
+    shape = tuple(Dimension.from_data(axis) for axis in edge["logical_shape"])
+    if not any(not axis.is_fixed for axis in shape):
+        return None
+    span = (1 + sum((size - 1) * stride for size, stride in zip(shape, edge["strides"], strict=True))) * itemsize
+    if any(axis.minimum is None or axis.minimum == 0 for axis in shape):
+        span = dim_select(dim_min(*shape), 0, 0, span)
+    return span.to_data()
+
+
+def runtime_dimension_values(values, signature):
+    """Decode the declared dimension slots for native preflight and view spans."""
+    result = {}
+    for value, formal in zip(values, signature, strict=True):
+        if "runtime_dim_bounds" in formal:
+            low, high = formal["runtime_dim_bounds"]
+            if not low <= value <= high:
+                raise RuntimeContractError(f"Native runtime dimension {formal['name']!r} is outside [{low}, {high}].")
+            result[formal["name"].removeprefix("dim_")] = value
+    return result
+
+
 def validate_slots(slots, signature):
     if len(slots) != len(signature):
         raise RuntimeContractError('Native argument count mismatch.')
@@ -83,6 +114,8 @@ def validate_slots(slots, signature):
         if (value.tag == ArgTag.BOOL and value.payload > 1 or
                 value.tag in (ArgTag.I32, ArgTag.U32, ArgTag.F32) and value.payload >> 32):
             raise RuntimeContractError('Native argument has noncanonical payload bits.')
+    if any("runtime_dim_bounds" in formal for formal in signature):
+        runtime_dimension_values((ctypes.c_int64(value.payload).value for value in slots), signature)
 
 
 assert ctypes.sizeof(ArgSlot) == 16

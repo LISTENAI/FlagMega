@@ -21,6 +21,7 @@ from flagmega.ir.ops.core import (
     variadic_input_parameter,
 )
 from flagmega.ir.ops.nn.recurrent.gdn_convolution import _has_replicated_physical_blocks, gdn_partial_work
+from flagmega.ir.schemas.states.gdn import gdn_state_config_from_type, is_ragged_gdn_type
 from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, tensor_of
 from flagmega.ir.types.distributed_type import SBPBroadCast, SBPSplit
 from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
@@ -129,6 +130,8 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
             raise IRSchemaError("GDN accepts at most one state_out with the same type as state.")
         z_tensor = tensor_of(z_type)
         projection = tensor_of(cls.projection_input.type_of(inputs))
+        if is_ragged_gdn_type(state_type):
+            _verify_ragged_recurrence(cls, inputs, attrs, state_type, qkv_type, z_tensor, projection)
         for parameter, attribute in ((cls.b_weight, "b_weight_encoding"), (cls.a_weight, "a_weight_encoding")):
             encoding = attrs.get(attribute)
             if attrs.get("preprojected_gates"):
@@ -173,6 +176,14 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
             # neither recurrence nor full-head normalization needs a new map.
             return TupleType((DistributedType(output, z_type.axis_policies, placement), state_type))
         return TupleType((_split_on(output, 1, placement, head_axes), state_type))
+
+    @classmethod
+    def input_memory_effect(cls, parameter, value_type):
+        if parameter is cls.state and is_ragged_gdn_type(value_type):
+            return MemoryEffect.for_fields(
+                recurrent=MemoryEffect.READ_WRITE, query_start_loc=MemoryEffect.READ, state_slots=MemoryEffect.READ,
+            )
+        return super().input_memory_effect(parameter, value_type)
 
     @classmethod
     def infer_effect(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> Effect:
@@ -227,6 +238,29 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
             bytes_written=None,
             notes=("stateful-rank1-update",),
         )
+
+
+def _verify_ragged_recurrence(cls, inputs, attrs, state_type, qkv_type, z_tensor, projection):
+    config = gdn_state_config_from_type(state_type)
+    geometry = ("num_key_heads", "num_value_heads", "key_head_dim", "value_head_dim")
+    qkv = tensor_of(qkv_type)
+    value_width = config.num_value_heads * config.value_head_dim
+    if (any(attrs[name] != getattr(config, name) for name in geometry)
+            or qkv.shape[0] != z_tensor.shape[0] or projection.shape[0] != qkv.shape[0]
+            or qkv.shape[1].fixed_value != config.conv_dim or z_tensor.shape[1].fixed_value != value_width
+            or projection.shape[1].fixed_value != config.hidden_size):
+        raise IRSchemaError("Ragged GDN recurrent inputs must match token and state pool geometry.")
+    for parameter in (cls.a_log, cls.dt_bias):
+        if tensor_of(parameter.type_of(inputs)).shape != tensor_type(
+                config.activation_dtype, (config.num_value_heads,)).shape:
+            raise IRSchemaError("Ragged GDN gate coefficients require one value per value head.")
+    if not attrs.get("preprojected_gates"):
+        for parameter, encoding in ((cls.b_weight, "b_weight_encoding"), (cls.a_weight, "a_weight_encoding")):
+            if attrs.get(encoding) is None:
+                weight = tensor_of(parameter.type_of(inputs))
+                if weight.shape != tensor_type(config.activation_dtype,
+                                               (config.num_value_heads, config.hidden_size)).shape:
+                    raise IRSchemaError("Ragged GDN gate weights must match the projection and value heads.")
 
 
 def _normalize_gdn_projection(attrs, values):

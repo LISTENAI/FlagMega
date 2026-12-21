@@ -540,3 +540,42 @@ def test_the_cli_publishes_figures(harness, tmp_path, capsys) -> None:
     assert payload["output"] == str(output)
     assert Path(payload["snapshot"]).is_file()
     assert (output / "history.svg").read_bytes() == (figures.figures_dir(h.work) / "history.svg").read_bytes()
+
+
+def test_prefill_multi_scenario_prompts_breakdown_extracts_and_validates(tmp_path) -> None:
+    doc = {
+        "prompts": {
+            "1024": {"runs": [{"ttft_ms": 200.0}, {"ttft_ms": 204.8}]},
+            "32": {"runs": [{"ttft_ms": 100.0}, {"ttft_ms": 102.4}]},
+            "2048": {"runs": [{"ttft_ms": 400.0}, {"ttft_ms": 409.6}]},
+        }
+    }
+    extracted = figures._extract_prompt_scenario_timings(doc, [200.0, 204.8])
+    assert extracted is not None
+    groups, meta = extracted
+    assert [name for name, _ in groups] == ["P=32", "P=1024", "P=2048"]
+    assert groups[1][1] == pytest.approx([200.0 / 1024, 204.8 / 1024])
+    assert meta == {
+        "aggregation": "primary_prompt_ttft_ms",
+        "primary_scenario": "P=1024",
+        "prompt_tokens": 1024,
+    }
+    breakdown = {
+        "schema": figures.SCENARIO_BREAKDOWN_SCHEMA,
+        "scenarios": ["P=32", "P=1024", "P=2048"],
+        "measurements": {
+            "cand-1": {
+                **meta,
+                "scenarios": {name: {"runs_ms": runs} for name, runs in groups},
+            }
+        },
+    }
+    index = {
+        "cand-1": {"status": "verified", "numerics": "pass", "runs_ms": [200.0, 204.8]},
+    }
+    figures._validate_scenario_breakdown(breakdown, index, tmp_path / "comparison.json")
+
+    tampered = json.loads(json.dumps(breakdown))
+    tampered["measurements"]["cand-1"]["scenarios"]["P=1024"]["runs_ms"][0] = 0.1
+    with pytest.raises(FigureError, match="primary TTFT"):
+        figures._validate_scenario_breakdown(tampered, index, tmp_path / "comparison.json")

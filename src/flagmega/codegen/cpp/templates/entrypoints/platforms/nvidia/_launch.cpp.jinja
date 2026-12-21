@@ -41,8 +41,11 @@ extern "C" int flagmega_resource_info(int *values) {
     return 0;
 }
 
-extern "C" int flagmega_launch(void **arguments, void *stream, void *scratch) {
+extern "C" int flagmega_launch{{ "_dynamic" if dimensions else "" }}(void **arguments, void *stream, void *scratch{{ ", const int64_t *runtime_dims" if dimensions else "" }}) {
     if (arguments == nullptr) return -1;
+{% if dimensions %}
+{{ bind_runtime_dimensions() }}
+{% endif %}
     const cudaStream_t launch_stream = (cudaStream_t)stream;
     int resources[6];
     const int admission = flagmega_resource_info(resources);
@@ -56,8 +59,11 @@ extern "C" int flagmega_launch(void **arguments, void *stream, void *scratch) {
     // Kernel launch arguments are addresses of pointer values, unlike the
     // public launch ABI's array of device pointer values.
     void *launch_arguments[{{ (signature_arguments | length) + 1 }}];
-    for (int index = 0; index < {{ signature_arguments | length }}; ++index)
+    for (int index = 0; index < {{ pointer_count }}; ++index)
         launch_arguments[index] = &arguments[index];
+{% for arg in dimensions %}
+    launch_arguments[{{ pointer_count + loop.index0 }}] = &{{ arg.name }};
+{% endfor %}
     launch_arguments[{{ signature_arguments | length }}] = &scratch;
     return (int)cudaLaunchCooperativeKernel(
         (const void *){{ symbol }}, dim3({{ grid[0] }}, {{ grid[1] }}, {{ grid[2] }}),
@@ -67,7 +73,11 @@ extern "C" int flagmega_launch(void **arguments, void *stream, void *scratch) {
     {{ symbol }}<<<dim3({{ grid[0] }}, {{ grid[1] }}, {{ grid[2] }}),
         dim3({{ block_threads }}), 0, launch_stream>>>(
 {% for argument in signature_arguments %}
+{% if loop.index0 < pointer_count %}
         reinterpret_cast<{{ argument_types[argument].type }} *>(arguments[{{ loop.index0 }}]){{ "," if not loop.last }}
+{% else %}
+        {{ argument }}{{ "," if not loop.last }}
+{% endif %}
 {% endfor %}
     );
     return (int)cudaGetLastError();

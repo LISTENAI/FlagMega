@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Standalone interactive text generation from a FlagMega executable artifact.
 
-Prompt/system messages, chat templates and per-turn eval timings follow the
-interaction style of llama.cpp's CLI. No vLLM or model-forward framework is
-used: prefill is an explicit causal scan of the compiled single-token entry.
+Supports chat templates, raw prompts and per-turn timings for compiled
+single-token and multi-bucket text decoders.
 """
 
 import argparse
@@ -48,6 +47,10 @@ def create_parser():
         "--ignore-eos", action="store_true", help="Raw completion only, useful for fixed-length measurements"
     )
     parser.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--fast-load", action="store_true",
+        help="Skip redundant integrity re-hashing and source re-rendering for an already-verified local artifact",
+    )
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--show-timings", action=argparse.BooleanOptionalAction, default=True)
@@ -81,8 +84,11 @@ def main(argv=None):
 
     from .backend import ArtifactBackend
     torch.set_num_threads(args.threads)
-    backend = ArtifactBackend.load(args.artifact, device=args.device, sampling=sampling,
-                                   cuda_graph=args.cuda_graph, warmups=args.warmups)
+    load_options = {"device": args.device, "sampling": sampling,
+                    "cuda_graph": args.cuda_graph, "warmups": args.warmups}
+    if args.fast_load:
+        load_options["trust_verified"] = True
+    backend = ArtifactBackend.load(args.artifact, **load_options)
     output = None
     try:
         tokenizer, eos = load_tokenizer(args.checkpoint, backend)
@@ -95,6 +101,7 @@ def main(argv=None):
             "sampling": asdict(sampling),
             "context_size": engine.capacity,
             "checkpoint": str(args.checkpoint.resolve()),
+            "trust_verified": bool(args.fast_load),
             "timing_boundary": "synchronous token generation, sampling, host delivery and text callback; no human "
             "input wait",
             "schema": "flagmega.chat/v1",
@@ -104,7 +111,9 @@ def main(argv=None):
             output = args.metrics_file.open("x")
             output.write(json.dumps({"event": "load", **info}) + "\n")
             output.flush()
-        print(f"FlagMega | {info['gpu']} | context {engine.capacity} | prefill: compiled token scan\n"
+        prefill = info.get("prefill", "compiled_token_scan").replace("_", " ")
+        load_mode = " | fast-load" if args.fast_load else ""
+        print(f"FlagMega | {info['gpu']} | context {engine.capacity} | prefill: {prefill}{load_mode}\n"
               f"load {backend.load_ms:.2f} ms; prepare/JIT/graph {backend.prepare_ms:.2f} ms",
               file=sys.stderr, flush=True)
         last = None

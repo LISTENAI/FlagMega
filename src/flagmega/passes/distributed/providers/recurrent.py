@@ -11,6 +11,7 @@ from flagmega.ir import (
     TensorType,
     TupleType,
 )
+from flagmega.ir.schemas.states.gdn import is_ragged_gdn_type, is_singleton_ragged_gdn
 from flagmega.ir.types.distributed_inference import broadcast_type, split_type, tensor_of
 from flagmega.passes.distributed.providers.core import _can_split as _can_split
 from flagmega.passes.distributed.providers.core import _candidate_id as _candidate_id
@@ -34,7 +35,10 @@ class GdnConvolutionCandidateProvider(DistributedCandidateProviderBase):
         placement = context.placement
         logical_inputs = [module.node_map[value].type for value in node.inputs]
         replicated = _replicated(context, 0)
-        if len(logical_inputs) == 4:
+        if len(logical_inputs) == 4 or (is_ragged_gdn_type(logical_inputs[1]) and (
+            module.metadata.get("pinned_readonly")
+            or not is_singleton_ragged_gdn(logical_inputs[1], tensor_of(logical_inputs[0]).shape[0])
+        )):
             return (_cost_candidate(context, replicated),)
         assert isinstance(node.type, TupleType) and len(node.type.fields) == 2
         qkv = tensor_of(logical_inputs[0])
@@ -106,7 +110,10 @@ class GdnRecurrentCandidateProvider(DistributedCandidateProviderBase):
         placement = context.placement
         logical_inputs = [module.node_map[value].type for value in node.inputs]
         replicated = _replicated(context, 0)
-        if len(logical_inputs) == 10:
+        if len(logical_inputs) == 10 or (is_ragged_gdn_type(logical_inputs[0]) and (
+            module.metadata.get("pinned_readonly")
+            or not is_singleton_ragged_gdn(logical_inputs[0], tensor_of(logical_inputs[1]).shape[0])
+        )):
             return (_cost_candidate(context, replicated),)
         assert isinstance(node.type, TupleType) and isinstance(node.type.fields[0], TensorType)
         z = tensor_of(logical_inputs[2])

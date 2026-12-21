@@ -21,6 +21,7 @@ from flagmega.ir import (
 )
 from flagmega.ir.core.region import is_region
 from flagmega.ir.schemas.entry_abi import redirect_entry_abi
+from flagmega.ir.schemas.shape_bucket import BINDING_KEY, REFINEMENT_SCHEMA
 from flagmega.passes.distributed.materialize.call_boundaries import call_output_boundary_id
 from flagmega.passes.distributed.materialize.realization import (
     DistributedReshardRealization,
@@ -368,8 +369,12 @@ class DistributedMaterializer:
                 if reserved.intersection(value_metadata):
                     raise IRVerificationError("Reshard value metadata overrides materializer identity.",
                                               stage=self.module.stage, node_id=consumer)
+            node_id = f"{source.id}.reshard{self._ordinal}"
+            if (original_source_kind == DistributedReshardSourceKind.CONSTANT
+                    and self.module.metadata.get(BINDING_KEY, {}).get("schema") == REFINEMENT_SCHEMA):
+                node_id = f"{source.id}.reshard.{consumer}.{input_index}.{step_index}"
             node = Node(
-                id=f"{source.id}.reshard{self._ordinal}",
+                id=node_id,
                 op=op,
                 inputs=(current.id,),
                 type=step,

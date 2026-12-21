@@ -22,7 +22,6 @@ from flagmega.ir.ops.nn.recurrent.kda_gated_recurrent_core import KdaGatedRecurr
 from flagmega.ir.ops.nn.recurrent.kda_input_projection import _NO_LANES
 from flagmega.ir.ops.tensors.pack import pack_physical
 from flagmega.ir.ops.tensors.unpack import unpack_physical
-from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateDimKind
 from flagmega.ir.types.distributed_inference import tensor_of
 
 
@@ -39,16 +38,12 @@ def evaluate_delta_rule_block_update(cls, node, arguments, context):
     except (KeyError, AttributeError) as error:
         raise EvaluationError(f"DeltaRuleBlockUpdate state has no field {field!r}.") from error
     unpacked = unpack_physical(storage, len(spec.axes), spec.lanes, spec.vector_axes) if spec.lanes else storage
-    order = tuple(spec.axes.index(axis) for axis in ("head", "value", "key"))
-    if "layer" in spec.axes:
-        order = (spec.axes.index("layer"), *order)
+    order = tuple(spec.axes.index(axis) for axis in spec.canonical_axes)
     initial = unpacked.permute(order).reshape(value.shape[1], value.shape[2], key.shape[2])
     output, final = delta_rule_block_update(query, key, value, coefficients, log_prefix, initial,
                                             scale=node.attrs["scale"], torch=context.torch)
-    canonical_axes = ("head", "value", "key")
-    if "layer" in spec.axes:
-        final = final.unsqueeze(0)
-        canonical_axes = ("layer", *canonical_axes)
+    canonical_axes = spec.canonical_axes
+    final = final.reshape((1,) * (len(canonical_axes) - 3) + final.shape)
     final = final.permute(tuple(canonical_axes.index(axis) for axis in spec.axes)).contiguous()
     packed = pack_physical(final, len(spec.axes), spec.lanes, spec.vector_axes) if spec.lanes else final
     storage.copy_(packed)
@@ -81,9 +76,8 @@ def evaluate_delta_rule_chunked_block_update(cls, node, arguments, context):
                                                 initial if chunk == 0 else fixed[chunk - 1],
                                                 scale=node.attrs["scale"], torch=context.torch)
         outputs.append(output)
-    axes = ("head", "value", "key")
-    if "layer" in spec.axes:
-        final, axes = final.unsqueeze(0), ("layer", *axes)
+    axes = spec.canonical_axes
+    final = final.reshape((1,) * (len(axes) - 3) + final.shape)
     final = final.permute(tuple(axes.index(a) for a in spec.axes)).contiguous()
     storage.copy_(pack_physical(final, len(spec.axes), spec.lanes, spec.vector_axes) if spec.lanes else final)
     return context.torch.cat(outputs), state
@@ -212,12 +206,22 @@ def evaluate_ple_short_conv(cls, node, arguments, context):
     torch = context.torch
     value, history, weight, *residuals = arguments
     window = torch.cat((history, value), dim=0)
-    tapped = window[::node.attrs["dilation"]].float().T
-    weighted = (tapped * weight[:, 0].float()).sum(dim=-1).to(value.dtype)
-    activated = torch.nn.functional.silu(weighted[None])
+    dilation = node.attrs["dilation"]
+    if value.shape[0] == 1 and weight.ndim == 3:
+        tapped = window[::dilation].float().T
+        weighted = (tapped * weight[:, 0].float()).sum(dim=-1)[None].to(value.dtype)
+    else:
+        tap_weights = weight if weight.ndim == 2 else weight[:, 0].T
+        taps = tap_weights.shape[0]
+        weighted = torch.zeros_like(value, dtype=torch.float32)
+        for tap, coeff in enumerate(tap_weights):
+            start = history.shape[0] - (taps - 1 - tap) * dilation
+            weighted = torch.addcmul(weighted, window[start:start + value.shape[0]].float(), coeff.float())
+        weighted = weighted.to(value.dtype)
+    activated = torch.nn.functional.silu(weighted)
     for residual in residuals:
         activated = residual + activated
-    return activated, window[1:].contiguous()
+    return activated, window[-history.shape[0]:].contiguous()
 
 
 def evaluate_ple_grouped_gate(cls, node, arguments, context):
@@ -314,6 +318,18 @@ def gated_delta_net_convolution(
         raise EvaluationError(
             f"GatedDeltaNet state must be GatedDeltaNetState, got {type(state).__name__}."
         )
+    if state.config.is_ragged:
+        target = state if state_out is None else state_out
+        outputs = [
+            gated_delta_net_convolution(
+                qkv=qkv[begin:end], state=state.slot_view(slot), conv_weight=conv_weight,
+                conv_kernel_size=conv_kernel_size, round_products=round_products,
+                round_before_activation=round_before_activation, accumulation_order=accumulation_order,
+                torch=torch, state_out=target.slot_view(slot),
+            )[0]
+            for slot, (begin, end) in state.sequence_ranges(qkv.shape[0])
+        ]
+        return torch.cat(outputs), target
     conv_dim = int(qkv.shape[-1])
     if state.config.conv_dim != conv_dim or state.config.conv_kernel_size != conv_kernel_size:
         raise EvaluationError(
@@ -371,12 +387,7 @@ def evaluate_gdn_state_slice(cls, node, arguments, context):
     if not isinstance(state, GatedDeltaNetState):
         raise EvaluationError("GatedDeltaNetStateSlice requires GatedDeltaNetState backing.")
     layer_id = int(cls.layer_id.read(arguments).item())
-    state._validate_layer(layer_id)
-    if any(layout[0] != GatedDeltaNetStateDimKind.NUM_LAYERS
-           for layout in (state.config.convolution_layout, state.config.recurrent_layout)):
-        raise EvaluationError("GatedDeltaNetStateSlice requires a leading layer axis.")
-    return GatedDeltaNetState(state.convolution[layer_id:layer_id + 1], state.recurrent[layer_id:layer_id + 1],
-                              replace(state.config, num_layers=1))
+    return state.__flagmega_ref_slice__(layer_id)
 
 
 def evaluate_gdn_fused_q8(cls, node, arguments, context):
@@ -429,6 +440,20 @@ def gated_delta_net_recurrent_core(
     torch = torch or reference_torch("Gated delta net evaluation requires PyTorch.")
     if not isinstance(state, GatedDeltaNetState):
         raise EvaluationError(f"GatedDeltaNet state must be GatedDeltaNetState, got {type(state).__name__}.")
+    if state.config.is_ragged:
+        target = state if state_out is None else state_out
+        preprojected = attrs.get("preprojected_gates", False)
+        outputs = [
+            gated_delta_net_recurrent_core(
+                state=state.slot_view(slot), qkv=qkv[begin:end], z=z[begin:end],
+                projection_input=projection_input[begin:end],
+                b_weight=b_weight[begin:end] if preprojected else b_weight,
+                a_weight=a_weight[begin:end] if preprojected else a_weight, a_log=a_log, dt_bias=dt_bias,
+                norm_weight=norm_weight, attrs=attrs, torch=torch, state_out=target.slot_view(slot),
+            )[0]
+            for slot, (begin, end) in state.sequence_ranges(qkv.shape[0])
+        ]
+        return torch.cat(outputs), target
     num_key_heads = int(attrs["num_key_heads"])
     num_value_heads = int(attrs["num_value_heads"])
     key_head_dim = int(attrs["key_head_dim"])

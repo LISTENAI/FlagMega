@@ -133,6 +133,12 @@ def _find_closed_parameter_transforms(module, parameter_set, node_map, function,
         if not set(sources).issubset(parameter_set):
             continue
         closure = _transform_closure(root, set(sources), node_map, module.stage)
+        unpack_attrs = {}
+        if root.op == "tensors.pack":
+            if "axes" in root.attrs:
+                unpack_attrs["axes"] = root.attrs["axes"]
+            else:
+                unpack_attrs["axis"] = root.attrs["axis"]
         parameter = Node(
             id=f"{root.id}.parameter",
             op="builtin.var",
@@ -143,6 +149,7 @@ def _find_closed_parameter_transforms(module, parameter_set, node_map, function,
                 "function_parameter": function.name,
                 "lifted_parameter_transform": root.id,
                 "packed_layout": root.metadata.get("packed_layout"),
+                **({"boundary_unpack_attrs": unpack_attrs} if unpack_attrs else {}),
             },
         )
         transforms.append(_Transform(root, sources, closure, parameter))

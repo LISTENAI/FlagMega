@@ -29,7 +29,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
 {% endif %}
     for (ftt::dim_t norm_outer_index = 0;
-         norm_outer_index < {{ call.outer_capacity }}LL; ++norm_outer_index) {
+         norm_outer_index < {{ call.active_outer | cppexpr if call.active_outer is defined else call.outer_capacity ~ "LL" }}; ++norm_outer_index) {
         float norm_square_sum = 0.0f;
 {% if call.use_mean %}
         float norm_sum = 0.0f;

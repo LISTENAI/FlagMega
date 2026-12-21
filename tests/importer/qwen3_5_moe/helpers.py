@@ -92,3 +92,23 @@ def checkpoint(config=None, *, with_values=False):
         for key, shape in shapes.items()
     } if with_values else {}
     return MemoryCheckpoint(config, infos, values)
+
+
+def ragged_inputs(token_ids, gdn, paged, *, start=0):
+    """Bind one sequence's host metadata while keeping both cache pools alive."""
+    tokens = len(token_ids)
+    positions = torch.arange(start, start + tokens, dtype=torch.int32)
+    offsets = torch.tensor([0, tokens], dtype=torch.int32)
+    gdn.state_slots = torch.zeros(1, dtype=torch.int32)
+    gdn.query_start_loc = offsets
+    paged.query_start_loc = offsets
+    paged.seq_lens = torch.tensor([start + tokens], dtype=torch.int32)
+    paged.slot_mapping = positions.to(torch.int64)
+    paged.block_table = torch.arange(paged.config.num_blocks, dtype=torch.int32).reshape(1, -1)
+    return {
+        "input_ids": torch.tensor(token_ids, dtype=torch.int32),
+        "positions": positions,
+        "logits_indices": torch.tensor([tokens - 1], dtype=torch.int32),
+        "gated_delta_net_state": gdn,
+        "paged_attention_state": paged,
+    }

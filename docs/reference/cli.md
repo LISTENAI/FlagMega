@@ -135,7 +135,8 @@ with `stage --decisions`.
 
 ```sh
 flagmega import --model PATH [--revision REV] [--numerical-profile NAME]
-  [--layer N | --full-model] [--mode {decode-1,prefill,denoise-step,vae-decode}] [--num-tokens N]
+  [--layer N | --full-model] [--entry NAME] [--bucket ID]
+  [--buckets RANGES | --no-shape-bucket] [--max-batched-tokens N] [--max-num-seqs N]
   --output FILE.py [--json]
 ```
 
@@ -143,8 +144,12 @@ flagmega import --model PATH [--revision REV] [--numerical-profile NAME]
 | --- | --- | --- |
 | `--layer N` | 0 | One layer. |
 | `--full-model` | off | The complete decoder. Mutually exclusive with `--layer` in effect. |
-| `--mode` | `decode-1` | Execution phase selected at import. |
-| `--num-tokens` | 1 | Static text or prefix length for `prefill` or `denoise-step`. |
+| `--buckets RANGES` | Model preset | Comma-separated inclusive ranges such as `1,2-16`, or a ShapeBucket/v2 JSON file. |
+| `--no-shape-bucket` | off | Keep the full bounded dynamic interval. |
+| `--max-batched-tokens N` | 2048 for text decoders | Bound total input tokens in one call. A range list supplies its upper bound when this option is omitted. |
+| `--max-num-seqs N` | 64 for text decoders | Bound active sequences and selected logits rows. |
+| `--entry NAME` | Model default | Select a named entry in a multi-entry module. |
+| `--bucket ID` | Declaration default | Record a single bucket selection by id or zero-based index. |
 | `--numerical-profile` | `nncase` | Import contract; recorded in metadata. |
 
 Writes `FILE.py` and its readable companion.
@@ -167,7 +172,8 @@ For example, `nvidia-sm90` can form DSA attention with the backend unset. An exp
 
 ```sh
 flagmega compile (--model PATH | --input FILE.py) --output DIR \
-  [--full-model | --layer N] [--mode ...] [--num-tokens N]
+  [--full-model | --layer N] [--entry NAME] [--bucket ID]
+  [--buckets RANGES | --no-shape-bucket] [--max-batched-tokens N] [--max-num-seqs N]
   [--numerical-profile NAME] [--revision REV]
   [--checkpoint PATH] [--stop-after BOUNDARY] [--emit-executable]
   [--dump-stages all|none|STAGE,...]
@@ -185,7 +191,11 @@ flagmega compile (--model PATH | --input FILE.py) --output DIR \
 | `--dump-stages all\|none\|STAGE,...` | In an `opt` job, keep all stage boundaries, choose stage names or output states, or disable capture. |
 | `--revision REV` | Passed to the importer. |
 | `--numerical-profile` | With `--input`, must match the saved IR. |
-| `--mode` / `--num-tokens` | With `--input`, must match the saved IR. |
+| `--bucket ID` | Refine one bucket by id or index. Also available on `stage`, `resume`, and `replay`. |
+| `--entry NAME` | Select a named entry when compiling a model or imported IR. |
+
+An executable compile with multiple enabled buckets emits `flagmega.artifact/v3`. Select one
+bucket or disable bucketing to emit a single package.
 
 When `--input` is used with `--emit-executable`, a `--checkpoint` is required if the plan has
 read-only data.
@@ -222,8 +232,10 @@ flagmega artifact refresh-codegen PATH --target TARGET --codegen-backend triton 
 ```
 
 Re-render an executable Triton artifact using its existing verified readonly assets.
-A replacement `bufferized_tir` checkpoint can change transient allocations and launch
-boundaries while preserving readonly recipes, host staging, and checkpoint identity.
+A multi-bucket artifact reuses its existing bucket IR and shared readonly assets.
+For a single-bucket v2 artifact, a replacement `bufferized_tir` checkpoint can change
+transient allocations and launch boundaries while preserving readonly recipes, host
+staging, and checkpoint identity.
 The target must match the existing artifact.
 
 ## artifact run
@@ -526,7 +538,7 @@ resource failure.
 flagmega verify imported.py --expect-stage imported --json
 
 # Stop before distribution commits
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
   --target nvidia-sm120 --stop-after propose-distribution --output "$WORK/candidates"
 
 # Apply a selection and continue

@@ -614,12 +614,13 @@ class PackedMatMulCandidateProvider(DistributedCandidateProviderBase):
             if inputs in seen:
                 continue
             seen.add(inputs)
-            factors = PackedMatMul.cost_factors(_typed_inputs(inputs), node.attrs, output)
+            factors = context.operation_cost_model.cost_factors(PackedMatMul, _typed_inputs(inputs), node.attrs, output)
             results.append(DistributedCandidate(
                 f"distribution.{node.id}.packed_matmul",
                 output, inputs,
                 context.operation_cost_model.get_latency(
-                    factors if factors is not None else memory_cost_factors(output, inputs), output),
+                    factors if factors is not None else memory_cost_factors(
+                        output, inputs, dim_bindings=context.operation_cost_model.dim_bindings), output),
                 "packed-matmul-operand-sbp",
                 objective_kind="analytic" if factors is not None else "heuristic",
                 objective_model=(

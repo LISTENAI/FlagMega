@@ -1,0 +1,59 @@
+# flagmega-kernel: gdn_convolution/sm120_prefill platform=nvidia architecture=sm120
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "gdn_convolution" and call.variant == "sm120_prefill" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    channel = tl.program_id(0) * {{ call.tile }} + tl.arange(0, {{ call.tile }})
+    history = {{ call.state }} + (channel // 8) * 24 + channel % 8
+    weight = {{ call.weight }} + channel * {{ call.weight_strides[0] }}
+    w_current = tl.load(weight + 3 * {{ call.weight_strides[-1] }}).to(tl.float32)
+    for start in range(0, {{ call.tokens }}, 16):
+        token = start + tl.arange(0, 16)
+        source = {{ call.qkv }} + channel[None, :] * {{ call.source_strides[1] }}
+        current = tl.load(source + token[:, None] * {{ call.source_strides[0] }},
+                          token[:, None] < {{ call.tokens }}, 0).to(tl.float32)
+        accumulator = tl.full((16, {{ call.tile }}), 0.0, tl.float32)
+{% if call.current_first %}
+        accumulator = current * w_current[None, :]
+{% if call.round_products %}
+        accumulator = accumulator.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+{% endif %}
+        for step in tl.static_range(3):
+            previous = token - (3 - step)
+            raw = tl.load(source + previous[:, None] * {{ call.source_strides[0] }},
+                          (previous[:, None] >= 0) & (previous[:, None] < {{ call.tokens }}), 0).to(tl.float32)
+            initial = tl.load(history[None, :] + (previous[:, None] + 3) * {{ call.history_stride }},
+                              previous[:, None] < 0, 0).to(tl.float32)
+            raw = tl.where(previous[:, None] < 0, initial, raw)
+            coefficient = tl.load(weight + step * {{ call.weight_strides[-1] }}).to(tl.float32)
+{% if call.round_products %}
+            accumulator += (raw * coefficient[None, :]).to(tl.bfloat16).to(tl.float32)
+{% else %}
+            accumulator = tl.fma(raw, coefficient[None, :], accumulator)
+{% endif %}
+{% if not call.current_first %}
+{% if call.round_products %}
+        accumulator += (current * w_current[None, :]).to(tl.bfloat16).to(tl.float32)
+{% else %}
+        accumulator = tl.fma(current, w_current[None, :], accumulator)
+{% endif %}
+{% endif %}
+{% if call.round_before_activation %}
+        accumulator = accumulator.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+        destination = {{ call.result }} + token[:, None] * {{ call.result_strides[0] }} + channel[None, :] * {{ call.result_strides[1] }}
+        tl.store(destination, _flagmega_silu(accumulator), token[:, None] < {{ call.tokens }})
+    # All initial-history reads for this channel tile precede its replacement.
+    tail = tl.arange(0, 4)
+    previous = {{ call.tokens }} - 3 + tail
+    source = {{ call.qkv }} + previous[:, None] * {{ call.source_strides[0] }} + channel[None, :] * {{ call.source_strides[1] }}
+    ending = tl.load(source, (previous[:, None] >= 0) & (tail[:, None] < 3), 0).to(tl.float32)
+    initial = tl.load(history[None, :] + (previous[:, None] + 3) * {{ call.history_stride }},
+                      (previous[:, None] < 0) & (tail[:, None] < 3), 0).to(tl.float32)
+    tl.debug_barrier()
+    tl.store(history[None, :] + tail[:, None] * {{ call.history_stride }},
+             tl.where(previous[:, None] < 0, initial, ending), tail[:, None] < 3)
+
+{% endfor %}

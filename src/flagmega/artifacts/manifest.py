@@ -20,6 +20,7 @@ from flagmega.io.file_integrity import write_json_atomic as _write_json_atomic
 from flagmega.ir import IRModule
 
 ARTIFACT_SCHEMA = "flagmega.artifact/v2"
+ARTIFACT_SCHEMA_V3 = "flagmega.artifact/v3"
 
 
 @dataclass(frozen=True)
@@ -107,7 +108,7 @@ def record_section(
     return ArtifactSection(name, kind, relative.as_posix(), actual_nbytes, digest)
 
 
-def parse_sections(data: object) -> tuple[ArtifactSection, ...]:
+def parse_sections(data: object, *, allow_shared_programs: bool = False) -> tuple[ArtifactSection, ...]:
     if not isinstance(data, list):
         raise ArtifactError("Artifact manifest sections must be a list.")
     sections = tuple(ArtifactSection.from_data(value) for value in data)
@@ -116,7 +117,13 @@ def parse_sections(data: object) -> tuple[ArtifactSection, ...]:
     if len(set(names)) != len(names):
         raise ArtifactError("Artifact section names must be unique.")
     if len(set(paths)) != len(paths):
-        raise ArtifactError("Artifact section paths must be unique.")
+        seen = {}
+        for section in sections:
+            prior = seen.setdefault(section.path, section)
+            if prior is not section and (
+                    not allow_shared_programs or not section.path.startswith("programs/")
+                    or (section.sha256, section.nbytes) != (prior.sha256, prior.nbytes)):
+                raise ArtifactError("Artifact section paths must be unique.")
     return sections
 
 
@@ -207,6 +214,7 @@ def write_json_atomic(path: str | Path, value: object) -> None:
 
 __all__ = [
     "ARTIFACT_SCHEMA",
+    "ARTIFACT_SCHEMA_V3",
     "ArtifactSection",
     "hash_file",
     "module_abi",

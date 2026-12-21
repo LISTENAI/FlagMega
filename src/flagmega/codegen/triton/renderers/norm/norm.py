@@ -16,11 +16,13 @@ from flagmega.codegen.triton.layout.physical_access import (
 )
 from flagmega.codegen.triton.renderers.common import (
     _access_in_result_domain,
+    _active_prefix_size,
     _bounded_vector_tile,
     _buffer,
     _checked_native_views,
     _contiguous_local_offset_in_domain,
     _flatten_leading_logical_row,
+    _logical_dimensions,
     _norm_apply_stats_offsets,
     _pointer,
     _same_axis_mapping,
@@ -52,15 +54,15 @@ def _rms_norm_call(raw) -> dict[str, object]:
     value_abi = value["abi"]
     weight_abi = weight["abi"]
     result_abi = result["abi"]
-    logical_shape = _static_shape(result_abi, "logical_shape")
-    value_logical_shape = _static_shape(value_abi, "logical_shape")
-    weight_logical_shape = _static_shape(weight_abi, "logical_shape")
+    logical_shape = _logical_dimensions(result_abi)
+    value_logical_shape = _logical_dimensions(value_abi)
+    weight_logical_shape = _logical_dimensions(weight_abi)
     if not logical_shape or value_logical_shape != logical_shape:
         raise CodegenError(
             "TIR RMSNorm value and result must have one identical, non-empty "
             "logical shape."
         )
-    if weight_logical_shape != (logical_shape[-1],):
+    if not logical_shape[-1].is_fixed or weight_logical_shape != (logical_shape[-1],):
         raise CodegenError(
             "TIR RMSNorm weight must exactly match the normalized last axis: "
             f"expected {(logical_shape[-1],)}, got {weight_logical_shape}."
@@ -127,7 +129,8 @@ def _rms_norm_call(raw) -> dict[str, object]:
         "lane_coordinate": lane_coordinate,
         "outer_capacity": prod(outer_shape, start=1),
         "reduction_capacity": reduction_capacity,
-        "normalization_size": logical_shape[-1] * lane_count,
+        "normalization_size": logical_shape[-1].fixed_value * lane_count,
+        **({"active_outer": _active_prefix_size(result_abi, -1)} if result_abi.get("active_shape_data") else {}),
         "active": f"({source_active}) & ({result_active})",
         "writer_active": _canonical_writer_active(result_abi),
         "value_offset": _access_in_result_domain(
@@ -178,7 +181,7 @@ def _add_norm_stats_call(raw) -> dict[str, object]:
     residual_abi = residual["abi"]
     result_abi = result["abi"]
     stats_abi = stats["abi"]
-    shape = _static_shape(result_abi, "logical_shape")
+    shape = tuple(axis.maximum for axis in _logical_dimensions(result_abi))
     lane_count = int(result_abi.get("scalar_lane_count", 1))
     lane_shape = tuple(result_abi.get("scalar_lane_shape", ()))
     if lane_count <= 0:
@@ -211,7 +214,7 @@ def _add_norm_stats_call(raw) -> dict[str, object]:
         return {
             "source": _pointer(source), "residual": _pointer(residual),
             "result": _pointer(result), "stats": _pointer(stats), "partials": None,
-            "rows": prod(local_shape[:-1]), "columns": columns, "mode": "local_rows_rms",
+            "rows": _active_prefix_size(result_abi, -1), "columns": columns, "mode": "local_rows_rms",
             "active": domain["active"],
             "source_offset": _access_in_result_domain(source_abi, result_abi, domain,
                                                        lane_coordinate=domain["lane_coordinate"]),
@@ -314,6 +317,7 @@ def _add_norm_stats_call(raw) -> dict[str, object]:
             "partials": None,
             "mode": "local_partial_rms",
             "local_m": local_m,
+            "active_m": _active_prefix_size(result_abi, -1),
             "local_capacity": local_capacity,
             "active": domain["active"],
             "source_offset": _access_in_result_domain(
@@ -413,7 +417,7 @@ def _gather_reduce_add_norm_stats_call(raw) -> dict[str, object]:
         stats_abi, "0", row_coordinate=stats_finalize_row
     )
     stats_partial_token = _flatten_leading_logical_row(
-        _static_shape(stats_abi, "logical_shape"),
+        tuple(axis.maximum for axis in _logical_dimensions(stats_abi)),
         stats_finalize_domain["logical_coordinates"],
     )
     if bool(raw.get("semantic_attrs", {}).get("use_mean", False)):
@@ -565,6 +569,8 @@ def _gather_reduce_add_norm_stats_call(raw) -> dict[str, object]:
         "local_capacity": scalar_capacity,
         "local_m": local_m,
         "stats_local_m": stats_local_m,
+        "active_m": _active_prefix_size(partial_abi, -1),
+        "stats_active_m": _active_prefix_size(stats_abi, -1),
         "stats_partial_token": stats_partial_token,
         "stats_partials_store_offset": (
             "shard_index" if local_m == 1
@@ -964,7 +970,7 @@ def _norm_apply_context(
     scale_abi = scale["abi"]
     bias_abi = bias["abi"]
     result_abi = result["abi"]
-    logical_shape = _static_shape(result_abi, "logical_shape")
+    logical_shape = _logical_dimensions(result_abi)
     attrs = raw.get("semantic_attrs", {})
     axis = int(attrs.get("axis", 0))
     axis = axis + len(logical_shape) if axis < 0 else axis
@@ -973,6 +979,8 @@ def _norm_apply_context(
             f"TIR NormApply axis {attrs.get('axis')!r} is outside rank "
             f"{len(logical_shape)}."
         )
+    if any(not extent.is_fixed for extent in logical_shape[axis:]):
+        raise CodegenError("NormApply requires fixed reduction axes.")
     use_mean = bool(attrs.get("use_mean", False))
     lane_count = int(result_abi.get("scalar_lane_count", 1))
     lane_shape = tuple(result_abi.get("scalar_lane_shape", ()))
@@ -1027,7 +1035,7 @@ def _norm_apply_context(
             raise CodegenError(
                 "TIR GatedNormApply gate vector lanes must match the result."
             )
-        if _static_shape(gate_abi, "logical_shape") != logical_shape:
+        if _logical_dimensions(gate_abi) != logical_shape:
             raise CodegenError(
                 "TIR GatedNormApply gate shape must equal the result shape."
             )
@@ -1090,7 +1098,9 @@ def _norm_apply_context(
             local_coordinates,
             lane_coordinate=lane_coordinate,
         ),
-        "normalization_size": prod(logical_shape[axis:], start=1) * lane_count,
+        "normalization_size": prod(extent.fixed_value for extent in logical_shape[axis:]) * lane_count,
+        **({"active_elements": _active_prefix_size(result_abi, None, scale=lane_count)}
+           if result_abi.get("active_shape_data") else {}),
         "tile": _bounded_vector_tile(
             raw["parameters"]["block_size"],
             scalar_capacity,
@@ -1515,6 +1525,8 @@ def _norm_stats_call(raw) -> dict[str, object]:
             f"TIR NormStats axis {attrs.get('axis')!r} is outside rank "
             f"{len(source_shape)}."
         )
+    if any(not extent.is_fixed for extent in _logical_dimensions(source_abi)[axis:]):
+        raise CodegenError("NormStats requires fixed reduction axes.")
     use_mean = bool(attrs.get("use_mean", False))
     if reduction_algorithm == "fma_1024" and use_mean:
         raise CodegenError("TIR NormStats fma_1024 supports RMS statistics only.")
@@ -1597,6 +1609,7 @@ def _norm_stats_call(raw) -> dict[str, object]:
         "use_mean": use_mean,
         "lane_count": lane_count,
         "outer_capacity": prod(outer_shape, start=1),
+        **({"active_outer": _active_prefix_size(source_abi, axis)} if source_abi.get("active_shape_data") else {}),
         "reduction_capacity": reduction_capacity,
         "source_active": source_active,
         "outer_active": outer_active,

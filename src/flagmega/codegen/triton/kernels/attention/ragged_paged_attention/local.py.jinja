@@ -1,0 +1,85 @@
+# flagmega-kernel: ragged_paged_attention/local platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls | default([]) %}
+{% if call.family == "ragged_paged_attention" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+    task = tl.program_id(0)
+    token = task // {{ call.query_heads }}
+    head = task % {{ call.query_heads }}
+    kv_head = head // {{ call.query_heads // call.heads }}
+    lo = 0
+    hi = {{ call.sequences }}
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        split = tl.load({{ call.offsets }} + mid)
+        lo = tl.where(split <= token, mid, lo)
+        hi = tl.where(split <= token, hi, mid)
+    q_end = tl.load({{ call.offsets }} + lo + 1)
+    kv_length = tl.load({{ call.lengths }} + lo)
+    # There are kv_length - (q_end - token) earlier positions in the causal prefix.
+    prefix = kv_length - q_end + token + 1
+    dim = tl.arange(0, {{ call.tile_d }})
+    query = tl.load({{ call.query }} + ({{ call.query_offset }}), dim < {{ call.width }}, other=0).to(tl.float32)
+    row = tl.arange(0, {{ call.tile_kv }})
+    maximum = -float("inf")
+    denominator = 0.0
+{% if call.online %}
+    accumulator = tl.full(({{ call.tile_d }},), 0, tl.float32)
+    for tile in tl.range(0, tl.cdiv(prefix, {{ call.softmax_block }})):
+        block = {{ "tl.cdiv(prefix, " ~ call.softmax_block ~ ") - 1 - tile" if call.reverse else "tile" }}
+        position = block * {{ call.softmax_block }} + row
+        valid = (row < {{ call.softmax_block }}) & (position < prefix)
+        page = tl.load({{ call.pages }} + lo * {{ call.page_width }} + position // {{ call.block }}, valid, other=0)
+        base = ((page.to(tl.int64) * {{ call.layers }} + {{ call.layer }}) * 2 * {{ call.block }}
+                + position % {{ call.block }}) * {{ call.heads * call.width }} + kv_head * {{ call.width }}
+        address = base[:, None] + dim[None, :]
+        mask = valid[:, None] & (dim[None, :] < {{ call.width }})
+        key = tl.load({{ call.cache }} + address, mask, other=0).to(tl.float32)
+        value = tl.load({{ call.cache }} + address + {{ call.block * call.heads * call.width }}, mask, other=0).to(tl.float32)
+        score = tl.sum(key * query[None, :], 1) * {{ call.scale }}
+        score = tl.where(valid, score, -float("inf"))
+        updated = tl.maximum(maximum, tl.max(score, 0))
+        scale = tl.exp2((maximum - updated) * 1.4426950408889634)
+        probability = tl.exp2(score * 1.4426950408889634 - updated * 1.4426950408889634)
+        denominator = denominator * scale + tl.sum(probability, 0)
+        rounded = probability.to(tl.bfloat16).to(tl.float32)
+        accumulator = accumulator * scale + tl.sum(rounded[:, None] * value, 0)
+        maximum = updated
+    accumulator /= denominator
+{% else %}
+    for begin in tl.range(0, prefix, {{ call.tile_kv }}):
+        position = begin + row
+        valid = position < prefix
+        page = tl.load({{ call.pages }} + lo * {{ call.page_width }} + position // {{ call.block }}, valid, other=0)
+        base = ((page.to(tl.int64) * {{ call.layers }} + {{ call.layer }}) * 2 * {{ call.block }}
+                + position % {{ call.block }}) * {{ call.heads * call.width }} + kv_head * {{ call.width }}
+        key = tl.load({{ call.cache }} + base[:, None] + dim[None, :],
+                      valid[:, None] & (dim[None, :] < {{ call.width }}), other=0).to(tl.float32)
+        score = tl.sum(key * query[None, :], 1) * {{ call.scale }}
+        score = tl.where(valid, score, -float("inf"))
+        updated = tl.maximum(maximum, tl.max(score, 0))
+        denominator = denominator * tl.exp(maximum - updated) + tl.sum(tl.exp(score - updated), 0)
+        maximum = updated
+    # The normalized-probability contract rounds probabilities before PV.
+    accumulator = tl.full(({{ call.tile_d }},), 0, tl.float32)
+    for begin in tl.range(0, prefix, {{ call.tile_kv }}):
+        position = begin + row
+        valid = position < prefix
+        page = tl.load({{ call.pages }} + lo * {{ call.page_width }} + position // {{ call.block }}, valid, other=0)
+        base = ((page.to(tl.int64) * {{ call.layers }} + {{ call.layer }}) * 2 * {{ call.block }}
+                + position % {{ call.block }}) * {{ call.heads * call.width }} + kv_head * {{ call.width }}
+        address = base[:, None] + dim[None, :]
+        mask = valid[:, None] & (dim[None, :] < {{ call.width }})
+        key = tl.load({{ call.cache }} + address, mask, other=0).to(tl.float32)
+        value = tl.load({{ call.cache }} + address + {{ call.block * call.heads * call.width }}, mask, other=0).to(tl.float32)
+        score = tl.sum(key * query[None, :], 1) * {{ call.scale }}
+        score = tl.where(valid, score, -float("inf"))
+        probability = (tl.exp(score - maximum) / denominator).to({{ call.query_dtype }}).to(tl.float32)
+        accumulator += tl.sum(probability[:, None] * value, 0)
+{% endif %}
+    tl.store({{ call.output }} + ({{ call.output_offset }}), accumulator, dim < {{ call.width }})
+
+
+{% endif %}
+{% endfor %}

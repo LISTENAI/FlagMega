@@ -59,7 +59,7 @@ def _plan(node: Node, module: IRModule):
     for table in (cos, sin):
         table_type = tensor_of(table.type)
         table_axis = axes[0] - (rope.type.rank - table_type.rank)
-        if table_axis < 0 or table_axis >= table_type.rank:
+        if table_type.rank != 3 or table_axis < 0 or table_axis >= table_type.rank:
             return None
         table_extent = table_type.shape[table_axis]
         if not table_extent.is_fixed or table_extent.fixed_value % (2 * lane):

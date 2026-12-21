@@ -79,7 +79,7 @@ def task_count(family, shape, *extra_shapes, params=None):
 
 def _result_shapes(result_type):
     fields = result_type.fields if isinstance(result_type, TupleType) else (result_type,)
-    return tuple(tuple(dim.fixed_value for dim in tensor_of(field).shape) for field in fields)
+    return tuple(tuple(dim.maximum for dim in tensor_of(field).shape) for field in fields)
 
 
 def plan_task_geometry(family, result_type, default_warps, *, parameters=None):

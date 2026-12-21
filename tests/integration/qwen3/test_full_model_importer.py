@@ -20,7 +20,7 @@ def test_full_model_importer_builds_every_layer_lm_head_and_sampling():
 
     assert module.metadata["num_layers"] == 2
     assert module.metadata["output_boundary"] == "logits_fp32_and_greedy_token"
-    assert function.parameters == ("input_ids", "paged_attention_kv_cache")
+    assert function.parameters == ("input_ids", "positions", "logits_indices", "paged_attention_kv_cache")
     assert function.outputs == ("logits", "next_token", "updated_state")
     decode_layer = module.function_map["decode_layer"]
     assert decode_layer.attrs == {
@@ -37,8 +37,8 @@ def test_full_model_importer_builds_every_layer_lm_head_and_sampling():
     assert tuple(node.attrs["callee"] for node in calls) == ("decode_layer", "decode_layer")
     assert module.node_map["layer_0_id"].attrs["value"] == 0
     assert module.node_map["layer_1_id"].attrs["value"] == 1
-    assert module.node_map["layer_0_advance_sequence"].attrs["value"] is False
-    assert module.node_map["layer_1_advance_sequence"].attrs["value"] is True
+    assert not any("advance_sequence" in node.id for node in module.nodes)
+    assert module.node_map["select_logits_hidden"].inputs[1] == "logits_indices"
     assert module.node_map["lm_head"].inputs[1] == "w_embed_tokens_weight"
     assert module.node_map["next_token"].op == "nn.greedy_sample"
 
@@ -60,11 +60,19 @@ def test_full_model_evaluator_updates_all_layer_cache_and_samples_argmax():
     importer = Qwen3ModelImporter(source, block_size=4, num_blocks=2)
     module = importer.import_module()
     state = create_paged_attention_state(importer.state_config)
+    state = state.bind_batch(
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        seq_lens=torch.tensor([1], dtype=torch.int32),
+        slot_mapping=torch.tensor([0], dtype=torch.int64),
+        block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+    )
 
     logits, next_token, updated_state = TorchEvaluator(CheckpointWeightResolver(source)).run(
         module,
         {
             "input_ids": torch.tensor([3], dtype=torch.int32),
+            "positions": torch.tensor([0], dtype=torch.int32),
+            "logits_indices": torch.tensor([0], dtype=torch.int32),
             "paged_attention_kv_cache": state,
         },
     )
@@ -73,8 +81,8 @@ def test_full_model_evaluator_updates_all_layer_cache_and_samples_argmax():
     assert logits.dtype == torch.float32
     torch.testing.assert_close(next_token, logits.argmax(dim=-1).to(torch.int32))
     assert updated_state is state
-    assert state.sequence_length == 1
-    assert torch.count_nonzero(state.kv_caches[:, :2]).item() > 0
+    assert state.seq_lens.tolist() == [1]
+    assert all(torch.count_nonzero(state.kv_caches[0, layer]).item() > 0 for layer in range(2))
 
 
 def test_full_model_function_dump_separates_main_and_decode_layer_and_merges(tmp_path):

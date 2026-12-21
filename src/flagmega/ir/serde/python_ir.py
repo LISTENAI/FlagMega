@@ -484,7 +484,8 @@ def _type_expr(value: IRType, *, expand_alias: bool = False) -> str:
             ))
             for name, field in value.fields
         ])
-        return _call_expr("fm.RefType", positional=(repr(value.name), fields))
+        return _call_expr("fm.RefType", positional=(repr(value.name), fields),
+                          keywords=(("parameters", _literal_expr(value.parameters)),) if value.parameters else ())
     if isinstance(value, DistributedType):
         keywords = []
         if value.partial is not None:
@@ -1074,18 +1075,27 @@ def load_module(
     *,
     expected_stage: str | None = None,
     expected_dialect: str | None = None,
+    verify: bool = True,
 ) -> IRModule:
     checkpoint = Path(path)
     if checkpoint.is_dir():
         module = _load_dump_directory(checkpoint)
     elif checkpoint.is_file():
-        module, _ = _execute_checkpoint(checkpoint)
+        module, _ = _execute_checkpoint(checkpoint, verify=False)
     else:
         raise CheckpointError(f"IR checkpoint does not exist: {checkpoint}.")
+    if not verify:
+        if expected_stage is not None and module.stage != expected_stage:
+            raise CheckpointError(f"IR checkpoint stage {module.stage!r} differs from expected {expected_stage!r}.")
+        if expected_dialect is not None and module.dialect != expected_dialect:
+            raise CheckpointError(
+                f"IR checkpoint dialect {module.dialect!r} differs from expected {expected_dialect!r}."
+            )
+        return module
     return verify_module(module, expected_stage=expected_stage, expected_dialect=expected_dialect)
 
 
-def _execute_checkpoint(checkpoint: Path) -> tuple[IRModule, dict[str, object]]:
+def _execute_checkpoint(checkpoint: Path, *, verify: bool = True) -> tuple[IRModule, dict[str, object]]:
     try:
         namespace = runpy.run_path(str(checkpoint))
     except BaseException as error:
@@ -1097,7 +1107,7 @@ def _execute_checkpoint(checkpoint: Path) -> tuple[IRModule, dict[str, object]]:
         raise CheckpointError(f"IR checkpoint {checkpoint} version header does not match MODULE.")
     if namespace.get("DIALECT") != module.dialect or namespace.get("STAGE") != module.stage:
         raise CheckpointError(f"IR checkpoint {checkpoint} dialect/stage headers do not match MODULE.")
-    return verify_module(module), namespace
+    return (verify_module(module) if verify else module), namespace
 
 
 def _load_dump_directory(directory: Path) -> IRModule:

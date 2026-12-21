@@ -223,19 +223,37 @@ class CallableType(IRType):
 
 @dataclass(frozen=True)
 class RefType(IRType):
+    """Reference to typed buffers and optional static schema parameters."""
+
     name: str
     fields: tuple[tuple[str, IRType], ...] = ()
+    parameters: tuple[tuple[str, IRType | tuple[int, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.name:
             raise IRSchemaError("Reference type requires a name.")
         object.__setattr__(self, "fields", tuple((str(name), value) for name, value in self.fields))
+        parameters = []
+        names = set()
+        for name, value in self.parameters:
+            if not isinstance(name, str) or not name or name in names:
+                raise IRSchemaError("Reference parameters require unique names.")
+            names.add(name)
+            if not isinstance(value, IRType):
+                if not isinstance(value, (tuple, list)) or any(type(item) is not int for item in value):
+                    raise IRSchemaError("Reference parameters require typed values or integer tuples.")
+                value = tuple(value)
+            parameters.append((name, value))
+        object.__setattr__(self, "parameters", tuple(sorted(parameters)))
+
 
     def to_data(self) -> dict[str, object]:
         return {
             "kind": "ref",
             "name": self.name,
             "fields": [{"name": name, "type": value.to_data()} for name, value in self.fields],
+            **({"parameters": {name: value.to_data() if isinstance(value, IRType) else list(value)
+                               for name, value in self.parameters}} if self.parameters else {}),
         }
 
 
@@ -334,7 +352,7 @@ def logical_type(value: IRType) -> IRType:
             tuple(logical_type(parameter) for parameter in value.parameters),
         )
     if isinstance(value, RefType):
-        return RefType(value.name, tuple((name, logical_type(field)) for name, field in value.fields))
+        return replace(value, fields=tuple((name, logical_type(field)) for name, field in value.fields))
     return value
 
 
@@ -380,6 +398,8 @@ def type_from_data(data: Mapping[str, Any]) -> IRType:
         return RefType(
             str(data["name"]),
             tuple((str(value["name"]), type_from_data(value["type"])) for value in data.get("fields", ())),
+            tuple((name, type_from_data(value) if isinstance(value, Mapping) else value)
+                  for name, value in data.get("parameters", {}).items()),
         )
     if kind == "distributed":
         tensor = type_from_data(data["tensor"])

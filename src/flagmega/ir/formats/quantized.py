@@ -4,7 +4,7 @@
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.model import tensor_type
-from flagmega.ir.types import DType
+from flagmega.ir.types import DType, VectorType
 
 BLOCK_BYTES = {"IQ4_NL": 18, "IQ4_XS": 136, "Q4_0": 18, "Q4_K": 144, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34}
 
@@ -49,6 +49,21 @@ def verify_native_scale_type(value, weight, scale, *, encoding, block_n, block_k
                                          (k.fixed_value + block_k - 1)//block_k))
     if scale != expected or value.shape[-1] != k:
         raise IRSchemaError(f"{opname} native placeholder scales require logical-N/K FP32 shape {expected.shape}.")
+
+
+def supports_batched_q6_k(value, result, attrs):
+    if (attrs.get("weight_encoding") != "Q6_K"
+            or (attrs.get("weight_block_n"), attrs.get("weight_block_k")) != (1, 256)
+            or attrs.get("activation_quantization") != "ggml_q8_1"
+            or value.rank != 2 or result.rank != 2
+            or value.dtype not in (DType.FLOAT32, DType.BFLOAT16)):
+        return False
+    m, k = value.shape
+    n = result.shape[-1]
+    dtype = result.dtype.elem_type if isinstance(result.dtype, VectorType) else result.dtype
+    return (m.value != 1 and m.minimum is not None and m.minimum > 0
+            and m.maximum is not None and k.is_fixed and k.fixed_value > 0 and k.fixed_value % 512 == 0
+            and n.is_fixed and n.fixed_value > 0 and dtype in (DType.FLOAT32, DType.BFLOAT16))
 
 
 def decode_native_rows(weight, encoding, *, logical_k=None, return_group_minima=False):

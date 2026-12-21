@@ -56,6 +56,7 @@ def concat_call(raw):
             running_tiles = tile_end
         output_start += extent
     return {
+        **({"tile_task": True} if "task_mapping" in raw["parameters"] else {}),
         "entries": entries, "result": _pointer(result), "tile": tile, "total_tiles": running_tiles,
         "writer_active": _canonical_writer_active(result["abi"])
     }

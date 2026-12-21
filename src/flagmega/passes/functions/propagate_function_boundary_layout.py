@@ -263,6 +263,11 @@ def _rewrite_packed_boundary_nodes(
     raw_parameter_use_nodes,
 ):
     nodes: list[Node] = []
+    unpack_attrs = {
+        item.parameter_id: item.restore_attrs
+        for layout in layouts.values() for item in layout.inputs.values()
+        if item.restore_op == "tensors.unpack"
+    }
 
     def append_projection_source_packs(node, raw, output):
         for source_pack in source_packs.get(node.id, ()):
@@ -293,6 +298,7 @@ def _rewrite_packed_boundary_nodes(
                     **dict(node.metadata),
                     "boundary_layout": "packed",
                     "introduced_by": "FunctionBoundaryLayoutPropagation",
+                    **({"boundary_unpack_attrs": unpack_attrs[node.id]} if node.id in unpack_attrs else {}),
                 },
             ))
             if node.id in raw_parameter_restores:

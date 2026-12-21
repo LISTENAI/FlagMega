@@ -262,3 +262,100 @@ def test_consecutive_fp32_route_reduction_in_gated_inject():
         streams, activation, weights, shared, parts, injection, actual, *geometry, route_scores=scores, ROUTES=8,
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.nvidia
+@pytest.mark.parametrize("tokens", (2, 65))
+def test_grouped_route_count_excludes_padding(tokens):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (12, 0):
+        pytest.skip("Requires an SM120 CUDA device")
+    from flagmega.abi.programs.routed_experts import GROUPED_ROUTE_BLOCK
+    from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.prefill_nvfp4_moe import count_routes
+
+    top_k, experts = 8, 256
+    ids = torch.arange(tokens * top_k, device="cuda", dtype=torch.int32) % experts
+    blocks = tr.cdiv(ids.numel(), GROUPED_ROUTE_BLOCK)
+    counts = torch.empty((experts, blocks), device="cuda", dtype=torch.int32)
+    count_routes[(blocks,)](ids, counts, tokens, top_k, experts, experts, GROUPED_ROUTE_BLOCK, blocks)
+    assert torch.equal(counts.sum(1), torch.bincount(ids, minlength=experts))
+
+
+def test_grouped_qwen4_projections_use_256_wide_k_tiles():
+    from flagmega.codegen.triton.renderers.moe.routed_grouped import grouped_phases
+
+    phases = grouped_phases(tokens=2048, top_k=8, experts=256, hidden=2048, intermediate=512, layer=1)
+    project = {constants["GATE_UP"]: constants for _, entry, _, constants, _ in phases
+               if entry == "grouped_project"}
+    assert project[True]["BK"] == 256
+    assert project[True]["STAGES"] == 1
+    assert project[True]["WARPS_M"] == 1
+    assert project[False]["BK"] == 256
+
+
+@pytest.mark.gpu
+def test_grouped_scatter_preserves_route_order_in_partial_blocks():
+    import torch
+    import triton
+
+    from flagmega.abi.programs.routed_experts import GROUPED_ROUTE_BLOCK
+    from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.prefill_nvfp4_moe import (
+        count_routes,
+        prefix_routes,
+        scatter_routes,
+    )
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires NVIDIA SM120")
+    tokens, top_k, experts = 137, 8, 256
+    block = GROUPED_ROUTE_BLOCK
+    blocks = triton.cdiv(tokens * top_k, block)
+    device = "cuda"
+    directed = torch.arange(tokens * top_k, device=device, dtype=torch.int32)
+    ids = (directed * 59 % 509) % experts
+    ids[:block] = 0
+    counts = torch.empty((experts, blocks), device=device, dtype=torch.int32)
+    offsets = torch.empty(experts + 1, device=device, dtype=torch.int32)
+    block_offsets = torch.empty_like(counts)
+    sorted_tokens = torch.full_like(ids, -1)
+    sorted_routes = torch.full_like(ids, -1)
+    count_routes[(blocks,)](ids, counts, tokens, top_k, experts, experts, block, blocks)
+    prefix_routes[(1,)](counts, offsets, block_offsets, tokens, top_k, experts, experts, block, blocks,
+                        triton.next_power_of_2(blocks))
+    scatter_routes[(blocks,)](ids, block_offsets, sorted_tokens, sorted_routes, tokens, top_k, block, blocks)
+    assert torch.equal(sorted_tokens * top_k + sorted_routes, ids.argsort(stable=True))
+    assert torch.equal(offsets[1:], torch.bincount(ids, minlength=experts).cumsum(0))
+
+
+@pytest.mark.gpu
+@pytest.mark.nvidia
+@pytest.mark.parametrize("mode", (1, 2))
+def test_grouped_quantize_expert_row_tiles_preserve_codes(mode):
+    from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.prefill_nvfp4_moe import (
+        quantize_expert_rows,
+        quantize_rows,
+    )
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (12, 0):
+        pytest.skip("Requires an SM120 CUDA device")
+    width, planes = 512, 2
+    x = torch.randn((37, width), generator=torch.Generator(device="cuda").manual_seed(67), device="cuda")
+    x[0].zero_()
+    offsets = torch.tensor([0, 17, 17, 25, 37], device="cuda", dtype=torch.int32)
+    table = torch.tensor([[0, -1], [0, -1], [-1, 0], [-1, 0]], device="cuda", dtype=torch.int64)
+    stages = torch.tensor([-1, -1, 1, 0, 3, 2], device="cuda", dtype=torch.int32)
+    reference = (
+        torch.empty((37, planes, width // 2), dtype=torch.uint8, device="cuda"),
+        torch.empty((37, planes, width // 16), dtype=torch.uint8, device="cuda"),
+        torch.empty((37,), device="cuda"),
+    )
+    result = tuple(torch.full_like(tensor, 173) for tensor in reference)
+    quantize_rows[(37,)](x, *reference, width, planes, enable_fp_fusion=False)
+    quantize_expert_rows[(2, 4 if mode == 1 else 2)](
+        x, *result, offsets, table, 0, stages, width, planes, 4, mode, ROWS=4, enable_fp_fusion=False,
+    )
+    active = slice(0, 17) if mode == 1 else slice(17, 37)
+    inactive = slice(17, 37) if mode == 1 else slice(0, 17)
+    for actual, expected in zip(result, reference, strict=True):
+        torch.testing.assert_close(actual[active], expected[active], rtol=0, atol=0)
+        assert torch.all(actual[inactive] == 173)

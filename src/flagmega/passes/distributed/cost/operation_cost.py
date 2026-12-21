@@ -4,10 +4,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from math import ceil, prod
+from types import MappingProxyType
 
-from flagmega.ir import DistributedType, IRType, OpCostFactors, TupleType
+from flagmega.errors import IRSchemaError
+from flagmega.ir import DistributedType, IRType, OpCostFactors, TensorType, TupleType, is_distributable
+from flagmega.ir.fusion.model import Fusion
+from flagmega.ir.fusion.op_fusion import has_ops
+from flagmega.ir.types.dim_cost import shape_cost_bindings
+from flagmega.ir.types.dim_expr import dim, evaluate_dim
 
 
 @dataclass(frozen=True)
@@ -52,8 +59,10 @@ class DistributedOperationCostModel:
     inter_chip_read_bytes_per_cycle: int = 1
     inter_chip_write_bytes_per_cycle: int = 1
     inter_chip_collective_latency_cycles: int = 0
+    dim_bindings: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}), hash=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "dim_bindings", MappingProxyType(dict(self.dim_bindings)))
         rates = (
             self.block_local_read_bytes_per_cycle,
             self.block_local_write_bytes_per_cycle,
@@ -92,6 +101,55 @@ class DistributedOperationCostModel:
             raise ValueError("resident_ctas_per_sm must be a positive integer.")
         if not self.identity:
             raise ValueError("DistributedOperationCostModel requires an identity.")
+
+    def cost_factors(self, definition, inputs, attrs, result_type):
+        """Evaluate operation-owned cost formulas on temporary types at the cost point."""
+        if not self.dim_bindings:
+            return definition.cost_factors(inputs, attrs, result_type)
+        input_types = tuple(self._cost_type(node.type) for node in inputs)
+        result = self._cost_type(result_type)
+        if result == result_type and all(value == node.type for value, node in zip(input_types, inputs, strict=True)):
+            return definition.cost_factors(inputs, attrs, result_type)
+        typed = tuple(replace(node, type=value) for node, value in zip(inputs, input_types, strict=True))
+        if has_ops(attrs):
+            try:
+                return definition.cost_factors(typed, self._cost_attribute(attrs), result)
+            except IRSchemaError:
+                # A ragged distributed operand can retain its symbolic type
+                # if the cost point fails a static proof inside the fusion.
+                return definition.cost_factors(inputs, attrs, result_type)
+        return definition.cost_factors(typed, attrs, result)
+
+    def _cost_attribute(self, value):
+        if isinstance(value, Fusion):
+            nodes = tuple(replace(node, type=self._cost_type(node.type), attrs=self._cost_attribute(node.attrs))
+                          for node in value.nodes)
+            return replace(value, nodes=nodes)
+        if isinstance(value, Mapping):
+            return {name: self._cost_attribute(item) for name, item in value.items()}
+        if isinstance(value, tuple):
+            return tuple(self._cost_attribute(item) for item in value)
+        return value
+
+    def _cost_type(self, value: IRType) -> IRType:
+        if isinstance(value, TupleType):
+            fields = tuple(self._cost_type(field) for field in value.fields)
+            return value if fields == value.fields else replace(value, fields=fields)
+        if isinstance(value, DistributedType):
+            tensor = self._cost_type(value.tensor)
+            # A representative ragged extent can fail the static split
+            # divisibility proof. Keep the symbolic type for that cost query.
+            if tensor != value.tensor and is_distributable(tensor, value.axis_policies, value.placement):
+                return replace(value, tensor=tensor)
+            return value
+        if isinstance(value, TensorType) and any(not axis.is_fixed for axis in value.shape):
+            bindings = shape_cost_bindings(value.shape, self.dim_bindings)
+            shape = tuple(
+                dim(evaluate_dim(axis, bindings)) if axis.minimum is not None and axis.maximum is not None else axis
+                for axis in value.shape
+            )
+            return replace(value, shape=shape)
+        return value
 
     def get_latency(self, factors: OpCostFactors, result_type: IRType) -> int:
         active_blocks = _active_block_count(result_type)

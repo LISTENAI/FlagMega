@@ -5,12 +5,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from flagmega.errors import ImporterError
 from flagmega.importer.core.checkpoint import Checkpoint, TensorInfo, checkpoint_from_path
+from flagmega.importer.core.ragged import DEFAULT_RAGGED_BATCH, RaggedBatch
 from flagmega.importer.core.source import attach_import_source_locations
 from flagmega.ir import (
     DType,
@@ -57,9 +58,11 @@ class Qwen35LayerConfig:
 class Qwen35Layer0Importer:
     """Import only the first Qwen3.5/Qwen3.8 linear-attention decoder block."""
 
-    def __init__(self, checkpoint: Checkpoint | str, *, revision: str | None = None) -> None:
+    def __init__(self, checkpoint: Checkpoint | str, *, revision: str | None = None,
+                 batch: RaggedBatch = DEFAULT_RAGGED_BATCH) -> None:
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.revision = revision
+        self.batch = batch
         self.config = self._parse_config(self.checkpoint.config)
         self.layer_prefix = self._discover_layer_prefix(self.checkpoint.keys)
         self.model_prefix = self._model_prefix(self.layer_prefix)
@@ -73,7 +76,7 @@ class Qwen35Layer0Importer:
                 "architecture": "Qwen3_5ForConditionalGeneration",
                 "model_type": "qwen3_5",
                 "layer": 0,
-                "mode": "decode-1",
+                "shape_bucket": self.batch.declaration(logits=False),
                 "revision": self.revision,
                 "layer_prefix": self.layer_prefix,
                 "model_prefix": self.model_prefix,
@@ -85,9 +88,10 @@ class Qwen35Layer0Importer:
                 "weight_block_size": [config.weight_block_n, config.weight_block_k],
             },
         )
-        input_ids_type = tensor_type(DType.INT32, [1])
-        hidden_type = tensor_type(DType.BFLOAT16, [1, config.hidden_size])
-        state_type = gdn_state_config(config).ref_type
+        tokens = self.batch.tokens
+        input_ids_type = tensor_type(DType.INT32, [tokens])
+        hidden_type = tensor_type(DType.BFLOAT16, [tokens, config.hidden_size])
+        state_type = replace(gdn_state_config(config), **self.batch.recurrent_options).ref_type
         input_ids = builder.var("input_ids", input_ids_type, id="input_ids")
         state = builder.var("gated_delta_net_state", state_type, id="gdn_state")
 
@@ -260,7 +264,7 @@ class Qwen35Layer0Importer:
             id="post_attention_norm",
             attrs={"epsilon": config.epsilon, "weight_bias": 1.0},
         )
-        intermediate_type = tensor_type(DType.BFLOAT16, [1, config.intermediate_size])
+        intermediate_type = tensor_type(DType.BFLOAT16, [tokens, config.intermediate_size])
         gate_weight = weight("mlp.gate_proj.weight", (config.intermediate_size, config.hidden_size),
                              expected_dtype=(DType.FLOAT8_E4M3FN, DType.BFLOAT16, DType.UINT8))
         gate_scale = weight(
@@ -373,7 +377,7 @@ class Qwen35Layer0Importer:
         return layer_prefix[:-len(suffix)]
 
     @staticmethod
-    def _parse_config(config: Mapping[str, Any]) -> Qwen35LayerConfig:
+    def _parse_config(config: Mapping[str, Any], *, allow_unquantized=False) -> Qwen35LayerConfig:
         model_type = str(config.get("model_type", ""))
         architectures = tuple(str(value) for value in config.get("architectures", ()))
         if model_type != "qwen3_5" and "Qwen3_5ForConditionalGeneration" not in architectures:
@@ -390,10 +394,12 @@ class Qwen35Layer0Importer:
         if not isinstance(layer_types, list) or not layer_types or layer_types[0] not in {"linear", "linear_attention"}:
             raise ImporterError("Qwen layer 0 must be a linear-attention layer.")
         quantization = text_config.get("quantization_config", config.get("quantization_config"))
+        if quantization is None and allow_unquantized:
+            quantization = {"quant_method": "none", "weight_block_size": [128, 128]}
         if not isinstance(quantization, Mapping):
             raise ImporterError("Qwen3.8 FP8 import requires quantization_config.")
         quant_method = str(quantization.get("quant_method", "")).lower()
-        if quant_method not in {"fp8", "gguf"}:
+        if quant_method not in {"fp8", "gguf"} and not (allow_unquantized and quant_method == "none"):
             raise ImporterError("Qwen3.8 layer import requires quant_method='fp8' or 'gguf'.")
         if quant_method == "fp8":
             if str(quantization.get("activation_scheme", "")).lower() != "dynamic":

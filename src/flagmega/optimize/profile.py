@@ -15,6 +15,7 @@ CUDA, and ``flagmega opt profile capture`` supplies the torch backend.
 from __future__ import annotations
 
 import base64
+import gc
 import hashlib
 import importlib
 import json
@@ -24,10 +25,9 @@ import re
 import sys
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
-from shutil import rmtree
 from statistics import median
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -443,8 +443,8 @@ def _step_with_compiled_kernels(runner: Any) -> dict[str, Any]:
     kernels: dict[str, Any] = {}
     original = PreparedKernel.launch
 
-    def launch(kernel: Any, *arguments: Any, stream: Any = None) -> None:
-        original(kernel, *arguments, stream=stream)
+    def launch(kernel: Any, *arguments: Any, stream: Any = None, **options: Any) -> None:
+        original(kernel, *arguments, stream=stream, **options)
         compiled = kernel.compiled_kernel
         kernels.setdefault(compiled.name, compiled)
 
@@ -593,23 +593,70 @@ def capture(
 
     device = capture_device(device)
     backend = backend or _TorchBackend(device)
-    dump_directory: Path | None = None
-    previous_env: dict[str, str | None] = {}
-    if dump_ttgir:
-        dump_directory = output_directory / "ttgir" / "raw"
-        rmtree(dump_directory, ignore_errors=True)
-        dump_directory.mkdir(parents=True, exist_ok=True)
-        for key, value in {
-            "TRITON_KERNEL_DUMP": "1",
-            "TRITON_DUMP_DIR": str(dump_directory),
-        }.items():
-            previous_env[key] = os.environ.get(key)
-            os.environ[key] = value
+    with ExitStack() as cleanup_stack:
+        dump_directory: Path | None = None
+        previous_env: dict[str, str | None] = {}
+        if dump_ttgir:
+            dump_directory = Path(cleanup_stack.enter_context(TemporaryDirectory(prefix="flagmega-ttgir-raw-")))
+            for key, value in {
+                "TRITON_KERNEL_DUMP": "1",
+                "TRITON_DUMP_DIR": str(dump_directory),
+            }.items():
+                previous_env[key] = os.environ.get(key)
+                os.environ[key] = value
+        return _capture_with_dump_dir(
+            artifact_directory=artifact_directory,
+            manifest=manifest,
+            digest=digest,
+            input_paths=input_paths,
+            output_directory=output_directory,
+            job_directory=job_directory,
+            job_id=job_id,
+            device=device,
+            steps=steps,
+            warmup=warmup,
+            top=top,
+            threshold=threshold,
+            trace=trace,
+            dump_ttgir=dump_ttgir,
+            graph=graph,
+            command=command,
+            backend=backend,
+            now=now,
+            dump_directory=dump_directory,
+            previous_env=previous_env,
+        )
+
+
+def _capture_with_dump_dir(
+    *,
+    artifact_directory: Path,
+    manifest: Path,
+    digest: str,
+    input_paths: list[Path],
+    output_directory: Path,
+    job_directory: Path,
+    job_id: str,
+    device: str,
+    steps: int,
+    warmup: int,
+    top: int,
+    threshold: float,
+    trace: bool,
+    dump_ttgir: bool,
+    graph: bool,
+    command: Sequence[str] | None,
+    backend: Any,
+    now: str | None,
+    dump_directory: Path | None,
+    previous_env: dict[str, str | None],
+) -> dict[str, Any]:
     runner_args = (artifact_directory, tuple(str(path) for path in input_paths), device)
     runner: Any = None
     compiled_kernels: dict[str, Any] = {}
     recorder: Any = None
     graph_trace: Any = None
+    rows: list[Any] = []
     try:
         runner = backend.runner(*runner_args)
         runner.reset()
@@ -1028,12 +1075,12 @@ class _EventProfiler:
         profiler = self
         original = self._original
 
-        def launch(kernel: Any, *arguments: Any, stream: Any = None) -> None:
+        def launch(kernel: Any, *arguments: Any, stream: Any = None, **options: Any) -> None:
             target = profiler._stream(stream)
             start = profiler.namespace.Event(enable_timing=True)
             end = profiler.namespace.Event(enable_timing=True)
             start.record(target)
-            original(kernel, *arguments, stream=stream)
+            original(kernel, *arguments, stream=stream, **options)
             end.record(target)
             name = str(getattr(getattr(kernel, "compiled_kernel", None), "name", "kernel"))
             profiler.records.append((name, start, end, time.perf_counter()))
@@ -1126,6 +1173,17 @@ class _ArtifactRunner:
         self.runtime = load_runtime(str(artifact), device=device)
         self.stateful = hasattr(self.runtime, "create_state")
         self.result_kind = getattr(self.runtime, "result_kind", None)
+        self._prefill_mode = bool(
+            self.stateful
+            and hasattr(self.runtime, "prefill_into")
+            and self.inputs
+            and hasattr(self.inputs[0], "ndim")
+            and self.inputs[0].ndim == 1
+            and int(self.inputs[0].numel()) > 1
+        )
+        self._prefill_inputs = (
+            [tensor.detach().cpu() for tensor in self.inputs] if self._prefill_mode else None
+        )
         self.arguments: tuple[Any, ...] | None = None
         if not self.stateful:
             self.arguments = self._stateless_arguments()
@@ -1161,12 +1219,13 @@ class _ArtifactRunner:
         if self.result_kind in _LOGITS_TOKEN_STATE_KINDS:
             if self.outputs is None:
                 self.outputs = self.runtime.create_outputs()
-            self.runtime.prepare(
-                self._input(),
-                self.state,
-                logits=self.outputs[0],
-                next_token=self.outputs[1],
-            )
+            if not self._prefill_mode:
+                self.runtime.prepare(
+                    self._input(),
+                    self.state,
+                    logits=self.outputs[0],
+                    next_token=self.outputs[1],
+                )
         elif self.result_kind == "tensor_state":
             self.outputs = self.runtime.create_outputs()
             self.runtime.prepare(self._input(), self.state, output=self.outputs)
@@ -1187,6 +1246,17 @@ class _ArtifactRunner:
                 # ``run_into`` only; the external buffers are the ABI.
                 self.runtime.run_into(*self.arguments)
             return
+        if self._prefill_mode:
+            assert self._prefill_inputs is not None
+            reset_state = getattr(self.runtime, "reset_state", None)
+            if getattr(self.state, "length", 0) and reset_state is not None:
+                reset_state(self.state)
+            index = min(self._cursor, len(self._prefill_inputs) - 1)
+            self._cursor += 1
+            self.runtime.prefill_into(
+                self.outputs[0], self.outputs[1], self._prefill_inputs[index], self.state
+            )
+            return
         if self.result_kind in _LOGITS_TOKEN_STATE_KINDS:
             self.runtime.run_into(self.outputs[0], self.outputs[1], self._input(), self.state)
         else:
@@ -1196,6 +1266,14 @@ class _ArtifactRunner:
         close = getattr(self.runtime, "close", None)
         if close is not None:
             close(synchronize=False)
+        self.state = None
+        self.outputs = None
+        self.arguments = None
+        self.runtime = None
+        gc.collect()
+        namespace = device_namespace(self.torch, self.device)
+        if namespace is not None and hasattr(namespace, "empty_cache"):
+            namespace.empty_cache()
 
     def _stateless_arguments(self) -> tuple[Any, ...]:
         """Bind the loaded files to the runtime's published input slots.

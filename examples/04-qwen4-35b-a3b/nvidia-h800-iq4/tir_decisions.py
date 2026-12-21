@@ -1,9 +1,13 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
 # Editable FlagMega selection override built with real Python constructors.
 from flagmega import ir as fm
 from flagmega.selection import SelectionPlan
 
 PLAN = SelectionPlan(
-    input_semantic_hash='969b461692fd65402e67bdda7738ce64e28a319226b90902603d199ee827d507',
+    # Verified propose-tir output for the published H800 boundary.
+    input_semantic_hash='59459702e62b37a80763834dde542fe646f8851f8b4f9759d215e66733ad3c6c',
     records=(
         fm.SelectionRecord(
             point_id='launch.decode_linear_gguf_0_attention_output',

@@ -748,6 +748,49 @@ def test_an_executable_artifact_without_codegen_is_not_accepted(
     assert state_mod.load_state(work)["artifacts"]["loops"]["g001"]["verified"] is False
 
 
+def test_multi_bucket_v3_verify_artifact_requires_codegen_per_bucket(tmp_path, monkeypatch) -> None:
+    import types
+
+    from flagmega.optimize import cli as opt_cli
+
+    def fake_run(payload):
+        return lambda *args, **kwargs: types.SimpleNamespace(
+            returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    monkeypatch.setattr(
+        opt_cli.subprocess,
+        "run",
+        fake_run({
+            "ok": True,
+            "input_semantic_hash": "abc",
+            "artifact": {
+                "schema": "flagmega.artifact/v3",
+                "status": "executable",
+                "buckets": [{"id": "decode", "codegen": {"kernels": []}}, {"id": "prefill", "codegen": {"kernels": []}}],
+            },
+        }),
+    )
+    receipt = opt_cli._verify_artifact(tmp_path, 30.0)
+    assert receipt["ok"] is True and receipt["codegen"] is True
+
+    monkeypatch.setattr(
+        opt_cli.subprocess,
+        "run",
+        fake_run({
+            "ok": True,
+            "input_semantic_hash": "abc",
+            "artifact": {
+                "schema": "flagmega.artifact/v3",
+                "status": "executable",
+                "buckets": [{"id": "decode", "codegen": {"kernels": []}}, {"id": "prefill"}],
+            },
+        }),
+    )
+    receipt = opt_cli._verify_artifact(tmp_path, 30.0)
+    assert receipt["ok"] is True and receipt["codegen"] is False
+
+
 def test_a_directory_without_artifact_json_is_refused(tmp_path, manifest, capsys, built_artifact) -> None:
     work = tmp_path / "work"
     _to_integrate(capsys, work, manifest, built_artifact)

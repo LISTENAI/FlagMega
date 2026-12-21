@@ -10,6 +10,10 @@ from typing import Any, Protocol
 
 from flagmega.contracts.pass_api import PipelinePassRegistryProtocol
 from flagmega.ir.core.model import IRModule, Node, SelectionPoint, canonical_attributes
+from flagmega.ir.schemas.decode_geometry import entry_token_dimension
+from flagmega.ir.schemas.pinned_readonly import PinnedReadonlyPlan
+from flagmega.ir.types.chip_sharding import ChipShardingSignature
+from flagmega.ir.types.dim_expr import Dimension
 from flagmega.ir.types.distributed_type import Placement
 
 
@@ -61,9 +65,8 @@ class TargetExecutionDomainPolicy(Protocol):
 
 @dataclass(frozen=True)
 class ModuleProfile:
-    mode: str | None
     scope: str | None
-    tokens_per_call: int | None
+    token_dimension: Dimension | None
     hidden_size: int | None
     layer: int | None
     kernel_program_kind: str | None
@@ -76,8 +79,8 @@ class ModuleProfile:
     def from_module(cls, module: IRModule) -> ModuleProfile:
         metadata = module.metadata
         return cls(
-            mode=metadata.get("mode"), scope=metadata.get("scope"),
-            tokens_per_call=metadata.get("tokens_per_call"), hidden_size=metadata.get("hidden_size"),
+            scope=metadata.get("scope"),
+            token_dimension=entry_token_dimension(module), hidden_size=metadata.get("hidden_size"),
             layer=metadata.get("layer"), kernel_program_kind=metadata.get("kernel_program_kind"),
             has_kernel_program_partition=bool(metadata.get("kernel_program_partition")),
             ops=frozenset(node.op for node in module.nodes),
@@ -140,13 +143,22 @@ class Target(Protocol):
 
     def register_pack_propagation_rules(self, registry: Any) -> None: ...
 
-    def propose_distribution(self, module: IRModule) -> IRModule: ...
+    def propose_distribution(
+        self, module: IRModule, *,
+        locked_constant_chip_sbps: Mapping[str, ChipShardingSignature] | None = None,
+    ) -> IRModule: ...
 
     def plan_storage_alignments(self, module: IRModule) -> IRModule: ...
 
-    def apply_distribution(self, module: IRModule) -> IRModule: ...
+    def apply_distribution(
+        self, module: IRModule, *,
+        locked_constant_chip_sbps: Mapping[str, ChipShardingSignature] | None = None,
+    ) -> IRModule: ...
 
-    def auto_distribute(self, module: IRModule) -> IRModule: ...
+    def auto_distribute(
+        self, module: IRModule, *,
+        locked_constant_chip_sbps: Mapping[str, ChipShardingSignature] | None = None,
+    ) -> IRModule: ...
 
     def distributed_placements(self, module: IRModule) -> tuple[Placement, ...]: ...
 
@@ -182,7 +194,9 @@ class Target(Protocol):
 
     def plan_codegen_package(self, module: IRModule, kernel_nodes: Sequence[Node]) -> dict[str, object]: ...
 
-    def bufferize(self, module: IRModule) -> IRModule: ...
+    def bufferize(
+        self, module: IRModule, *, pinned_readonly_plan: PinnedReadonlyPlan | None = None,
+    ) -> IRModule: ...
 
     def with_bufferize_opt_level(self, level: str) -> Target: ...
 

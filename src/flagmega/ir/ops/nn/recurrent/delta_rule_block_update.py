@@ -59,9 +59,9 @@ class DeltaRuleBlockUpdate(OpDefinition):
                 raise IRSchemaError(f"DeltaRuleBlockUpdate {name} must be an axis-name sequence.")
             attrs[name] = tuple(attrs[name])
         layout = attrs["state_layout"]
-        if len(set(layout)) != len(layout) or set(layout) not in ({"head", "value", "key"
-                                                                   }, {"layer", "head", "value", "key"}):
-            raise IRSchemaError("DeltaRuleBlockUpdate state_layout requires head/value/key and an optional unit layer.")
+        axes = set(layout)
+        if len(axes) != len(layout) or axes - {"layer", "slot"} != {"head", "value", "key"}:
+            raise IRSchemaError("DeltaRuleBlockUpdate requires head/value/key and optional unit layer/slot axes.")
         if any(axis not in layout for axis in attrs["state_vector_axes"]):
             raise IRSchemaError("DeltaRuleBlockUpdate vector axes must occur in state_layout.")
         return attrs
@@ -159,6 +159,10 @@ class StateFieldLayout:
     vector_axes: tuple[int, ...]
     lanes: tuple[int, ...]
 
+    @property
+    def canonical_axes(self):
+        return (*tuple(axis for axis in ("layer", "slot") if axis in self.axes), "head", "value", "key")
+
 
 def state_field_layout(field_type, attrs, value_type, key_type):
     if not isinstance(field_type, TensorType):
@@ -173,7 +177,8 @@ def state_field_layout(field_type, attrs, value_type, key_type):
     shape = list(field_type.shape)
     for axis, lane in zip(axes, lanes, strict=True):
         shape[axis] *= lane
-    expected = {"layer": dim(1), "head": value_type.shape[1], "value": value_type.shape[2], "key": key_type.shape[2]}
+    expected = {"layer": dim(1), "slot": dim(1), "head": value_type.shape[1],
+                "value": value_type.shape[2], "key": key_type.shape[2]}
     if any(size != expected[axis] for axis, size in zip(layout, shape, strict=True)):
         raise IRSchemaError("DeltaRuleBlockUpdate state field extents disagree with its logical axes.")
     return StateFieldLayout(layout, axes, lanes)

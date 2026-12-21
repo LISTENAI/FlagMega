@@ -24,7 +24,7 @@
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% if call.local_m_capacity != 1 %}
-    for dense_local_m in tl.range(0, {{ call.local_m_capacity }}):
+    for dense_local_m in tl.range(0, {{ call.active_m | default(call.local_m_capacity) }}):
 {% endif %}
 {% filter indent(4 if call.local_m_capacity != 1 else 0, first=True) %}
     dense_stats_square_sum = tl.zeros(({{ call.tile_n }},), tl.float32)

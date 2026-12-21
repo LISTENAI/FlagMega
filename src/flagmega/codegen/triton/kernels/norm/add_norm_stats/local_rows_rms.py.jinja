@@ -5,7 +5,7 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-    for add_stats_row in range({{ call.rows }}):
+    for add_stats_row in tl.range(0, {{ call.rows }}):
         if {{ call.row_active }}:
 {% filter indent(4, true) %}
         add_stats_square_sum = tl.zeros(({{ call.tile }},), tl.float32)

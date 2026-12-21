@@ -18,9 +18,9 @@ def {{ call.symbol }}({{ call.signature }}):
             _fm_state_mask = _fm_head_valid & (_fm_value_row[:, None] < {{ call.value_dim }}) & (_fm_key_col[None, :] < {{ call.key_dim }})
             _fm_state = tl.load(_fm_state_base + ({{ call.state_offset }}), _fm_state_mask, other=0.0)
 {% if call.chunks == 1 %}
-            for _fm_block in range({{ call.blocks }}):
+            for _fm_block in range({{ call.active_blocks | default(call.blocks) }}):
                 _fm_token = _fm_block * {{ call.block_size }} + _fm_row
-                _fm_token_valid = (_fm_token < {{ call.tokens }}) & (_fm_row < {{ call.block_size }})
+                _fm_token_valid = (_fm_token < {{ call.active_tokens | default(call.tokens) }}) & (_fm_row < {{ call.block_size }})
                 _fm_qmask = _fm_head_valid & _fm_token_valid[:, None] & (_fm_key_col[None, :] < {{ call.key_dim }})
                 _fm_k = tl.load({{ call.key }} + ({{ call.key_offset }}), _fm_qmask, other=0.0)
                 _fm_vmask = _fm_head_valid & _fm_token_valid[None, :] & (_fm_value_row[:, None] < {{ call.value_dim }})
@@ -48,7 +48,7 @@ def {{ call.symbol }}({{ call.signature }}):
                 # vector after the output MMA so it need not stay live
                 # beside the state and output fragments.
                 _fm_log = tl.load({{ call.log_prefix }} + ({{ call.prefix_offset }}), _fm_head_valid & (_fm_row < {{ call.block_size }}), other=0.0)
-                _fm_count = tl.minimum({{ call.block_size }}, {{ call.tokens }} - _fm_block * {{ call.block_size }})
+                _fm_count = tl.minimum({{ call.block_size }}, {{ call.active_tokens | default(call.tokens) }} - _fm_block * {{ call.block_size }})
                 _fm_end_log = tl.sum(tl.where(_fm_row == _fm_count - 1, _fm_log, 0.0), 0)
                 _fm_decay = tl.exp2(tl.where(_fm_token_valid, _fm_end_log - _fm_log, 0.0))
                 _fm_decayed = tl.where(_fm_token_valid[None, :], _fm_new.to(tl.float32) * _fm_decay[None, :], 0.0).to(tl.bfloat16)
@@ -56,15 +56,15 @@ def {{ call.symbol }}({{ call.signature }}):
 {% else %}
             # Independent chunks restart from the composed state; the hot
             # block loop carries one state fragment with no state-source join.
-            for _fm_chunk in tl.static_range({{ call.chunks }}):
+            for _fm_chunk in tl.range({{ call.active_chunks | default(call.chunks) }}):
                 if _fm_chunk > 0:
                     _fm_state = tl.load({{ call.fixed_state }} + ({{ call.fixed_state_offset }}), _fm_state_mask, other=0.)
                 for _fm_local_block in range({{ call.chunk_blocks }}):
                     _fm_block = _fm_chunk * {{ call.chunk_blocks }} + _fm_local_block
-{% if call.blocks % call.chunk_blocks != 0 %}
-                    if _fm_block < {{ call.blocks }}:
+{% if call.active_blocks is defined or call.blocks % call.chunk_blocks != 0 %}
+                    if _fm_block < {{ call.active_blocks | default(call.blocks) }}:
                         _fm_token = _fm_block * {{ call.block_size }} + _fm_row
-                        _fm_token_valid = (_fm_token < {{ call.tokens }}) & (_fm_row < {{ call.block_size }})
+                        _fm_token_valid = (_fm_token < {{ call.active_tokens | default(call.tokens) }}) & (_fm_row < {{ call.block_size }})
                         _fm_qmask = _fm_head_valid & _fm_token_valid[:, None] & (_fm_key_col[None, :] < {{ call.key_dim }})
                         _fm_k = tl.load({{ call.key }} + ({{ call.key_offset }}), _fm_qmask, other=0.0)
                         _fm_vmask = _fm_head_valid & _fm_token_valid[None, :] & (_fm_value_row[:, None] < {{ call.value_dim }})
@@ -92,7 +92,7 @@ def {{ call.symbol }}({{ call.signature }}):
                         # vector after the output MMA so it need not stay live
                         # beside the state and output fragments.
                         _fm_log = tl.load({{ call.log_prefix }} + ({{ call.prefix_offset }}), _fm_head_valid & (_fm_row < {{ call.block_size }}), other=0.0)
-                        _fm_count = tl.minimum({{ call.block_size }}, {{ call.tokens }} - _fm_block * {{ call.block_size }})
+                        _fm_count = tl.minimum({{ call.block_size }}, {{ call.active_tokens | default(call.tokens) }} - _fm_block * {{ call.block_size }})
                         _fm_end_log = tl.sum(tl.where(_fm_row == _fm_count - 1, _fm_log, 0.0), 0)
                         _fm_decay = tl.exp2(tl.where(_fm_token_valid, _fm_end_log - _fm_log, 0.0))
                         _fm_decayed = tl.where(_fm_token_valid[None, :], _fm_new.to(tl.float32) * _fm_decay[None, :], 0.0).to(tl.bfloat16)
@@ -100,7 +100,7 @@ def {{ call.symbol }}({{ call.signature }}):
 
 {% else %}
                     _fm_token = _fm_block * {{ call.block_size }} + _fm_row
-                    _fm_token_valid = (_fm_token < {{ call.tokens }}) & (_fm_row < {{ call.block_size }})
+                    _fm_token_valid = (_fm_token < {{ call.active_tokens | default(call.tokens) }}) & (_fm_row < {{ call.block_size }})
                     _fm_qmask = _fm_head_valid & _fm_token_valid[:, None] & (_fm_key_col[None, :] < {{ call.key_dim }})
                     _fm_k = tl.load({{ call.key }} + ({{ call.key_offset }}), _fm_qmask, other=0.0)
                     _fm_vmask = _fm_head_valid & _fm_token_valid[None, :] & (_fm_value_row[:, None] < {{ call.value_dim }})
@@ -128,7 +128,7 @@ def {{ call.symbol }}({{ call.signature }}):
                     # vector after the output MMA so it need not stay live
                     # beside the state and output fragments.
                     _fm_log = tl.load({{ call.log_prefix }} + ({{ call.prefix_offset }}), _fm_head_valid & (_fm_row < {{ call.block_size }}), other=0.0)
-                    _fm_count = tl.minimum({{ call.block_size }}, {{ call.tokens }} - _fm_block * {{ call.block_size }})
+                    _fm_count = tl.minimum({{ call.block_size }}, {{ call.active_tokens | default(call.tokens) }} - _fm_block * {{ call.block_size }})
                     _fm_end_log = tl.sum(tl.where(_fm_row == _fm_count - 1, _fm_log, 0.0), 0)
                     _fm_decay = tl.exp2(tl.where(_fm_token_valid, _fm_end_log - _fm_log, 0.0))
                     _fm_decayed = tl.where(_fm_token_valid[None, :], _fm_new.to(tl.float32) * _fm_decay[None, :], 0.0).to(tl.bfloat16)

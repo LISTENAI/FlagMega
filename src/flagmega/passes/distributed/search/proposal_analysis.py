@@ -16,6 +16,7 @@ class ProposalAnalysis:
     graph: object
     target: object
     policy_identity: str
+    constant_locks: dict | None = None
 
     def rebind(self, module, target):
         if target is not self.target or target.distribution_policy.identity != self.policy_identity:
@@ -35,16 +36,17 @@ class ProposalAnalysis:
         return graph
 
 
-def remember_proposal(module, graph, target):
+def remember_proposal(module, graph, target, constant_locks=None):
     try:
         context = current_pass_context()
     except RuntimeError:
         return
     context.analyses.seed(PROPOSAL_ANALYSIS, ProposalAnalysis(module, graph, target,
-                                                              target.distribution_policy.identity))
+                                                              target.distribution_policy.identity,
+                                                              None if constant_locks is None else dict(constant_locks)))
 
 
-def proposal_graph(module, target):
+def proposal_graph(module, target, constant_locks=None):
     try:
         context = current_pass_context()
     except RuntimeError:
@@ -52,7 +54,9 @@ def proposal_graph(module, target):
     if PROPOSAL_ANALYSIS not in context.analyses.cached_names:
         return None
     analysis = context.require_analysis(PROPOSAL_ANALYSIS)
-    return analysis.rebind(module, target) if isinstance(analysis, ProposalAnalysis) else None
+    if isinstance(analysis, ProposalAnalysis) and analysis.constant_locks == constant_locks:
+        return analysis.rebind(module, target)
+    return None
 
 
 __all__ = ["PROPOSAL_ANALYSIS"]

@@ -16,6 +16,7 @@ from flagmega.runtime.states.entry_configs import (
 )
 from flagmega.runtime.states.recurrent import (
     GatedDeltaNetState,
+    create_gdn_state,
 )
 
 
@@ -56,15 +57,25 @@ class SingleTensorEntry:
             for value, buffers in function.parameters
         )
 
-    def create_outputs(self):
+    def create_outputs(self, *inputs):
         self._require_loaded()
+        if self._runtime_dim_names:
+            self._validate_inputs(inputs)
+            values = self._entry_buffer_values(inputs, None)
+            dims = self._resolve_runtime_dims({
+                arg["name"]: values[arg["buffer"]] for arg in self.external_arguments
+                if arg["role"] == "parameter"
+            })
+            edge = next(edge for edge, _ in self._external_shapes if edge["role"] == "result")
+            return self._allocate_runtime_output(edge["name"], dims)
         return _allocate_tensor(_torch(), self._output_type, self._device)
 
     def prepare(self, *inputs, output=None):
         self._validate_inputs(inputs)
         if output is None:
-            output = self.create_outputs()
-        _validate_ir_tensor("output", output, self._output_type, self._device)
+            output = self.create_outputs(*inputs) if self._runtime_dim_names else self.create_outputs()
+        if not self._runtime_dim_names:
+            _validate_ir_tensor("output", output, self._output_type, self._device)
         self._prepare_bound(self._entry_buffer_values(inputs, output))
         return self
 
@@ -73,12 +84,15 @@ class SingleTensorEntry:
 
     def _run_into(self, output, inputs, *, stream, capture_graph):
         self._validate_inputs(inputs)
+        if self._runtime_dim_names:
+            super().run_into(*self._external_values(self._entry_buffer_values(inputs, output)), stream=stream)
+            return
         _validate_ir_tensor("output", output, self._output_type, self._device)
         launch = self._launch_bound if capture_graph else self._launch_bound_eager
         launch(self._entry_buffer_values(inputs, output), stream=stream)
 
     def run(self, *inputs, stream=None):
-        output = self.create_outputs()
+        output = self.create_outputs(*inputs) if self._runtime_dim_names else self.create_outputs()
         self._run_into(output, inputs, stream=stream, capture_graph=False)
         return output
 
@@ -89,6 +103,8 @@ class SingleTensorEntry:
                 f"Entry expects {len(self._input_types)} tensor inputs, "
                 f"got {len(inputs)}."
             )
+        if self._runtime_dim_names:
+            return
         for index, (value, value_type) in enumerate(
             zip(inputs, self._input_types, strict=True)
         ):
@@ -148,18 +164,13 @@ class GatedDeltaNetEntry:
         torch = _torch()
         self._require_loaded()
         config = self._state_config
-        return GatedDeltaNetState(
-            torch.zeros(
-                config.storage_shape(GatedDeltaNetStateKind.CONVOLUTION),
-                dtype=torch.bfloat16,
-                device=self._device,
-            ),
-            torch.zeros(
-                config.storage_shape(GatedDeltaNetStateKind.RECURRENT),
-                dtype=torch.float32,
-                device=self._device,
-            ),
-        )
+        state = create_gdn_state(config, device=self._device)
+        if config.is_ragged:
+            state = state.bind_batch(
+                state_slots=torch.zeros(1, dtype=torch.int32, device=self._device),
+                query_start_loc=torch.arange(2, dtype=torch.int32, device=self._device),
+            )
+        return state
 
     def prepare(self, input_ids, state: GatedDeltaNetState, *, output=None):
         torch = _torch()
@@ -212,9 +223,10 @@ class GatedDeltaNetEntry:
             buffers for value, buffers in function.parameters
             if isinstance(self.ir_module.node_map[value].type, RefType)
         )
+        state_values = tuple(state.tensor_fields().values())
         values.update(dict(zip(
             state_buffers,
-            (state.convolution, state.recurrent),
+            state_values,
             strict=True,
         )))
         for value, buffers in function.outputs:
@@ -222,7 +234,7 @@ class GatedDeltaNetEntry:
             if isinstance(value_type, RefType):
                 values.update(dict(zip(
                     buffers,
-                    (state.convolution, state.recurrent),
+                    state_values,
                     strict=True,
                 )))
             else:

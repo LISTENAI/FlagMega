@@ -12,14 +12,17 @@ col = tl.max_contiguous(col, 4)
 {% endif %}
 offset = base + col
 x = tl.load({{ call.streams }} + offset{{ load_mask }})
-{% if call.residual is defined %}
+{% if call.injection is defined %}
+x = x + tl.load({{ call.injection }} + token * {{ call.hc_count }} + stream) * tl.load({{ call.residual }} + token * {{ call.width }} + col{{ load_mask }})
+tl.store({{ call.updated }} + offset, x{{ store_mask }})
+{% elif call.residual is defined %}
 x = x + tl.load({{ call.residual }} + offset{{ load_mask }})
 tl.store({{ call.updated }} + offset, x{{ store_mask }})
 {% endif %}
 inverse = tl.rsqrt(tl.sum(x * x, 0) * {{ 1.0 / call.width }} + {{ call.epsilon }})
 affine = tl.load({{ call.weight }} + token * {{ call.weight_stride }}
                  + stream * {{ call.width }} + col{{ load_mask }}, eviction_policy="evict_last").to(tl.float32)
-tl.store({{ call.result }} + offset, (x * inverse) * (affine + {{ call.weight_bias }}){{ store_mask }})
+tl.store({{ call.result }} + offset, ((x * inverse) * (affine + {{ call.weight_bias }})).to(({{ call.result }}).dtype.element_ty){{ store_mask }})
 {% else %}
 lane = tl.arange(0, {{ call.tile }})
 squares = tl.full(({{ call.tile }},), 0., tl.float32)
@@ -27,7 +30,10 @@ for start in tl.range(0, {{ call.width }}, {{ call.tile }}):
     col = start + lane
     offset = base + col
     x = tl.load({{ call.streams }} + offset, col < {{ call.width }}, 0.)
-{% if call.residual is defined %}
+{% if call.injection is defined %}
+    x = x + tl.load({{ call.injection }} + token * {{ call.hc_count }} + stream) * tl.load({{ call.residual }} + token * {{ call.width }} + col, col < {{ call.width }}, 0.)
+    tl.store({{ call.updated }} + offset, x, col < {{ call.width }})
+{% elif call.residual is defined %}
     x = x + tl.load({{ call.residual }} + offset, col < {{ call.width }}, 0.)
     tl.store({{ call.updated }} + offset, x, col < {{ call.width }})
 {% endif %}
@@ -37,12 +43,14 @@ for start in tl.range(0, {{ call.width }}, {{ call.tile }}):
     col = start + lane
     offset = base + col
     x = tl.load({{ call.streams }} + offset, col < {{ call.width }}, 0.)
-{% if call.residual is defined %}
+{% if call.injection is defined %}
+    x = x + tl.load({{ call.injection }} + token * {{ call.hc_count }} + stream) * tl.load({{ call.residual }} + token * {{ call.width }} + col, col < {{ call.width }}, 0.)
+{% elif call.residual is defined %}
     x = x + tl.load({{ call.residual }} + offset, col < {{ call.width }}, 0.)
 {% endif %}
     affine = tl.load({{ call.weight }} + token * {{ call.weight_stride }}
                      + stream * {{ call.width }} + col, col < {{ call.width }}, 0., eviction_policy="evict_last").to(tl.float32)
-    tl.store({{ call.result }} + offset, (x * inverse) * (affine + {{ call.weight_bias }}), col < {{ call.width }})
+    tl.store({{ call.result }} + offset, ((x * inverse) * (affine + {{ call.weight_bias }})).to(({{ call.result }}).dtype.element_ty), col < {{ call.width }})
 {% endif %}
 {% endmacro %}
 {% for call in render_calls if call.family == "hc_pre_norm" %}

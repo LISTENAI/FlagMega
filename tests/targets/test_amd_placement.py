@@ -61,7 +61,7 @@ def test_rdna_split_plan_on_the_wide_mesh_keeps_heads_sharded():
         head_dim=8,
         vocab=64,
     )
-    options = CompileOptions(target="amd-gfx1100", placement=parse_placement("yx=8x24/bb"))
+    options = CompileOptions(target="amd-gfx1100", placement=parse_placement("yx=8x24/bb"), shape_bucket_segment=0)
     module = Compiler(options).compile(import_qwen3_model(checkpoint), stop_after="decompose-paged-attention").module
     partials = [node for node in module.nodes if node.op == "ftt.paged_attention_partial"]
     assert partials

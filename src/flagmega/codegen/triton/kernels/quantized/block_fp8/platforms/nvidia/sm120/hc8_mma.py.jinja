@@ -1,0 +1,86 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: block_fp8/hc8_mma platform=nvidia architecture=sm120
+{% for call in render_calls if call.family == "block_fp8" and call.variant == "hc8_mma" %}
+{% set bm, bn, bk = call.prefill_tile %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.hc8_unpack | default(false) %}
+    pid = tl.program_id(0)
+    col = tl.arange(0, 2048)
+    g64 = tl.arange(0, 64)
+    if pid < {{ call.n }}:
+        w_i8 = {{ call.dense_weight }}.to(tl.pointer_type(tl.int8))
+        w_sc = ({{ call.dense_weight }}.to(tl.pointer_type(tl.uint8)) + {{ call.n * call.k }}).to(tl.pointer_type(tl.float32))
+        for s in range(4):
+            codes = tl.load({{ call.weight }} + pid * {{ call.k }} + s * 2048 + col).to(tl.int8, bitcast=True)
+            scales = tl.load({{ call.scale }} + pid * {{ call.k // 32 }} + s * 64 + g64).to(tl.float32)
+            deq = (codes.reshape(64, 32).to(tl.float32) * scales[:, None]).reshape(2048)
+            amax = tl.max(tl.abs(deq), axis=0)
+            sc = tl.where(amax > 0.0, amax / 127.0, 1.0)
+            q = libdevice.rint(deq / sc).to(tl.int8)
+            tl.store(w_i8 + pid * {{ call.k }} + s * 2048 + col, q)
+            tl.store(w_sc + pid * 4 + s, sc)
+    else:
+        row = pid - {{ call.n }}
+        if row < {{ call.rows }}:
+            x_i8 = {{ call.dense_value }}.to(tl.pointer_type(tl.int8))
+            x_sc = ({{ call.dense_value }}.to(tl.pointer_type(tl.uint8)) + {{ call.hc8_max_rows * call.k }}).to(tl.pointer_type(tl.float32))
+            for s in range(4):
+                v = tl.load({{ call.value }} + row * {{ call.k }} + s * 2048 + col).to(tl.float32)
+                amax = tl.max(tl.abs(v), axis=0)
+                sc = tl.where(amax > 0.0, amax / 127.0, 1.0)
+                q = libdevice.rint(v / sc).to(tl.int8)
+                tl.store(x_i8 + row * {{ call.k }} + s * 2048 + col, q)
+                tl.store(x_sc + row * 4 + s, sc)
+{% elif call.hc8_affine | default(false) %}
+    task = tl.program_id(0)
+    group_m: tl.constexpr = 4
+    first_m = (task // (group_m * {{ call.tiles_n }})) * group_m
+    group_rows = tl.minimum(group_m, tl.cdiv({{ call.rows }}, {{ bm }}) - first_m)
+    group_task = task % (group_m * {{ call.tiles_n }})
+    m = (first_m + group_task % group_rows) * {{ bm }} + tl.arange(0, {{ bm }})
+    n = (group_task // group_rows) * {{ bn }} + tl.arange(0, {{ bn }})
+    m_ok = m < {{ call.rows }}
+    n_ok = n < {{ call.n }}
+    lanes_k = tl.arange(0, {{ bk }})
+    x_i8 = {{ call.dense_value }}.to(tl.pointer_type(tl.int8))
+    x_sc = ({{ call.dense_value }}.to(tl.pointer_type(tl.uint8)) + {{ call.hc8_max_rows * call.k }}).to(tl.pointer_type(tl.float32))
+    w_i8 = {{ call.dense_weight }}.to(tl.pointer_type(tl.int8))
+    w_sc = ({{ call.dense_weight }}.to(tl.pointer_type(tl.uint8)) + {{ call.n * call.k }}).to(tl.pointer_type(tl.float32))
+    acc_f = tl.zeros(({{ bm }}, {{ bn }}), tl.float32)
+    for s in range(4):
+        acc_i = tl.zeros(({{ bm }}, {{ bn }}), tl.int32)
+        for blk in tl.range({{ 2048 // bk }}, num_stages=2):
+            k = s * 2048 + blk * {{ bk }} + lanes_k
+            a = tl.load(x_i8 + m[:, None] * {{ call.k }} + k[None, :], m_ok[:, None], 0)
+            b = tl.load(w_i8 + n[:, None] * {{ call.k }} + k[None, :], n_ok[:, None], 0)
+            acc_i = tl.dot(a, tl.trans(b), acc_i, out_dtype=tl.int32)
+        asc = tl.load(x_sc + m * 4 + s, m_ok, 0.0)
+        wsc = tl.load(w_sc + n * 4 + s, n_ok, 0.0)
+        acc_f += acc_i.to(tl.float32) * (asc[:, None] * wsc[None, :])
+    tl.store({{ call.result }} + m[:, None] * {{ call.n }} + n[None, :], acc_f, m_ok[:, None] & n_ok[None, :])
+{% else %}
+    task = tl.program_id(0)
+    group_m: tl.constexpr = 4
+    first_m = (task // (group_m * {{ call.tiles_n }})) * group_m
+    group_rows = tl.minimum(group_m, tl.cdiv({{ call.rows }}, {{ bm }}) - first_m)
+    group_task = task % (group_m * {{ call.tiles_n }})
+    m = (first_m + group_task % group_rows) * {{ bm }} + tl.arange(0, {{ bm }})
+    n = (group_task // group_rows) * {{ bn }} + tl.arange(0, {{ bn }})
+    lanes_k = tl.arange(0, {{ bk }})
+    acc = tl.zeros(({{ bm }}, {{ bn }}), tl.float32)
+    for block in tl.range(tl.cdiv({{ call.k }}, {{ bk }}), num_stages={{ 3 if bk == 128 else 2 }}):
+        k = block * {{ bk }} + lanes_k
+        a = tl.load({{ call.value }} + m[:, None] * {{ call.k }} + k[None, :],
+                    (m[:, None] < {{ call.rows }}){% if call.k % bk != 0 %} & (k[None, :] < {{ call.k }}){% endif %}, 0.).to(tl.bfloat16)
+        codes = tl.load({{ call.weight }} + n[:, None] * {{ call.k }} + k[None, :],
+                        (n[:, None] < {{ call.n }}){% if call.k % bk != 0 %} & (k[None, :] < {{ call.k }}){% endif %}, 0).to(tl.int8, bitcast=True)
+        groups = block * {{ bk // 32 }} + tl.arange(0, {{ bk // 32 }})
+        scales = tl.load({{ call.scale }} + n[:, None] * {{ call.k // 32 }} + groups[None, :],
+                         (n[:, None] < {{ call.n }}){% if call.k % bk != 0 %} & (groups[None, :] < {{ call.k // 32 }}){% endif %}, 0.).to(tl.bfloat16)
+        w = (codes.reshape({{ bn }}, {{ bk // 32 }}, 32).to(tl.bfloat16) * scales[:, :, None]).reshape({{ bn }}, {{ bk }})
+        acc = tl.dot(a, tl.trans(w), acc, out_dtype=tl.float32)
+    tl.store({{ call.result }} + m[:, None] * {{ call.n }} + n[None, :], acc,
+             (m[:, None] < {{ call.rows }}) & (n[None, :] < {{ call.n }}))
+{% endif %}
+{% endfor %}

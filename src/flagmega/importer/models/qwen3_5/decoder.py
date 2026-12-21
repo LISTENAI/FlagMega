@@ -65,7 +65,7 @@ def build_full_attention(value, state, layer_id, advance, cosine, sine, weights,
     def w(name):
         return weights[f"self_attn.{name}"]
     c = config
-    tokens = value.type.shape[0].fixed_value
+    tokens = value.type.shape[0]
     heads = c.num_attention_heads
     dim = c.head_dim
     if fused_projection:
@@ -123,7 +123,7 @@ def build_full_attention(value, state, layer_id, advance, cosine, sine, weights,
 
 def build_moe(value, weights, config, *, prefix, build_shared_expert=None, router_output_dtype="float32"):
     c = config
-    tokens = value.type.shape[0].fixed_value
+    tokens = value.type.shape[0]
     router_logits = linear(
         value, weights["mlp.gate.weight"], output_dtype=router_output_dtype, name=f"{prefix}_router_logits"
     )
@@ -143,7 +143,10 @@ def build_moe(value, weights, config, *, prefix, build_shared_expert=None, route
     if build_shared_expert is not None:
         shared = build_shared_expert(value, weights, shared_gate, prefix=prefix)
         return F.math.add(routed, shared, name=f"{prefix}_moe_output")
-    shared_ids = F.builtin.splat_const(tensor_type("int32", (tokens, 1)), 0)
+    # The shared gate has one expert per row, so its only top-k index is zero.
+    # Compute the route over the active row domain of the shared gate.
+    shared_ids = F.tensors.get_item(F.tensors.top_k(shared_gate, k=1), 1,
+                                   name=f"{prefix}_shared_expert_ids")
     shared_scales = F.builtin.splat_const(tensor_type("float32", (1, 1)), 1.0)
     shared_weights = {
         stage: F.tensors.reshape(

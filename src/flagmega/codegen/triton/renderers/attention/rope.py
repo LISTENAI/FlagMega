@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from flagmega.codegen.triton.layout.physical_access import (
+    emit_active_extent,
     emit_global_scalar_offset,
     emit_local_scalar_offset,
 )
@@ -15,12 +16,15 @@ from flagmega.codegen.triton.renderers.attention.dsa import (
 )
 from flagmega.codegen.triton.renderers.common import (
     _access_in_result_domain,
+    _active_prefix_size,
     _bounded_vector_tile,
     _buffer,
     _contiguous_vector_strides,
+    _logical_dimensions,
     _next_power_of_two,
     _pointer,
     _scalar_local_domain,
+    _scalar_logical_axis_extent,
     _static_shape,
     _triton_dtype,
 )
@@ -75,6 +79,8 @@ def _rotary_embedding_call(raw) -> dict[str, object]:
         "cosine_writer_active": _tensor_output_writer_active(cosine_abi),
         "sine_writer_active": _tensor_output_writer_active(sine["abi"]),
         "local_capacity": domain["capacity"],
+        **({"active_elements": _active_prefix_size(cosine_abi, None, scale=lanes)}
+           if cosine_abi.get("active_shape_data") else {}),
         "active": domain["active"],
         "local_coordinates": domain["local_coordinates"],
         "logical_coordinates": domain["logical_coordinates"],
@@ -109,7 +115,7 @@ def _rope_call(raw) -> dict[str, object]:
     # tensor rank.  Iterate scalar payload coordinates so the same local-shard
     # renderer handles both nn.rope and ftt.vectorized_rope.
     domain = _scalar_local_domain(result_abi, "rope_offsets")
-    shape = _static_shape(result_abi, "logical_shape")
+    shape = _logical_dimensions(result_abi)
     if len(shape) < 3:
         raise CodegenError("RoPE TIR requires [sequence, head, dimension].")
     local_coordinates = domain["local_coordinates"]
@@ -124,7 +130,7 @@ def _rope_call(raw) -> dict[str, object]:
             f"+ ({lane_coordinate}))"
         )
     )
-    head_dim = shape[-1] * result_lane_count
+    head_dim = _scalar_logical_axis_extent(result_abi, -1)
     rotary_dim = raw.get("semantic_attrs", {}).get("rotary_dim")
     if rotary_dim is None:
         rotary_dim = head_dim
@@ -148,7 +154,7 @@ def _rope_call(raw) -> dict[str, object]:
 
     def table_offset(binding: Mapping[str, object]) -> str:
         abi = binding["abi"]
-        table_shape = _static_shape(abi, "logical_shape")
+        table_shape = _logical_dimensions(abi)
         if len(table_shape) > len(shape):
             raise CodegenError("RoPE rotary table rank exceeds the result rank.")
         table_lane_count = int(abi.get("scalar_lane_count", 1))
@@ -157,10 +163,12 @@ def _rope_call(raw) -> dict[str, object]:
             if str(abi["coordinate_space"]) == "canonical_global"
             else local_coordinates
         )
-        start = len(shape) - len(table_shape)
+        table_coordinates = result_coordinates
+        if len(table_shape) == 2:
+            table_coordinates = (result_coordinates[0], result_coordinates[-1])
         coordinates = [
-            "0" if extent == 1 else result_coordinates[start + axis]
-            for axis, extent in enumerate(table_shape)
+            "0" if extent.is_fixed and extent.fixed_value == 1 else coordinate
+            for extent, coordinate in zip(table_shape, table_coordinates, strict=True)
         ]
         table_lane = None
         if table_lane_count == 1:
@@ -182,6 +190,8 @@ def _rope_call(raw) -> dict[str, object]:
         "sine": _pointer(sine),
         "result": _pointer(result),
         "local_capacity": domain["capacity"],
+        **({"active_elements": _active_prefix_size(result_abi, None, scale=result_lane_count)}
+           if result_abi.get("active_shape_data") else {}),
         "active": domain["active"],
         "dimension": dimension,
         "head_dim": head_dim,
@@ -213,23 +223,28 @@ def _rms_norm_rope_call(raw) -> dict[str, object]:
     rope_type = _triton_dtype(attrs.get("norm_dtype") or attrs.get("rope_input_dtype") or result["abi"]["scalar_dtype"])
     cos_shape = _static_shape(cos["abi"], "logical_shape")
     sin_shape = _static_shape(sin["abi"], "logical_shape")
+    prefill = raw["variant"] == "sm120_prefill"
     return {
         "value": value_pointer,
+        "tokens": emit_active_extent(result["abi"], 0),
+        "cos_token_stride": _contiguous_vector_strides(cos)[0] if cos_shape[0] != 1 else 0,
+        "sin_token_stride": _contiguous_vector_strides(sin)[0] if sin_shape[0] != 1 else 0,
         "weight": _pointer(weight),
         "cos": _pointer(cos),
         "sin": _pointer(sin),
         "bias": _pointer(bias) if bias else None,
         "result": _pointer(result),
-        "whole_head_cta": True,
+        "whole_head_cta": not prefill,
         "num_heads": shape[-2],
         "head_dim": dim,
         "padded_head_dim": 1 << (dim - 1).bit_length(),
-        "task_partition": {
+        **({} if prefill else {"task_partition": {
             "tasks_per_owner": tasks,
             "owner_extent": shape[-2] * dim,
             "task_extent": dim,
             "disjoint_writes": True,
-        },
+        }}),
+        "compact_table": cos_shape[-1] * int(cos["abi"]["scalar_lane_count"]) * 2 == (attrs.get("rotary_dim") or dim),
         "rotary_dim": attrs.get("rotary_dim") or dim,
         "tasks": tasks,
         "rope_type": rope_type,

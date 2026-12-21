@@ -58,6 +58,7 @@ from flagmega.io.file_integrity import (
 )
 from flagmega.ir import DistributedBufferStorageKind, IRModule, VectorType, verify_buffer_plan, verify_module
 from flagmega.ir.ops.core import get_definition
+from flagmega.ir.schemas.pinned_readonly import is_readonly_view as _aliases_rdata_owner
 from flagmega.ir.types import data_type_to_data
 from flagmega.ir.types.distributed_type import block_owner_axes, chip_owner_axes, launch_chip_count
 from flagmega.ir.types.local_shard import local_shard_descriptor, unravel_placement_index
@@ -95,21 +96,6 @@ def materialize_numpy_recipe(*args, **kwargs):
     from flagmega.evaluator.backends.numpy_backend import materialize_numpy_recipe as materialize
 
     return materialize(*args, **kwargs)
-
-
-def _aliases_rdata_owner(buffer) -> bool:
-    """True when ``buffer`` is a view over bytes another rdata buffer owns.
-
-    A view carries its owner's ``weight_key`` so address resolution can find
-    the tensor behind it, but it holds no storage of its own and must not be
-    packed -- the owner already contributes those bytes.
-    """
-    alias = getattr(buffer, "alias", None)
-    if alias is None:
-        return False
-    from flagmega.ir.bufferization.alias import AliasKind
-
-    return alias.kind == AliasKind.VIEW and bool(alias.source)
 
 
 def _source_tensor(checkpoint, buffer, module=None):
@@ -236,7 +222,7 @@ def _pack_rdata_uncached(
     module: IRModule,
     checkpoint: CheckpointStorage,
     output_dir: str | Path,
-    *, readonly_source=None, require_reflink=False, source_layout=True,
+    *, readonly_source=None, require_reflink=False, source_layout=True, source_snapshot_dir=None,
 ) -> dict[str, object]:
     plan = verify_buffer_plan(module)
     destination = Path(output_dir)
@@ -278,8 +264,11 @@ def _pack_rdata_uncached(
     )
     programs, sources = [], []
     if source_layout:
-        programs, sources = prepare_programs(module, checkpoint, ordered_buffers, destination,
-                                            readonly_source=readonly_source, require_reflink=require_reflink)
+        programs, sources = prepare_programs(
+            module, checkpoint, ordered_buffers, destination,
+            readonly_source=readonly_source, require_reflink=require_reflink,
+            source_snapshot_dir=source_snapshot_dir,
+        )
     buffer_by_id = {buffer.id: buffer for buffer in ordered_buffers}
     virtual_outputs = {buffer_by_id[program["buffer"]].weight_key for program in programs}
     for program in programs:
@@ -839,8 +828,11 @@ def _pack_rdata_cached(
             dir=cache_root,
         ))
         try:
-            index = _pack_rdata_uncached(module, checkpoint, staging, source_layout=source_layout,
-                                         readonly_source=readonly_source, require_reflink=require_reflink)
+            index = _pack_rdata_uncached(
+                module, checkpoint, staging, source_layout=source_layout,
+                readonly_source=readonly_source, require_reflink=require_reflink,
+                source_snapshot_dir=Path(output_dir),
+            )
             image = staging / "rdata.bin"
             index_path = staging / "rdata.index.json"
             manifest = {
@@ -894,6 +886,10 @@ def _pack_rdata_cached(
         target = destination / source["path"]
         target.parent.mkdir(parents=True, exist_ok=True)
         original = entry / source["path"]
+        if (not require_reflink and readonly_source is None and target.is_file()
+                and target.stat().st_size == source["nbytes"]
+                and verified_source_digest(target, source["sha256"], hash_file) == source["sha256"]):
+            continue
         before = _verified_snapshot_identity(original, source["sha256"], require_existing=readonly_source is not None)
         if require_reflink or readonly_source is not None:
             _clone_file(original, target, require_reflink=True)

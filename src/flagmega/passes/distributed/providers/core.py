@@ -21,7 +21,9 @@ from flagmega.ir import (
     get_definition,
     local_tensor_type,
 )
+from flagmega.ir.types.dim_cost import shape_cost_elements
 from flagmega.ir.types.distributed_inference import broadcast_ir_type, tensor_of
+from flagmega.ir.types.local_shard import max_chip_active_elements
 from flagmega.passes.distributed.search.candidate_identity import distributed_candidate_id
 from flagmega.passes.distributed.search.candidates import (
     DistributedCandidate,
@@ -113,11 +115,11 @@ def _cost_candidate(context, candidate, *, evidence=(), preserve_unit_heuristic=
     inputs = tuple(Node(f"<cost-{index}>", "builtin.var", (), value, attrs={"name": f"arg{index}"})
                    for index, value in enumerate(candidate.input_types))
     attrs = node.attrs if candidate.target_attrs is None else candidate.target_attrs
-    factors = definition.cost_factors(inputs, attrs, candidate.return_type)
     model = context.operation_cost_model
+    factors = model.cost_factors(definition, inputs, attrs, candidate.return_type)
     reason = f"candidate-reason:{candidate.reason}"
     if factors is None:
-        factors = memory_cost_factors(candidate.return_type, candidate.input_types)
+        factors = memory_cost_factors(candidate.return_type, candidate.input_types, dim_bindings=model.dim_bindings)
         kind, identity = "heuristic", "flagmega.distributed-memory-estimate/v1"
         cost_evidence = ("local-input-output-traffic", "hierarchical-target-latency", reason)
     elif preserve_unit_heuristic and model.identity == "flagmega.target-op-cost.unit/v2":
@@ -259,7 +261,9 @@ class TypeInferenceCandidateProvider(DistributedCandidateProviderBase):
             return_type,
             tuple(input_types),
             context.operation_cost_model.get_latency(
-                factors if factors is not None else memory_cost_factors(return_type, input_types), return_type),
+                factors if factors is not None else memory_cost_factors(
+                    return_type, input_types, dim_bindings=context.operation_cost_model.dim_bindings),
+                return_type),
             "operation-type-inference-sbp",
             objective_kind="heuristic" if factors is None else "analytic",
             objective_model=("flagmega.operation-type-inference-local-work/v1" if factors is None
@@ -312,25 +316,35 @@ def _is_logical_tensor(value: IRType) -> bool:
     return False
 
 
-def _local_work_bytes(value: IRType) -> int:
+def _work_traffic(value: IRType, dim_bindings) -> tuple[int, int]:
+    """Return per-block bytes and bytes already aggregated across a chip."""
     if isinstance(value, RefType):
-        return 0
+        return 0, 0
     if isinstance(value, TupleType):
-        return min(sum(_local_work_bytes(field) for field in value.fields), 2_000_000_000)
+        traffic = tuple(_work_traffic(field, dim_bindings) for field in value.fields)
+        return (min(sum(local for local, _ in traffic), 2_000_000_000),
+                min(sum(chip for _, chip in traffic), 2_000_000_000))
+    if isinstance(value, DistributedType) and any(not axis.is_fixed for axis in value.tensor.shape):
+        active = max_chip_active_elements(value, dim_bindings=dim_bindings)
+        if active is not None:
+            return 0, min(active * value.tensor.dtype.itemsize, 2_000_000_000)
     tensor = local_tensor_type(value) if isinstance(value, DistributedType) else value
     if not isinstance(tensor, TensorType):
-        return 0
-    if any(not dimension.is_fixed for dimension in tensor.shape):
-        return 1 << 20
-    # ``VectorType.itemsize`` already includes its payload lanes.
-    elements = prod(dimension.fixed_value for dimension in tensor.shape)
-    return min(elements * tensor.dtype.itemsize, 2_000_000_000)
+        return 0, 0
+    elements = shape_cost_elements(tensor.shape, dim_bindings)
+    if elements is None:
+        return 1 << 20, 0
+    return min(elements * tensor.dtype.itemsize, 2_000_000_000), 0
 
 
-def memory_cost_factors(return_type, input_types):
+def memory_cost_factors(return_type, input_types, *, dim_bindings=None):
+    reads = tuple(_work_traffic(value, dim_bindings) for value in input_types)
+    local_write, chip_write = _work_traffic(return_type, dim_bindings)
     return OpCostFactors(
-        chip_global_memory_load_bytes=sum(_local_work_bytes(value) for value in input_types),
-        chip_global_memory_store_bytes=_local_work_bytes(return_type),
+        chip_global_memory_load_bytes=sum(local for local, _ in reads),
+        chip_global_memory_store_bytes=local_write,
+        chip_aggregate_memory_load_bytes=sum(chip for _, chip in reads),
+        chip_aggregate_memory_store_bytes=chip_write,
     )
 
 

@@ -55,13 +55,15 @@ def _candidate(context, definition, tensors, policies, partials=None):
         for parameter, value in zip(definition.input_parameters, inputs, strict=True)
     )
     output = definition.infer_type(typed_inputs, context.source_call.attrs)
-    factors = definition.cost_factors(typed_inputs, context.source_call.attrs, output)
+    model = context.operation_cost_model
+    factors = model.cost_factors(definition, typed_inputs, context.source_call.attrs, output)
     return DistributedCandidate(
         f"distribution.{context.source_call.id}.{definition.functional_name}",
         output,
         inputs,
-        context.operation_cost_model.get_latency(
-            factors if factors is not None else memory_cost_factors(output, inputs), output),
+        model.get_latency(
+            factors if factors is not None else memory_cost_factors(output, inputs, dim_bindings=model.dim_bindings),
+            output),
         f"{definition.functional_name}-operand-sbp",
         objective_kind="analytic" if factors is not None else "heuristic",
         objective_model=context.operation_cost_model.identity

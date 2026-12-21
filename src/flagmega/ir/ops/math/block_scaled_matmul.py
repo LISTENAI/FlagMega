@@ -82,12 +82,16 @@ class BlockScaledMatMul(OpDefinition):
         profile = attrs["native_compute_profile"]
         if not isinstance(profile, str) or profile != "f32":
             raise IRSchemaError("BlockScaledMatMul native_compute_profile supports only f32 on this branch.")
-        for epilogue in ("paired_swiglu", "int8_plane_screen"):
-            if type(attrs[epilogue]) is not bool:
-                raise IRSchemaError(f"BlockScaledMatMul {epilogue} must be boolean.")
-            if attrs[epilogue]:
-                result[epilogue] = True
-        if attrs["paired_swiglu"] and attrs["int8_plane_screen"]:
+        if type(attrs["paired_swiglu"]) is not bool:
+            raise IRSchemaError("BlockScaledMatMul paired_swiglu must be boolean.")
+        if attrs["paired_swiglu"]:
+            result["paired_swiglu"] = True
+        screen = attrs["int8_plane_screen"]
+        if type(screen) is not bool and screen != "dp4a_3_3_2":
+            raise IRSchemaError("BlockScaledMatMul int8_plane_screen must be boolean or 'dp4a_3_3_2'.")
+        if screen:
+            result["int8_plane_screen"] = screen
+        if attrs["paired_swiglu"] and screen:
             raise IRSchemaError("Paired SwiGLU and INT8 head screening are mutually exclusive.")
         return result
 
@@ -181,3 +185,20 @@ class BlockScaledMatMul(OpDefinition):
     def cost(cls, node: Node) -> OpCost:
         output_size = tensor_nbytes(node.type) if hasattr(node.type, "shape") else None
         return OpCost(flops=None, bytes_read=None, bytes_written=output_size, notes=("block-fp8-matmul",))
+
+
+def is_batched_hc8_projection(node, module):
+    if (node.op != "math.block_scaled_matmul" or node.attrs.get("weight_encoding") is not None
+            or node.attrs.get("activation_quantization") != "none" or node.attrs["weight_block_n"] != 1
+            or node.attrs["weight_block_k"] != 32 or node.attrs.get("paired_swiglu")
+            or node.attrs.get("int8_plane_screen")):
+        return False
+    value, codes, scales = (tensor_of(module.node_map[name].type) for name in node.inputs)
+    rows, hidden = value.shape
+    result_dtype = tensor_of(node.type).dtype
+    if isinstance(result_dtype, VectorType):
+        result_dtype = result_dtype.elem_type
+    return (rows.minimum is not None and rows.minimum >= 2 and rows.maximum is not None
+            and hidden.is_fixed and codes.shape[0].is_fixed and codes.shape[0].fixed_value >= 16
+            and value.dtype in (DType.FLOAT32, DType.BFLOAT16) and result_dtype == DType.FLOAT32
+            and codes.dtype == DType.UINT8 and scales.dtype == DType.FLOAT16)

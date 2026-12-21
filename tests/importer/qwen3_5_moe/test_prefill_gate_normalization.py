@@ -5,9 +5,10 @@
 import pytest
 
 from flagmega.importer import Qwen35MoeImporter, apply_numerical_profile
+from flagmega.importer.core.ragged import RaggedBatch
 from flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
 from flagmega import ir as fm
-from tests.importer.qwen3_5_moe.helpers import checkpoint
+from tests.importer.qwen3_5_moe.helpers import checkpoint, ragged_inputs
 
 
 def test_prefill_normalization_has_no_intermediate_bf16_store():
@@ -17,22 +18,19 @@ def test_prefill_normalization_has_no_intermediate_bf16_store():
     from flagmega.runtime.states.paged_attention import create_paged_attention_state
 
     source = checkpoint(with_values=True)
-    importer = Qwen35MoeImporter(source, execution_phase="prefill", num_tokens=3)
+    importer = Qwen35MoeImporter(source, batch=RaggedBatch(3, 1))
     module = apply_numerical_profile(importer.import_module(), VLLM_AE10_INDUCTOR_LEVEL3)
     _, trace = TorchEvaluator(CheckpointWeightResolver(source)).run_with_trace(
-        module, {
-            "input_ids": torch.tensor([7, 11, 5], dtype=torch.int32),
-            "gated_delta_net_state": create_gdn_state(importer.gdn_config),
-            "paged_attention_state": create_paged_attention_state(importer.paged_config),
-        })
-    node = module.node_map["prefill_linear_recurrent.norm_apply"]
+        module, ragged_inputs([7, 11, 5], create_gdn_state(importer.gdn_config),
+                                  create_paged_attention_state(importer.paged_config)))
+    node = module.node_map["decode_linear_recurrent.norm_apply"]
     core, stats, weight, bias = (trace[identity] for identity in node.inputs)
     expected = core.float() * torch.rsqrt(core.float().square().mean(-1, keepdim=True) + node.attrs["epsilon"])
     expected = expected * weight.float() + bias.float()
     assert torch.any(expected != expected.bfloat16().float()), "Exercise the removed rounding boundary."
     torch.testing.assert_close(trace[node.id], expected, rtol=0, atol=0)
-    gate = trace["prefill_linear_recurrent.z_gate"]
-    torch.testing.assert_close(trace["prefill_linear_recurrent.gated"], (expected * gate).bfloat16(), rtol=0, atol=0)
+    gate = trace["decode_linear_recurrent.z_gate"]
+    torch.testing.assert_close(trace["decode_linear_recurrent.gated"], (expected * gate).bfloat16(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("phase,tokens", [("decode", 1), ("prefill", 3)])
@@ -40,7 +38,7 @@ def test_native_projection_stores_survive_private_widening(phase, tokens):
     from flagmega.rules import DataflowRewriter
     from flagmega.rules.neutral.algebraic.fold_matmul_cast import fold_matmul_cast_rule
 
-    importer = Qwen35MoeImporter(checkpoint(), execution_phase=phase, num_tokens=tokens)
+    importer = Qwen35MoeImporter(checkpoint(), batch=RaggedBatch(tokens, 1))
     module = apply_numerical_profile(importer.import_module(), VLLM_AE10_INDUCTOR_LEVEL3)
     projections = {
         node.id

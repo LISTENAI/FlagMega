@@ -4,8 +4,8 @@
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% if tasks_per_owner | default(1) > 1 %}
-    for task in tl.range(_flagmega_task_index, {{ call.tasks }}, {{ tasks_per_owner }}):
+    for task in tl.range(_flagmega_task_index, {{ call.active_tasks | default(call.tasks) }}, {{ tasks_per_owner }}):
 {% else %}
-    for task in tl.range(0, {{ call.tasks }}):
+    for task in tl.range(0, {{ call.active_tasks | default(call.tasks) }}):
 {% endif %}
 {%- endmacro %}

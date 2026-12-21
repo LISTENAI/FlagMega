@@ -62,7 +62,25 @@ def evaluate_pack_int8_weight(cls, node, arguments, context):
         quantized, scale = quantize_int8_blocks(values, scales.dtype, node.attrs.get("rounding", "default"))
         codes[first:last].copy_(quantized.view(torch.uint8).reshape(last - first, -1)[:, :k])
         scales[first:last].copy_(scale.squeeze(-1))
-    if node.attrs.get("bit_planes"):
+    bit_planes = node.attrs.get("bit_planes")
+    if bit_planes == "dp4a_3_3_2":
+        nb = k // 32
+        u = codes.to(torch.int32).reshape(n, nb, 8, 4)
+        g2_shifts = torch.arange(4, dtype=torch.int32, device=weight.device).reshape(1, 1, 1, 4, 1) * 2
+        g1_shifts = torch.arange(8, dtype=torch.int32, device=weight.device).reshape(1, 1, 8, 1)
+        b_shifts = torch.arange(4, dtype=torch.int32, device=weight.device).reshape(1, 1, 1, 4) * 8
+
+        def _pack2(shift):
+            vals = ((u >> shift) & 3).reshape(n, nb, 2, 4, 4)
+            byte_vals = (vals << g2_shifts).sum(dim=3, dtype=torch.int32)
+            return (byte_vals << b_shifts).sum(dim=3, dtype=torch.int32).view(torch.uint8).reshape(-1)
+
+        def _pack1(shift):
+            byte_vals = (((u >> shift) & 1) << g1_shifts).sum(dim=2, dtype=torch.int32)
+            return (byte_vals << b_shifts.reshape(1, 1, 4)).sum(dim=2, dtype=torch.int32).view(torch.uint8).reshape(-1)
+
+        codes = torch.cat((_pack2(6), _pack1(5), _pack1(4), _pack2(2), _pack2(0))).reshape(n, k)
+    elif bit_planes:
         planes = []
         for bits, shift in ((4, 4), (2, 2), (2, 0)):
             group = 8 // bits

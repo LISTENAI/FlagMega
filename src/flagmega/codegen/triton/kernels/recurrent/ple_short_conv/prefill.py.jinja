@@ -1,0 +1,44 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: ple_short_conv/prefill platform=nvidia architecture=sm120
+{% for call in render_calls if call.family == "ple_short_conv" and call.variant == "prefill" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    task = tl.program_id(0)
+    row = task // {{ call.channel_tiles }}
+    channel = (task % {{ call.channel_tiles }}) * {{ call.tile }} + tl.arange(0, {{ call.tile }})
+    active = channel < {{ call.width }}
+    if row < {{ call.tokens }}:
+        total = tl.zeros(({{ call.tile }},), tl.float32)
+        for tap in tl.static_range({{ call.taps }}):
+            # Index the causal window in [history; streams].
+            source_row = row + {{ call.first_tap }} + tap * {{ call.dilation }}
+            prior = tl.load({{ call.history }} + source_row * {{ call.width }} + channel,
+                            active & (source_row < {{ call.rows }}), 0.)
+            current = tl.load({{ call.value }} + (source_row - {{ call.rows }}) * {{ call.width }} + channel,
+                              active & (source_row >= {{ call.rows }}), 0.)
+            sample = tl.where(source_row < {{ call.rows }}, prior, current).to(tl.float32)
+{% if call.tap_major %}
+            weight_offset = tap * {{ call.width }} + channel
+{% else %}
+            weight_offset = channel * {{ call.taps }} + tap
+{% endif %}
+            weight = tl.load({{ call.weight }} + weight_offset, active, 0.).to(tl.float32)
+            total = tl.fma(sample, weight, total)
+        rounded = total.to({{ call.value }}.dtype.element_ty).to(tl.float32)
+        activated = rounded / (1.0 + libdevice.exp(-rounded))
+        offset = row * {{ call.width }} + channel
+{% for residual in call.residuals %}
+        activated = activated.to({{ call.result_dtype }}).to(tl.float32)
+        activated = tl.load({{ residual }} + offset, active, 0.).to(tl.float32) + activated
+{% endfor %}
+        tl.store({{ call.result }} + offset, activated, active)
+    else:
+        # A history task copies one of the final rows of [history; streams].
+        # Its source row in that concatenation is also the linear task row.
+        prior = tl.load({{ call.history }} + row * {{ call.width }} + channel,
+                        active & (row < {{ call.rows }}), 0.)
+        current = tl.load({{ call.value }} + (row - {{ call.rows }}) * {{ call.width }} + channel,
+                          active & (row >= {{ call.rows }}), 0.)
+        sample = tl.where(row < {{ call.rows }}, prior, current)
+        tl.store({{ call.updated }} + (row - {{ call.tokens }}) * {{ call.width }} + channel, sample, active)
+{% endfor %}

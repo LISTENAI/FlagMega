@@ -149,7 +149,7 @@ CHECKPOINT=/path/to/Llama-3.2-1B-Instruct
 WORK_DIR="$(mktemp -d)"
 
 # 1) Out-of-the-box CLI compile and verify (or use examples/01-llama3.2-1b/nvidia-h800-bf16/compile.py)
-flagmega compile --model "$CHECKPOINT" --full-model --mode decode-1 \
+flagmega compile --model "$CHECKPOINT" --full-model --bucket decode \
     --target nvidia-sm90 --codegen-backend triton --emit-executable \
     --output "$WORK_DIR/artifact"
 flagmega artifact verify "$WORK_DIR/artifact" --json

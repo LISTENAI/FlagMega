@@ -17,12 +17,13 @@
         const bool active=attention_state_offsets<{{ call.local_capacity }}LL && ({{ call.active | cppexpr }}) && attention_head<{{ call.num_query_heads }}LL;
         auto *ftt_query={{ call.query | cppexpr }};
         auto *ftt_kv_cache={{ call.kv_cache | cppexpr }};
-        auto *ftt_slot_mapping={{ call.slot_mapping | cppexpr }};
+        auto *ftt_context={{ call.sequence_lengths | default(call.slot_mapping) | cppexpr }};
         auto *ftt_block_table={{ call.block_table | cppexpr }};
         auto *ftt_partial_max={{ call.partial_max | cppexpr }};
         auto *ftt_partial_sum={{ call.partial_sum | cppexpr }};
         auto *ftt_partial_accumulator={{ call.partial_accumulator | cppexpr }};
-        const ftt::dim_t context_length=static_cast<ftt::dim_t>(ftt_slot_mapping[0])+({{ call.query_token | cppexpr }})+1;
+        const ftt::dim_t context_length=static_cast<ftt::dim_t>(ftt_context[0])
+            {% if call.sequence_lengths is not defined %}+({{ call.query_token | cppexpr }})+1{% endif %};
         const ftt::dim_t token_begin=(context_length*attention_context_shard)/{{ call.context_shards }}LL;
         const ftt::dim_t token_end=(context_length*(attention_context_shard+1))/{{ call.context_shards }}LL;
         const ftt::dim_t kv_head=attention_head/({{ call.num_query_heads }}LL/{{ call.num_kv_heads }}LL);

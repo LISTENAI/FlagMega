@@ -40,6 +40,16 @@ static int _flagmega_launch_program_impl(uint32_t entry_id, const FlagmegaArgSlo
         if (arg_count != {{ p.native_signature | length }} ||
             (arg_count && (!args || reinterpret_cast<uintptr_t>(args) % alignof(FlagmegaArgSlot)))) return -1;
 {% for arg in p.native_signature %}
+{% if arg.runtime_dim_bounds is defined %}
+        if (args[{{ loop.index0 }}].tag != {{ arg.tag }} || args[{{ loop.index0 }}].reserved) return -2;
+        int64_t host_{{ arg.name }};
+        std::memcpy(&host_{{ arg.name }}, &args[{{ loop.index0 }}].payload, sizeof(host_{{ arg.name }}));
+        if (host_{{ arg.name }} < {{ arg.runtime_dim_bounds[0] }} || host_{{ arg.name }} > {{ arg.runtime_dim_bounds[1] }}) return -2;
+        int32_t arg_{{ loop.index0 }} = static_cast<int32_t>(host_{{ arg.name }});
+{% endif %}
+{% endfor %}
+{% for arg in p.native_signature %}
+{% if arg.runtime_dim_bounds is undefined %}
         if (args[{{ loop.index0 }}].tag != {{ arg.tag }} || args[{{ loop.index0 }}].reserved) return -2;
 {% if arg.tag == 2 %}
         if (args[{{ loop.index0 }}].payload > 1) return -2;
@@ -52,7 +62,7 @@ static int _flagmega_launch_program_impl(uint32_t entry_id, const FlagmegaArgSlo
 {% elif arg.pointer %}
         if (validate_only) {
             const uint64_t address = args[{{ loop.index0 }}].payload;
-            const uint64_t span = {{ arg.min_nbytes | default(1) }};
+            const uint64_t span = {{ p.native_span_expressions[arg.name] if arg.min_nbytes_expression is defined else arg.min_nbytes | default(1) }};
             if (!address || address % {{ arg.alignment | default(1) }} || address > UINT64_MAX - span) return -2;
             if (frame_bytes && address < reinterpret_cast<uintptr_t>(frame) + frame_bytes &&
                 reinterpret_cast<uintptr_t>(frame) < address + span) return -3;
@@ -61,6 +71,7 @@ static int _flagmega_launch_program_impl(uint32_t entry_id, const FlagmegaArgSlo
 {% else %}
         {{ arg.c_type }} arg_{{ loop.index0 }};
         std::memcpy(&arg_{{ loop.index0 }}, &args[{{ loop.index0 }}].payload, sizeof(arg_{{ loop.index0 }}));
+{% endif %}
 {% endif %}
 {% endfor %}
 {% if p.launch_kind == 'cooperative' %}
@@ -90,7 +101,7 @@ static int _flagmega_launch_program_impl(uint32_t entry_id, const FlagmegaArgSlo
 {% else %}
         return (int)cudaLaunchKernel((const void *)flagmega_entry_{{ p.entry_id }}::{{ p.symbol }},
 {% endif %}
-            dim3({{ p.grid | join(', ') }}), dim3({{ p.block_threads }}), values,
+            dim3({{ p.host_grid | default(p.grid) | join(', ') }}), dim3({{ p.block_threads }}), values,
             {{ p.dynamic_shared_bytes }}, (cudaStream_t)stream);
     }
 {% endfor %}

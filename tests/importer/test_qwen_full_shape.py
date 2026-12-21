@@ -16,6 +16,7 @@ from flagmega.codegen.triton import (
 from flagmega.compiler import Compiler
 from flagmega.importer import Qwen35Layer0Importer, TensorInfo
 from flagmega.ir import DType
+from flagmega.options import CompileOptions
 from flagmega.runtime import load as load_runtime
 from tests.devices import is_nvidia_sm90
 
@@ -107,7 +108,8 @@ class _ZeroFullShapeCheckpoint:
 
 
 def test_qwen3_8_27b_sharded_codegen_uses_local_projection_and_state_abi():
-    compiled = Compiler().compile(Qwen35Layer0Importer(_ZeroFullShapeCheckpoint()).import_module()).module
+    compiler = Compiler(CompileOptions(shape_bucket_segment=0))
+    compiled = compiler.compile(Qwen35Layer0Importer(_ZeroFullShapeCheckpoint()).import_module()).module
 
     assert compiled.metadata["launch_contract"]["cooperative_grid"] is True
     assert compiled.selection_map["tir.input_norm.vectorized.compute"].candidate_id == (

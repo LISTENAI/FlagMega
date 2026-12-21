@@ -43,7 +43,7 @@ def test_affine_stride_composes_staged_cyclic_and_contiguous_splits():
                 for i in range(4)] == [owner[0] + owner[1] * 8 + 2 * i for i in range(4)]
 
 
-@pytest.mark.parametrize("policy,stride", [(fm.SBP.broadcast(), 1), (fm.SBP.split_contiguous((0, )), 1),
+@pytest.mark.parametrize("policy,stride", [(fm.SBP.broadcast(), 1), (fm.SBP.split_contiguous((0, ), 512), 1),
                                            (fm.SBP.split_block_cyclic((0, ), 1), 8)])
 def test_linear_stage_stride_does_not_require_a_static_extent_or_owner(policy, stride):
     value = fm.DistributedType(fm.tensor_type("float32", (fm.DimVar("n", 1, 4096), )), (policy, ),

@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from flagmega.errors import ImporterError
 from flagmega.importer.core.checkpoint import Checkpoint, checkpoint_from_path
+from flagmega.importer.core.ragged import RaggedBatch
 from flagmega.importer.core.registry import ModelImporterRegistry, ModelImporterSpec
 from flagmega.importer.models.glm5_moe import Glm5MoeImporter, Glm5MoeModelImporter
 from flagmega.importer.models.llama3.importer import Llama3LayerImporter, Llama3ModelImporter
@@ -21,6 +24,7 @@ from flagmega.importer.numerics.llama3 import apply_llama3_vllm_profile
 from flagmega.importer.numerics.qwen3 import apply_qwen3_vllm_profile
 from flagmega.importer.numerics.qwen3_5_moe import apply_qwen35_moe_vllm_profile
 from flagmega.ir import IRModule, verify_module
+from flagmega.ir.schemas.shape_bucket import DECLARATION_SCHEMA_V2, parse_shape_bucket
 
 importer_registry = ModelImporterRegistry()
 
@@ -32,26 +36,24 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
             source, layer=layer, revision=revision, **options).import_module(),
         lambda source, revision, **options: Llama3ModelImporter(
             source, revision=revision, **options).import_module(),
-        execution_modes=frozenset({"decode-1", "prefill"}),
         numerical_profiles={VLLM_INDUCTOR_LEVEL3: apply_llama3_vllm_profile},
     ))
     from flagmega.importer.models.qwen_image_21 import DIT, TEXT, VAE, import_dit, import_text, import_vae, reject_layer
 
-    for kind, architecture, callback, modes in (
-        (TEXT, "Qwen3VLForConditionalGeneration", import_text, {"prefill"}),
-        (DIT, "QwenImage21Transformer2DModel", import_dit, {"prefill", "denoise-step"}),
-        (VAE, "AutoencoderKLQwenImage21", import_vae, {"vae-decode"}),
+    for kind, architecture, callback in (
+        (TEXT, "Qwen3VLForConditionalGeneration", import_text),
+        (DIT, "QwenImage21Transformer2DModel", import_dit),
+        (VAE, "AutoencoderKLQwenImage21", import_vae),
     ):
         registry.register(ModelImporterSpec(
             kind, frozenset({architecture}), frozenset({kind}), reject_layer, callback,
-            execution_modes=frozenset(modes),
         ))
 
     from flagmega.importer.models.qwen3_5.dflash import DFlashImporter
     registry.register(ModelImporterSpec(
         "dflash", frozenset({"DFlashForCausalLM"}), frozenset({"dflash"}),
-        lambda source, layer, revision: DFlashImporter(source).import_module(),
-        lambda source, revision: DFlashImporter(source).import_module(),
+        lambda source, layer, revision, **options: DFlashImporter(source).import_module(),
+        lambda source, revision, **options: DFlashImporter(source).import_module(),
     ))
     registry.register(ModelImporterSpec(
         "qwen3",
@@ -63,7 +65,6 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
         lambda source, revision, **options: Qwen3ModelImporter(
             source, revision=revision, **options
         ).import_module(),
-        execution_modes=frozenset({"decode-1", "prefill"}),
         numerical_profiles={VLLM_INDUCTOR_LEVEL3: apply_qwen3_vllm_profile},
     ))
     registry.register(
@@ -72,17 +73,16 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
             frozenset({"Qwen3_5ForConditionalGeneration"}),
             frozenset({"qwen3_5"}),
             _import_qwen35_layer,
-            lambda source, revision: Qwen35DenseImporter(source, revision=revision).import_module(),
+            lambda source, revision, **options: Qwen35DenseImporter(
+                source, revision=revision, **options).import_module(),
         ))
     registry.register(ModelImporterSpec(
         "glm5_moe",
         frozenset({"Glm5NextForConditionalGeneration"}),
         frozenset({"glm5_next_text"}),
-        lambda source, layer, revision, **options: Glm5MoeImporter(source, layer=layer, revision=revision,
-                                                                   **options).import_module(),
-        lambda source, revision, **options: Glm5MoeModelImporter(source, revision=revision,
-                                                                  **options).import_module(),
-        execution_modes=frozenset({"decode-1"}),
+        lambda source, layer, revision, **options: Glm5MoeImporter(
+            source, layer=layer, revision=revision).import_module(),
+        lambda source, revision, **options: Glm5MoeModelImporter(source, revision=revision).import_module(),
     ))
     registry.register(
         ModelImporterSpec(
@@ -92,7 +92,6 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
             lambda source, layer, revision, **options: Qwen35MoeImporter(source, layer=layer, revision=revision, **
                                                                          options).import_module(),
             lambda source, revision, **options: Qwen35MoeImporter(source, revision=revision, **options).import_module(),
-            execution_modes=frozenset({"decode-1", "prefill"}),
             numerical_profiles={VLLM_AE10_INDUCTOR_LEVEL3: apply_qwen35_moe_vllm_profile},
         ))
 
@@ -101,17 +100,18 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
         frozenset({"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
                    "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}),
         frozenset({"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4exp"}),
-        lambda source, layer, revision: Qwen4MoeImporter(source, layer=layer, revision=revision).import_module(),
-        lambda source, revision: Qwen4MoeImporter(source, revision=revision).import_module(),
+        lambda source, layer, revision, **options: Qwen4MoeImporter(
+            source, layer=layer, revision=revision).import_module(),
+        lambda source, revision, **options: Qwen4MoeImporter(
+            source, revision=revision, buckets=options.get("buckets"),
+        ).import_module(),
     ))
 
 
-def _import_qwen35_layer(source: Checkpoint, layer: int, revision: str | None) -> IRModule:
+def _import_qwen35_layer(source: Checkpoint, layer: int, revision: str | None, *, batch: RaggedBatch) -> IRModule:
     if layer != 0:
-        from flagmega.errors import ImporterError
-
         raise ImporterError("Qwen3.5/Qwen3.8 single-layer import currently supports only layer 0.")
-    return Qwen35Layer0Importer(source, revision=revision).import_module()
+    return Qwen35Layer0Importer(source, revision=revision, batch=batch).import_module()
 
 
 register_builtin_importers(importer_registry)
@@ -123,15 +123,16 @@ def import_model_layer(
     layer: int = 0,
     revision: str | None = None,
     numerical_profile: str = "nncase",
-    mode: str = "decode-1",
-    num_tokens: int = 1,
+    max_batched_tokens: int | None = None,
+    max_num_seqs: int | None = None,
+    shape_bucket: Mapping[str, object] | None = None,
+    buckets: Sequence[tuple[str, int, int]] | None = None,
+    enable_shape_bucket: bool = True,
+    entry: str | None = None,
 ) -> IRModule:
-    """Import one layer after resolving the architecture from ``config.json``."""
-
-    source = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
-    spec = importer_registry.resolve(source.config, full_model=False)
-    transform = spec.numerical_transform(numerical_profile)
-    return transform(spec.import_layer(source, layer, revision, **_execution_options(spec, mode, num_tokens)))
+    """Import one layer after resolving the architecture from the checkpoint."""
+    return _import(checkpoint, layer, revision, numerical_profile, max_batched_tokens, max_num_seqs,
+                   shape_bucket, buckets, enable_shape_bucket, entry)
 
 
 def import_model(
@@ -139,26 +140,70 @@ def import_model(
     *,
     revision: str | None = None,
     numerical_profile: str = "nncase",
-    mode: str = "decode-1",
-    num_tokens: int = 1,
+    max_batched_tokens: int | None = None,
+    max_num_seqs: int | None = None,
+    shape_bucket: Mapping[str, object] | None = None,
+    buckets: Sequence[tuple[str, int, int]] | None = None,
+    enable_shape_bucket: bool = True,
+    entry: str | None = None,
 ) -> IRModule:
     """Import a complete supported model after architecture dispatch."""
+    return _import(checkpoint, None, revision, numerical_profile, max_batched_tokens, max_num_seqs,
+                   shape_bucket, buckets, enable_shape_bucket, entry)
 
+
+def _import(checkpoint, layer, revision, profile, token_limit, seq_limit, shape_bucket, buckets, enable, entry):
     source = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
-    spec = importer_registry.resolve(source.config, full_model=True)
-    assert spec.import_model is not None
-    transform = spec.numerical_transform(numerical_profile)
-    return transform(spec.import_model(source, revision, **_execution_options(spec, mode, num_tokens)))
+    spec = importer_registry.resolve(source.config, full_model=layer is None)
+    transform = spec.numerical_transform(profile)
+    if shape_bucket is not None and buckets is not None:
+        raise ImporterError("Specify either shape_bucket or buckets.")
+    if shape_bucket is not None:
+        shape_bucket = parse_shape_bucket(shape_bucket)
+        if shape_bucket["schema"] != DECLARATION_SCHEMA_V2:
+            raise ImporterError("New imports require a ShapeBucket/v2 declaration.")
+    variables = {} if shape_bucket is None else shape_bucket.get("variables", {})
+    if token_limit is None:
+        token_limit = (max(high for _, _, high in buckets) if buckets else
+                       variables.get("tokens", variables.get("prefix_tokens", {})).get("max"))
+    if seq_limit is None:
+        seq_limit = variables.get("num_seqs", {}).get("max")
+    batch = RaggedBatch(RaggedBatch.max_batched_tokens if token_limit is None else token_limit,
+                       RaggedBatch.max_num_seqs if seq_limit is None else seq_limit)
+    if layer is None:
+        assert spec.import_model is not None
+        options = {"buckets": buckets} if spec.name == "qwen4_moe" else {}
+        module = spec.import_model(source, revision, batch=batch, **options)
+    else:
+        module = spec.import_layer(source, layer, revision, batch=batch)
+    module = select_entry(module, entry)
+    declaration = module.metadata.get("shape_bucket")
+    if declaration is None and (token_limit is not None or seq_limit is not None or shape_bucket is not None):
+        raise ImporterError(f"Importer {spec.name!r} does not expose a dynamic batch contract.")
+    if buckets is not None and spec.name != "qwen4_moe":
+        axes = declaration["variables"]
+        declaration = batch.declaration(
+            logits="logits_rows" in axes, sequences="num_seqs" in axes,
+            token_axis="prefix_tokens" if "prefix_tokens" in axes else "tokens", ranges=buckets,
+        )
+    if shape_bucket is not None:
+        declaration = shape_bucket
+    if declaration is not None:
+        if not enable:
+            declaration = {**declaration, "enable": False}
+        module = replace(module, metadata={**module.metadata, "shape_bucket": declaration})
+    return verify_module(transform(module))
 
 
-def _execution_options(spec, mode, num_tokens):
-    if mode not in spec.execution_modes:
-        raise ImporterError(f"Importer {spec.name!r} does not support execution mode {mode!r}.")
-    if type(num_tokens) is not int or num_tokens <= 0 or mode == "decode-1" and num_tokens != 1:
-        raise ImporterError("num_tokens must be a positive integer; decode-1 requires exactly one token.")
-    if mode == "vae-decode" and num_tokens != 1:
-        raise ImporterError("vae-decode takes its latent grid from the component configuration.")
-    return {} if mode == "decode-1" else {"execution_phase": mode, "num_tokens": num_tokens}
+def select_entry(module: IRModule, entry: str | None) -> IRModule:
+    if entry is None or entry == module.entry:
+        return module
+    function = module.function_map.get(entry)
+    if function is None or function.attrs.get("calling_convention") == "device":
+        raise ImporterError(f"Unknown model entry {entry!r}.")
+    if module.stage not in {"imported", "canonical"}:
+        raise ImporterError("Selecting a new entry requires an imported or canonical checkpoint.")
+    return replace(module, entry=entry)
 
 
 def apply_numerical_profile(module: IRModule, profile: str) -> IRModule:

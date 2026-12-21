@@ -1,0 +1,50 @@
+# flagmega-kernel: ragged_gdn_convolution/local platform=generic
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls | default([]) %}
+{% if call.family == "ragged_gdn_convolution" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+    task = tl.program_id(0)
+    sequence = task // {{ call.tiles }}
+    channel = task % {{ call.tiles }} * {{ call.tile }} + tl.arange(0, {{ call.tile }})
+    slot = tl.load({{ call.slots }} + sequence)
+    begin = tl.load({{ call.offsets }} + sequence)
+    end = tl.load({{ call.offsets }} + sequence + 1)
+    valid = channel < {{ call.channels }}
+    base = slot * {{ call.channels * call.history }} + (
+        channel // {{ call.lanes }} * {{ call.history * call.lanes }} + channel % {{ call.lanes }})
+{% for tap in range(call.history) %}
+    history_{{ tap }} = tl.load({{ call.state }} + base + {{ tap * call.lanes }}, valid, other=0).to(tl.float32)
+{% endfor %}
+{% for tap in range(call.history + 1) %}
+    weight_{{ tap }} = tl.load({{ call.conv_weight }} + channel * {{ call.history + 1 }} + {{ tap }},
+                              valid, other=0).to(tl.float32)
+{% endfor %}
+    for token in tl.range(begin, end):
+        current = tl.load({{ call.qkv }} + token * {{ call.channels }} + channel, valid, other=0).to(tl.float32)
+        total = tl.full(({{ call.tile }},), 0, tl.float32)
+{% set taps = [call.history] + (range(call.history) | list) if call.current_first else range(call.history + 1) %}
+{% for tap in taps %}
+{% set value = "current" if tap == call.history else "history_" ~ tap %}
+{% if call.round_products %}
+        total += ({{ value }} * weight_{{ tap }}).to({{ call.dtype }}).to(tl.float32)
+{% else %}
+        total = tl.fma({{ value }}, weight_{{ tap }}, total)
+{% endif %}
+{% endfor %}
+{% if call.round_before_activation %}
+        total = total.to({{ call.dtype }}).to(tl.float32)
+{% endif %}
+        activated = total / (1.0 + tl.exp(-total))
+        tl.store({{ call.output }} + token * {{ call.channels }} + channel, activated, valid)
+{% for tap in range(call.history - 1) %}
+        history_{{ tap }} = history_{{ tap + 1 }}
+{% endfor %}
+        history_{{ call.history - 1 }} = current
+{% for tap in range(call.history) %}
+    tl.store({{ call.state_out }} + base + {{ tap * call.lanes }}, history_{{ tap }}, valid)
+{% endfor %}
+
+
+{% endif %}
+{% endfor %}

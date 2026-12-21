@@ -149,9 +149,15 @@ def test_fuse_frontend_and_round_trip(tmp_path, decomposed):
 
 def test_pdl_opt_in_keeps_topology():
     module, _ = _frontend()
+    module = replace(module, metadata={
+        **{key: value for key, value in module.metadata.items() if key not in {"mode", "tokens_per_call"}},
+        "shape_bucket_binding": {"ranges": {"tokens": (1, 1)}},
+    })
     fused = form_sm90_pdl_frontend(module)
     target = NvidiaSm90Target()
     assert supports_sm90_pdl_ordinary_decode(module, target)
+    interval = replace(module, metadata={**module.metadata, "shape_bucket_binding": {"ranges": {"tokens": (2, 16)}}})
+    assert not supports_sm90_pdl_ordinary_decode(interval, target)
     assert supports_sm90_pdl_ordinary_decode(fused, target)
     assert target.for_profile(ModuleProfile.from_module(fused)).options.placements[0].hierarchy == (8, 16)
     assert not supports_sm90_pdl_ordinary_decode(fused, NvidiaSm90Target(Sm90Capability(supports_pdl=False)))

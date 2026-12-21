@@ -55,7 +55,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
         auto *const ftt_query = {{ call.query | cppexpr }};
         auto *const ftt_kv_cache = {{ call.kv_cache | cppexpr }};
-        auto *const ftt_slot_mapping = {{ call.slot_mapping | cppexpr }};
+        auto *const ftt_context = {{ call.sequence_lengths | default(call.slot_mapping) | cppexpr }};
         auto *const ftt_block_table = {{ call.block_table | cppexpr }};
         auto *const ftt_partial_max = {{ call.partial_max | cppexpr }};
         auto *const ftt_partial_sum = {{ call.partial_sum | cppexpr }};
@@ -64,8 +64,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
    advances after the final layer, so it cannot describe the token just
    written for every reusable decode-layer invocation. #}
         const ftt::dim_t context_length =
-            static_cast<ftt::dim_t>(ftt_slot_mapping[0])
-            + ({{ call.query_token | cppexpr }}) + 1;
+            static_cast<ftt::dim_t>(ftt_context[0])
+{% if call.sequence_lengths is not defined %}
+            + ({{ call.query_token | cppexpr }}) + 1
+{% endif %}
+            ;
         const ftt::dim_t token_begin =
             (context_length * attention_context_shard)
             / {{ call.context_shards }}LL;

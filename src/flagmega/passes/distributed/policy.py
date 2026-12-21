@@ -17,6 +17,7 @@ from flagmega.passes.distributed.providers.attention import (
     PagedAttentionCombineCandidateProvider,
     PagedAttentionPartialCandidateProvider,
     QKVRoPEWithCacheCandidateProvider,
+    RaggedPagedAttentionCandidateProvider,
     RoPECandidateProvider,
 )
 from flagmega.passes.distributed.providers.core import TypeInferenceCandidateProvider
@@ -132,6 +133,7 @@ class FttDistributionPolicy:
         registry.add(BindNormStatsCandidateProvider())
         registry.add(AddNormStatsCandidateProvider())
         registry.add(PagedAttentionPartialCandidateProvider())
+        registry.add(RaggedPagedAttentionCandidateProvider())
         registry.add(PagedAttentionCombineCandidateProvider())
         registry.add(QKVRoPEWithCacheCandidateProvider())
         registry.add(RoPECandidateProvider())
@@ -158,6 +160,7 @@ class FttDistributionPolicy:
                     "nn.hc_pre_norm",
                     "nn.hc_pre_down_gate",
                     "nn.hc_pre_collapse",
+                    "nn.hc8_up_collapse",
                     "nn.hc_norm_down_gate",
                     "nn.hc_up_collapse",
                     "nn.partitioned_linear",
@@ -359,19 +362,8 @@ def _emit_vector_boundary_rewrites(
             producer = prepared_by_id.get(producer.inputs[0], node_map.get(producer.inputs[0]))
             if producer is None:
                 raise ValueError(f"Missing native producer for semantic input {value!r}.")
-        if (producer.op == "tensors.pack" and producer.id in native_dependencies
-                and isinstance(tensor_of(node_map[producer.inputs[0]].type).dtype, DType)):
-            # A retained physical Pack (including an offline constant) has
-            # authoritative axes of its own. Scalar schedule consumers need
-            # its logical value just as they do for a native vector compute.
-            axes = tuple(
-                producer.attrs.get("axes",
-                                   (producer.attrs.get("axis", -1), ) * len(tensor_of(producer.type).dtype.lanes)))
-        elif producer.op in native_vector_ops and vectorization_root(producer) in native_vector_roots:
-            axes = tuple(
-                int(axis)
-                for axis in producer.metadata.get("selected_vector_axes", producer.metadata.get("vector_axes", ())))
-        else:
+        axes = _semantic_unpack_axes(producer, node_map, native_dependencies, native_vector_ops, native_vector_roots)
+        if axes is None:
             return actual
         if not axes:
             raise ValueError(f"Native vector producer {producer.id!r} has no semantic unpack axes.")
@@ -408,6 +400,21 @@ def _emit_vector_boundary_rewrites(
         node_ids,
     )
     return nodes
+
+
+def _semantic_unpack_axes(producer, node_map, native_dependencies, native_vector_ops, native_vector_roots):
+    if (producer.op == "tensors.pack" and producer.id in native_dependencies
+            and isinstance(tensor_of(node_map[producer.inputs[0]].type).dtype, DType)):
+        lanes = tensor_of(producer.type).dtype.lanes
+        return tuple(producer.attrs.get("axes", (producer.attrs.get("axis", -1),) * len(lanes)))
+    if producer.op in native_vector_ops and vectorization_root(producer) in native_vector_roots:
+        return tuple(int(axis) for axis in producer.metadata.get("selected_vector_axes",
+                                                               producer.metadata.get("vector_axes", ())))
+    if producer.op == "builtin.var" and "boundary_unpack_attrs" in producer.metadata:
+        attrs = producer.metadata["boundary_unpack_attrs"]
+        lanes = tensor_of(producer.type).dtype.lanes
+        return tuple(attrs["axes"] if "axes" in attrs else (attrs["axis"],) * len(lanes))
+    return None
 
 
 def _rewrite_vectorized_nodes(

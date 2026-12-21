@@ -9,7 +9,7 @@ equivalence; no SymPy object is serialized into compiler checkpoints.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache, reduce
@@ -323,9 +323,13 @@ def _dim_expr_cached(op: str, values: tuple[Dimension, ...]) -> Dimension:
 
     _validate_expression(op, values)
     simplified = _simplify_local(op, values)
-    if not isinstance(simplified, DimExpr):
-        return simplified
-    return _simplify_sympy(simplified)
+    if isinstance(simplified, DimExpr):
+        simplified = _simplify_sympy(simplified)
+    if isinstance(simplified, (DimExpr, DimVar)):
+        low, high = _bounds(simplified)
+        if low is not None and high is not None and low == high:
+            return DimConst(low)
+    return simplified
 
 
 def dim_expr(op: str, *operands: DimensionLike) -> Dimension:
@@ -447,6 +451,27 @@ def evaluate_dim(value: DimensionLike, bindings: Mapping[str, int]) -> int:
     if value.op.startswith("select_"):
         return values[2] if _compare_values(value.op, values[0], values[1]) else values[3]
     raise IRSchemaError(f"Cannot evaluate dimension op {value.op!r}.")
+
+
+def iter_dim_vars(value: Dimension) -> Iterator[DimVar]:
+    if isinstance(value, DimVar):
+        yield value
+    elif isinstance(value, DimExpr):
+        for operand in value.operands:
+            yield from iter_dim_vars(operand)
+
+
+def dim_variable_bounds(variables: Iterable[DimVar]) -> dict[str, tuple[int | None, int | None]]:
+    """Intersect the constraints carried by occurrences of each symbol."""
+    result = {}
+    for variable in variables:
+        previous_min, previous_max = result.get(variable.symbol, (None, None))
+        minimum = max((x for x in (previous_min, variable.minimum) if x is not None), default=None)
+        maximum = min((x for x in (previous_max, variable.maximum) if x is not None), default=None)
+        if minimum is not None and maximum is not None and minimum > maximum:
+            raise IRSchemaError(f"Dimension {variable.symbol!r} has conflicting bounds.")
+        result[variable.symbol] = minimum, maximum
+    return result
 
 
 def _evaluate_dimension_variable(value, bindings):
@@ -746,11 +771,18 @@ def _bounds(value: Dimension) -> tuple[int | None, int | None]:
             None if any(item is None for item in highs) else function(highs),
         )
     if value.op == "clamp":
-        return bounds[1][0], bounds[2][1]
+        (_, _), (minimum_low, _), (maximum_low, maximum_high) = bounds
+        return _optional_min(minimum_low, maximum_low), maximum_high
     if value.op == "positive":
         low, high = bounds[0]
-        _, extent_high = bounds[1]
-        return 0 if low is None or low < 0 else low, extent_high if high is None else max(high, extent_high or high)
+        extent_low, extent_high = bounds[1]
+        if low is not None and low >= 0:
+            return low, high
+        adjusted_low = _sum_bound((low, extent_low))
+        adjusted_high = _sum_bound((-1 if high is None else min(-1, high), extent_high))
+        if high is not None and high < 0:
+            return adjusted_low, adjusted_high
+        return _optional_min(0, adjusted_low), _optional_max(high, adjusted_high)
     if value.op.startswith("select_"):
         true_low, true_high = bounds[2]
         false_low, false_high = bounds[3]

@@ -131,6 +131,12 @@ class TritonTemplateRegistry:
                 f"platforms/{spec.platform}/{spec.architecture}/",
                 _arch_template_stems(spec.variant, spec.platform, spec.architecture),
             ))
+            if (spec.platform == "nvidia" and spec.architecture == "sm120"
+                    and (spec.variant.startswith("sm90_") or "_sm90_" in spec.variant)):
+                locations.append((
+                    "platforms/nvidia/sm90/",
+                    _arch_template_stems(spec.variant, "nvidia", "sm90"),
+                ))
         if spec.platform is not None:
             platform_stems = tuple(dict.fromkeys((spec.variant.removeprefix(f"{spec.platform}_"), spec.variant)))
             common = f"platforms/{spec.platform}/common/"

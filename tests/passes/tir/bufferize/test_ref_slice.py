@@ -9,8 +9,8 @@ from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
 from flagmega.options import CompileOptions
 
 
-def state_slice_graph(index=None, *, reusable=False):
-    config = GatedDeltaNetStateConfig(3, 1, 2, 4, 4, 4, 16)
+def state_slice_graph(index=None, *, reusable=False, layers=3):
+    config = GatedDeltaNetStateConfig(layers, 1, 2, 4, 4, 4, 16)
 
     class Graph(fm.Module):
 
@@ -62,3 +62,16 @@ def test_gdn_state_slice_bufferizes_as_one_layer_memspan_without_allocation(inde
             assert view.mem_span.start.maximum == 2 * view.nbytes
             assert view.offset_bindings
     assert dict(plan.function_map["main"].outputs)["state"] == bindings["state"]
+
+
+def test_full_length_ref_slice_has_no_runtime_offset_binding():
+    compiled = Compiler().compile(state_slice_graph(layers=1)).module
+    plan = fm.verify_buffer_plan(compiled)
+    bindings = dict(plan.function_map["main"].values)
+    assert compiled.node_map["view"].op == "tir.ref_slice"
+    for state_id, view_id in zip(bindings["state"], bindings["view"], strict=True):
+        state = plan.buffer_map[state_id]
+        view = plan.buffer_map[view_id]
+        assert view.physical_id == state.physical_id
+        assert view.mem_span == state.mem_span
+        assert view.offset_bindings == ()

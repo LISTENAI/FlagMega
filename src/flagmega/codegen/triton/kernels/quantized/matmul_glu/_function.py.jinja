@@ -9,7 +9,7 @@ def {{ call.symbol }}({{ call.signature }}):
     # One owner-local row per iteration: row r walks K in decode-1's order over
     # its own activation row. The gate/up weight tiles are read once per row and
     # are never folded into a wider reduction.
-    for {{ names.linear_row }} in tl.range(0, {{ call.local_m }}):
+    for {{ names.linear_row }} in tl.range(0, {{ call.active_rows | default(call.local_m) }}):
 {% endif %}
 {% filter indent(4 if call.local_m | default(1) != 1 else 0, first=True) %}
 {% if call.weight_encoding in ("IQ4_XS", "Q4_K") %}

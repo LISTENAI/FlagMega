@@ -1106,3 +1106,54 @@ def test_capture_device_uses_frozen_ascend_task_and_keeps_explicit_override(harn
     monkeypatch.setenv("FLAGMEGA_WORK_DIR", str(h.work))
     assert profile.capture_device(None) == "npu:0"
     assert profile.capture_device("cuda:1") == "cuda:1"
+
+
+def test_artifact_runner_uses_prefill_into_for_multi_token_prompt(tmp_path, monkeypatch):
+    import torch
+
+    import flagmega.runtime as runtime_mod
+
+    prompt = torch.arange(8, dtype=torch.int64)
+    prompt_path = tmp_path / "prompt.pt"
+    torch.save(prompt, prompt_path)
+
+    calls: list[str] = []
+
+    class FakeState:
+        def __init__(self) -> None:
+            self.length = 0
+
+    class FakeRuntime:
+        result_kind = "host_staged_logits_token_state"
+
+        def create_state(self):
+            calls.append("create_state")
+            return FakeState()
+
+        def create_outputs(self):
+            calls.append("create_outputs")
+            return ("logits", "next_token")
+
+        def reset_state(self, state):
+            calls.append(f"reset:{state.length}")
+            state.length = 0
+
+        def prepare(self, *args, **kwargs):
+            raise AssertionError("prepare() must not be called for multi-token prefill")
+
+        def run_into(self, *args, **kwargs):
+            raise AssertionError("run_into() must not be called for multi-token prefill")
+
+        def prefill_into(self, logits, next_token, tokens, state):
+            assert logits == "logits" and next_token == "next_token"
+            assert tokens.device.type == "cpu" and tokens.numel() == 8
+            state.length += int(tokens.numel())
+            calls.append(f"prefill:{state.length}")
+
+    monkeypatch.setattr(runtime_mod, "load", lambda *_args, **_kwargs: FakeRuntime())
+    runner = profile._ArtifactRunner(torch, tmp_path / "art", (str(prompt_path),), "cpu")
+    runner.reset()
+    runner.step()
+    runner.step()
+
+    assert calls == ["create_state", "create_outputs", "prefill:8", "reset:8", "prefill:8"]

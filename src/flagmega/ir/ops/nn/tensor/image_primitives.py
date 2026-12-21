@@ -19,15 +19,17 @@ from flagmega.ir.types.distributed_inference import all_broadcast, broadcast_ir_
 from flagmega.ir.types.type_pattern import is_tensor
 
 
-def _fixed(node, dtype=DType.BFLOAT16, rank=None):
+def _fixed(node, dtype=DType.BFLOAT16, rank=None, *, dynamic_rows=False):
     if isinstance(node.type, DistributedType) and not all_broadcast(node.type):
         raise IRSchemaError("Static tensor primitives require broadcast placement.")
     value = tensor_of(node.type)
     if (value.dtype != dtype
             or rank is not None and value.rank != rank
-            or any(not dim.is_fixed or dim.fixed_value <= 0 for dim in value.shape)):
+            or any(dim.minimum is None or dim.minimum <= 0
+                   or not dim.is_fixed and (axis != 0 or not dynamic_rows or dim.maximum is None)
+                   for axis, dim in enumerate(value.shape))):
         raise IRSchemaError(f"Expected a static rank-{rank} {dtype.value} tensor, got {value}.")
-    return tuple(dim.fixed_value for dim in value.shape)
+    return tuple(dim.fixed_value if dim.is_fixed else dim for dim in value.shape)
 
 
 def dequantize_e2m1(packed, block_scale, tensor_scale, *, swizzled, dtype):
@@ -44,7 +46,7 @@ class BlockScaledFP4MatMul(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs, attrs):
-        m, k = _fixed(inputs[0], rank=2)
+        m, k = _fixed(inputs[0], rank=2, dynamic_rows=True)
         n, byte_k = _fixed(inputs[1], DType.UINT8, 2)
         scale_shape = _fixed(inputs[2], DType.FLOAT8_E4M3FN, 2)
         _fixed(inputs[3], DType.FLOAT32, 0)
@@ -76,7 +78,7 @@ class RowNormalize(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs, attrs):
-        shape = _fixed(inputs[0])
+        shape = _fixed(inputs[0], dynamic_rows=True)
         if not shape or len(inputs) > 2 or len(inputs) == 2 and _fixed(inputs[1], rank=1) != shape[-1:]:
             raise IRSchemaError("RowNormalize expects an optional weight on the last axis.")
         if (attrs["mode"] not in ("layer", "rms", "l2_scaled") or not isfinite(attrs["epsilon"])
@@ -96,7 +98,7 @@ class PointwiseActivation(OpDefinition):
     def infer_type(cls, inputs, attrs):
         if attrs["mode"] not in ("tanh", "gelu_tanh", "clamp_unit"):
             raise IRSchemaError("Unsupported pointwise activation.")
-        return tensor_type(DType.BFLOAT16, _fixed(inputs[0]))
+        return tensor_type(DType.BFLOAT16, _fixed(inputs[0], dynamic_rows=True))
 
 
 @op_definition("nn.rotary_pairs", namespace="nn", functional_name="rotary_pairs")
@@ -108,8 +110,8 @@ class RotaryPairs(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs, attrs):
-        tokens, heads, width = _fixed(inputs[0], rank=3)
-        if (width % 2 or _fixed(inputs[1], DType.FLOAT32, 3) != (tokens, 2, width // 2)
+        tokens, heads, width = _fixed(inputs[0], rank=3, dynamic_rows=True)
+        if (width % 2 or _fixed(inputs[1], DType.FLOAT32, 3, dynamic_rows=True) != (tokens, 2, width // 2)
                 or any(type(attrs[key]) is not bool for key in ("interleaved", "round_products"))):
             raise IRSchemaError("RotaryPairs expects a FP32 [tokens, 2, head_dim/2] cosine/sine table.")
         return tensor_type(DType.BFLOAT16, (tokens, heads, width))
@@ -127,16 +129,16 @@ class SequenceAttention(OpDefinition):
     def infer_type(cls, inputs, attrs):
         if len(inputs) not in (3, 5):
             raise IRSchemaError("SequenceAttention expects key/value and an optional prefix key/value pair.")
-        q, h, d = _fixed(inputs[0], rank=3)
-        k, kv, kd = _fixed(inputs[1], rank=3)
+        q, h, d = _fixed(inputs[0], rank=3, dynamic_rows=True)
+        k, kv, kd = _fixed(inputs[1], rank=3, dynamic_rows=True)
         if (type(attrs["causal"]) is not bool or attrs["causal"] and q != k or h % kv or d != kd
-                or _fixed(inputs[2], rank=3) != (k, kv, d)):
+                or _fixed(inputs[2], rank=3, dynamic_rows=True) != (k, kv, d)):
             raise IRSchemaError("Incompatible token-major sequence-attention shapes or mask.")
         if len(inputs) == 5:
-            if attrs["causal"] or _fixed(inputs[3], rank=3)[1:] != (kv, d):
+            if attrs["causal"] or _fixed(inputs[3], rank=3, dynamic_rows=True)[1:] != (kv, d):
                 raise IRSchemaError("Prefix sequence attention requires non-causal matching K/V heads and width.")
-            pk = _fixed(inputs[3], rank=3)
-            if _fixed(inputs[4], rank=3) != pk:
+            pk = _fixed(inputs[3], rank=3, dynamic_rows=True)
+            if _fixed(inputs[4], rank=3, dynamic_rows=True) != pk:
                 raise IRSchemaError("Prefix key and value shapes must match.")
         return tensor_type(DType.BFLOAT16, (q, h, d))
 
@@ -228,7 +230,7 @@ class DenseProjection(OpDefinition):
 
     @classmethod
     def infer_type(cls, inputs, attrs):
-        m, k = _fixed(inputs[0], rank=2)
+        m, k = _fixed(inputs[0], rank=2, dynamic_rows=True)
         n, weight_k = _fixed(inputs[1], rank=2)
         if k != weight_k:
             raise IRSchemaError("DenseProjection input and weight widths must match.")

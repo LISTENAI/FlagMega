@@ -27,6 +27,9 @@ _COPY_LAYOUT = tl.constexpr(gpu.BlockEncoding([4], [32], [4], [0]))
 _PERSISTENT_COPY_LAYOUT = tl.constexpr(gpu.BlockEncoding([4], [32], [8], [0]))
 _NVFP4_WORD_K256 = tl.constexpr(gpu.BlockEncoding([1, 1], [1, 32], [4, 1], [1, 0]))
 _NVFP4_VALUE_K256 = tl.constexpr(gpu.BlockEncoding([1, 8], [1, 32], [4, 1], [1, 0]))
+_NVFP4_WORD_K512 = tl.constexpr(gpu.BlockEncoding([1, 2], [1, 32], [4, 1], [1, 0]))
+_NVFP4_SCALE_K512 = tl.constexpr(gpu.BlockEncoding([1, 1], [1, 32], [4, 1], [1, 0]))
+_NVFP4_VALUE_K512 = tl.constexpr(gpu.BlockEncoding([1, 16], [1, 32], [4, 1], [1, 0]))
 _NVFP4_GATE_SUM = tl.constexpr(gpu.BlockEncoding([1, 1], [1, 32], [1, 4], [1, 0]))
 _NVFP4_DOWN_SUM = tl.constexpr(gpu.BlockEncoding([1, 1], [4, 8], [1, 4], [0, 1]))
 
@@ -314,12 +317,8 @@ def _flagmega_plan_static_experts(Offsets, experts, ranks, LAYER: tl.constexpr, 
 
 @tr.jit
 def _protected_expert_slots(victim, experts, valid, TOP_K: tl.constexpr):
-    protected = tl.full(victim.shape, False, tl.int1)
-    selected = tl.where(valid, experts, -1)
-    for rank in tl.static_range(TOP_K):
-        expert = tl.sum(tl.gather(selected, tl.full((1,), rank, tl.int32), 0), 0)
-        protected |= (expert >= 0) & (victim == expert)
-    return protected
+    matches = (victim[:, None] == experts[None, :]) & valid[None, :] & (experts[None, :] >= 0)
+    return tl.reduce(matches.to(tl.int32), 1, _bit_or) != 0
 
 
 @tr.jit
@@ -399,15 +398,18 @@ def _flagmega_plan_dynamic_experts(Offsets, experts, ranks, LAYER: tl.constexpr,
                         available = available & (slot != next_slot)
                         hand = tl.where(next_slot + 1 == count, 0, next_slot + 1)
             tl.store(cache + HAND, hand)
-            for word in tl.static_range(REFERENCE_WORDS):
+            for word in tl.static_range((SLOT_TILE + 63) // 64):
                 live = (slot // 64 == word) & referenced
                 reference = tl.reduce(tl.where(live, slot_bit, 0), 0, _bit_or)
                 tl.store(cache + REFERENCES + word, reference.to(tl.int64))
         else:
-            for word in tl.static_range(REFERENCE_WORDS):
-                reference = tl.load(cache + REFERENCES + word).to(tl.uint64)
-                reference |= tl.reduce(tl.where(hit & (hit_slot // 64 == word), hit_bit, 0), 0, _bit_or)
-                tl.store(cache + REFERENCES + word, reference.to(tl.int64))
+            for word in tl.static_range((SLOT_TILE + 63) // 64):
+                added = tl.reduce(tl.where(hit & (hit_slot // 64 == word), hit_bit, 0), 0, _bit_or)
+                if added != 0:
+                    reference = tl.load(cache + REFERENCES + word).to(tl.uint64)
+                    updated = reference | added
+                    if updated != reference:
+                        tl.store(cache + REFERENCES + word, updated.to(tl.int64))
     # Copy only the first promotion of a duplicate expert, but defer all
     # routes whose weights were absent when this step began.
     tl.store(cache + COPY_MASK, (miss_mask.to(tl.uint64) << 32) | copy_mask.to(tl.uint64))
@@ -436,10 +438,10 @@ def _copy_expert_tile(source, destination, size, tile, COPY_TILE_BYTES: tl.const
     src = tl.multiple_of((source + tile).to(tl.pointer_type(tl.uint32)), 16)
     dst = tl.multiple_of((destination + tile).to(tl.pointer_type(tl.uint32)), 16)
     if tile + COPY_TILE_BYTES <= size:
-        tl.store(dst + word, tl.load(src + word))
+        tl.store(dst + word, tl.load(src + word, cache_modifier=".cg"), cache_modifier=".cs")
     else:
         active = tile + 4 * word < size
-        tl.store(dst + word, tl.load(src + word, active, 0), active)
+        tl.store(dst + word, tl.load(src + word, active, 0, cache_modifier=".cg"), active, cache_modifier=".cs")
 
 
 @tr.jit
@@ -474,7 +476,7 @@ def gather_mapped_experts(ColdMapped, Layers, Offsets, Ids, Stage, LAYER: tl.con
                             layout: tl.constexpr = _PERSISTENT_COPY_LAYOUT
                         else:
                             layout: tl.constexpr = _COPY_LAYOUT
-                        for chunk in tl.range(tile, size, COPY_CTAS * tile_bytes, loop_unroll_factor=1):
+                        for chunk in tl.range(tile, size, COPY_CTAS * tile_bytes, loop_unroll_factor=2):
                             _copy_expert_tile(cold + cold_offset, destination, size, chunk, tile_bytes, layout)
                     else:
                         _copy_expert_tile(cold + cold_offset, destination, size, tile, COPY_TILE_BYTES)
@@ -561,12 +563,39 @@ def _nvfp4_weight_tile(words, scales, row, start, ROWS: tl.constexpr, WIDTH: tl.
 
 
 @tr.jit
+def _nvfp4_tile_k512_dot(words, scales, x_tile, row, start, ROWS: tl.constexpr, WIDTH: tl.constexpr,
+                         TILE_ROWS: tl.constexpr):
+    word_col = start // 8 + tl.arange(0, 64)
+    group_col = start // 16 + tl.arange(0, 32)
+    row_mask = row < ROWS
+    waddr = gpu.set_layout(row[:, None] * (WIDTH // 8) + word_col[None, :], _NVFP4_WORD_K512)
+    wact = gpu.set_layout(row_mask[:, None] & (word_col[None, :] < WIDTH // 8), _NVFP4_WORD_K512)
+    packed = tl.load(words + waddr, wact, 0, eviction_policy="evict_first")
+    decoded = _nvfp4_unpack_words(packed, TILE_ROWS, 512)
+    saddr = gpu.set_layout(row[:, None] * (WIDTH // 16) + group_col[None, :], _NVFP4_SCALE_K512)
+    sact = gpu.set_layout(row_mask[:, None] & (group_col[None, :] < WIDTH // 16), _NVFP4_SCALE_K512)
+    scale = tl.load(
+        scales + saddr, sact, 0, eviction_policy="evict_first",
+    ).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    scale_b = tl.reshape(tl.broadcast_to(scale[:, :, None], (TILE_ROWS, 32, 16)), (TILE_ROWS, 512))
+    return gpu.set_layout((decoded * scale_b) * x_tile[None, :], _NVFP4_VALUE_K512)
+
+
+@tr.jit
 def _nvfp4_gate_up_paired_tiled(gate_weights, gate_scales, up_weights, up_scales, X, row,
                                 ROWS: tl.constexpr, WIDTH: tl.constexpr, TILE_ROWS: tl.constexpr,
                                 BLOCK_K: tl.constexpr, NATIVE_UNPACK: tl.constexpr):
     gate_words = tl.multiple_of(gate_weights.to(tl.pointer_type(tl.uint32)), 16)
     up_words = tl.multiple_of(up_weights.to(tl.pointer_type(tl.uint32)), 16)
     lane = tl.arange(0, BLOCK_K)
+    if BLOCK_K == 512 and NATIVE_UNPACK and WIDTH % 512 == 0 and TILE_ROWS % 4 == 0:
+        gate_acc = gpu.set_layout(tl.zeros((TILE_ROWS, 512), tl.float32), _NVFP4_VALUE_K512)
+        up_acc = gpu.set_layout(tl.zeros((TILE_ROWS, 512), tl.float32), _NVFP4_VALUE_K512)
+        for start in tl.range(0, WIDTH, 512, loop_unroll_factor=2):
+            x = tl.load(X + start + lane)
+            gate_acc += _nvfp4_tile_k512_dot(gate_words, gate_scales, x, row, start, ROWS, WIDTH, TILE_ROWS)
+            up_acc += _nvfp4_tile_k512_dot(up_words, up_scales, x, row, start, ROWS, WIDTH, TILE_ROWS)
+        return tl.sum(gate_acc, 1), tl.sum(up_acc, 1)
     gate_acc = gpu.set_layout(tl.zeros((TILE_ROWS, BLOCK_K), tl.float32), _NVFP4_VALUE_K256)
     up_acc = gpu.set_layout(tl.zeros((TILE_ROWS, BLOCK_K), tl.float32), _NVFP4_VALUE_K256)
     for start in tl.range(0, WIDTH, BLOCK_K):
@@ -585,6 +614,15 @@ def _nvfp4_project_tiled(weights, scales, X, row, route,
                          ROWS: tl.constexpr, WIDTH: tl.constexpr, TILE_ROWS: tl.constexpr,
                          BLOCK_K: tl.constexpr, GATE_UP: tl.constexpr, TOP_K: tl.constexpr,
                          NATIVE_UNPACK: tl.constexpr, PREACTIVATED: tl.constexpr = False):
+    if (BLOCK_K == 512 and NATIVE_UNPACK and (GATE_UP or PREACTIVATED)
+            and WIDTH % 512 == 0 and TILE_ROWS % 4 == 0):
+        words = tl.multiple_of(weights.to(tl.pointer_type(tl.uint32)), 16)
+        lane = tl.arange(0, 512)
+        acc = gpu.set_layout(tl.zeros((TILE_ROWS, 512), tl.float32), _NVFP4_VALUE_K512)
+        for start in tl.range(0, WIDTH, 512):
+            x = tl.load(X + start + lane) if GATE_UP else tl.load(X + route * WIDTH + start + lane)
+            acc += _nvfp4_tile_k512_dot(words, scales, x, row, start, ROWS, WIDTH, TILE_ROWS)
+        return tl.sum(acc, 1)
     if GATE_UP or PREACTIVATED and BLOCK_K == 256:
         word_layout: tl.constexpr = _NVFP4_WORD_K256
         value_layout: tl.constexpr = _NVFP4_VALUE_K256
@@ -671,7 +709,7 @@ def _routed_project_nvfp4_route(Resident, Stage, Layers, Offsets, Ids, X, Y, rou
             up_weights = bank + tl.load(layer + 10)
             up_scales = up_weights + ROWS * (WIDTH // 2)
             up_multiplier = tl.load((up_scales + ROWS * (WIDTH // 16)).to(tl.pointer_type(tl.float32)))
-            if TILE_ROWS >= 8 or (CACHE_PHASE == 1 and TILE_ROWS == 4 and BLOCK_K == 512):
+            if TILE_ROWS >= 8 or (TILE_ROWS == 4 and BLOCK_K == 512):
                 gate, up = _nvfp4_gate_up_paired_tiled(weights, scales, up_weights, up_scales, X, row,
                                                      ROWS, WIDTH, TILE_ROWS, BLOCK_K, NATIVE_UNPACK)
             else:

@@ -240,7 +240,7 @@ def extend_suite(suite, checkpoint_path, placement):
     ir_dir = suite / "ir"
     ir_dir.mkdir(exist_ok=True)
     try:
-        imported = Qwen35DenseImporter(checkpoint, num_tokens=6, _expose_hidden=True).import_module()
+        imported = Qwen35DenseImporter(checkpoint, _fixed_tokens=6, _expose_hidden=True).import_module()
         target = compile_phase(imported, ir_dir, name, placement)
         offsets = target_offsets(target, checkpoint, canonical_plan, identities)
         emit_phase(target, offsets, size, suite / name, checkpoint_path, ir_dir)
@@ -257,7 +257,7 @@ def build_suite(suite, checkpoint_path, placement):
     checkpoint = GGUFCheckpoint(checkpoint_path)
     draft = compile_phase(Qwen35MTPImporter(checkpoint).import_module(), ir_dir,
                           "draft_mtp1", placement)
-    target = compile_phase(Qwen35DenseImporter(checkpoint, num_tokens=1, _expose_hidden=True).import_module(),
+    target = compile_phase(Qwen35DenseImporter(checkpoint, _fixed_tokens=1, _expose_hidden=True).import_module(),
                            ir_dir, "verify_t1", placement)
     target_plan = verify_buffer_plan(target)
     draft_plan = verify_buffer_plan(draft)
@@ -286,7 +286,7 @@ def build_suite(suite, checkpoint_path, placement):
                 verified.append(name)
         for rows in range(2, 7):
             name = f"verify_t{rows}"
-            imported = Qwen35DenseImporter(checkpoint, num_tokens=rows, _expose_hidden=True,
+            imported = Qwen35DenseImporter(checkpoint, _fixed_tokens=rows, _expose_hidden=True,
                                            _expose_gdn_trace=transactional, _gdn_out_of_place=transactional).import_module()
             target = compile_phase(imported, ir_dir, name, placement)
             offsets = target_offsets(target, checkpoint, target_plan, identities)

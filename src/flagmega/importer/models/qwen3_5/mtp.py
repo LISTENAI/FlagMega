@@ -13,7 +13,7 @@ class Qwen35MTPImporter(Qwen35DenseImporter):
     def __init__(self, checkpoint, *, revision=None, block_size=256, num_blocks=16, hidden_lanes=1,
                  num_tokens=1, kv_sync=False):
         super().__init__(checkpoint, revision=revision, block_size=block_size,
-                         num_blocks=num_blocks, num_tokens=num_tokens, _mtp=True, _mtp_kv_sync=kv_sync,
+                         num_blocks=num_blocks, _fixed_tokens=num_tokens, _mtp=True, _mtp_kv_sync=kv_sync,
                          _mtp_hidden_lanes=hidden_lanes)
 
 

@@ -7,15 +7,18 @@ from dataclasses import replace
 from functools import cache
 from math import prod
 
-from flagmega.ir import DType, IRModule, TensorType, TupleType, VectorType, logical_type
+from flagmega.ir import DType, IRModule, RefType, TensorType, TupleType, VectorType, logical_type
 from flagmega.ir.core.graph_walk import function_nodes
 from flagmega.ir.formats.block_formats import (
     get_block_format_trait,
     iq4_schedule_supports_k,
     q5_v4_geometry_supports_k,
 )
+from flagmega.ir.formats.quantized import supports_batched_q6_k
 from flagmega.ir.fusion.contracts import ELEMENTWISE_OP_NAMES
+from flagmega.ir.ops.math.block_scaled_matmul import is_batched_hc8_projection
 from flagmega.ir.ops.nn.moe.routed_experts import ROUTED_STAGES
+from flagmega.ir.schemas.decode_geometry import is_exact_single_token
 from flagmega.ir.schemas.execution_mesh import (
     ExecutionMesh,
     effective_execution_mesh,
@@ -26,6 +29,8 @@ from flagmega.ir.schemas.paged_attention_layout import (
     ordinary_paged_attention_domain as ordinary_paged_attention_domain,
 )
 from flagmega.ir.schemas.paged_attention_layout import ordinary_paged_attention_supported
+from flagmega.ir.schemas.states.gdn import is_ragged_gdn_type, is_singleton_ragged_gdn
+from flagmega.ir.schemas.states.paged_attention import is_ragged_paged_type
 
 _STANDALONE_MESHES = {
     "nn.swiglu_block_scaled_matmul": ExecutionMesh.dynamic(),
@@ -56,10 +61,18 @@ _HC_PRE_FAMILIES = {
     "nn.hc_pre_norm": "hc_pre_norm",
     "nn.hc_pre_down_gate": "hc_pre_down_gate",
     "nn.hc_pre_collapse": "hc_pre_collapse",
+    "nn.hc8_up_collapse": "hc_pre_collapse",
 }
+_PREFILL_TASK_OPS = frozenset({
+    *_HC_PRE_FAMILIES, "nn.hyper_inject", "nn.fp32_router_logits",
+    "nn.ple_short_conv", "nn.ple_grouped_gate", "nn.ple_gate",
+})
+_SYMBOLIC_ROW_TASK_OPS = frozenset({
+    "tensors.slice", "tensors.slice_to_shape", "tensors.concat", "tensors.broadcast_to", "nn.staged_routing",
+})
 _ONE_OWNER = ExecutionMesh.fixed((1,))
 _DYNAMIC = ExecutionMesh.dynamic()
-_HC_DYNAMIC_OPS = frozenset({"nn.hc_pre_norm", "nn.hc_pre_collapse"})
+_HC_DYNAMIC_OPS = frozenset({"nn.hc_pre_norm", "nn.hc_pre_collapse", "nn.hc8_up_collapse"})
 
 
 def _ordinary(node, *, dynamic: bool = False, axes=None):
@@ -143,7 +156,7 @@ def _select_row_tasks(
             or (attrs.get("weight_block_n"), attrs.get("weight_block_k")) != (1, trait.superblock_k)):
         return False
     activation, weight = (module.node_map[value].type for value in node.inputs[:2])
-    activation_shape = _matrix_extents(activation, known_rows=module.metadata.get("tokens_per_call"))
+    activation_shape = _matrix_extents(activation, known_rows=(1 if is_exact_single_token(module) else None))
     weight_shape = _matrix_extents(weight)
     if activation_shape is None or weight_shape is None or logical_type(weight).dtype != DType.UINT8:
         return False
@@ -272,7 +285,7 @@ def _dense_task_legal(node, module, implementations):
     lhs, rhs, result = (logical_type(value) for value in (
         *(module.node_map[operand].type for operand in node.inputs[:2]), node.type))
     transpose_b = node.op != "math.matmul" or node.attrs.get("transpose_b", False)
-    return _dense_task_geometry_legal(lhs, rhs, result, transpose_b, module.metadata.get("tokens_per_call"),
+    return _dense_task_geometry_legal(lhs, rhs, result, transpose_b, (1 if is_exact_single_token(module) else None),
                                       implementations)
 
 
@@ -318,7 +331,7 @@ def _qkv_tasks_legal(node, module, implementations):
         _dense_task_geometry_legal(
             lhs_type, logical_type(weight.type), logical_type(result),
             weight.op == "builtin.weight" or _is_transposed_qkv_weight(weight),
-            module.metadata.get("tokens_per_call"), implementations, logical_kn=True,
+            (1 if is_exact_single_token(module) else None), implementations, logical_kn=True,
         )
         for weight, result in zip(weights, logical_type(node.type).fields, strict=True)
     )
@@ -329,7 +342,7 @@ def supports_ordinary_dense_decode(module, target):
     placements = getattr(getattr(target, "options", None), "placements", ())
     if (not placements or any(placement.physical_level_size("c") * placement.physical_level_size("d") != 1
                               for placement in placements)
-            or module.metadata.get("mode") != "decode-1" or module.metadata.get("tokens_per_call") != 1
+            or not is_exact_single_token(module)
             or module.metadata.get("kernel_program_kind") not in (None, "ordinary")):
         return False
     catalog = target.implementation_catalog()
@@ -576,6 +589,42 @@ def _ple_domains(module):
             visit(node)
     return found
 
+def _ragged_task_domain(node, module):
+    if node.op in {"nn.paged_attention", "nn.update_paged_attention_kv_cache",
+                   "nn.update_paged_attention_kv_cache_pair"}:
+        return is_ragged_paged_type(module.node_map[node.inputs[1]].type)
+    if node.op == "nn.rotary_embedding":
+        return not isinstance(module.node_map[node.inputs[1]].type, RefType)
+    if node.op in {"nn.gdn_convolution", "nn.gdn_recurrent_core"}:
+        convolution = node.op == "nn.gdn_convolution"
+        state = module.node_map[node.inputs[int(convolution)]].type
+        tokens = logical_type(module.node_map[node.inputs[int(not convolution)]].type).shape[0]
+        return is_ragged_gdn_type(state) and not (
+            len(node.inputs) == (3 if convolution else 9)
+            and not module.metadata.get("pinned_readonly") and is_singleton_ragged_gdn(state, tokens)
+        )
+    if node.op == "tensors.gather":
+        value, indices = (logical_type(module.node_map[arg].type) for arg in node.inputs)
+        return value.rank > 1 and indices.rank == 1
+    return False
+
+
+def _prefill_task_domain(node, module):
+    if (node_execution_mesh(node) is not None
+            or node.metadata.get("kernel_program_kind") not in (None, "ordinary")):
+        return False
+    if node.op in _PREFILL_TASK_OPS:
+        rows = logical_type(module.node_map[node.inputs[0]].type).shape[0]
+        return rows.minimum is not None and rows.minimum >= 2 and rows.maximum is not None
+    if node.op in _SYMBOLIC_ROW_TASK_OPS:
+        value = module.node_map[node.inputs[0]] if node.op == "nn.staged_routing" else node
+        shape = logical_type(value.type).shape
+        if not shape or shape[0].is_fixed or shape[0].minimum is None or shape[0].minimum < 2:
+            return False
+        return shape[0].maximum is not None and all(dim.is_fixed for dim in shape[1:])
+    return is_batched_hc8_projection(node, module)
+
+
 def apply_independent_task_domains(module: IRModule, target) -> IRModule:
     if module.metadata.get("kernel_program_kind") not in (None, "ordinary"):
         return module
@@ -596,6 +645,8 @@ def apply_independent_task_domains(module: IRModule, target) -> IRModule:
     ple_ordinary = _ple_domains(module)
     routing_tiles = tuple(impl.parameters["elements_per_program"]
                           for impl in catalog.find("staged_routing", indexing="local"))
+    prefill = {impl.contract["prefill_op"]: impl for impl in catalog.implementations
+               if impl.facts.get("independent_prefill")}
     qsa_ordinary = _qsa_domains(module, row_impls, catalog)
     warp_gemv = any(impl.variant == "warp_gemv" for impl in catalog.find("dense_matmul"))
     whole_heads = tuple(impl for impl in catalog.find("gdn_recurrent") if impl.facts.get("whole_head_cta") is True)
@@ -613,10 +664,22 @@ def apply_independent_task_domains(module: IRModule, target) -> IRModule:
         and node.metadata.get("execution_mesh") is None
         and node.metadata.get("kernel_program_kind") in (None, "ordinary")
         and (_matrix_extents(module.node_map[node.inputs[0]].type,
-                             known_rows=module.metadata.get("tokens_per_call")) or (None,))[0] == 1
+                             known_rows=(1 if is_exact_single_token(module) else None)) or (None,))[0] == 1
     }
+    batched_q6_k = any(impl.variant == "prefill_mma" for impl in row_impls["math.block_scaled_matmul"])
+    prefill_tasks = bool(catalog.find("block_fp8", batched_hc8=True))
+
     def standalone(node):
-        mesh = _STANDALONE_MESHES.get(node.op)
+        if prefill_tasks and _prefill_task_domain(node, module):
+            return _ordinary(node, dynamic=True)
+        impl = prefill.get(node.op)
+        is_dynamic = (
+            (impl is not None and impl.prefill_task_work(node, module) is not None)
+            or (batched_q6_k and node.op == "math.block_scaled_matmul" and supports_batched_q6_k(
+                logical_type(module.node_map[node.inputs[0]].type), logical_type(node.type), node.attrs))
+            or _ragged_task_domain(node, module)
+        )
+        mesh = _DYNAMIC if is_dynamic else _STANDALONE_MESHES.get(node.op)
         if (
             mesh is None
             or node_execution_mesh(node) is not None
@@ -754,6 +817,12 @@ def _independent_task_assignment(
                 and node.metadata.get("kernel_program_kind") in (None, "ordinary")
                 and (dense_gemv(node) or single_row_routing(node))):
             return _ordinary(node, dynamic=True)
+        if node.op in ELEMENTWISE_OP_NAMES and isinstance(node.type, TensorType):
+            shape = node.type.shape
+            if (any(not axis.is_fixed for axis in shape)
+                    and all(axis.minimum is not None and axis.minimum > 0 and axis.maximum is not None
+                            for axis in shape)):
+                return _ordinary(node, dynamic=True)
         if node.op == "nn.gdn_recurrent_core":
             # The whole-head call already exposes independent work on its
             # state. A one-owner launch keeps the same tensor views and does

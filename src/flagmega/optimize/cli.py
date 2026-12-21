@@ -705,12 +705,18 @@ def _verify_artifact(path: Path, timeout: float) -> dict[str, Any]:
     elif report.get("ok") is not True:
         message = "exit 0 without an ok JSON report"
     artifact = report.get("artifact") if isinstance(report.get("artifact"), dict) else {}
+    buckets = artifact.get("buckets")
+    has_codegen = isinstance(artifact.get("codegen"), Mapping) or (
+        isinstance(buckets, list)
+        and bool(buckets)
+        and all(isinstance(bucket, Mapping) and isinstance(bucket.get("codegen"), Mapping) for bucket in buckets)
+    )
     return {
         "command": " ".join(["flagmega", "artifact", "verify", str(path), "--json"]),
         "exit_code": completed.returncode,
         "ok": completed.returncode == 0 and report.get("ok") is True,
         "status": artifact.get("status"),
-        "codegen": isinstance(artifact.get("codegen"), Mapping),
+        "codegen": has_codegen,
         "semantic_hash": report.get("input_semantic_hash"),
         "error": message,
     }

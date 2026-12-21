@@ -18,9 +18,15 @@
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
+    auto *const ftt_kv_cache = {{ call.kv_cache | cppexpr }};
+{% if call.ragged_cache | default(false) %}
+    auto *const ftt_slot_mapping = {{ call.slot_mapping | cppexpr }};
+    const ftt::dim_t qkv_cache_position = static_cast<ftt::dim_t>(ftt_slot_mapping[0]);
+    const ftt::dim_t qkv_cache_block_offset = qkv_cache_position % {{ call.block_size }}LL;
+    const ftt::dim_t qkv_cache_physical_block = qkv_cache_position / {{ call.block_size }}LL;
+{% else %}
     auto *const ftt_sequence_lengths = {{ call.sequence_lengths | cppexpr }};
     auto *const ftt_block_table = {{ call.block_table | cppexpr }};
-    auto *const ftt_kv_cache = {{ call.kv_cache | cppexpr }};
     const ftt::dim_t qkv_cache_position =
         static_cast<ftt::dim_t>(ftt_sequence_lengths[0]);
     const ftt::dim_t qkv_cache_logical_block =
@@ -29,6 +35,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         qkv_cache_position % {{ call.block_size }}LL;
     const ftt::dim_t qkv_cache_physical_block =
         static_cast<ftt::dim_t>(ftt_block_table[qkv_cache_logical_block]);
+{% endif %}
     (void)qkv_cache_block_offset;
     (void)qkv_cache_physical_block;
 {% for head in (call.q, call.k) %}
@@ -146,7 +153,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 }
 {% else %}
                 if ({{ head.writer_active | cppexpr }}) {
-                    ftt_kv_cache[{{ head.cache_offset | cppexpr }}] =
+                    {% if call.ragged_cache | default(false) %}if (qkv_cache_position >= 0) {% endif %}ftt_kv_cache[{{ head.cache_offset | cppexpr }}] =
                         ftt::store_as(ftt_kv_cache, {{ prefix }}_result);
                 }
 {% endif %}
@@ -162,7 +169,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 continue;
             }
             if ({{ call.v.writer_active | cppexpr }}) {
-                ftt_kv_cache[{{ call.v.cache_offset | cppexpr }}] =
+                {% if call.ragged_cache | default(false) %}if (qkv_cache_position >= 0) {% endif %}ftt_kv_cache[{{ call.v.cache_offset | cppexpr }}] =
                     ftt::store_as(
                         ftt_kv_cache,
                         ftt::to_float(
@@ -173,6 +180,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {# One owner publishes the cache position, and advances the sequence length
    only after the final layer -- see the slot_mapping note in
    paged_attention_partial. #}
+{% if not call.ragged_cache | default(false) %}
     if (shard_index == 0 && ftt_thread == 0) {
         auto *const ftt_slot_mapping = {{ call.slot_mapping | cppexpr }};
         ftt_slot_mapping[0] =
@@ -182,6 +190,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 ftt::store_index(ftt_sequence_lengths, qkv_cache_position + 1);
         }
     }
+{% endif %}
 }
 
 

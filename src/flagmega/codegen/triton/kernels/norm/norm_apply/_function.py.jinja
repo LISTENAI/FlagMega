@@ -5,7 +5,7 @@
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     for norm_apply_start in tl.range(
-        0, {{ call.local_capacity }}, {{ call.tile }}
+        0, {{ call.active_elements | default(call.local_capacity) }}, {{ call.tile }}
     ):
         norm_apply_local_offsets = (
             norm_apply_start + tl.arange(0, {{ call.tile }})

@@ -10,6 +10,7 @@ from flagmega.abi.package.runtime_binding import (
     DEVICE_CONTEXT_HANDLES,
     DEVICE_CONTEXT_MODE,
     describe_function_runtime_binding,
+    runtime_dimension_arguments,
 )
 from flagmega.abi.programs.contracts import KERNEL_PROGRAM_FUNCTION_SCHEMA as KERNEL_PROGRAM_FUNCTION_SCHEMA
 from flagmega.codegen.triton.layout.physical_access import emit_triton_scalar_type
@@ -288,8 +289,9 @@ def _bind_function_program_signature(names, descriptor, indices, actuals):
         bindings.append(value)
         parameters.append(name)
         scalar = value["kind"] in {"immediate", "scalar_argument"}
+        dimension = name in runtime_dimension_arguments(descriptor["runtime_binding"]).values()
         typed.append(f"{name}: {emit_triton_scalar_type(value['dtype'])}" if scalar else name)
-        if scalar:
+        if scalar or dimension:
             scalars.append(name)
         elif value["kind"] == "pointer":
             stride = value["scope_stride_bytes"]
@@ -304,5 +306,7 @@ def _actual_bindings(module, root, definition, call, signature, callee, physical
     physical = {**physical, "call": physical.get("call", call.get("call"))}
     actuals = typed_call_bindings(module, root, signature, callee, physical,
                                   definition["function_pool_abi"])
+    actuals.update({name: dict(kind="argument", source=name)
+                    for name in runtime_dimension_arguments(callee).values() if name in signature})
     actuals.update(call["descriptor_argument_bindings"])
     return actuals

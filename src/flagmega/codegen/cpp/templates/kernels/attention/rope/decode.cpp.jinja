@@ -9,7 +9,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const rope_cosine = {{ call.cosine | cppexpr }};
     auto *const rope_sine = {{ call.sine | cppexpr }};
     auto *const rope_result = {{ call.result | cppexpr }};
-{{ entry.strided_loop("rope_offsets", call.local_capacity) }} {
+{{ entry.strided_loop("rope_offsets", call.active_elements | default(call.local_capacity)) }} {
         if (!({{ call.active | cppexpr }})) continue;
         const ftt::dim_t rope_dimension = {{ call.dimension | cppexpr }};
         float rope_value = ftt::to_float(rope_source[{{ call.source_offset | cppexpr }}]);

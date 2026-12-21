@@ -6,10 +6,15 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-    for _fm_start in tl.range(0, {{ call.capacity }}, {{ call.tile }}):
+    for _fm_start in tl.range(0, {{ call.active_elements | default(call.capacity) }}, {{ call.tile }}):
         _fm_offsets = _fm_start + tl.arange(0, {{ call.tile }})
         _fm_mask = (_fm_offsets < {{ call.capacity }}){{ entry.and_mask(call.active) }}
         _fm_source_index = tl.load({{ call.indices }} + ({{ entry.vector_offset(call.index_offset, "_fm_offsets") }}), mask=_fm_mask, other=0)
+{% if call.source_extent is defined %}
+        _fm_index_valid = (_fm_source_index >= 0) & (_fm_source_index < ({{ call.source_extent }}))
+        tl.device_assert(~_fm_mask | _fm_index_valid, "gather index outside active input")
+        _fm_mask = _fm_mask & _fm_index_valid
+{% endif %}
         _fm_value = tl.load({{ call.source }} + ({{ entry.vector_offset(call.source_offset, "_fm_offsets", "_fm_source_index") }}), mask=_fm_mask, other=0.0)
         tl.store({{ call.result }} + ({{ entry.vector_offset(call.result_offset, "_fm_offsets") }}), _fm_value, mask=_fm_mask{{ entry.and_mask(call.writer_active) }})
 

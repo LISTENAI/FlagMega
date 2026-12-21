@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
+from flagmega.abi.states.ragged import query_ranges, validate_slot_batch
 from flagmega.abi.states.tensor_pack import pack_physical, unpack_physical
 from flagmega.errors import EvaluationError
 from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig as GatedDeltaNetStateConfig
@@ -24,8 +25,33 @@ class GatedDeltaNetState:
     recurrent: Any
     config: GatedDeltaNetStateConfig
 
+    state_slots: Any = None
+    query_start_loc: Any = None
+
+    def bind_batch(self, *, state_slots, query_start_loc) -> GatedDeltaNetState:
+        if not self.config.is_ragged:
+            raise EvaluationError("Binding GDN batches requires a ragged state configuration.")
+        state = replace(self, state_slots=state_slots, query_start_loc=query_start_loc)
+        state.validate()
+        return state
+
+    def tensor_fields(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name, _ in self.config.ref_type.fields}
+
+    def sequence_ranges(self, tokens):
+        self.validate()
+        ranges = query_ranges(self.query_start_loc, self.state_slots.numel(), tokens)
+        return tuple(zip(self.state_slots.tolist(), ranges, strict=True))
+
+    def slot_view(self, slot: int):
+        if not self.config.is_ragged or type(slot) is not int or not 0 <= slot < self.config.max_state_slots:
+            raise EvaluationError("GDN slot is outside the state pool.")
+        config = replace(self.config, max_state_slots=None, max_num_seqs=None, num_seqs=None)
+        return GatedDeltaNetState(self.convolution[:, slot], self.recurrent[:, slot], config)
+
     def clone(self) -> GatedDeltaNetState:
-        return GatedDeltaNetState(self.convolution.clone(), self.recurrent.clone(), self.config)
+        return replace(self, **{name: tensor.clone() if tensor is not None else None
+                                for name, tensor in self.tensor_fields().items()})
 
     def convolution_layer(self, layer_id: int = 0):
         self._validate_layer(layer_id)
@@ -87,20 +113,28 @@ class GatedDeltaNetState:
                 f"Packed GDN recurrent state must be F32{expected_recurrent}, got "
                 f"{self.recurrent.dtype}{tuple(self.recurrent.shape)}.")
 
+        if self.config.is_ragged:
+            if (self.convolution.device != self.recurrent.device
+                    or not self.convolution.is_contiguous() or not self.recurrent.is_contiguous()):
+                raise EvaluationError("GDN state pools must be contiguous on the same device.")
+            validate_slot_batch(self, self.convolution)
+
     def _validate_layer(self, layer_id: int) -> None:
+        if self.config.is_ragged:
+            raise EvaluationError("Access a ragged GDN layer through its state slot.")
         self.validate()
         if isinstance(layer_id, bool) or layer_id < 0 or layer_id >= self.config.num_layers:
             raise EvaluationError(f"GDN layer id {layer_id!r} is outside [0, {self.config.num_layers}).")
 
     def __flagmega_ref_slice__(self, index: int, length: int = 1):
-        self._validate_layer(index)
-        if length <= 0 or index + length > self.config.num_layers:
+        self.validate()
+        if type(index) is not int or index < 0 or length <= 0 or index + length > self.config.num_layers:
             raise EvaluationError("GDN reference slice is outside the layer extent.")
         if any(layout[0] != GatedDeltaNetStateDimKind.NUM_LAYERS
                for layout in (self.config.convolution_layout, self.config.recurrent_layout)):
             raise EvaluationError("GDN reference slicing requires a leading layer axis.")
-        return GatedDeltaNetState(self.convolution[index:index + length], self.recurrent[index:index + length],
-                                  replace(self.config, num_layers=length))
+        return replace(self, convolution=self.convolution[index:index + length],
+                       recurrent=self.recurrent[index:index + length], config=replace(self.config, num_layers=length))
 
 
 def create_gdn_state(config, *, device: str = "cpu", activation_dtype=None) -> GatedDeltaNetState:

@@ -149,16 +149,29 @@ FTT_GLOBAL void {{ symbol }}(
 
 
 {% if not (cpp_program_entry | default(false)) %}
+{% set dimensions = native_runtime_dimensions | default(()) %}
+{% set pointer_count = (signature_arguments | length) - (dimensions | length) %}
+{% macro bind_runtime_dimensions() -%}
+    if (runtime_dims == nullptr) return -1;
+{% for arg in dimensions %}
+    if (runtime_dims[{{ loop.index0 }}] < {{ arg.runtime_dim_bounds[0] }} ||
+        runtime_dims[{{ loop.index0 }}] > {{ arg.runtime_dim_bounds[1] }}) return -1;
+    int32_t {{ arg.name }} = static_cast<int32_t>(runtime_dims[{{ loop.index0 }}]);
+{% endfor %}
+{%- endmacro %}
 // Host launch shim.  `arguments` is the artifact's runtime-binding signature
 // in order (external buffers, then memory pools), each entry a device address
 // the Python runtime obtained from `tensor.data_ptr()`.
 {% if platform == "nvidia" %}
 {% include "entrypoints/platforms/nvidia/_launch.cpp.jinja" %}
 {% else %}
-extern "C" int flagmega_launch(void **arguments, void *stream) {
+extern "C" int flagmega_launch{{ "_dynamic" if dimensions else "" }}(void **arguments, void *stream{{ ", const int64_t *runtime_dims" if dimensions else "" }}) {
     if (arguments == nullptr) {
         return -1;
     }
+{% if dimensions %}
+{{ bind_runtime_dimensions() }}
+{% endif %}
 {% if distributed_entry %}
     int device = 0;
     cudaError_t status = cudaGetDevice(&device);
@@ -174,14 +187,18 @@ extern "C" int flagmega_launch(void **arguments, void *stream) {
     {{ symbol }}<<<dim3({{ grid[0] }}, {{ grid[1] }}, {{ grid[2] }}),
         dim3({{ block_threads }}), 0, (cudaStream_t)stream>>>(
 {% for argument in signature_arguments %}
+{% if loop.index0 < pointer_count %}
         reinterpret_cast<{{ argument_types[argument].type }} *>(arguments[{{ loop.index0 }}]){{ "," if not loop.last }}
+{% else %}
+        {{ argument }}{{ "," if not loop.last }}
+{% endif %}
 {% endfor %}
     );
     return (int)cudaGetLastError();
 }
 {% endif %}
 
-extern "C" int flagmega_argument_count() { return {{ signature_arguments | length }}; }
+extern "C" int flagmega_argument_count() { return {{ pointer_count }}; }
 
 extern "C" int flagmega_abi_version() { return FLAGMEGA_CPP_ABI_VERSION; }
 

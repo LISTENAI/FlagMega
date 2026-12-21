@@ -5,8 +5,20 @@ import hashlib
 from copy import deepcopy
 from dataclasses import replace
 
-from flagmega.abi.native.program_abi import C_TYPES, PROGRAM_SCHEMA, SCALAR_TAGS, ArgTag, canonical_json, identity
+from flagmega.abi.native.program_abi import (
+    C_TYPES,
+    PROGRAM_SCHEMA,
+    SCALAR_TAGS,
+    ArgTag,
+    canonical_json,
+    external_span_expression,
+    identity,
+    runtime_dimension_formal,
+)
+from flagmega.abi.package.dim_format import emit_cpp_dimension
+from flagmega.abi.package.runtime_binding import runtime_dimension_arguments
 from flagmega.errors import CodegenError
+from flagmega.ir.types.dim_expr import Dimension, dim
 
 
 def _events(values):
@@ -194,34 +206,14 @@ def _project_native_program_entry(
     if ordinary:
         context.update(launch_scratch=None, grid_barrier_counter_slots=0, grid_barrier_group_bases={},
                        grid_barrier_axis_groups=[])
-    owner = program.get('owning_function')
-    bounds = {}
-    if owner is not None or not program.get('scoped_entry_arguments'):
-        runtime = describe_function_runtime_binding(module, function_name=owner or module.entry)
-        for arg in runtime["arguments"]:
-            buffer = buffer_plan.buffer_map[arg["buffer"]]
-            if buffer.storage != "scalar":
-                bounds[arg["name"]] = dict(
-                    min_nbytes=buffer.mem_span.size.fixed_value,
-                    alignment=max(buffer.dtype.itemsize, buffer_plan.proven_buffer_alignments[buffer.id]),
-                )
-        for pool in runtime["pools"]:
-            b = next((b for n, b in zip(names, bindings, strict=True) if n == pool["name"]), {})
-            stride = b.get("scope_stride_bytes", 0)
-            bounds[pool["name"]] = dict(
-                min_nbytes=(
-                    stride * (pool.get("scope_count", 1) - 1) + pool.get("scope_nbytes", pool["nbytes"])
-                )
-                if stride
-                else pool["nbytes"],
-                alignment=buffer_plan.function_map[owner or module.entry]
-                .memory_pool_map[pool["storage"]]
-                .alignment
-                if pool["storage"] in buffer_plan.function_map[owner or module.entry].memory_pool_map
-                else buffer_plan.memory_space_map[pool["storage"]].granularity,
-            )
+    bounds = _native_pointer_bounds(program, module, buffer_plan, names, bindings, describe_function_runtime_binding)
     signature = []
+    root_runtime = descriptor["runtime_binding"]
+    root_dimensions = {name: sym for sym, name in runtime_dimension_arguments(root_runtime).items()}
     for name in names:
+        if name in root_dimensions:
+            signature.append(runtime_dimension_formal(name, root_runtime["dim_bounds"][root_dimensions[name]]))
+            continue
         info = context["argument_types"][name]
         tag = (
             ArgTag.POINTER
@@ -268,9 +260,64 @@ def _project_native_program_entry(
         definition_sha256=identity(program),
         calls=launch["calls"],
     )
+    if runtime_dimension_arguments(descriptor["runtime_binding"]):
+        _project_runtime_dimensions(context, entry, signature, launch)
     context["native_signature"] = signature
     entries.append(entry)
     contexts.append(context)
+
+
+def _native_pointer_bounds(program, module, buffer_plan, names, bindings, describe_function_runtime_binding):
+    owner = program.get('owning_function')
+    bounds = {}
+    if owner is not None or not program.get('scoped_entry_arguments'):
+        runtime = describe_function_runtime_binding(module, function_name=owner or module.entry)
+        external = {edge["name"]: edge for edge in runtime.get("external_dim_bindings", ())}
+        for arg in runtime["arguments"]:
+            buffer = buffer_plan.buffer_map[arg["buffer"]]
+            if buffer.storage != "scalar":
+                edge = external.get(arg["name"])
+                span = external_span_expression(edge, buffer.dtype.itemsize) if edge is not None else None
+                bounds[arg["name"]] = {
+                    "alignment": max(buffer.dtype.itemsize, buffer_plan.proven_buffer_alignments[buffer.id]),
+                    **({"min_nbytes": buffer.mem_span.size.fixed_value} if span is None else
+                       {"min_nbytes_expression": span}),
+                }
+        for pool in runtime["pools"]:
+            b = next((b for n, b in zip(names, bindings, strict=True) if n == pool["name"]), {})
+            stride = b.get("scope_stride_bytes", 0)
+            bounds[pool["name"]] = dict(
+                min_nbytes=(
+                    stride * (pool.get("scope_count", 1) - 1) + pool.get("scope_nbytes", pool["nbytes"])
+                )
+                if stride
+                else pool["nbytes"],
+                alignment=buffer_plan.function_map[owner or module.entry]
+                .memory_pool_map[pool["storage"]]
+                .alignment
+                if pool["storage"] in buffer_plan.function_map[owner or module.entry].memory_pool_map
+                else buffer_plan.memory_space_map[pool["storage"]].granularity,
+            )
+    return bounds
+
+
+def _project_runtime_dimensions(context, entry, signature, launch):
+    names = {
+        formal["name"].removeprefix("dim_"): f"host_{formal['name']}"
+        for formal in signature if "runtime_dim_bounds" in formal
+    }
+    if (grid := launch.get("dynamic_grid_expressions")) is not None:
+        if entry["program_kind"] != "ordinary":
+            raise CodegenError("Native dynamic task recipes require ordinary launches.")
+        entry["dynamic_grid_expressions"] = grid
+        context["host_grid"] = [
+            emit_cpp_dimension(Dimension.from_data(axis) if isinstance(axis, dict) else dim(axis), symbols=names)
+            for axis in grid
+        ]
+    context["native_span_expressions"] = {
+        formal["name"]: emit_cpp_dimension(Dimension.from_data(formal["min_nbytes_expression"]), symbols=names)
+        for formal in signature if "min_nbytes_expression" in formal
+    }
 
 
 def _render_device_programs(descriptor):
@@ -335,6 +382,8 @@ def render_program_package(descriptor, renderer_version):
         context["native_counter_epoch_manifest_literal"] = canonical_json(
             canonical_json(descriptor["cpp_counter_epoch_plan"])
         )
+    if runtime_dimension_arguments(descriptor["runtime_binding"]):
+        result.extend(["#include <algorithm>", "#include <cstdlib>"])
     result += includes + parts
     result.append(registry.render('entrypoints/program_launch.cpp.jinja', context))
     return '\n'.join(result)+'\n'

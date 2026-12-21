@@ -1,0 +1,275 @@
+# flagmega-kernel: dsa_paged_attention/sm120_paged_flash platform=nvidia architecture=sm120
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "dsa_paged_attention" and call.variant == "sm120_paged_flash" %}
+{% if call.flash_phase | default("core") == "union" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    base = tl.load({{ call.position }}).to(tl.int32)
+    end = base + {{ call.tokens }}
+    tile = tl.program_id(0)
+    q0 = tile * 4
+    if q0 >= {{ call.tokens }}:
+        return
+    if end <= 2048:
+        d_blks = (tl.minimum(end, base + q0 + 4) + 3) // 4
+        b_idx = tl.arange(0, 512)
+        b_ok = b_idx < d_blks
+        tl.store({{ call.union_blocks }} + tile * 2048 + b_idx, b_idx, mask=b_ok)
+        tl.store({{ call.union_masks }} + tile * 2048 + b_idx, tl.full((512,), 15, tl.uint8), mask=b_ok)
+        tl.store({{ call.union_counts }} + tile, d_blks)
+        return
+    smem = tle.gpu.alloc((4096,), tl.int32, nv_mma_shared_layout=False)
+    smem_ptr = tle.gpu.local_ptr(smem, (0,))
+    lane = tl.arange(0, 512)
+    w_idx = tl.arange(0, 4096)
+    v1 = q0 + 1 < {{ call.tokens }}
+    v2 = q0 + 2 < {{ call.tokens }}
+    v3 = q0 + 3 < {{ call.tokens }}
+    t0 = tl.load({{ call.topk }} + q0 * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
+    t1 = tl.load({{ call.topk }} + tl.minimum(q0 + 1, {{ call.tokens }} - 1) * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
+    t2 = tl.load({{ call.topk }} + tl.minimum(q0 + 2, {{ call.tokens }} - 1) * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
+    t3 = tl.load({{ call.topk }} + tl.minimum(q0 + 3, {{ call.tokens }} - 1) * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
+    g0 = tl.where(t0 >= 0, t0 // 4, -1)
+    g1 = tl.where(v1 & (t1 >= 0), t1 // 4, -1)
+    g2 = tl.where(v2 & (t2 >= 0), t2 // 4, -1)
+    g3 = tl.where(v3 & (t3 >= 0), t3 // 4, -1)
+    gt0 = (base + q0) // 4
+    gt1 = tl.where(v1, (base + q0 + 1) // 4, -1)
+    gt2 = tl.where(v2, (base + q0 + 2) // 4, -1)
+    gt3 = tl.where(v3, (base + q0 + 3) // 4, -1)
+    total = tl.zeros((), tl.int32)
+    max_g = (end + 3) // 4
+    for win_start in range(0, max_g, 4096):
+        tl.store(smem_ptr + w_idx, 0)
+        tl.debug_barrier()
+        rel0 = g0 - win_start
+        tl.atomic_or(smem_ptr + rel0, 1, mask=(rel0 >= 0) & (rel0 < 4096))
+        rel1 = g1 - win_start
+        tl.atomic_or(smem_ptr + rel1, 2, mask=(rel1 >= 0) & (rel1 < 4096))
+        rel2 = g2 - win_start
+        tl.atomic_or(smem_ptr + rel2, 4, mask=(rel2 >= 0) & (rel2 < 4096))
+        rel3 = g3 - win_start
+        tl.atomic_or(smem_ptr + rel3, 8, mask=(rel3 >= 0) & (rel3 < 4096))
+        if (gt0 >= win_start) & (gt0 < win_start + 4096):
+            tl.atomic_or(smem_ptr + (gt0 - win_start), 1)
+        if (gt1 >= win_start) & (gt1 < win_start + 4096):
+            tl.atomic_or(smem_ptr + (gt1 - win_start), 2)
+        if (gt2 >= win_start) & (gt2 < win_start + 4096):
+            tl.atomic_or(smem_ptr + (gt2 - win_start), 4)
+        if (gt3 >= win_start) & (gt3 < win_start + 4096):
+            tl.atomic_or(smem_ptr + (gt3 - win_start), 8)
+        tl.debug_barrier()
+        m = tl.load(smem_ptr + w_idx)
+        live = m != 0
+        cnt = tl.sum(live.to(tl.int32), axis=0)
+        if cnt > 0:
+            pos = total + tl.cumsum(live.to(tl.int32), axis=0) - 1
+            keep_pos = live & (pos < 2048)
+            tl.store({{ call.union_blocks }} + tile * 2048 + pos, win_start + w_idx, mask=keep_pos)
+            tl.store({{ call.union_masks }} + tile * 2048 + pos, m.to(tl.uint8), mask=keep_pos)
+            total = tl.minimum(total + cnt, 2048)
+        tl.debug_barrier()
+    tl.store({{ call.union_counts }} + tile, total)
+{% else %}
+@triton.jit
+def {{ call.symbol }}__cache(cache, table, layer, head, positions, d, valid):
+    page = tl.load(table + positions // {{ call.block_size }}, valid, 0).to(tl.int64)
+    tok_in_pg = (positions % {{ call.block_size }}).to(tl.int64)
+    plane_base = page * {{ call.cache_strides[0] }} + layer * {{ call.cache_strides[1] }}
+{% if call.kv_quant == "int8_g64" %}
+    row_off = tok_in_pg * {{ call.cache_strides[3] }} + head * {{ call.cache_strides[4] }}
+    sc_idx = tl.arange(0, 4)
+    sc_row = (tok_in_pg * 2 + head) * 4
+    k_codes = tl.load(cache + (plane_base + row_off)[:, None] + d[None, :], valid[:, None], 0).to(tl.int8, bitcast=True)
+    k_sc = tl.load((cache + plane_base[:, None] + {{ call.scales_offset }}).to(tl.pointer_type(tl.float16)) + sc_row[:, None] + sc_idx[None, :], valid[:, None], 0.0).to(tl.bfloat16)
+    key = (k_codes.reshape(64, 4, 64).to(tl.bfloat16) * k_sc[:, :, None]).reshape(64, 256)
+    v_plane = plane_base + {{ call.cache_strides[2] }}
+    v_codes = tl.load(cache + (v_plane + row_off)[:, None] + d[None, :], valid[:, None], 0).to(tl.int8, bitcast=True)
+    v_sc = tl.load((cache + v_plane[:, None] + {{ call.scales_offset }}).to(tl.pointer_type(tl.float16)) + sc_row[:, None] + sc_idx[None, :], valid[:, None], 0.0).to(tl.bfloat16)
+    value = (v_codes.reshape(64, 4, 64).to(tl.bfloat16) * v_sc[:, :, None]).reshape(64, 256)
+    return key, value
+{% else %}
+    offset = plane_base + tok_in_pg * {{ call.cache_strides[3] }} + head * {{ call.cache_strides[4] }}
+    address = cache + offset[:, None] + d[None, :] * {{ call.cache_dim_stride }}
+    key = tl.load(address, valid[:, None], 0)
+    value = tl.load(address + {{ call.cache_strides[2] }}, valid[:, None], 0)
+    return key, value
+{% endif %}
+
+
+@triton.jit
+def {{ call.symbol }}__store(result, gate, row, head, d, output, live):
+    gate_offset = row * {{ call.gate_strides[0] }} + head * {{ call.gate_strides[1] }} + d * {{ call.gate_strides[2] }}
+    gate_value = tl.load(gate + gate_offset, live, 0).to(tl.float32)
+    result_offset = row * {{ call.result_strides[0] }} + head * {{ call.result_strides[1] }} + d * {{ call.result_strides[2] }}
+    tl.store(result + result_offset, output * tl.sigmoid(gate_value), live)
+
+
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    pid = tl.program_id(0)
+    d = tl.max_contiguous(tl.arange(0, 256), 16)
+    base = tl.load({{ call.position }}).to(tl.int32)
+    end = base + {{ call.tokens }}
+    layer = {{ call.layer }}
+{% if call.has_union_sparse | default(false) %}
+    tile = pid // 2
+    kv_head = pid % 2
+    q0 = tile * 4
+    if q0 >= {{ call.tokens }}:
+        return
+    row32 = tl.arange(0, 32)
+    q_local = row32 // 8
+    q_causal = base + tl.minimum(q0 + q_local, {{ call.tokens }} - 1)
+    q_bit = (1 << q_local).to(tl.uint8)
+    m_i = tl.full((32,), -float("inf"), tl.float32)
+    l_i = tl.zeros((32,), tl.float32)
+    acc = tl.zeros((32, 256), tl.float32)
+    q_tile = (tl.load(
+        {{ call.query }} + (q0 + q_local[:, None]) * {{ call.query_strides[0] }}
+        + (kv_head * 8 + row32[:, None] % 8) * {{ call.query_strides[1] }} + d[None, :] * {{ call.query_strides[2] }},
+        ((q0 + q_local) < {{ call.tokens }})[:, None], 0.0,
+    ).to(tl.float32) * {{ call.scale_log2 }}).to(tl.bfloat16)
+    ucnt = tl.load({{ call.union_counts }} + tile)
+    g_off = tl.arange(0, 16)
+    sub = tl.arange(0, 4)
+    for u_start in tl.range(0, ucnt, 16, num_stages=1):
+        u_pos = u_start + g_off
+        u_valid = u_pos < ucnt
+        blk_ids = tl.load({{ call.union_blocks }} + tile * 2048 + u_pos, u_valid, 0)
+        blk_mask = tl.load({{ call.union_masks }} + tile * 2048 + u_pos, u_valid, 0)
+        tok_pos = (blk_ids[:, None] * 4 + sub[None, :]).reshape(64)
+        tok_valid = tl.broadcast_to(u_valid[:, None], (16, 4)).reshape(64) & (tok_pos < end)
+        tok_mask8 = tl.broadcast_to(blk_mask[:, None], (16, 4)).reshape(64)
+        keep = tok_valid[None, :] & ((tok_mask8[None, :] & q_bit[:, None]) != 0) & (tok_pos[None, :] <= q_causal[:, None])
+        key, value = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer, kv_head, tok_pos, d, tok_valid)
+        scores = tl.dot(q_tile, tl.trans(key), out_dtype=tl.float32)
+        scores = tl.where(keep, scores, -float("inf"))
+        m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+        safe_m = tl.where(m_new == -float("inf"), 0.0, m_new)
+        corr = tl.exp2(m_i - safe_m)
+        p = tl.where(keep, tl.exp2(scores - safe_m[:, None]), 0.0)
+        l_i = l_i * corr + tl.sum(p, axis=1)
+        acc = tl.dot(p.to(tl.bfloat16), value, acc * corr[:, None], out_dtype=tl.float32)
+        m_i = m_new
+    out_q = q0 + row32 // 8
+    out_h = kv_head * 8 + row32 % 8
+    {{ call.symbol }}__store({{ call.result }}, {{ call.gate }}, out_q[:, None], out_h[:, None], d[None, :],
+                            acc / tl.where(l_i > 0, l_i, 1.0)[:, None], (out_q < {{ call.tokens }})[:, None])
+{% else %}
+    if end <= 2048:
+        head = pid % 16
+        start = pid // 16 * 64
+        if start >= {{ call.tokens }}:
+            return
+        kv_head = head // 8
+        token = start + tl.arange(0, 64)
+        live = token < {{ call.tokens }}
+        last = base + tl.minimum(token, {{ call.tokens }} - 1)
+        q_offset = token[:, None] * {{ call.query_strides[0] }} + head * {{ call.query_strides[1] }} + d[None, :] * {{ call.query_strides[2] }}
+        query_tile = tl.load({{ call.query }} + q_offset, live[:, None], 0).to(tl.bfloat16)
+        maximum = tl.full((64,), -float("inf"), tl.float32)
+        denominator = tl.zeros((64,), tl.float32)
+        output = tl.zeros((64, 256), tl.float32)
+        for offset in range(0, tl.minimum(end, base + start + 64), 64):
+            key_position = offset + tl.arange(0, 64)
+            key, value = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer,
+                                                kv_head, key_position, d, key_position < end)
+            score = tl.dot(query_tile, tl.trans(key)) * {{ call.scale }}
+            score = tl.where(key_position[None, :] <= last[:, None], score, -float("inf"))
+            updated = tl.maximum(maximum, tl.max(score, 1))
+            correction = tl.exp(maximum - updated)
+            probability = tl.exp(score - updated[:, None])
+            denominator = denominator * correction + tl.sum(probability, 1)
+            output = tl.dot(probability.to(tl.bfloat16), value, output * correction[:, None])
+            maximum = updated
+        {{ call.symbol }}__store({{ call.result }}, {{ call.gate }}, token[:, None], head, d[None, :],
+                                output / denominator[:, None], live[:, None])
+    else:
+        head = pid % 16
+        start = pid // 16 * 64
+        kv_head = head // 8
+        # Each query owns a different sparse list, including the unpooled tail.
+        for sparse_token in range(start, tl.minimum(start + 64, {{ call.tokens }})):
+            partials = tle.gpu.alloc((64, 64), tl.float32, nv_mma_shared_layout=False)
+            statistics = tle.gpu.alloc((2, 64), tl.float32, nv_mma_shared_layout=False)
+            partial_ptr = tle.gpu.local_ptr(partials, (0, 0))
+            stat_ptr = tle.gpu.local_ptr(statistics, (0, 0))
+            for chunk in range(4):
+                q_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 8], [1, 32], [8, 1], [1, 0])
+                split_layout: tl.constexpr = tle.gpu.SlicedEncoding(1, q_layout)
+                feature_layout: tl.constexpr = tle.gpu.SlicedEncoding(0, q_layout)
+                for split_base in range(0, 64, 16):
+                    splits = split_base + tle.gpu.set_layout(tl.arange(0, 16), split_layout)
+                    feature = tle.gpu.set_layout(tl.arange(0, 256), feature_layout)
+                    channel = chunk * 64 + tle.gpu.set_layout(tl.arange(0, 64), feature_layout)
+                    q_offset = sparse_token * {{ call.query_strides[0] }} + head * {{ call.query_strides[1] }} + feature * {{ call.query_strides[2] }}
+                    q = tl.load({{ call.query }} + q_offset).to(tl.float32)
+                    maximum = tle.gpu.set_layout(tl.full((16,), -float("inf"), tl.float32), split_layout)
+                    mass = tle.gpu.set_layout(tl.zeros((16,), tl.float32), split_layout)
+                    acc = tle.gpu.set_layout(tl.zeros((16, 64), tl.float32), q_layout)
+                    for offset in range(0, 63, 4):
+                        scores = ()
+                        values = ()
+                        new_max = maximum
+                        for lane in tl.static_range(4):
+                            slot = splits * 63 + offset + lane
+                            idx = tl.load({{ call.topk }} + sparse_token * {{ call.topk_strides[0] }}
+                                          + slot * {{ call.topk_strides[1] }},
+                                          (slot < 2051) & (offset + lane < 63), -1)
+                            valid = (idx >= 0) & (idx <= base + sparse_token)
+                            page = tl.load({{ call.table }} + idx // 256, valid, 0).to(tl.int64)
+                            address = {{ call.cache }} + (page * {{ call.cache_strides[0] }}
+                                       + layer * {{ call.cache_strides[1] }}
+                                       + idx % 256 * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }})
+                            key = tl.load(address[:, None] + feature[None, :] * {{ call.cache_dim_stride }},
+                                          valid[:, None], 0).to(tl.float32)
+                            value = tl.load(address[:, None] + {{ call.cache_strides[2] }}
+                                            + channel[None, :] * {{ call.cache_dim_stride }}, valid[:, None], 0)
+                            score = tl.sum(key * q[None, :], 1) * {{ call.scale_log2 }}
+                            score = tl.where(valid, score, -float("inf"))
+                            scores += (score,)
+                            values += (value.to(tl.float32),)
+                            new_max = tl.maximum(new_max, score)
+                        origin = tl.where(new_max == -float("inf"), 0.0, new_max)
+                        correction = tl.exp2(maximum - origin)
+                        mass *= correction
+                        acc *= correction[:, None]
+                        for lane in tl.static_range(4):
+                            weight = tl.exp2(scores[lane] - origin)
+                            mass += weight
+                            acc = tl.fma(weight[:, None], values[lane], acc)
+                        maximum = new_max
+                    tl.store(stat_ptr + splits, maximum)
+                    tl.store(stat_ptr + 64 + splits, mass)
+                    tl.store(partial_ptr + splits[:, None] * 64 + (channel[None, :] % 64), acc)
+                tl.debug_barrier()
+                merge_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 2], [1, 32], [4, 2], [1, 0])
+                merge_splits: tl.constexpr = tle.gpu.SlicedEncoding(1, merge_layout)
+                merge_dims: tl.constexpr = tle.gpu.SlicedEncoding(0, merge_layout)
+                splits = tle.gpu.set_layout(tl.arange(0, 64), merge_splits)
+                merge_d = tle.gpu.set_layout(tl.arange(0, 64), merge_dims)
+                maximum = tl.load(stat_ptr + splits)
+                acc = tl.load(partial_ptr + splits[:, None] * 64 + merge_d[None, :])
+                origin = tl.max(maximum, 0)
+                weight = tl.exp2(maximum - origin)
+                group = tl.arange(0, 4)
+                mass1 = tl.load(stat_ptr + 68 + group)
+                weight1 = tl.exp2(tl.load(stat_ptr + 4 + group) - origin)
+                mass0 = tl.load(stat_ptr + 64 + group)
+                weight0 = tl.exp2(tl.load(stat_ptr + group) - origin)
+                total = tl.fma(weight0, mass0, weight1 * mass1)
+                for i in range(2, 16):
+                    split = i * 4 + group
+                    mass = tl.load(stat_ptr + 64 + split)
+                    factor = tl.exp2(tl.load(stat_ptr + split) - origin)
+                    total = tl.fma(factor, mass, total)
+                result = tl.sum(acc * weight[:, None], 0) / tl.sum(total, 0)
+                {{ call.symbol }}__store({{ call.result }}, {{ call.gate }}, sparse_token, head, chunk * 64 + merge_d, result, True)
+                tl.debug_barrier()
+{% endif %}
+{% endif %}
+
+{% endfor %}

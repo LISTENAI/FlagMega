@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import Any
 
 from flagmega.errors import RuntimeContractError
@@ -25,6 +27,20 @@ from flagmega.runtime.states.entry_configs import (
 from flagmega.runtime.states.paged_attention import PagedAttentionState, create_paged_attention_state
 
 
+@dataclass
+class _RaggedDecodeState(PagedAttentionState):
+    positions: Any
+    logits_indices: Any
+
+    def advance(self):
+        block_size = self.config.block_size
+        self.positions.copy_(self.seq_lens)
+        safe_position = self.positions.to(dtype=_torch().int64).clamp(max=self.config.max_sequence_length - 1)
+        page = self.block_table[0].index_select(0, safe_position // block_size)
+        self.slot_mapping.copy_(page.to(dtype=_torch().int64) * block_size + safe_position % block_size)
+        self.seq_lens.add_(1)
+
+
 class PagedAttentionEntry:
     def __init__(self, artifact, manifest, ir_module, kernel, **kwargs) -> None:
         super().__init__(artifact, manifest, ir_module, kernel, **kwargs)
@@ -36,8 +52,18 @@ class PagedAttentionEntry:
 
     def create_state(self) -> PagedAttentionState:
         self._require_loaded()
-        return create_paged_attention_state(
-            self._state_config, device=self._device
+        config = self._state_config
+        state = create_paged_attention_state(config, device=self._device)
+        if not config.is_ragged:
+            return state
+        torch = _torch()
+        return _RaggedDecodeState(
+            state.kv_caches, torch.tensor([0, 1], dtype=torch.int32, device=self._device),
+            torch.zeros(1, dtype=torch.int32, device=self._device),
+            torch.zeros(1, dtype=torch.int64, device=self._device),
+            torch.arange(config.max_blocks_per_seq, dtype=torch.int32, device=self._device).reshape(1, -1),
+            config, torch.zeros(1, dtype=torch.int32, device=self._device),
+            torch.zeros(1, dtype=torch.int32, device=self._device),
         )
 
     def _validate_inputs(
@@ -60,7 +86,21 @@ class PagedAttentionEntry:
             raise RuntimeContractError(
                 "Paged-attention state does not match the final IR ABI."
             )
-        state.validate(dynamic_values=dynamic_values)
+        if isinstance(state, _RaggedDecodeState):
+            state.validate(dynamic_values=False)
+            if dynamic_values:
+                position = state.sequence_length
+                if not 0 <= position < state.config.max_sequence_length:
+                    raise RuntimeContractError("Ragged single-token entry has exhausted its page table.")
+                state._validate_page_table(position + 1)
+        else:
+            state.validate(dynamic_values=dynamic_values)
+
+    @staticmethod
+    def _advance_ragged(state, stream):
+        if isinstance(state, _RaggedDecodeState):
+            with nullcontext() if stream is None else _torch().cuda.stream(stream):
+                state.advance()
 
     def _entry_buffer_values(
         self,
@@ -86,7 +126,9 @@ class PagedAttentionEntry:
                     raise RuntimeContractError(
                         f"Entry parameter {value!r} has a non-scalar buffer tuple."
                     )
-                values[buffers[0]] = input_ids
+                name = self.ir_module.node_map[value].attrs.get("name")
+                values[buffers[0]] = (getattr(state, name) if isinstance(state, _RaggedDecodeState)
+                                      and name in {"positions", "logits_indices"} else input_ids)
         for value, buffers in function.outputs:
             value_type = self.ir_module.node_map[value].type
             if isinstance(value_type, RefType):
@@ -123,6 +165,8 @@ class PagedAttentionLayerEntry(PagedAttentionEntry):
 
     def run_cli_steps(self, step_inputs: Sequence[Any]) -> dict[str, Any]:
         state = self.create_state()
+        if isinstance(state, _RaggedDecodeState) and len(step_inputs) > state.config.max_sequence_length:
+            raise RuntimeContractError("Decode steps exceed the cache capacity.")
         output = self.create_outputs()
         self.prepare(step_inputs[0], state, output=output)
         for step_input in step_inputs:
@@ -161,6 +205,7 @@ class PagedAttentionLayerEntry(PagedAttentionEntry):
         self._validate_inputs(input_ids, state, dynamic_values=False)
         output_name, output_type = _single_tensor_output(self.ir_module)
         _validate_ir_tensor("output", output, output_type, self._device)
+        self._advance_ragged(state, stream)
         launch = self._launch_bound if capture_graph else self._launch_bound_eager
         launch(
             self._entry_buffer_values(input_ids, state, {output_name: output}),
@@ -189,6 +234,8 @@ class PagedAttentionModelEntry(PagedAttentionEntry):
 
     def run_cli_steps(self, step_inputs: Sequence[Any]) -> dict[str, Any]:
         state = self.create_state()
+        if isinstance(state, _RaggedDecodeState) and len(step_inputs) > state.config.max_sequence_length:
+            raise RuntimeContractError("Decode steps exceed the cache capacity.")
         outputs = self.create_outputs()
         logits, next_token = outputs[:2]
         hidden_args = {"hidden": outputs[2]} if len(outputs) > 2 else {}
@@ -280,6 +327,7 @@ class PagedAttentionModelEntry(PagedAttentionEntry):
                 hidden = _allocate_tensor(_torch(), h[1], self._device)
                 capture_graph = False
             output_bindings[h[0]] = hidden
+        self._advance_ragged(state, stream)
         launch = self._launch_bound if capture_graph else self._launch_bound_eager
         launch(
             self._entry_buffer_values(

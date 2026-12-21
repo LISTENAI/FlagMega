@@ -23,6 +23,8 @@ from flagmega.abi.memory.residency_contracts import (
     occupancy_barrier_abi,
 )
 from flagmega.errors import ArtifactError
+from flagmega.ir.schemas.decode_geometry import entry_token_dimension
+from flagmega.ir.types.dim_expr import DimConst
 
 
 def four_row_calls(ir_module):
@@ -55,7 +57,7 @@ def residency_contract(module, spec, target, grid, contract, v2_calls):
             if (target != 'nvidia-sm120' or declared_occupancy.get('num_warps') != 4
                     or declared_occupancy.get('num_ctas') != 1
                     or declared_occupancy.get('maxnreg') != 80
-                    or module.metadata.get('tokens_per_call') != 4
+                    or entry_token_dimension(module) != DimConst(4)
                     or recipe.get('schema') != 'flagmega.independent-linear-tiles/v1'
                     or recipe.get('tile_size') != 2
                     or recipe.get('work_size') not in (5120, 6144, 10240, 248320)):
@@ -130,7 +132,7 @@ def apply_program_compile_options(module, spec, target, options):
                         or declared.get('num_warps') != compile_warps
                         or declared.get('ptx_options') != OCCUPANCY_PTX_OPTIONS
                         or tuple(spec.get('grid', ())) != (occupancy_recipe.max_ctas, 1, 1)
-                        or module.metadata.get('tokens_per_call') != occupancy_recipe.token_rows):
+                        or getattr(entry_token_dimension(module), 'maximum', None) != occupancy_recipe.token_rows):
                     raise ArtifactError('Occupancy staging compile/launch recipe mismatch.')
                 options['ptx_options'] = OCCUPANCY_PTX_OPTIONS
             if ((declared['consumer_barrier_abi'] not in (
@@ -151,7 +153,11 @@ def apply_program_compile_options(module, spec, target, options):
                 or (declared.get('num_warps') != 4 and not occupancy_staging) or declared.get('num_ctas') != 1):
                 raise ArtifactError('Invalid consumer barrier ABI declaration.')
             allowed.add('consumer_barrier_abi')
-        if not isinstance(declared, Mapping) or set(declared) != allowed:
+        stages_only = (
+            isinstance(declared, Mapping) and set(declared) == {"num_stages"}
+            and type(declared["num_stages"]) is int and declared["num_stages"] >= 1
+        )
+        if not isinstance(declared, Mapping) or (set(declared) != allowed and not stages_only):
             raise ArtifactError('Invalid checked program compile options.')
         for key, value in declared.items():
             overrides_ptx = (

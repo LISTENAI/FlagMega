@@ -13,6 +13,7 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_storage_pointer,
 )
 from flagmega.codegen.triton.renderers.common import (
+    _active_prefix_size,
     _bounded_vector_tile,
     _buffer,
     _pointer,
@@ -140,6 +141,7 @@ def _dense_matmul_glu_call(raw) -> dict[str, object]:
     result = {
         "source": _pointer(source),
         "local_m_capacity": local_m,
+        "active_m": _active_prefix_size(result_abi, -1),
         "result_writer_active": _canonical_writer_active(result_abi),
         "round_activation": bool(raw.get("semantic_attrs", {}).get("round_activation", True)),
         "gate_clamp_max": raw.get("semantic_attrs", {}).get("gate_clamp_max"),

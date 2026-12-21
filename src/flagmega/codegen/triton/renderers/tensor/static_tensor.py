@@ -12,20 +12,46 @@ from flagmega.codegen.triton.families.static_tensor import (
     _pow2,
     task_count,
 )
+from flagmega.codegen.triton.layout.physical_access import emit_active_extent
 from flagmega.errors import CodegenError
 
 
 def compact_tensor(binding):
-    from flagmega.codegen.triton.renderers.common import _pointer, _static_shape
+    from flagmega.codegen.triton.renderers.common import _logical_dimensions, _pointer, _static_shape
 
     abi = binding["abi"]
-    shape = _static_shape(abi, "logical_shape")
+    dimensions = _logical_dimensions(abi)
+    shape = tuple(dimension.maximum for dimension in dimensions)
     strides = _static_shape(abi, "scalar_storage_strides")
     if (shape != _static_shape(abi, "local_capacity_shape")
             or any(d > 1 and stride != prod(shape[i + 1:])
                    for i, (d, stride) in enumerate(zip(shape, strides, strict=True)))):
         raise CodegenError("Static tensor primitives require contiguous, fully replicated tensors.")
     return shape, _pointer(binding)
+
+
+def _active_tensor_task_fields(family, inputs, output):
+    from flagmega.codegen.triton.renderers.common import _active_prefix_size, _logical_dimensions
+
+    abi = output["abi"]
+    shape = _logical_dimensions(abi)
+    dynamic_rows = bool(shape and not shape[0].is_fixed)
+    fields = {}
+    if family == "sequence_attention":
+        for index, field in ((1, "k"), (3, "prefix_k_len")):
+            if index < len(inputs) and not _logical_dimensions(inputs[index]["abi"])[0].is_fixed:
+                fields[field] = emit_active_extent(inputs[index]["abi"], 0)
+    if not dynamic_rows:
+        return fields
+    fields["size"] = _active_prefix_size(abi, None)
+    if family in ("block_scaled_fp4_matmul", "dense_projection"):
+        rows = emit_active_extent(abi, 0)
+        columns = _ceil(shape[-1].fixed_value, 32)
+        fields.update(m=rows, active_tasks=f"((({rows}) + 15) // 16) * {columns}")
+    elif family in ("row_normalize", "sequence_attention"):
+        rows = _active_prefix_size(abi, -1)
+        fields.update(rows=rows, active_tasks=rows)
+    return fields
 
 
 def static_tensor_call(raw):
@@ -139,6 +165,7 @@ def static_tensor_call(raw):
                          else out[-1] * params.get("rows_per_cta", 1))
     else:
         tile_elements = params.get("elements_per_cta", 128)
+    fields.update(_active_tensor_task_fields(family, inputs, outputs[0]))
     return _partition(fields, tile_elements)
 
 

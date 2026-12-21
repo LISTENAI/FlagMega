@@ -26,7 +26,7 @@ class Sm120Capability(Sm90Capability):
     # The target declares its source-level option ABI for offline compilation.
     # Runtime preparation checks the installed NVIDIA compiler separately.
     supported_program_compile_options: ClassVar[frozenset[str]] = (
-        Sm90Capability.supported_program_compile_options | {"enable_static_shared"}
+        Sm90Capability.supported_program_compile_options | {"enable_static_shared", "num_stages"}
     )
     schema: ClassVar[str] = "flagmega.nvidia-sm120-capability/v1"
     compute_capability: tuple[int, int] = (12, 0)
@@ -85,8 +85,20 @@ class NvidiaSm120Target(PyFttTarget):
             if selection is not None:
                 policies = {**policies, "tir_selection_policy": selection}
         self.ordinary_decode = ordinary if ordinary_decode is None else ordinary_decode
+        sb = module_profile.metadata_flags.get("shape_bucket", {}) if module_profile is not None else {}
+        binding = module_profile.metadata_flags.get("shape_bucket_binding", {}) if module_profile is not None else {}
+        is_prefill_bucket = (
+            str(sb.get("bucket") or "").startswith("prefill")
+            or binding.get("is_static_point") is False
+        )
+        self.symbolic_prefill = (
+            module_profile is not None
+            and active_options.placements == (Placement((1,), "x", "b"),)
+            and policies.get("codegen_backend") in (None, "triton")
+            and is_prefill_bucket
+        )
         self.fp32_residual_fusions = (
-            self.ordinary_decode and module_profile is not None
+            (self.ordinary_decode or self.symbolic_prefill) and module_profile is not None
             and module_profile.metadata_flags.get("fp32_residual_fusions") is True
         )
         self.enable_iq4_q8_preparation = preparation if enable_iq4_q8_preparation is None else enable_iq4_q8_preparation
@@ -114,7 +126,7 @@ class NvidiaSm120Target(PyFttTarget):
         metadata = profile.metadata_flags
         share_preparation = metadata.get("iq4_q8_share_same_source") is True
         shared_insertion = metadata.get("iq4_q8_insertion", {}).get("sharing") == "same-source"
-        ordinary = not profile.has_kernel_program_partition and supports_sm120_ordinary_decode(metadata)
+        ordinary = not profile.has_kernel_program_partition and supports_sm120_ordinary_decode(profile.module)
         has_gdn_fused = "nn.gdn_fused_q8" in profile.ops
         has_gqa = "nn.gqa_decode_attn" in profile.ops
         has_fused_norm = not profile.ops.isdisjoint(FUSED_OPS)
@@ -137,9 +149,11 @@ class NvidiaSm120Target(PyFttTarget):
 
         if self.fp32_residual_fusions:
             registry.add("FormHyperInject", "form-hyper-inject")
-            registry.add("FormDsaAttention", "form-dsa-attention")
+            if not self.symbolic_prefill:
+                registry.add("FormDsaAttention", "form-dsa-attention")
             registry.add("FormHcPre", "form-hc-pre")
-            registry.add("FuseSharedExpertAndInject", "fuse-shared-expert-and-inject")
+            if not self.symbolic_prefill:
+                registry.add("FuseSharedExpertAndInject", "fuse-shared-expert-and-inject")
 
     def form_dsa_attention(self, module):
         from flagmega.passes.graph.attention.form_dsa_attention import form_dsa_attention_blocks
@@ -147,7 +161,7 @@ class NvidiaSm120Target(PyFttTarget):
         return form_dsa_attention_blocks(module) if self.fp32_residual_fusions else module
 
     def lower_to_tir(self, module):
-        if module.metadata.get("sm120_bf16_residual_rounding"):
+        if module.metadata.get("sm120_bf16_residual_rounding") and not self.symbolic_prefill:
             from flagmega.ir import verify_module
 
             module = verify_module(replace(module, nodes=tuple(

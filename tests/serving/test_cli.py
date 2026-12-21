@@ -1,9 +1,27 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
+import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
+import pytest
+
+from flagmega.serving.chat import load_tokenizer
 from flagmega.serving.chat_cli import create_parser
+
+
+def test_tokenizer_checkpoint_checks_served_layer_count(monkeypatch, tmp_path):
+    tokenizer = SimpleNamespace(eos_token_id=3)
+    auto = SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer)
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=auto))
+    backend = SimpleNamespace(vocab_size=32, num_layers=8, model=object())
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"vocab_size": 32, "num_hidden_layers": 8}))
+    assert load_tokenizer(tmp_path, backend) == (tokenizer, (3,))
+    config.write_text(json.dumps({"vocab_size": 32, "num_hidden_layers": 9}))
+    with pytest.raises(ValueError, match="complete checkpoint"):
+        load_tokenizer(tmp_path, backend)
 
 
 def test_cli_options_and_help_do_not_import_vllm():
@@ -48,7 +66,6 @@ def test_interactive_multiline_stats_reset_and_metrics_file(backend, monkeypatch
     output = tmp_path / "session.jsonl"
     assert chat_cli.main(["--artifact", "unused", "--checkpoint", "unused", "-n", "2", "--metrics-file",
                           str(output)]) == 0
-    import json
     records = [json.loads(line) for line in output.read_text().splitlines()]
     assert [row["event"] for row in records] == ["load", "generation", "generation"]
     assert records[-1]["cached_tokens"] == 0

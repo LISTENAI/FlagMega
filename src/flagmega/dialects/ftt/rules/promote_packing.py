@@ -152,6 +152,10 @@ class FttPackingPolicy:
                     ))
                 continue
             if node.op == "nn.qkv_parallel_linear":
+                # The fused RHS materializes an owner-local weight per block.
+                # Keep the independent projections for buckets sharing one byte layout.
+                if module.metadata.get("pinned_readonly"):
+                    continue
                 parameters = self._qkv_k_major_parameters(node, module)
                 if (
                     parameters is None
