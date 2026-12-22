@@ -213,10 +213,70 @@ class MultiBucketCallGraphRuntime(RuntimeModule):
             }
         return plans
 
-    def _workspace_pool_views(self, bucket_id: str, slab):
+    def _workspace_nbytes_for(self, bucket_id: str, tokens: int | None = None) -> int:
+        desc = self._descriptors[bucket_id]
+        if tokens is None:
+            return int(desc["workspace_nbytes"])
+        end = 0
+        for layout in desc["workspace_pools"].values():
+            affine = layout.get("affine")
+            if affine is not None and affine.get("symbol") == "tokens":
+                need = min(
+                    int(layout["nbytes"]),
+                    int(affine["fixed_bytes"]) + int(affine["linear_bytes"]) * int(tokens),
+                )
+            else:
+                need = int(layout["nbytes"])
+            end = max(end, int(layout["offset"]) + need)
+        return end
+
+    def _dynamic_prefill_borrow_plan(self, bucket_id: str, tokens: int) -> dict[str, int]:
+        max_plan = self._prefill_borrow_plans[bucket_id]
+        bank = self._runtimes["decode"]._expert_bank
+        slot_bytes = bank.nvfp4.slot_bytes if bank is not None and bank.nvfp4 is not None else 0
+        has_cold = max_plan["cold_nbytes"] > 0 and slot_bytes > 0
+        ws_nbytes = self._workspace_nbytes_for(bucket_id, tokens)
+        ws_aligned = -(-ws_nbytes // 256) * 256
+        if has_cold:
+            if tokens <= 512:
+                want_banks, want_slots = 2, 8
+            elif tokens <= 1024:
+                want_banks, want_slots = 2, 16
+            elif tokens <= 2048:
+                want_banks, want_slots = 4, 16
+            else:
+                want_banks, want_slots = 4, 32
+            cold_banks = min(want_banks, max_plan["cold_banks"])
+            cold_slots = min(want_slots, max_plan["cold_slots"])
+            cold_nbytes = cold_banks * cold_slots * slot_bytes
+        else:
+            cold_banks = cold_slots = cold_nbytes = 0
+        cold_offset = ws_aligned
+        staging_offset = -(-(cold_offset + cold_nbytes) // 256) * 256
+        staging_nbytes = 2 * self._prefill_staging_slot_nbytes(tokens)
+        return {
+            "ws_nbytes": ws_nbytes,
+            "cold_offset": cold_offset,
+            "cold_nbytes": cold_nbytes,
+            "cold_banks": cold_banks,
+            "cold_slots": cold_slots,
+            "staging_offset": staging_offset,
+            "staging_nbytes": staging_nbytes,
+            "total_bytes": staging_offset + staging_nbytes,
+        }
+
+    def _workspace_pool_views(self, bucket_id: str, slab, *, tokens: int | None = None):
         views = {}
         for name, layout in self._descriptors[bucket_id]["workspace_pools"].items():
-            view = slab.narrow(0, layout["offset"], layout["nbytes"])
+            affine = layout.get("affine")
+            if tokens is not None and affine is not None and affine.get("symbol") == "tokens":
+                nbytes = min(
+                    int(layout["nbytes"]),
+                    int(affine["fixed_bytes"]) + int(affine["linear_bytes"]) * int(tokens),
+                )
+            else:
+                nbytes = int(layout["nbytes"])
+            view = slab.narrow(0, layout["offset"], nbytes)
             if view.data_ptr() % layout["alignment"]:
                 raise RuntimeContractError(f"Workspace pool {name!r} has an unaligned device base.")
             views[name] = view
@@ -422,25 +482,38 @@ class HostStagedMultiBucketRuntime(MultiBucketCallGraphRuntime):
                 raise RuntimeContractError("Host prefill requires a nonempty vector of valid token IDs.")
             if state.length + tokens.numel() > self._decode._capacity:
                 raise RuntimeContractError("Host prefill exceeds artifact cache capacity.")
-            # Reserve a small decode margin so exact power-of-2 prefills (e.g. 64K) do not
-            # immediately trigger KV reallocation and CUDA graph recapture on decode step 0.
-            kv_target = min(self._decode._capacity, state.length + tokens.numel() + 128)
-            self._decode.ensure_kv_capacity(state, kv_target)
+            self._decode.ensure_kv_capacity(state, state.length + tokens.numel())
             chunks = list(tokens.to(dtype=torch.int64).split(self.max_prefill_tokens))
             peak_chunk = max(chunk.numel() for chunk in chunks)
             tail_borrow = getattr(self._decode, "_tail_borrow", None) if self._borrowed_prefill_workspace else None
             staging_slab = None
             if tail_borrow is not None and peak_chunk >= 2:
                 peak_bucket = self.select_bucket({"tokens": peak_chunk})
-                peak_plan = self._prefill_borrow_plans[peak_bucket]
+                peak_plan = self._dynamic_prefill_borrow_plan(peak_bucket, peak_chunk)
                 borrowed = tail_borrow.borrow_workspace(peak_plan["total_bytes"])
                 for bucket_id in self._prefill_bucket_ids:
-                    if bucket_id in self._prefill_borrow_plans:
-                        b_ws = self._prefill_borrow_plans[bucket_id]["ws_nbytes"]
-                        if b_ws <= borrowed.numel():
-                            self.bucket_runtime(bucket_id)._pool_values.update(
-                                self._workspace_pool_views(bucket_id, borrowed.narrow(0, 0, b_ws))
+                    if bucket_id not in self._prefill_borrow_plans:
+                        continue
+                    rt = self.bucket_runtime(bucket_id)
+                    b_cap = int(self._descriptors[bucket_id]["ranges"]["tokens"][1])
+                    b_tokens = min(peak_chunk, b_cap)
+                    b_plan = (
+                        peak_plan
+                        if bucket_id == peak_bucket
+                        else self._dynamic_prefill_borrow_plan(bucket_id, b_tokens)
+                    )
+                    if b_plan["ws_nbytes"] <= borrowed.numel():
+                        rt._pool_values.update(
+                            self._workspace_pool_views(
+                                bucket_id, borrowed.narrow(0, 0, b_plan["ws_nbytes"]), tokens=b_tokens,
                             )
+                        )
+                    if b_plan["cold_nbytes"] > 0 and b_plan["cold_offset"] + b_plan["cold_nbytes"] <= borrowed.numel():
+                        rt._active_cold_staging = (
+                            borrowed.narrow(0, b_plan["cold_offset"], b_plan["cold_nbytes"]),
+                            b_plan["cold_banks"],
+                            b_plan["cold_slots"],
+                        )
                 staging_slab = borrowed.narrow(0, peak_plan["staging_offset"], peak_plan["staging_nbytes"])
             context_size = len(state.context)
             contexts = []

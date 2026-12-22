@@ -100,6 +100,8 @@ class ColdExpertPrefillStager:
                 raise RuntimeContractError("Borrowed cold staging buffer is smaller than requested bank capacity.")
             self.num_banks = int(num_banks)
             self.stage_slots = int(stage_slots)
+            self.max_banks = self.num_banks
+            self.max_stage_slots = self.stage_slots
             self.staging = tuple(
                 staging_buffer.narrow(0, bank * self.stage_slots * self.slot_bytes,
                                       self.stage_slots * self.slot_bytes)
@@ -125,6 +127,8 @@ class ColdExpertPrefillStager:
                     break
             self.num_banks = picked_banks
             self.stage_slots = picked_slots
+            self.max_banks = self.num_banks
+            self.max_stage_slots = self.stage_slots
             self.staging = torch.empty((self.num_banks, self.stage_slots * self.slot_bytes),
                                        dtype=torch.uint8, device=device).unbind()
         self.sources = mapped_bank.cold_slot_sources
@@ -144,7 +148,8 @@ class ColdExpertPrefillStager:
                                      dtype=torch.int32, device=device).unbind()
         self.allocation_ready.record(torch.cuda.current_stream(device))
         self.host_offsets = torch.empty(self.experts + 1, dtype=torch.int32, pin_memory=True)
-        self._chunks_per_layer = (self.experts + self.stage_slots - 1) // self.stage_slots
+        min_slots = min(self.stage_slots, STAGE_SLOTS)
+        self._chunks_per_layer = (self.experts + min_slots - 1) // min_slots
         self.host_maps = torch.empty((len(self.sources), self._chunks_per_layer, self.experts + self.stage_slots),
                                      dtype=torch.int32, pin_memory=True)
         self._offsets = (ctypes.c_int32 * (self.experts + 1)).from_address(self.host_offsets.data_ptr())
@@ -309,6 +314,25 @@ class ColdExpertPrefillStager:
             self._enqueue_next_lookahead(state)
         return True
 
+    def rebind_staging(self, staging_buffer, active_banks, active_slots):
+        """Rebind active bank/slot views into a dynamically sized borrowed tail slice."""
+        active_banks = int(active_banks)
+        active_slots = int(active_slots)
+        if not 1 <= active_banks <= self.max_banks or not STAGE_SLOTS <= active_slots <= self.max_stage_slots:
+            raise RuntimeContractError(
+                f"Active cold staging ({active_banks}x{active_slots}) exceeds prepared "
+                f"capacity ({self.max_banks}x{self.max_stage_slots})."
+            )
+        need_bytes = active_banks * active_slots * self.slot_bytes
+        if staging_buffer.numel() * staging_buffer.element_size() < need_bytes:
+            raise RuntimeContractError("Rebound cold staging buffer is smaller than requested capacity.")
+        self.num_banks = active_banks
+        self.stage_slots = active_slots
+        self.staging = tuple(
+            staging_buffer.narrow(0, bank * active_slots * self.slot_bytes, active_slots * self.slot_bytes)
+            for bank in range(active_banks)
+        )
+
     def end_prefill(self):
         self._lookahead = None
 
@@ -327,7 +351,10 @@ class ColdExpertPrefillStager:
                 )
             compute.wait_event(self._copied_event(bank))
             for kernel in cold[bank]:
-                launch(kernel, cold_count=cold_count)
+                if getattr(kernel, "_accepts_stage_weights", False):
+                    launch(kernel, cold_count=cold_count, stage_weights=self.staging[bank])
+                else:
+                    launch(kernel, cold_count=cold_count)
             self.cold_consumed[bank].record(compute)
             state["bank_consumed"][bank] = True
             self._enqueue_next_lookahead(state)
@@ -486,7 +513,10 @@ class ColdExpertPrefillStager:
             copied.record(copy)
             compute.wait_event(copied)
             for kernel in cold[bank]:
-                launch(kernel, cold_count=len(sources))
+                if getattr(kernel, "_accepts_stage_weights", False):
+                    launch(kernel, cold_count=len(sources), stage_weights=self.staging[bank])
+                else:
+                    launch(kernel, cold_count=len(sources))
             if admit_state is not None:
                 self._admit_chunk_experts(layer, bank, slots[self.experts:], admit_state, compute)
             self.cold_consumed[bank].record(compute)

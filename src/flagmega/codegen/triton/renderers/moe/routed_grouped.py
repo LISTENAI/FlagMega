@@ -64,7 +64,7 @@ def encode_grouped(raw, schema):
     experts = types["expert_offsets"].shape[1].fixed_value
     layer = raw["semantic_attrs"]["layer_id"]
     intermediate = raw["semantic_attrs"]["intermediate_dim"]
-    shapes = grouped_workspace_shapes(tokens.maximum, top_k.fixed_value, experts, hidden, intermediate)
+    shapes = grouped_workspace_shapes(tokens, top_k.fixed_value, experts, hidden, intermediate)
     allocations = {name: _buffer(raw, "workspaces", name) for name in shapes}
     for name, (dtype, shape) in shapes.items():
         expected = tensor_type(dtype, shape)

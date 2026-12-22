@@ -249,6 +249,9 @@ def _plan_function_memory_accesses(
                 hazards.add(f"{previous.mode.upper()}->{access.mode.upper()}")
                 start = max(previous.offset, access.offset)
                 end = min(previous.offset + previous.nbytes, access.offset + access.nbytes)
+                if end <= start:
+                    start = min(previous.offset, access.offset)
+                    end = max(previous.offset + previous.nbytes, access.offset + access.nbytes)
                 key = (access.storage, access.physical_id, start, end - start, access.mode)
                 if key in seen:
                     continue

@@ -446,15 +446,52 @@ def test_tail_borrow_controller_workspace_borrow_and_coalesced_runs():
     runs = _coalesced_shadow_runs(plan, slot_bytes)
     assert runs == [(4 * slot_bytes, 0, 6 * slot_bytes)]
 
-    ctrl = TailBorrowController(resident, offsets, DummyMapping(), slot_bytes, plan)
+    class DummyArena:
+        def __init__(self):
+            self.lendable_start = 4 * slot_bytes
+            self.granularity = slot_bytes
+            self.va_bytes = 10 * slot_bytes
+            self._mapped = [True] * 6
+            self._handles = [500 + i for i in range(6)]
+
+        @property
+        def lent_page_count(self):
+            return sum(1 for m in self._mapped if not m)
+
+        def page_byte_range(self, idx):
+            start = self.lendable_start + idx * self.granularity
+            return start, start + self.granularity
+
+        def peek_high_pages(self, count):
+            avail = [i for i in range(len(self._mapped) - 1, -1, -1) if self._mapped[i]]
+            return avail[:count]
+
+        def lend_pages(self, indices):
+            for idx in indices:
+                self._mapped[idx] = False
+            return [(idx, self._handles[idx]) for idx in indices]
+
+        def reclaim_page(self, idx, handle):
+            assert self._handles[idx] == handle
+            self._mapped[idx] = True
+
+        def lowest_lent_byte_offset(self):
+            for idx, mapped in enumerate(self._mapped):
+                if not mapped:
+                    return self.lendable_start + idx * self.granularity
+            return self.va_bytes
+
+        def close(self):
+            pass
+
+    ctrl = TailBorrowController(resident, offsets, DummyMapping(), slot_bytes, plan, vmm_arena=DummyArena())
     # Placeholder workspace and borrowed workspace share the exact same fixed data_ptr at plan[0] [4*512 .. 7*512).
     placeholder = ctrl.placeholder_workspace(3 * slot_bytes)
     assert placeholder.data_ptr() == resident.narrow(0, 4 * slot_bytes, 3 * slot_bytes).data_ptr()
 
-    # Borrow 2 KV slots from the very end [8*512 .. 10*512).
-    paged, idx = ctrl.borrow(512, 512)
-    assert paged.data_ptr() == resident.narrow(0, 8 * slot_bytes, 512).data_ptr()
-    assert idx.data_ptr() == resident.narrow(0, 9 * slot_bytes, 512).data_ptr()
+    # Borrow 2 KV pages from the very end [8*512 .. 10*512).
+    lent = ctrl.borrow_kv_pages(2)
+    assert lent == [(5, 505), (4, 504)]
     assert ctrl.active_borrowed_slots == 2
     assert offsets[1, 1, 0].item() == -1 and offsets[1, 2, 0].item() == -1
 

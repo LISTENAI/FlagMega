@@ -10,6 +10,7 @@ from math import prod
 from typing import Any
 
 from flagmega.errors import IRSchemaError, IRVerificationError
+from flagmega.ir.bufferization.physical_buffer import AffinePlacement
 
 EXPERT_BANK_SCHEMA = "flagmega.expert-bank/v1"
 I64_MAX = (1 << 63) - 1
@@ -172,11 +173,57 @@ class ExpertBank:
 
 
 @dataclass(frozen=True)
+class AffinePoolSize:
+    """Symbolic affine pool size ``fixed_bytes + linear_bytes * S`` over ``[lower_bound, upper_bound]``."""
+
+    symbol: str
+    lower_bound: int
+    upper_bound: int
+    fixed_bytes: int
+    linear_bytes: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.symbol, str) or not self.symbol.isidentifier():
+            raise IRSchemaError("AffinePoolSize requires a valid symbol identifier.")
+        for field_name in ("lower_bound", "upper_bound", "fixed_bytes", "linear_bytes"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise IRSchemaError(f"AffinePoolSize {field_name} must be a non-negative integer.")
+        if self.lower_bound >= self.upper_bound:
+            raise IRSchemaError("AffinePoolSize requires lower_bound < upper_bound.")
+        if self.linear_bytes <= 0:
+            raise IRSchemaError("AffinePoolSize requires positive linear_bytes.")
+
+    def nbytes_for(self, value: int) -> int:
+        return self.fixed_bytes + self.linear_bytes * int(value)
+
+    def to_data(self) -> dict[str, object]:
+        return {
+            "symbol": self.symbol,
+            "lower_bound": self.lower_bound,
+            "upper_bound": self.upper_bound,
+            "fixed_bytes": self.fixed_bytes,
+            "linear_bytes": self.linear_bytes,
+        }
+
+    @classmethod
+    def from_data(cls, data: Mapping[str, Any]) -> AffinePoolSize:
+        return cls(
+            symbol=str(data["symbol"]),
+            lower_bound=int(data["lower_bound"]),
+            upper_bound=int(data["upper_bound"]),
+            fixed_bytes=int(data["fixed_bytes"]),
+            linear_bytes=int(data["linear_bytes"]),
+        )
+
+
+@dataclass(frozen=True)
 class FunctionMemoryPool:
     memory_space: str
     scope_bytes: int
     alignment: int
     allocations: tuple[str, ...] = ()
+    affine: AffinePoolSize | None = None
 
     @property
     def requires_binding(self) -> bool:
@@ -198,20 +245,25 @@ class FunctionMemoryPool:
             raise IRSchemaError("Function memory-pool allocations must be unique.")
 
     def to_data(self) -> dict[str, object]:
-        return {
+        data = {
             "memory_space": self.memory_space,
             "scope_bytes": self.scope_bytes,
             "alignment": self.alignment,
             "allocations": list(self.allocations),
         }
+        if self.affine is not None:
+            data["affine"] = self.affine.to_data()
+        return data
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any]) -> FunctionMemoryPool:
+        raw_affine = data.get("affine")
         return cls(
             str(data["memory_space"]),
             int(data["scope_bytes"]),
             int(data["alignment"]),
             tuple(str(value) for value in data.get("allocations", ())),
+            affine=None if raw_affine is None else AffinePoolSize.from_data(raw_affine),
         )
 
 
@@ -221,6 +273,7 @@ class CallMemoryPoolBinding:
     allocation: str | None
     offset: int
     scope_bytes: int
+    affine: AffinePlacement | None = None
 
     def __post_init__(self) -> None:
         if not self.memory_space:
@@ -236,24 +289,29 @@ class CallMemoryPoolBinding:
             raise IRSchemaError("A non-empty call memory-pool frame requires an allocation.")
 
     def to_data(self) -> dict[str, object]:
-        return {
+        data = {
             "memory_space": self.memory_space,
             "allocation": self.allocation,
             "offset": self.offset,
             "scope_bytes": self.scope_bytes,
         }
+        if self.affine is not None:
+            data["affine"] = self.affine.to_data()
+        return data
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any]) -> CallMemoryPoolBinding:
+        raw_affine = data.get("affine")
         return cls(
             str(data["memory_space"]),
             None if data.get("allocation") is None else str(data["allocation"]),
             int(data.get("offset", 0)),
             int(data.get("scope_bytes", 0)),
+            affine=None if raw_affine is None else AffinePlacement.from_data(raw_affine),
         )
 
 
-__all__ = ["CallMemoryPoolBinding", "FunctionMemoryPool"]
+__all__ = ["AffinePoolSize", "CallMemoryPoolBinding", "FunctionMemoryPool"]
 
 
 def nvfp4_bank(layout):

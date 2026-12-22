@@ -52,6 +52,8 @@ class SharedProgramBindings:
                     raise ArtifactError(_BINDING_ERROR)
             if typed["kind"] != "immediate":
                 typed = {**typed, "source": self.indices[typed["source"]]}
+                if "linear_source" in typed:
+                    typed["linear_source"] = self.indices[typed["linear_source"]]
             if plain_package_value(actual) != typed:
                 raise ArtifactError(_BINDING_ERROR)
 

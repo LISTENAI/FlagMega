@@ -45,6 +45,12 @@ from flagmega.ir.types.distributed_storage import DistributedBufferStorageKind
 from flagmega.ir.types.distributed_type import launch_chip_count
 from flagmega.passes.tir.bufferize.allocation import BufferLifetime
 from flagmega.passes.tir.bufferize.allocation_session import AllocationSession
+from flagmega.passes.tir.bufferize.allocators.affine import (
+    AffineSizeSpec,
+    allocate_affine_pool,
+    combine_affine_sizes,
+    descriptor_affine_size,
+)
 from flagmega.passes.tir.bufferize.allocators.arena import ArenaAllocator as ArenaAllocator
 from flagmega.passes.tir.bufferize.allocators.arena import _component_nbytes as _component_nbytes
 from flagmega.passes.tir.bufferize.allocators.arena import _component_shape as _component_shape
@@ -701,10 +707,12 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
         # root interval instead of creating overlapping rectangles. Identity-
         # forwarded Ref/call results do not create descriptors, so collect
         # physical uses from every resolved value binding as well as SSA ids.
-        self._extend_physical_lifetimes(nodes, function, use_ends, function_end, lifetimes_by_space)
+        affine_specs = self._extend_physical_lifetimes(
+            nodes, function, use_ends, function_end, lifetimes_by_space, call_records
+        )
 
-        allocation_results, function_allocations, resolved_calls = self._materialize_function_pools(
-            lifetimes_by_space, function, call_records
+        allocation_results, pool_affines, function_allocations, resolved_calls = self._materialize_function_pools(
+            lifetimes_by_space, affine_specs, function, call_records
         )
         # A readonly parameter bank contributes no buffer, so it does not
         # appear in the physical parameter list at all.
@@ -740,6 +748,7 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
                         default=space.granularity,
                     ),
                     tuple(function_allocations[name]),
+                    affine=pool_affines.get(name),
                 )
                 for name, space in self.function_pool_spaces.items()
             ),
@@ -990,7 +999,7 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
             return True
         return False
 
-    def _extend_physical_lifetimes(self, nodes, function, use_ends, function_end, lifetimes_by_space):
+    def _extend_physical_lifetimes(self, nodes, function, use_ends, function_end, lifetimes_by_space, call_records):
         physical_use_end: dict[str, int] = {}
         for use_index, node in enumerate(nodes):
             if node.op == "builtin.get_item":
@@ -1014,12 +1023,32 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
         for descriptor in self.descriptors.values():
             if descriptor.function == function.name and self._is_function_pool_storage(descriptor.storage):
                 physical_descriptors.setdefault(descriptor.mem_span.buffer.id, []).append(descriptor)
+        affine_specs: dict[str, dict[str, AffineSizeSpec]] = {name: {} for name in self.function_pool_spaces}
+        for call in call_records:
+            callee_plan = self.function_plans[call.callee]
+            for pool in call.memory_pools:
+                if pool.allocation is None:
+                    continue
+                callee_pool = callee_plan.memory_pool_map[pool.memory_space]
+                if callee_pool.affine is not None:
+                    affine_specs[pool.memory_space][pool.allocation] = AffineSizeSpec(
+                        callee_pool.affine.symbol,
+                        callee_pool.affine.lower_bound,
+                        callee_pool.affine.upper_bound,
+                        callee_pool.affine.fixed_bytes,
+                        callee_pool.affine.linear_bytes,
+                    )
         for physical_id, values in physical_descriptors.items():
             memory_space = values[0].mem_span.buffer.memory_space
+            max_nbytes = max(value.mem_span.buffer.nbytes for value in values)
+            affine_specs[memory_space][physical_id] = combine_affine_sizes(
+                tuple(descriptor_affine_size(value) for value in values),
+                max_nbytes,
+            )
             lifetimes_by_space[memory_space].append(
                 BufferLifetime(
                     physical_id,
-                    max(value.mem_span.buffer.nbytes for value in values),
+                    max_nbytes,
                     max(value.alignment for value in values),
                     min(int(value.live_start) for value in values),
                     max(
@@ -1034,17 +1063,58 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
             from flagmega.passes.tir.bufferize.analysis.completion_lifetimes import verify_completion_capacity
 
             verify_completion_capacity(lifetimes_by_space, self.function_pool_spaces)
+        return affine_specs
 
-    def _materialize_function_pools(self, lifetimes_by_space, function, call_records):
-        allocation_results = {
-            name: self.allocator.allocate(
-                tuple(lifetimes_by_space[name]),
-                space,
-                avoid_reuse=self.reuse_preferences.get((function.name, name), ()),
-                bytes_budget=self.options.barrier_bytes_budget,
+    def _allows_affine_pool(self, space: MemorySpace) -> bool:
+        if space.sharing_scope is MemorySharingScope.CHIP:
+            return True
+        if space.sharing_scope is not MemorySharingScope.BLOCK:
+            return False
+        launch = self.module.metadata.get("launch_contract")
+        mesh = launch.get("grid_mesh") if isinstance(launch, Mapping) else None
+        if not isinstance(mesh, Mapping):
+            return True
+        hierarchy = tuple(int(value) for value in mesh.get("hierarchy", ()))
+        levels = str(mesh.get("hierarchy_levels", ""))
+        if not hierarchy or len(hierarchy) != len(levels):
+            return False
+        blocks = 1
+        for extent, level in zip(hierarchy, levels, strict=True):
+            if level == "b":
+                blocks *= extent
+        return blocks == 1
+
+    def _materialize_function_pools(self, lifetimes_by_space, affine_specs, function, call_records):
+        allocation_results = {}
+        pool_affines = {}
+        affine_placements = {}
+        for name, space in self.function_pool_spaces.items():
+            lifetimes = tuple(lifetimes_by_space[name])
+            avoid = self.reuse_preferences.get((function.name, name), ())
+            affine_outcome = (
+                allocate_affine_pool(
+                    lifetimes,
+                    affine_specs[name],
+                    space,
+                    self.allocator,
+                    avoid_reuse=avoid,
+                    bytes_budget=self.options.barrier_bytes_budget,
+                )
+                if self._allows_affine_pool(space)
+                else None
             )
-            for name, space in self.function_pool_spaces.items()
-        }
+            if affine_outcome is not None:
+                pool_affine, placements, result = affine_outcome
+                pool_affines[name] = pool_affine
+                affine_placements.update(placements)
+                allocation_results[name] = result
+            else:
+                allocation_results[name] = self.allocator.allocate(
+                    lifetimes,
+                    space,
+                    avoid_reuse=avoid,
+                    bytes_budget=self.options.barrier_bytes_budget,
+                )
 
         for name, result in allocation_results.items():
             self._record_allocation(function.name, name, result)
@@ -1053,17 +1123,25 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
         }
         function_allocations: dict[str, list[str]] = {name: [] for name in self.function_pool_spaces}
         for memory_space, lifetimes in lifetimes_by_space.items():
+            pool_affine = pool_affines.get(memory_space)
             for lifetime in lifetimes:
+                placement = affine_placements.get(lifetime.id)
+                nbytes = (
+                    placement.size_at(pool_affine.upper_bound)
+                    if placement is not None and pool_affine is not None
+                    else lifetime.nbytes
+                )
                 allocation = PhysicalBuffer(
                     lifetime.id,
                     memory_space,
-                    lifetime.nbytes,
+                    nbytes,
                     lifetime.alignment,
                     offsets[lifetime.id],
                     function.name,
                     lifetime.live_start,
                     lifetime.live_end,
                     lifetime.role,
+                    affine=placement,
                 )
                 self.physical_buffers[allocation.id] = allocation
                 function_allocations[memory_space].append(allocation.id)
@@ -1085,13 +1163,14 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
                     replace(
                         pool,
                         offset=(0 if pool.allocation is None else offsets[pool.allocation]),
+                        affine=(None if pool.allocation is None else affine_placements.get(pool.allocation)),
                     )
                     for pool in call.memory_pools
                 ),
             )
             for call in call_records
         )
-        return allocation_results, function_allocations, resolved_calls
+        return allocation_results, pool_affines, function_allocations, resolved_calls
 
     def _plan_call(
         self,

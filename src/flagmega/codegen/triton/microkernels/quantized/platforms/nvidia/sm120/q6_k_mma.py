@@ -37,17 +37,17 @@ def _q6_k_decode_tile(weight, row, active, block, K: tl.constexpr, N: tl.constex
 
 
 @triton.jit
-def _row_int8_buffers(scratch, ROWS: tl.constexpr, K: tl.constexpr):
+def _row_int8_buffers(scratch, rows, K: tl.constexpr):
     # One INT8 code per element plus one FP32 scale per row fits well inside
     # the original 2-byte-per-element BF16 scratch footprint (K >= 256).
     codes = scratch.to(tl.pointer_type(tl.int8))
-    scales = (codes + ROWS * K).to(tl.pointer_type(tl.float32))
+    scales = (codes + tl.cast(rows, tl.int64) * K).to(tl.pointer_type(tl.float32))
     return codes, scales
 
 
 @triton.jit
-def _store_row_int8(value, scratch, row, active, ROWS: tl.constexpr, K: tl.constexpr):
-    codes, scales = _row_int8_buffers(scratch, ROWS, K)
+def _store_row_int8(value, scratch, row, active, rows, K: tl.constexpr):
+    codes, scales = _row_int8_buffers(scratch, rows, K)
     fvalue = value.to(tl.float32)
     amax = tl.max(tl.abs(fvalue), 1)
     scale = amax / 127.0
@@ -85,7 +85,7 @@ def q6_k_unpack(value, weight, dense_value, dense_weight, tokens,
                     row = base_tok + tl.arange(0, token_batch)
                     active = row < tokens
                     x = tl.load(value + row[:, None] * K + tl.arange(0, K)[None, :], active[:, None], 0)
-                    _store_row_int8(x, dense_value, row, active, MAX_TOKENS, K)
+                    _store_row_int8(x, dense_value, row, active, tokens, K)
             return
     if task < weight_tasks:
         block = task % (K // 256)
@@ -105,7 +105,7 @@ def q6_k_unpack(value, weight, dense_value, dense_weight, tokens,
 def _multiply_row_int8(value, weight, m, n, tokens, N: tl.constexpr, K: tl.constexpr,
                        MAX_TOKENS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
                        BK: tl.constexpr):
-    a, a_scale = _row_int8_buffers(value, MAX_TOKENS, K)
+    a, a_scale = _row_int8_buffers(value, tokens, K)
     b, b_scale = _row_int8_buffers(weight, N, K)
     acc = tl.zeros((BM, BN), tl.int32)
     for block in tl.range(K // BK, num_stages=3):

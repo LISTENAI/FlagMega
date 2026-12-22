@@ -11,7 +11,8 @@ def {{ call.symbol }}({{ call.signature }}):
     feature = tl.arange(0, 128)
 {% if call.wy_phase == "prepare" %}
     head = task % 32
-    start = (task // 32) * {{ chunk }}
+    chunk_id = task // 32
+    start = chunk_id * {{ chunk }}
     key_head = {{ 'head % 16' if call.tiled_value_heads else 'head // 2' }}
     a_log_value = tl.load({{ call.a_log }} + head * {{ call.a_log_strides[-1] }}).to(tl.float32)
     bias = tl.load({{ call.dt_bias }} + head * {{ call.dt_bias_strides[-1] }}).to(tl.float32)
@@ -75,7 +76,8 @@ def {{ call.symbol }}({{ call.signature }}):
     score = tl.where(causal, tl.dot(q, tl.trans(k)) * key_scale[None, :] * attenuation, 0.0)
     # Each row stores Q, K, inverse, score, and the four recurrence factors.
     # Padded rows carry zero Q/K and beta so a partial final chunk has the same recurrence.
-    scratch = {{ call.wy }} + head * {{ call.wy_strides[0] }} + token * {{ call.wy_strides[1] }}
+    scratch = ({{ call.wy }} + chunk_id * {{ call.wy_strides[0] }}
+               + head * {{ call.wy_strides[1] }} + row * {{ call.wy_strides[2] }})
     tl.store(scratch[:, None] + feature[None, :], q)
     tl.store(scratch[:, None] + 128 + feature[None, :], k)
     tl.store(scratch[:, None] + 256 + row[None, :], inverse.to(tl.float16))
@@ -94,7 +96,9 @@ def {{ call.symbol }}({{ call.signature }}):
     for start in tl.range(0, {{ call.tokens }}, {{ chunk }}, num_stages=3):
         token = start + row
         live = token < {{ call.tokens }}
-        scratch = {{ call.wy }} + head * {{ call.wy_strides[0] }} + token * {{ call.wy_strides[1] }}
+        chunk_id = start // {{ chunk }}
+        wy_chunk = {{ call.wy }} + chunk_id * {{ call.wy_strides[0] }} + head * {{ call.wy_strides[1] }}
+        scratch = wy_chunk + row * {{ call.wy_strides[2] }}
         q = tl.load(scratch[:, None] + feature[None, :])
         k = tl.load(scratch[:, None] + 128 + feature[None, :])
         inverse = tl.load(scratch[:, None] + 256 + row[None, :])
@@ -102,7 +106,7 @@ def {{ call.symbol }}({{ call.signature }}):
         beta = tl.load(scratch + 320).to(tl.float32)
         prefix_decay = tl.load(scratch + 321).to(tl.float32)
         suffix_decay = tl.load(scratch + 322).to(tl.float32)
-        chunk_decay = tl.load({{ call.wy }} + head * {{ call.wy_strides[0] }} + start * {{ call.wy_strides[1] }} + 323)
+        chunk_decay = tl.load(wy_chunk + 323)
         qkv_row = {{ call.qkv }} + token[:, None] * {{ call.qkv_strides[0] }}
         v = tl.load(qkv_row + (4096 + value_offset) * {{ call.qkv_strides[1] }}, live[:, None], 0).to(tl.float32)
         state_operand = state.to(tl.float16)

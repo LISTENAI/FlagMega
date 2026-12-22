@@ -75,6 +75,7 @@ def workspace_layout(module, codegen):
         raise ArtifactError("Multi-bucket workspace cannot contain a packet lookup table.")
     sizes = {}
     cursor = 0
+    scratch_pools = []
     for pool in binding["pools"]:
         storage, name = pool["storage"], pool["name"]
         if storage == "rdata":
@@ -86,13 +87,23 @@ def workspace_layout(module, codegen):
             if root is None or pool["expert_bank"] != root.to_data() or pool["nbytes"] != root.nbytes:
                 raise ArtifactError(f"Bucket expert bank pool {name!r} differs from its shared root.")
             continue
+        scratch_pools.append(pool)
+    # Place fixed-size pools before symbolic affine pools so dynamic runtime
+    # borrowing can truncate the slab after the active affine prefix while
+    # keeping every pool's base device pointer invariant across token counts.
+    scratch_pools.sort(key=lambda pool: pool.get("affine") is not None)
+    for pool in scratch_pools:
+        storage, name = pool["storage"], pool["name"]
         space = plan.memory_space_map[storage]
         buffers = [buffer for buffer in plan.buffers if buffer.storage == storage]
         if any(buffer.role == WorkspaceLifetime.PERSISTENT_ZEROED.buffer_role for buffer in buffers):
             raise ArtifactError(f"Bucket pool {storage!r} requires persistent zeroed workspace.")
         alignment = max((space.granularity, *(buffer.alignment for buffer in buffers)))
         cursor = (cursor + alignment - 1) // alignment * alignment
-        sizes[name] = {"offset": cursor, "nbytes": pool["nbytes"], "alignment": alignment}
+        entry = {"offset": cursor, "nbytes": pool["nbytes"], "alignment": alignment}
+        if pool.get("affine") is not None:
+            entry["affine"] = pool["affine"]
+        sizes[name] = entry
         cursor += pool["nbytes"]
     return sizes, cursor
 

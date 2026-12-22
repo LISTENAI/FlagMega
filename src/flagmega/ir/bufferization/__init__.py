@@ -18,10 +18,11 @@ from flagmega.ir.bufferization.memory import (
     MemorySpace,
 )
 from flagmega.ir.bufferization.memory_pool import (
+    AffinePoolSize,
     CallMemoryPoolBinding,
     FunctionMemoryPool,
 )
-from flagmega.ir.bufferization.physical_buffer import PhysicalAllocation, PhysicalBuffer
+from flagmega.ir.bufferization.physical_buffer import AffinePlacement, PhysicalAllocation, PhysicalBuffer
 from flagmega.ir.bufferization.plan import (
     BUFFER_PLAN_SCHEMA,
     BufferPlan,
@@ -34,6 +35,8 @@ from flagmega.ir.bufferization.synchronization import (
 )
 
 __all__ = [
+    "AffinePlacement",
+    "AffinePoolSize",
     "AllocationPolicy",
     "AllocationRecord",
     "AllocationStrategy",

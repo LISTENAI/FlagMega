@@ -542,11 +542,27 @@ def _nested_event(
     memory_pools,
     pool_scope_counts,
 ) -> dict[str, object]:
-    encoded_pools = [
-        {
+    encoded_pools = []
+    for pool in memory_pools:
+        affine = (
+            None
+            if pool.allocation is None
+            else getattr(plan.physical_buffer_map[pool.allocation], "affine", None)
+        )
+        encoded_pools.append({
             "memory_space": pool.memory_space,
             "allocation": pool.allocation,
-            "offset": pool.offset,
+            "offset": pool.offset if affine is None else affine.start_base,
+            **(
+                {
+                    "offset_linear": {
+                        "symbol": affine.symbol,
+                        "stride_bytes": affine.start_stride,
+                    }
+                }
+                if affine is not None and affine.start_stride
+                else {}
+            ),
             "alignment_bytes": (
                 1 if pool.allocation is None or pool_scope_counts.get(pool.memory_space, 1) > 1
                 else plan.physical_buffer_map[pool.allocation].alignment
@@ -557,9 +573,7 @@ def _nested_event(
                 else pool.nbytes
             ),
             "scope_count": pool_scope_counts.get(pool.memory_space, 1),
-        }
-        for pool in memory_pools
-    ]
+        })
     return {
         "kind": "function_call",
         "call": call_id,
@@ -626,13 +640,35 @@ def _describe_local_buffer_abi_base(buffer) -> dict[str, object]:
         {"logical_shape_data": [axis.to_data() for axis in logical_shape]}
         if logical_shape is not None and any(not axis.is_fixed for axis in logical_shape) else {}
     )
+    physical_affine = buffer.mem_span.buffer.affine
+    if physical_affine is not None:
+        base_offset = physical_affine.start_base + (
+            buffer.mem_span.start.fixed_value if buffer.mem_span.start.is_fixed else 0
+        )
+        pool_offset_fields = {
+            "pool_byte_offset": base_offset,
+            **(
+                {
+                    "pool_byte_offset_linear": {
+                        "symbol": physical_affine.symbol,
+                        "stride_bytes": physical_affine.start_stride,
+                    }
+                }
+                if physical_affine.start_stride
+                else {}
+            ),
+        }
+    else:
+        pool_offset_fields = {
+            "pool_byte_offset": buffer.offset if buffer.mem_span.start.is_fixed else buffer.mem_span.buffer.offset,
+        }
     if distributed is None:
         return {
             "schema": LOCAL_BUFFER_ABI_SCHEMA,
             "buffer": buffer.id,
             "physical_buffer": buffer.physical_id,
             "storage": buffer.storage,
-            "pool_byte_offset": buffer.offset if buffer.mem_span.start.is_fixed else buffer.mem_span.buffer.offset,
+            **pool_offset_fields,
             "storage_kind": DistributedBufferStorageKind.COMPACT_LOCAL.value,
             "dtype": buffer.dtype.value,
             "scalar_dtype": scalar_dtype.value,
@@ -714,8 +750,7 @@ def _describe_local_buffer_abi_base(buffer) -> dict[str, object]:
         buffer.physical_id,
         "storage":
         buffer.storage,
-        "pool_byte_offset":
-        buffer.offset if buffer.mem_span.start.is_fixed else buffer.mem_span.buffer.offset,
+        **pool_offset_fields,
         "storage_kind":
         buffer.distributed_storage_kind.value,
         "dtype":

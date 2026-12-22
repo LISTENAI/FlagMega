@@ -32,6 +32,7 @@ from flagmega.runtime.hal import builtin_device_hal
 from flagmega.runtime.hal.base import DeviceHal
 from flagmega.runtime.profiling.workspace_diagnostics import materialize_memory_pool_views, memory_pool_view_specs
 from flagmega.runtime.programs.function_offsets import (
+    materialize_function_offset_affine,
     materialize_function_offset_tables,
     validate_function_offset_tables,
 )
@@ -51,6 +52,7 @@ class BaseCallGraphRuntime(RuntimeModule):
     _counter_slots = 0
     _counter_argument_names = ()
     _counter_values = None
+    _function_offset_affine = ()
     _trust_verified = False
 
     def __init__(self, artifact: Path, manifest: dict[str, object], ir_module, *,
@@ -131,6 +133,8 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._device_dptr = None
         self._tensor_descriptors = TensorDescriptorCache()
         self._function_offset_values = ()
+        self._function_offset_affine = ()
+        self._function_offset_last_dims: list[int | None] = []
         self.prepare_count = 0
         self.graph_replay_count = 0
         self._fixed_graph_stream = None
@@ -365,6 +369,10 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._function_offset_values = materialize_function_offset_tables(
             torch, self._function_offset_specs, device=device,
         )
+        self._function_offset_affine = materialize_function_offset_affine(
+            torch, self._function_offset_specs, device=device,
+        )
+        self._function_offset_last_dims = [None] * len(self._function_offset_specs)
         from flagmega.ir.tir import WorkspaceLifetime
         zeroed_role = WorkspaceLifetime.PERSISTENT_ZEROED.buffer_role
         zeroed_spaces = {value.storage for value in getattr(self.buffer_plan, "buffers", ())
@@ -460,7 +468,8 @@ class BaseCallGraphRuntime(RuntimeModule):
                 torch = _torch()
                 p_bytes = prod(paged_cfg.storage_shape) * getattr(torch, paged_cfg.cache_dtype.value).itemsize
                 i_bytes = prod(index_cfg.storage_shape) * getattr(torch, index_cfg.cache_dtype.value).itemsize
-                kv_reserve_bytes = -(-p_bytes // 256) * 256 + -(-i_bytes // 256) * 256
+                # Reserve 2 MiB VMM page-granularity rounding slack for paged, index, and tail alignment.
+                kv_reserve_bytes = -(-p_bytes // 256) * 256 + -(-i_bytes // 256) * 256 + 6 * 1024 * 1024
             extra_borrow = int(getattr(self, "_extra_borrow_bytes", 0) or 0)
             if extra_borrow > 0:
                 kv_reserve_bytes += -(-extra_borrow // 256) * 256
@@ -891,7 +900,23 @@ class BaseCallGraphRuntime(RuntimeModule):
         options = {"runtime_dims": runtime_dims} if runtime_dims else {}
         if kernel_indices is not None:
             options["kernel_indices"] = kernel_indices
+        self._sync_function_offset_tables(runtime_dims)
         self._launch_prepared(external_arguments, stream=stream, dynamic_descriptors=dynamic_descriptors, **options)
+
+    def _sync_function_offset_tables(self, runtime_dims) -> None:
+        if not runtime_dims or not self._function_offset_affine:
+            return
+        torch = _torch()
+        for index, affine in enumerate(self._function_offset_affine):
+            if affine is None:
+                continue
+            base, stride, symbol = affine
+            if symbol not in runtime_dims:
+                continue
+            dim_val = int(runtime_dims[symbol])
+            if self._function_offset_last_dims[index] != dim_val:
+                torch.add(base, stride, alpha=dim_val, out=self._function_offset_values[index])
+                self._function_offset_last_dims[index] = dim_val
 
     @contextmanager
     def _bank_submission(self, stream, *, skip_idle_wait=False):
@@ -1014,22 +1039,7 @@ class BaseCallGraphRuntime(RuntimeModule):
                 dtype = buffer.dtype.elem_type if isinstance(buffer.dtype, VectorType) else buffer.dtype
                 extent = buffer.physical_access_span.nbytes
                 supplied = value.numel() * value.element_size()
-                # Dynamic arguments are dense active prefixes; elastic paged KV
-                # pools also allocate an active block prefix [1..num_blocks].
-                elastic_kv = (
-                    len(buffer.shape) == 6
-                    and all(isinstance(d, int) for d in buffer.shape)
-                    and value.ndim in (6, 7)
-                    and 1 <= value.shape[0] <= buffer.shape[0]
-                    and (
-                        tuple(value.shape[1:]) == tuple(buffer.shape[1:])
-                        or (
-                            isinstance(buffer.dtype, VectorType)
-                            and tuple(value.shape[1:-1]) == tuple(buffer.shape[1:])
-                        )
-                    )
-                )
-                if self._runtime_dim_names or elastic_kv:
+                if self._runtime_dim_names:
                     extent = min(extent, supplied)
                 if value.dtype != getattr(torch, dtype.value) or supplied < extent:
                     raise RuntimeContractError(
@@ -1126,9 +1136,13 @@ class BaseCallGraphRuntime(RuntimeModule):
             self._bank_gather_stream = None
             self._bank_gather_schedule = ()
             self._bank_launch_specs = None
+        tail_borrow = getattr(self, "_tail_borrow", None)
+        if tail_borrow is not None:
+            tail_borrow.close()
         self._tail_borrow = None
         self._cold_stager = None
         self._borrowed_cold_staging = None
+        self._active_cold_staging = None
         self._expert_bank = None
         # ``_device_window`` is assigned before world-size validation and
         # window registration.  Treat that partially initialized state as a
@@ -1143,6 +1157,8 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._counter_values = None
         self._tensor_descriptors.clear()
         self._function_offset_values = ()
+        self._function_offset_affine = ()
+        self._function_offset_last_dims = []
         self._device_dptr = None
         self._device_window = None
         if has_device_context:
@@ -1294,6 +1310,7 @@ class BaseCallGraphRuntime(RuntimeModule):
             # The kernel's counter contract starts from zero at each prepare.
             self._counter_values.zero_()
             arguments = (*arguments, self._counter_values)
+        self._sync_function_offset_tables(dims)
         arguments = (*arguments, *descriptors, *self._function_offset_values)
         if dims:
             arguments += tuple(dims[symbol] for symbol in self._runtime_dim_names)

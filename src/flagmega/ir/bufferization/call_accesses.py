@@ -139,6 +139,19 @@ class CallAccessResolver:
                             offset=actual_start + access.offset - start,
                             distributed_storage_kind=actual.distributed_storage_kind,
                             sharing_scope=self.plan.memory_space_map[actual.mem_span.buffer.memory_space].sharing_scope,
+                            affine_span=(
+                                None
+                                if actual.mem_span.buffer.affine is None
+                                else (
+                                    actual.mem_span.buffer.affine.symbol,
+                                    actual.mem_span.buffer.affine.start_base + (
+                                        actual.mem_span.start.fixed_value if actual.mem_span.start.is_fixed else 0
+                                    ) + (access.offset - start),
+                                    actual.mem_span.buffer.affine.start_stride,
+                                    actual.mem_span.buffer.affine.size_base,
+                                    actual.mem_span.buffer.affine.size_stride,
+                                )
+                            ),
                         )
                         break
                 if translated is None:
@@ -165,9 +178,30 @@ class CallAccessResolver:
                     ))
                     continue
                 raise IRVerificationError(f"Call {node.id!r} has no binding for accessed pool {space!r}.")
+            translated_affine = None
+            if (
+                pool.affine is not None
+                and access.affine_span is not None
+                and pool.affine.symbol == access.affine_span[0]
+            ):
+                translated_affine = (
+                    pool.affine.symbol,
+                    pool.affine.start_base + access.affine_span[1],
+                    pool.affine.start_stride + access.affine_span[2],
+                    access.affine_span[3],
+                    access.affine_span[4],
+                )
+            elif pool.affine is not None:
+                translated_affine = (
+                    pool.affine.symbol,
+                    pool.affine.start_base + access.offset,
+                    pool.affine.start_stride,
+                    access.nbytes,
+                    0,
+                )
             result.append(
                 replace(access, node=node.id, storage=space, physical_id=f"{space}:@{function_name}",
-                        offset=pool.offset + access.offset))
+                        offset=pool.offset + access.offset, affine_span=translated_affine))
         return tuple(result)
 
     def _summary(self, function_name):

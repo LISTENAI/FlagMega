@@ -42,6 +42,7 @@ class _Access:
     requires_full_chip: bool
     sharing_scope: MemorySharingScope
     owner_stride_bytes: int = 0
+    affine_span: tuple[str, int, int, int, int] | None = None
 
 
 def transfer_source_dependencies(module, plan, function_name, calls):
@@ -180,6 +181,19 @@ def _node_accesses(module, plan, function_name, node, bindings):
              or publishes or bool(previous and previous.requires_full_chip)),
             plan.memory_space_map[descriptor.mem_span.buffer.memory_space].sharing_scope,
             descriptor.component_stride_bytes,
+            (
+                None
+                if descriptor.mem_span.buffer.affine is None
+                else (
+                    descriptor.mem_span.buffer.affine.symbol,
+                    descriptor.mem_span.buffer.affine.start_base + (
+                        descriptor.mem_span.start.fixed_value if descriptor.mem_span.start.is_fixed else 0
+                    ),
+                    descriptor.mem_span.buffer.affine.start_stride,
+                    descriptor.mem_span.buffer.affine.size_base,
+                    descriptor.mem_span.buffer.affine.size_stride,
+                )
+            ),
         )
 
     argument_names = (
@@ -261,6 +275,23 @@ def _expanded_output_effects(
     )
 
 
+def _affine_ranges_may_overlap(
+    lhs: tuple[str, int, int, int, int] | None,
+    rhs: tuple[str, int, int, int, int] | None,
+    lhs_offset: int,
+    lhs_nbytes: int,
+    rhs_offset: int,
+    rhs_nbytes: int,
+) -> bool:
+    if lhs is not None and rhs is not None and lhs[0] == rhs[0]:
+        _, lo, lk, lc, la = lhs
+        _, ro, rk, rc, ra = rhs
+        lhs_before = lo + lc <= ro and lk + la <= rk
+        rhs_before = ro + rc <= lo and rk + ra <= lk
+        return not (lhs_before or rhs_before)
+    return lhs_offset < rhs_offset + rhs_nbytes and rhs_offset < lhs_offset + lhs_nbytes
+
+
 def _conflicts(previous: _Access, current: _Access) -> bool:
     # Two accesses can only conflict when they overlap the same physical
     # bytes.  That test is a handful of comparisons and rejects almost every
@@ -269,8 +300,11 @@ def _conflicts(previous: _Access, current: _Access) -> bool:
     if not (
         previous.storage == current.storage
         and previous.physical_id == current.physical_id
-        and previous.offset < current.offset + current.nbytes
-        and current.offset < previous.offset + previous.nbytes
+        and _affine_ranges_may_overlap(
+            previous.affine_span, current.affine_span,
+            previous.offset, previous.nbytes,
+            current.offset, current.nbytes,
+        )
     ):
         return False
     producer_reads = bool(previous.effect.physical_mode & MemoryAccessMode.READ)

@@ -41,14 +41,7 @@ def resolve_runtime_dims(shapes, tensors, bounds):
         strides = external_strides(edge["strides"], lanes)
         dtype = dtype.elem_type if lanes else dtype
         expected_shape = (*expected, *lanes)
-        elastic_kv = (
-            len(expected) == 6
-            and len(lanes) == 1
-            and len(tensor.shape) == 7
-            and 1 <= tensor.shape[0] <= expected[0]
-            and tuple(tensor.shape[1:]) == expected_shape[1:]
-        )
-        if (tuple(tensor.shape) != expected_shape and not elastic_kv) or tensor.dtype != getattr(torch, dtype.value):
+        if tuple(tensor.shape) != expected_shape or tensor.dtype != getattr(torch, dtype.value):
             raise RuntimeContractError(
                 f"External tensor {edge['name']!r} requires shape {expected_shape} and dtype {dtype.value}."
             )

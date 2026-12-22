@@ -4,6 +4,7 @@
 
 import mmap
 import os
+import weakref
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -445,6 +446,24 @@ class HostStagedDecodeState:
     prefill_staging: tuple | None = field(default=None, repr=False)
     alternate_staging: tuple | None = field(default=None, repr=False)
     use_alternate_staging: bool = False
+    vmm_paged: object = field(default=None, repr=False)
+    vmm_index: object = field(default=None, repr=False)
+    vmm_initial_bytes: tuple[int, int] = (0, 0)
+    kv_mapped_tokens: int = 0
+
+    def close(self, *, return_page=None) -> None:
+        """Release any owned VMM KV buffers and drop tensor references."""
+        self.reference_values = ()
+        self.binding_template = None
+        self.paged = None
+        self.index = None
+        if self.vmm_paged is not None:
+            self.vmm_paged.close(return_page=return_page)
+            self.vmm_paged = None
+        if self.vmm_index is not None:
+            self.vmm_index.close(return_page=return_page)
+            self.vmm_index = None
+        self.kv_mapped_tokens = 0
 
 
 class HostStagedDecodeEntry:
@@ -462,6 +481,7 @@ class HostStagedDecodeEntry:
         self._graph_compatible = False
         self._io_guard = None
         self._host_step_graphs = OrderedDict()
+        self._states: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
         self._function = self.buffer_plan.function_map[ir_module.entry]
         self._parameter_types = tuple(ir_module.node_map[node].type for node, _ in self._function.parameters)
         self._output_types = tuple(ir_module.node_map[node].type for node, _ in self._function.outputs)
@@ -566,10 +586,49 @@ class HostStagedDecodeEntry:
         if self._staging_device and not self._staging_cuda:
             alternate_rows = tuple(torch.empty_like(row, pin_memory=True) for row in pinned_rows)
             alternate_staging = alternate_rows, writable_bytes(alternate_rows), make_event(torch, self._device)
-        initial_blocks = min(24, self._paged_config.num_blocks) if self._paged_config.num_blocks > 24 else None
+        vmm_paged = vmm_index = None
+        vmm_initial_bytes = (0, 0)
+        if self._staging_cuda:
+            from flagmega.runtime.memory.cuda_vmm import VmmBuffer, vmm_supported
+
+            dev_obj = torch.device(self._device)
+            dev_index = 0 if dev_obj.index is None else int(dev_obj.index)
+            if vmm_supported(dev_index):
+                paged_dtype = getattr(torch, self._paged_config.cache_dtype.value)
+                index_dtype = getattr(torch, self._index_config.cache_dtype.value)
+                paged_block_bytes = prod(self._paged_config.storage_shape[1:]) * paged_dtype.itemsize
+                index_block_bytes = prod(self._index_config.storage_shape[1:]) * index_dtype.itemsize
+                paged_max_bytes = self._paged_config.num_blocks * paged_block_bytes
+                index_max_bytes = self._index_config.num_blocks * index_block_bytes
+                initial_paged_bytes = min(24, self._paged_config.num_blocks) * paged_block_bytes
+                initial_index_bytes = min(24, self._index_config.num_blocks) * index_block_bytes
+                vmm_paged = VmmBuffer(dev_index, paged_max_bytes)
+                try:
+                    vmm_index = VmmBuffer(dev_index, index_max_bytes)
+                    vmm_paged.grow_to(initial_paged_bytes)
+                    vmm_index.grow_to(initial_index_bytes)
+                except BaseException:
+                    vmm_paged.close()
+                    if vmm_index is not None:
+                        vmm_index.close()
+                    raise
+                vmm_initial_bytes = (initial_paged_bytes, initial_index_bytes)
+                paged_state = create_paged_attention_state(
+                    self._paged_config, device=self._device,
+                    pool=vmm_paged.tensor.view(paged_dtype).view(self._paged_config.storage_shape),
+                )
+                index_state = create_paged_attention_state(
+                    self._index_config, device=self._device,
+                    pool=vmm_index.tensor.view(index_dtype).view(self._index_config.storage_shape),
+                )
+            else:
+                paged_state = create_paged_attention_state(self._paged_config, device=self._device)
+                index_state = create_paged_attention_state(self._index_config, device=self._device)
+        else:
+            paged_state = create_paged_attention_state(self._paged_config, device=self._device)
+            index_state = create_paged_attention_state(self._index_config, device=self._device)
         state = HostStagedDecodeState(
-            gdn, create_paged_attention_state(self._paged_config, device=self._device, initial_blocks=initial_blocks),
-            create_paged_attention_state(self._index_config, device=self._device, initial_blocks=initial_blocks),
+            gdn, paged_state, index_state,
             tuple(_allocate_tensor(torch, value, self._device, zero=True) for value in histories),
             tuple(_allocate_tensor(torch, value, self._device) for value in histories),
             [self._config["eos_token_id"]] * (self._config["ngram_size"] - 1),
@@ -585,81 +644,74 @@ class HostStagedDecodeEntry:
                 dtype=_torch_dtype(torch, next_token_type.dtype),
             ) if self._staging_cuda and self._expert_bank is not None else None,
             alternate_staging=alternate_staging,
+            vmm_paged=vmm_paged,
+            vmm_index=vmm_index,
+            vmm_initial_bytes=vmm_initial_bytes,
         )
+        state.kv_mapped_tokens = self._compute_kv_mapped_tokens(state)
+        self._states[id(state)] = state
         return state
 
+    def _compute_kv_mapped_tokens(self, state) -> int:
+        if state.vmm_paged is None or state.vmm_index is None:
+            return self._capacity
+        paged_block_bytes = prod(self._paged_config.storage_shape[1:]) * state.paged.kv_caches.element_size()
+        index_block_bytes = prod(self._index_config.storage_shape[1:]) * state.index.kv_caches.element_size()
+        paged_tokens = (state.vmm_paged.mapped_bytes // paged_block_bytes) * self._paged_config.block_size
+        index_tokens = (state.vmm_index.mapped_bytes // index_block_bytes) * self._index_config.block_size
+        return min(self._capacity, paged_tokens, index_tokens)
+
     def ensure_kv_capacity(self, state, needed_tokens: int) -> None:
-        """Grow elastic paged KV and index caches on demand up to artifact capacity."""
+        """Map additional physical VMM pages into fixed-VA KV caches without changing data_ptr or graphs."""
         self._require_loaded()
         if needed_tokens > self._capacity:
             raise RuntimeContractError("Host-staged context exceeds artifact cache capacity.")
-        block_size = self._paged_config.block_size
-        min_blocks = (needed_tokens + block_size - 1) // block_size + 1
-        current_blocks = int(state.paged.kv_caches.shape[0])
-        if current_blocks >= min_blocks:
+        if state.vmm_paged is None or state.vmm_index is None:
             return
-        padded = min_blocks + (8 if self._paged_config.num_blocks >= 64 else 0)
-        target_blocks = (
-            max(32, 1 << (padded - 1).bit_length()) if padded <= 64 else ((padded + 63) // 64) * 64
+        if needed_tokens <= state.kv_mapped_tokens:
+            return
+        paged_blocks = min(
+            self._paged_config.num_blocks,
+            (needed_tokens + self._paged_config.block_size - 1) // self._paged_config.block_size,
         )
-        need_blocks = min(self._paged_config.num_blocks, target_blocks)
-        torch = _torch()
-        self._synchronize_device(torch)
-        self._clear_cuda_graphs()
-        self._clear_step_graphs()
-        paged_shape = (need_blocks, *state.paged.config.storage_shape[1:])
-        index_shape = (need_blocks, *state.index.config.storage_shape[1:])
-        paged_nbytes = prod(paged_shape) * state.paged.kv_caches.element_size()
-        index_nbytes = prod(index_shape) * state.index.kv_caches.element_size()
-        tail_borrow = getattr(self, "_tail_borrow", None)
-        use_borrow = False
-        if tail_borrow is not None and torch.device(self._device).type == "cuda":
-            free_bytes, _ = torch.cuda.mem_get_info(self._device)
-            already_borrowed = tail_borrow.owns_tensor(state.paged.kv_caches)
-            if already_borrowed or free_bytes < paged_nbytes + index_nbytes + 256 * 1024 * 1024:
-                use_borrow = True
-        copy_blocks = (
-            min(current_blocks, (state.length + block_size - 1) // block_size)
-            if state.length > 0 else 0
+        index_blocks = min(
+            self._index_config.num_blocks,
+            (needed_tokens + self._index_config.block_size - 1) // self._index_config.block_size,
         )
-        if use_borrow:
-            saved = []
-            for cache in (state.paged, state.index):
-                if copy_blocks > 0:
-                    old = cache.kv_caches
-                    prefix = old[:copy_blocks]
-                    saved.append(prefix.detach().cpu() if tail_borrow.owns_tensor(old) else prefix.clone())
+        paged_block_bytes = prod(self._paged_config.storage_shape[1:]) * state.paged.kv_caches.element_size()
+        index_block_bytes = prod(self._index_config.storage_shape[1:]) * state.index.kv_caches.element_size()
+        need_paged = paged_blocks * paged_block_bytes
+        need_index = index_blocks * index_block_bytes
+        p_pages = state.vmm_paged.pages_needed_for(need_paged)
+        i_pages = state.vmm_index.pages_needed_for(need_index)
+        if p_pages + i_pages > 0:
+            torch = _torch()
+            tail_borrow = getattr(self, "_tail_borrow", None)
+            use_borrow = False
+            if tail_borrow is not None and tail_borrow.has_vmm:
+                if tail_borrow.kv_pages_lent > 0:
+                    use_borrow = True
+                elif torch.device(self._device).type == "cuda":
+                    need_vram = (p_pages + i_pages) * state.vmm_paged.granularity + 256 * 1024 * 1024
+                    free_bytes, _ = torch.cuda.mem_get_info(self._device)
+                    if free_bytes < need_vram:
+                        torch.cuda.empty_cache()
+                        free_bytes, _ = torch.cuda.mem_get_info(self._device)
+                    use_borrow = free_bytes < need_vram
                 else:
-                    saved.append(None)
-                cache.kv_caches = None
-            paged_raw, index_raw = tail_borrow.borrow(paged_nbytes, index_nbytes)
-            for (cache, raw, shape, prev) in zip(
-                (state.paged, state.index), (paged_raw, index_raw), (paged_shape, index_shape), saved, strict=True,
-            ):
-                dtype = getattr(torch, cache.config.cache_dtype.value)
-                view = raw.view(dtype).view(shape)
-                view.zero_()
-                if prev is not None:
-                    view[:copy_blocks].copy_(prev, non_blocking=False)
-                cache.kv_caches = view
-        else:
-            for cache, new_shape in ((state.paged, paged_shape), (state.index, index_shape)):
-                old = cache.kv_caches
-                grown = torch.zeros(new_shape, dtype=old.dtype, device=self._device)
-                if copy_blocks > 0:
-                    grown[:copy_blocks].copy_(old[:copy_blocks])
-                cache.kv_caches = grown
-                del old
-        state.reference_values = ()
-        state.binding_template = None
+                    use_borrow = True
+            borrow_fn = tail_borrow.borrow_kv_pages if use_borrow else None
+            if p_pages > 0:
+                state.vmm_paged.grow_to(need_paged, borrow_pages=borrow_fn)
+            if i_pages > 0:
+                state.vmm_index.grow_to(need_index, borrow_pages=borrow_fn)
+            self._synchronize_device(torch)
+        state.kv_mapped_tokens = self._compute_kv_mapped_tokens(state)
 
     def reset_state(self, state, *, preserve_graphs=False):
-        """Restore the initial decode state using the existing device buffers."""
+        """Restore the initial decode state using the existing fixed-VA device buffers."""
         self._require_loaded()
         torch = _torch()
-        tail_borrow = getattr(self, "_tail_borrow", None)
-        borrowed = tail_borrow is not None and tail_borrow.owns_tensor(state.paged.kv_caches)
-        restore_tail = borrowed and not preserve_graphs
         if preserve_graphs:
             if state.length % 2:
                 state.history, state.next_history = state.next_history, state.history
@@ -667,20 +719,23 @@ class HostStagedDecodeEntry:
             self._clear_cuda_graphs()
             self._clear_step_graphs()
         self._synchronize_device(torch)
-        if restore_tail:
-            initial_blocks = min(24, self._paged_config.num_blocks)
+        if state.vmm_paged is not None and state.vmm_index is not None:
+            tail_borrow = getattr(self, "_tail_borrow", None)
+            if state.vmm_paged.has_borrowed_pages or state.vmm_index.has_borrowed_pages:
+                ret_fn = tail_borrow.return_kv_page if tail_borrow is not None and tail_borrow.has_vmm else None
+                state.vmm_paged.shrink_to(state.vmm_initial_bytes[0], return_page=ret_fn)
+                state.vmm_index.shrink_to(state.vmm_initial_bytes[1], return_page=ret_fn)
+                if tail_borrow is not None:
+                    tail_borrow.finish_kv_return()
+                state.kv_mapped_tokens = self._compute_kv_mapped_tokens(state)
+            state.vmm_paged.zero_mapped()
+            state.vmm_index.zero_mapped()
+        else:
             for cache in (state.paged, state.index):
-                dtype = getattr(torch, cache.config.cache_dtype.value)
-                shape = (initial_blocks, *cache.config.storage_shape[1:])
-                cache.kv_caches = torch.zeros(shape, dtype=dtype, device=self._device)
-            tail_borrow.restore_all()
-            state.reference_values = ()
-            state.binding_template = None
+                cache.kv_caches.zero_()
         state.gdn.convolution.zero_()
         state.gdn.recurrent.zero_()
         for cache in (state.paged, state.index):
-            if not restore_tail:
-                cache.kv_caches.zero_()
             cache.seq_lens.zero_()
             cache.slot_mapping.zero_()
         for history in state.history:
@@ -689,24 +744,42 @@ class HostStagedDecodeEntry:
         state.length = 0
         state.staged_token = None
         state.staged_token_value = None
+        if getattr(self, "_staging_cuda", False):
+            self._synchronize_device(torch)
 
     def run_cli_steps(self, step_inputs: Sequence[Any]) -> dict[str, Any]:
         state = self.create_state()
-        logits, next_token = self.create_outputs()
-        self.prepare(step_inputs[0], state, logits=logits, next_token=next_token)
-        for step_input in step_inputs:
-            self.run_into(logits, next_token, step_input, state)
-        self._synchronize_device(_torch())
-        return {
-            "logits": logits.detach().cpu(),
-            "next_token": next_token.detach().cpu(),
-            "convolution_state": state.gdn.convolution.detach().cpu(),
-            "recurrent_state": state.gdn.recurrent.detach().cpu(),
-            "kv_caches": state.paged.kv_caches.detach().cpu(),
-            "index_caches": state.index.kv_caches.detach().cpu(),
-            "ple_history": tuple(value.detach().cpu() for value in state.history),
-            "seq_lens": state.paged.seq_lens.detach().cpu(),
-        }
+        try:
+            logits, next_token = self.create_outputs()
+            self.prepare(step_inputs[0], state, logits=logits, next_token=next_token)
+            for step_input in step_inputs:
+                self.run_into(logits, next_token, step_input, state)
+            self._synchronize_device(_torch())
+            vmm_paged = getattr(state, "vmm_paged", None)
+            vmm_index = getattr(state, "vmm_index", None)
+            if vmm_paged is not None and vmm_index is not None:
+                paged_block_bytes = prod(self._paged_config.storage_shape[1:]) * state.paged.kv_caches.element_size()
+                index_block_bytes = prod(self._index_config.storage_shape[1:]) * state.index.kv_caches.element_size()
+                paged_blocks = min(self._paged_config.num_blocks, vmm_paged.mapped_bytes // paged_block_bytes)
+                index_blocks = min(self._index_config.num_blocks, vmm_index.mapped_bytes // index_block_bytes)
+                kv_caches = state.paged.kv_caches[:paged_blocks].detach().cpu()
+                index_caches = state.index.kv_caches[:index_blocks].detach().cpu()
+            else:
+                kv_caches = state.paged.kv_caches.detach().cpu()
+                index_caches = state.index.kv_caches.detach().cpu()
+            return {
+                "logits": logits.detach().cpu(),
+                "next_token": next_token.detach().cpu(),
+                "convolution_state": state.gdn.convolution.detach().cpu(),
+                "recurrent_state": state.gdn.recurrent.detach().cpu(),
+                "kv_caches": kv_caches,
+                "index_caches": index_caches,
+                "ple_history": tuple(value.detach().cpu() for value in state.history),
+                "seq_lens": state.paged.seq_lens.detach().cpu(),
+            }
+        finally:
+            if hasattr(state, "close"):
+                state.close()
 
     def create_outputs(self):
         self._require_loaded()
@@ -1261,7 +1334,8 @@ class HostStagedDecodeEntry:
         self._require_prepared()
         paged = getattr(state, "paged", None)
         if (paged is not None and self._paged_config is not None
-                and state.length + 1 > int(paged.kv_caches.shape[0]) * self._paged_config.block_size):
+                and getattr(state, "vmm_paged", None) is not None
+                and state.length + 1 > state.kv_mapped_tokens):
             self.ensure_kv_capacity(state, state.length + 1)
         token = (
             self._validate_step(input_ids, state, logits, next_token, token_value=token_value)
@@ -1289,6 +1363,14 @@ class HostStagedDecodeEntry:
 
     def _release_resources(self):
         self._clear_cuda_graphs()
+        self._clear_step_graphs()
+        if getattr(self, "_staging_cuda", False):
+            with suppress(Exception):
+                self._synchronize_device(_torch())
+        for state in list(getattr(self, "_states", {}).values()):
+            state.close()
+        if hasattr(self, "_states"):
+            self._states.clear()
         self._graph_stream = None
         self._graph_compatible = False
         self._io_guard = None

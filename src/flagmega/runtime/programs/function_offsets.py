@@ -22,18 +22,46 @@ def validate_function_offset_tables(raw, *, existing_names):
                 or not values or any(type(value) is not int or not -(2**63) <= value < 2**63
                                      for value in values)):
             raise ArtifactError("Invalid function offset table name, dtype or signed-i64 payload.")
+        entry = {"name": name, "dtype": "int64", "values": tuple(values)}
+        if "linear_strides" in spec or "linear_symbol" in spec:
+            symbol = spec.get("linear_symbol")
+            strides = spec.get("linear_strides")
+            if (not isinstance(symbol, str) or not symbol.isidentifier()
+                    or not isinstance(strides, (tuple, list)) or len(strides) != len(values)
+                    or any(type(value) is not int or not -(2**63) <= value < 2**63
+                           for value in strides)):
+                raise ArtifactError("Invalid affine function offset table symbol or signed-i64 strides.")
+            entry["linear_symbol"] = symbol
+            entry["linear_strides"] = tuple(strides)
         names.add(name)
-        specs.append({"name": name, "dtype": "int64", "values": tuple(values)})
+        specs.append(entry)
     return tuple(specs)
 
 
 def materialize_function_offset_tables(torch, specs, *, device):
     """Create tables before registering any FlagCX symmetric window.
 
-    These tensors are immutable static launch arguments, owned by the loaded
-    module and its prepared kernel. They require no checkpoint repacking.
+    These tensors are static launch arguments, owned by the loaded module and
+    its prepared kernel. For symbolic affine workspace pools, the runtime
+    updates the table contents in place for the active dimension before launch
+    without changing its device pointer.
     """
     return tuple(torch.tensor(spec["values"], dtype=torch.int64, device=device) for spec in specs)
+
+
+def materialize_function_offset_affine(torch, specs, *, device):
+    """Materialize immutable (base, stride, symbol) triples for affine offset tables."""
+    result = []
+    for spec in specs:
+        if "linear_strides" in spec:
+            result.append((
+                torch.tensor(spec["values"], dtype=torch.int64, device=device),
+                torch.tensor(spec["linear_strides"], dtype=torch.int64, device=device),
+                spec["linear_symbol"],
+            ))
+        else:
+            result.append(None)
+    return tuple(result)
 
 
 def verify_function_offset_source(kernel, specs, *, existing_names):

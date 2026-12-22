@@ -29,8 +29,9 @@ GROUPED_FP4_PLANES = 1
 
 
 def grouped_workspace_shapes(tokens, top_k, experts, hidden, intermediate):
+    max_tokens = tokens if isinstance(tokens, int) else tokens.maximum
     routes = tokens * top_k
-    blocks = (routes + GROUPED_ROUTE_BLOCK - 1) // GROUPED_ROUTE_BLOCK
+    blocks = (max_tokens * top_k + GROUPED_ROUTE_BLOCK - 1) // GROUPED_ROUTE_BLOCK
     return {
         "counts": ("int32", (experts, blocks)),
         "offsets": ("int32", (experts + 1,)),

@@ -294,12 +294,24 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
                         **options,
                     )
                 self._triton_hal_method("verify_triton_program_resources")(spec, instance, program_context)
+                static_roots = (
+                    None
+                    if bindings is None
+                    else {
+                        bindings[idx]["source"]: arguments[bindings[idx]["source"]]
+                        for idx in spec["dynamic_argument_indices"]
+                        if bindings[idx]["kind"] != "immediate"
+                        and bindings[idx]["source"] not in self.codegen["dynamic_argument_indices"]
+                    }
+                )
                 prepared.append(instance if bindings is None else BoundProgram(
-                    instance, bindings, spec['dynamic_argument_indices'], self.codegen['dynamic_argument_indices']))
+                    instance, bindings, spec['dynamic_argument_indices'],
+                    self.codegen['dynamic_argument_indices'], static_roots=static_roots,
+                ))
                 if index in staged_entries:
                     staged_entries[index] = self._prepare_staged_variants(
                         stager, staged_entries[index], spec, bound_arguments, bindings,
-                        grid, contract, options, program_context,
+                        grid, contract, options, program_context, static_roots=static_roots,
                     )
             if getattr(self, "_expert_bank", None) is None and self.codegen.get("kernel_program_schema") in {
                 "flagmega.kernel-programs/v2-dag", "flagmega.kernel-programs/v3-dag-completion",
@@ -330,6 +342,7 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
 
     def _prepare_staged_variants(
         self, stager, entry, spec, arguments, bindings, grid, contract, options, program_context,
+        *, static_roots=None,
     ):
         from flagmega.runtime.programs.program_arguments import BoundProgram
 
@@ -337,25 +350,41 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
         stage_grid = stager.phase_grid(phase, grid, stager.experts)
 
         if phase == 1:
-            kernels = ((variants[0], (stager.snapshot,)),)
+            kernels = ((variants[0], (stager.snapshot,), False),)
         else:
             resident, cold = variants
             bank_args = [(mapping,) for mapping in stager.stage_map]
-            if phase in (4, 6):
+            dynamic_weights = phase in (4, 6)
+            if dynamic_weights:
                 bank_args = [(*args, weights, stager.slot_bytes)
                              for args, weights in zip(bank_args, stager.staging, strict=True)]
-            kernels = ((resident, bank_args[0]), *((cold, args) for args in bank_args))
+            kernels = (
+                (resident, bank_args[0], False),
+                *((cold, args, dynamic_weights) for args in bank_args),
+            )
 
         prepared = []
-        for variant, stage_args in kernels:
+        for variant, stage_args, dynamic_weights in kernels:
+            dyn_indices = (
+                (*spec["dynamic_argument_indices"], len(arguments) + 1)
+                if dynamic_weights
+                else spec["dynamic_argument_indices"]
+            )
             alternative = prepare_jit_kernel(
-                variant, (*arguments, *stage_args), spec["dynamic_argument_indices"],
+                variant, (*arguments, *stage_args), dyn_indices,
                 grid=stage_grid, contract=contract, allocation_device=self._device, **options,
             )
             self._triton_hal_method("verify_triton_program_resources")(spec, alternative, program_context)
-            prepared.append(alternative if bindings is None else BoundProgram(
-                alternative, bindings, spec["dynamic_argument_indices"], self.codegen["dynamic_argument_indices"],
-            ))
+            if dynamic_weights:
+                prepared.append(_DynamicWeightStagedProgram(
+                    alternative, bindings, spec["dynamic_argument_indices"],
+                    self.codegen["dynamic_argument_indices"], static_roots=static_roots,
+                ))
+            else:
+                prepared.append(alternative if bindings is None else BoundProgram(
+                    alternative, bindings, spec["dynamic_argument_indices"],
+                    self.codegen["dynamic_argument_indices"], static_roots=static_roots,
+                ))
         return tuple(prepared)
 
     def _runtime_grid_function(self, kernel, spec, recipe, cores):
@@ -442,14 +471,21 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
             prepared.launch(*external_arguments, *dynamic_descriptors, stream=stream, **options)
 
     def _launch_cold_staged(self, stager, arguments, stream, grids, *, active_tokens=None):
-        def launch(entry, *, cold_count=None, stream=stream):
+        active_staging = getattr(self, "_active_cold_staging", None)
+        if active_staging is not None:
+            stager.rebind_staging(*active_staging)
+
+        def launch(entry, *, cold_count=None, stage_weights=None, stream=stream):
             if isinstance(entry, int):
                 grid = grids[entry] if grids is not None else None
                 entry = self._prepared[entry]
             else:
                 grid = (entry.grid[0], cold_count, entry.grid[2]) if cold_count is not None else None
             options = {"grid": grid} if grid is not None else {}
-            entry.launch(*arguments, stream=stream, **options)
+            if getattr(entry, "_accepts_stage_weights", False):
+                entry.launch(*arguments, stage_weights=stage_weights, stream=stream, **options)
+            else:
+                entry.launch(*arguments, stream=stream, **options)
 
         compute = self._bank_stream
         schedule = self._bank_gather_schedule
@@ -486,6 +522,30 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
 
     def _transform_readonly_pool(self, pool):
         return _triton_readonly_device_pool(pool, self.codegen, self.ir_module)
+
+
+class _DynamicWeightStagedProgram:
+    """Wrap a cold-staged PreparedKernel whose staging-weight pointer is bound per prefill."""
+
+    _accepts_stage_weights = True
+
+    def __init__(self, prepared, bindings, dynamic_indices, root_dynamic_indices, *, static_roots=None):
+        self.prepared = prepared
+        self._bindings = None if bindings is None else tuple(bindings[i] for i in dynamic_indices)
+        self._root_dynamic = tuple(root_dynamic_indices)
+        self._static_roots = {} if static_roots is None else dict(static_roots)
+
+    def __getattr__(self, name):
+        return getattr(self.prepared, name)
+
+    def launch(self, *arguments, stage_weights=None, stream=None, **options):
+        if self._bindings is None:
+            self.prepared.launch(*arguments, stage_weights, stream=stream, **options)
+            return
+        from flagmega.runtime.programs.program_arguments import project_arguments
+
+        roots = {**self._static_roots, **dict(zip(self._root_dynamic, arguments, strict=True))}
+        self.prepared.launch(*project_arguments(self._bindings, roots), stage_weights, stream=stream, **options)
 
 
 def create_triton_tir_runtime(artifact, manifest, ir_module, kernel, *, hal=None, package_descriptor=None,

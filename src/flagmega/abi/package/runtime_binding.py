@@ -14,7 +14,7 @@ from flagmega.abi.package.dim_format import emit_dimension, emit_logical
 from flagmega.errors import CodegenError
 from flagmega.ir import IRModule, verify_buffer_plan
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
-from flagmega.ir.types.dim_expr import Dimension, dim, dim_variable_bounds, iter_dim_vars
+from flagmega.ir.types.dim_expr import Dimension, DimVar, dim, dim_variable_bounds, iter_dim_vars
 from flagmega.ir.types.distributed_storage import DistributedBufferStorageKind
 from flagmega.ir.types.distributed_type import launch_chip_count
 from flagmega.ir.types.logical_expr import LogicalExpr
@@ -162,6 +162,9 @@ def _runtime_shape_binding(plan, function_plan, value_bindings, call_abi):
     buffer_ids = {buffer for _, buffers in function_plan.values for buffer in buffers}
     buffer_ids.update(value["buffer"] for value in value_bindings)
     dimensions = [axis for buffer_id in buffer_ids for axis in _buffer_logical_shape(plan.buffer_map[buffer_id])]
+    for pool in function_plan.memory_pools:
+        if pool.affine is not None:
+            dimensions.append(DimVar(pool.affine.symbol, pool.affine.lower_bound, pool.affine.upper_bound))
     for launch in call_abi.get("program_launches", ()):
         recipe = TaskLaunchRecipe.from_data(launch["launch_recipe"])
         dimensions.extend(axis for axis in (recipe.work_size, getattr(recipe, "token_rows", None))
@@ -257,11 +260,14 @@ def _bind_runtime_pools(module, plan, name, used_storages, pool_names):
             scope_nbytes = block_scope_stride(module, space.sharing_scope, scope_nbytes)
         scope_count = physical_scope_count if name == module.entry else 1
         pool_name = pool_names[storage]
+        fn_pool = plan.function_map[name].memory_pool_map.get(storage)
         pool = {
             "name": pool_name,
             "storage": storage,
             "nbytes": scope_nbytes * scope_count,
         }
+        if fn_pool is not None and fn_pool.affine is not None and physical_scope_count == 1:
+            pool["affine"] = fn_pool.affine.to_data()
         if bank_root is not None:
             pool["expert_bank"] = bank_root.to_data()
         if storage == "rdata":

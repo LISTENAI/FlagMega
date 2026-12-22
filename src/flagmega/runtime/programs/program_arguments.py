@@ -18,6 +18,8 @@ def project_arguments(bindings, roots):
 
                 dtype = getattr(torch, binding["dtype"])
                 offset = binding["byte_offset"]
+                if "linear_source" in binding:
+                    offset += int(roots[binding["linear_source"]]) * int(binding["linear_stride_bytes"])
                 # Offset/scope units are bytes. The CTA displacement remains
                 # in the wrapper, so this is the unselected parent frame.
                 byte_view = value.view(torch.uint8).reshape(-1)
@@ -39,10 +41,11 @@ def project_arguments(bindings, roots):
 class BoundProgram:
     """Own scratch per invocation while sharing the compiled specialization."""
 
-    def __init__(self, prepared, bindings, dynamic_indices, root_dynamic_indices):
+    def __init__(self, prepared, bindings, dynamic_indices, root_dynamic_indices, *, static_roots=None):
         self.prepared = prepared
         self._bindings = tuple(bindings[i] for i in dynamic_indices)
         self._root_dynamic = tuple(root_dynamic_indices)
+        self._static_roots = {} if static_roots is None else dict(static_roots)
 
     def __getattr__(self, name):
         return getattr(self.prepared, name)
@@ -50,5 +53,5 @@ class BoundProgram:
     def launch(self, *arguments, stream=None, **options):
         if len(arguments) != len(self._root_dynamic):
             raise RuntimeContractError("Shared GPU program requires the complete dynamic root ABI.")
-        roots = dict(zip(self._root_dynamic, arguments, strict=True))
+        roots = {**self._static_roots, **dict(zip(self._root_dynamic, arguments, strict=True))}
         self.prepared.launch(*project_arguments(self._bindings, roots), stream=stream, **options)

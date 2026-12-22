@@ -24,7 +24,7 @@ def {{ call.symbol }}({{ call.signature }}):
         row = pid - {{ call.n }}
         if row < {{ call.rows }}:
             x_i8 = {{ call.dense_value }}.to(tl.pointer_type(tl.int8))
-            x_sc = ({{ call.dense_value }}.to(tl.pointer_type(tl.uint8)) + {{ call.hc8_max_rows * call.k }}).to(tl.pointer_type(tl.float32))
+            x_sc = ({{ call.dense_value }}.to(tl.pointer_type(tl.uint8)) + tl.cast({{ call.rows }}, tl.int64) * {{ call.k }}).to(tl.pointer_type(tl.float32))
             for s in range(4):
                 v = tl.load({{ call.value }} + row * {{ call.k }} + s * 2048 + col).to(tl.float32)
                 amax = tl.max(tl.abs(v), axis=0)
@@ -44,7 +44,7 @@ def {{ call.symbol }}({{ call.signature }}):
     n_ok = n < {{ call.n }}
     lanes_k = tl.arange(0, {{ bk }})
     x_i8 = {{ call.dense_value }}.to(tl.pointer_type(tl.int8))
-    x_sc = ({{ call.dense_value }}.to(tl.pointer_type(tl.uint8)) + {{ call.hc8_max_rows * call.k }}).to(tl.pointer_type(tl.float32))
+    x_sc = ({{ call.dense_value }}.to(tl.pointer_type(tl.uint8)) + tl.cast({{ call.rows }}, tl.int64) * {{ call.k }}).to(tl.pointer_type(tl.float32))
     w_i8 = {{ call.dense_weight }}.to(tl.pointer_type(tl.int8))
     w_sc = ({{ call.dense_weight }}.to(tl.pointer_type(tl.uint8)) + {{ call.n * call.k }}).to(tl.pointer_type(tl.float32))
     acc_f = tl.zeros(({{ bm }}, {{ bn }}), tl.float32)

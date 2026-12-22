@@ -97,6 +97,46 @@ def function_pool_origins(bindings, row_strides=None, *, entry=None):
     return result
 
 
+def _pool_candidates(bindings, callee, rows, row_strides, table_linear_symbol):
+    candidates = []
+    for argument in (*callee["arguments"], *callee["pools"]):
+        origins = [_origin(bindings[caller], argument, event, row_strides)
+                   for caller, event in rows]
+        if any(origin is None for origin in origins):
+            continue
+        if len({(origin[0], origin[2]) for origin in origins}) != 1:
+            continue
+        linear_symbols = {origin[6] for origin in origins if origin[6] is not None}
+        if len(linear_symbols) > 1:
+            continue
+        linear_symbol = next(iter(linear_symbols), None)
+        if linear_symbol is not None and table_linear_symbol not in (None, linear_symbol):
+            continue
+        candidates.append((str(argument["name"]), origins[0][0], origins[0][2],
+                           [origin[3] for origin in origins],
+                           [origin[7] for origin in origins],
+                           linear_symbol,
+                           origins[0][4], gcd(*(origin[5] for origin in origins)),
+                           argument.get("runtime_value_kind", "pointer")))
+    return candidates
+
+
+def _attach_record_affines(fields, groups, start, width):
+    for field in fields:
+        if "record_column" not in field:
+            continue
+        _, offsets, group_linear, _ = groups[field["record_column"]]
+        if any(group_linear):
+            continue
+        stride = offsets[1] - offsets[0]
+        if all(value == offsets[0] + index * stride for index, value in enumerate(offsets)):
+            field["record_affine"] = {
+                "record_start": start, "record_width": width,
+                "base": offsets[0], "stride": stride,
+                "records": len(offsets),
+            }
+
+
 def plan_function_pool_abis(bindings: Mapping[str, Mapping],
                             row_strides: Mapping[str, int] | None = None,
                             entry: str | None = None) -> tuple[dict, list]:
@@ -119,26 +159,16 @@ def plan_function_pool_abis(bindings: Mapping[str, Mapping],
                 calls.setdefault(str(event["callee"]), []).append((caller, event))
     plans = {}
     values = []
+    linear_values = []
+    table_linear_symbol = None
     for name, rows in calls.items():
         if name not in bindings:
             continue
-        callee = bindings[name]
-        candidates = []
-        for argument in (*callee["arguments"], *callee["pools"]):
-            origins = [_origin(bindings[caller], argument, event, row_strides)
-                       for caller, event in rows]
-            if any(origin is None for origin in origins):
-                continue
-            if len({(origin[0], origin[2]) for origin in origins}) != 1:
-                continue
-            candidates.append((str(argument["name"]), origins[0][0], origins[0][2],
-                               [origin[3] for origin in origins],
-                               origins[0][4], gcd(*(origin[5] for origin in origins)),
-                               argument.get("runtime_value_kind", "pointer")))
+        candidates = _pool_candidates(bindings, bindings[name], rows, row_strides, table_linear_symbol)
         roots = sorted({candidate[1] for candidate in candidates})
         # A dynamic bank-row displacement is required address semantics,
         # including when pooling does not reduce the signature's size.
-        dynamic_rows = any(candidate[4] for candidate in candidates)
+        dynamic_rows = any(candidate[6] for candidate in candidates)
         if len(candidates) < 2 and not dynamic_rows:
             continue
         fields, groups = _pool_binding_fields(candidates)
@@ -146,20 +176,13 @@ def plan_function_pool_abis(bindings: Mapping[str, Mapping],
             continue
         start = len(values)
         width = len(groups)
-        for field in fields:
-            if "record_column" not in field:
-                continue
-            offsets = groups[field["record_column"]][1]
-            stride = offsets[1] - offsets[0]
-            if all(value == offsets[0] + index * stride
-                   for index, value in enumerate(offsets)):
-                field["record_affine"] = {
-                    "record_start": start, "record_width": width,
-                    "base": offsets[0], "stride": stride,
-                    "records": len(offsets),
-                }
+        _attach_record_affines(fields, groups, start, width)
+        for _, _, group_linear, group_symbol in groups:
+            if any(group_linear) and group_symbol is not None:
+                table_linear_symbol = group_symbol
         for row in range(len(rows)):
-            values.extend(anchor[row] for _, anchor in groups)
+            values.extend(anchor[row] for _, anchor, _, _ in groups)
+            linear_values.extend(lin_anchor[row] for _, _, lin_anchor, _ in groups)
         plans[name] = {
             "schema": "flagmega.function-pool-abi/v2",
             "bindings": fields,
@@ -169,14 +192,21 @@ def plan_function_pool_abis(bindings: Mapping[str, Mapping],
                        "record_offset": start + row * width}
                       for row, (caller, event) in enumerate(rows)],
         }
-    tables = [{"name": OFFSET_TABLE, "dtype": "int64", "values": values}] if values else []
+    if values:
+        table = {"name": OFFSET_TABLE, "dtype": "int64", "values": values}
+        if any(linear_values) and table_linear_symbol is not None:
+            table["linear_symbol"] = table_linear_symbol
+            table["linear_strides"] = linear_values
+        tables = [table]
+    else:
+        tables = []
     return plans, tables
 
 
 def _pool_binding_fields(candidates):
     fields = []
     groups = []
-    for formal, storage, dtype, offsets, row_stride, alignment, value_kind in candidates:
+    for formal, storage, dtype, offsets, linear_strides, linear_symbol, row_stride, alignment, value_kind in candidates:
         field = {"formal": formal, "storage": storage, "scalar_dtype": dtype,
                  "alignment_bytes": gcd(alignment, row_stride) if row_stride else alignment}
         if value_kind == "scalar":
@@ -186,21 +216,31 @@ def _pool_binding_fields(candidates):
             # loop trip against one binding, so its address is the
             # group base plus the trip index times this stride.
             field["row_stride_bytes"] = int(row_stride)
-        if len(set(offsets)) == 1:
+        if len(set(zip(offsets, linear_strides, strict=True))) == 1:
             field["byte_offset"] = offsets[0]
+            if linear_strides[0]:
+                field["linear_symbol"] = linear_symbol
+                field["linear_stride_bytes"] = linear_strides[0]
         else:
             match = None
-            for column, (root, anchor) in enumerate(groups):
+            for column, (root, anchor, lin_anchor, group_symbol) in enumerate(groups):
+                if root != storage or (linear_symbol is not None and group_symbol not in (None, linear_symbol)):
+                    continue
                 deltas = {a - b for a, b in zip(offsets, anchor, strict=True)}
-                if root == storage and len(deltas) == 1:
+                lin_deltas = {a - b for a, b in zip(linear_strides, lin_anchor, strict=True)}
+                if len(deltas) == 1 and len(lin_deltas) == 1:
                     delta = deltas.pop()
-                    if -(2**63) <= delta < 2**63:
-                        match = column, delta
+                    lin_delta = lin_deltas.pop()
+                    if -(2**63) <= delta < 2**63 and -(2**63) <= lin_delta < 2**63:
+                        match = column, delta, lin_delta
                         break
             if match is None:
-                match = len(groups), 0
-                groups.append((storage, offsets))
+                match = len(groups), 0, 0
+                groups.append((storage, offsets, linear_strides, linear_symbol))
             field.update(record_column=match[0], byte_offset=match[1])
+            if match[2]:
+                field["linear_symbol"] = linear_symbol
+                field["linear_stride_bytes"] = match[2]
         fields.append(field)
     return fields, groups
 
@@ -208,6 +248,8 @@ def _pool_binding_fields(candidates):
 def _origin(caller: Mapping, argument: Mapping, event: Mapping,
             row_strides: Mapping[str, int] | None = None):
     pools = {str(pool["storage"]): pool for pool in caller["pools"]}
+    linear_symbol = None
+    linear_stride = 0
     if "buffer" in argument:
         edge = next((edge for edge in (*event["arguments"], *event["results"])
                      if str(edge["formal"]) == str(argument["buffer"])), None)
@@ -223,8 +265,12 @@ def _origin(caller: Mapping, argument: Mapping, event: Mapping,
             return None
         dtype = str(abi["scalar_dtype"])
         offset = int(abi["pool_byte_offset"])
+        linear = abi.get("pool_byte_offset_linear")
+        if linear is not None:
+            linear_symbol = str(linear["symbol"])
+            linear_stride = int(linear["stride_bytes"])
         itemsize = int(abi["scalar_itemsize"])
-        if itemsize <= 0 or offset % itemsize:
+        if itemsize <= 0 or offset % itemsize or linear_stride % itemsize:
             raise CodegenError("Function pool ABI requires scalar-aligned byte offsets.")
         stride = int((row_strides or {}).get("buffer:" + str(abi.get("buffer")),
                      (row_strides or {}).get(str(abi.get("physical_buffer")), 0)))
@@ -238,6 +284,10 @@ def _origin(caller: Mapping, argument: Mapping, event: Mapping,
                       if str(frame["memory_space"]) == storage), None)
         dtype = "uint8"
         offset = int(frame["offset"]) if frame is not None else 0
+        linear = frame.get("offset_linear") if frame is not None else None
+        if linear is not None:
+            linear_symbol = str(linear["symbol"])
+            linear_stride = int(linear["stride_bytes"])
         # A pool frame is not a bank row, so it has no per-row stride.
         stride = 0
         # Old records contain no frame-alignment proof. Do not infer one
@@ -245,9 +295,9 @@ def _origin(caller: Mapping, argument: Mapping, event: Mapping,
         alignment = frame.get("alignment_bytes", 1) if frame is not None else 1
     if type(alignment) is not int or alignment <= 0 or alignment & (alignment - 1):
         raise CodegenError("Function pool ABI alignment must be a positive power of two.")
-    if not 0 <= offset < 2**63:
+    if not 0 <= offset < 2**63 or not 0 <= linear_stride < 2**63:
         raise CodegenError("Function pool ABI displacement does not fit signed i64.")
-    return storage, str(pool["name"]), dtype, offset, stride, alignment
+    return storage, str(pool["name"]), dtype, offset, stride, alignment, linear_symbol, linear_stride
 
 
 def pool_parameter(storage: str) -> str:
@@ -281,6 +331,12 @@ def function_pool_aliases(plan: Mapping | None) -> dict[str, str]:
                 offset = f"({affine['base']} + {index} * {affine['stride']})"
             if field["byte_offset"]:
                 offset = f"({offset} + {field['byte_offset']})"
+        if field.get("linear_stride_bytes"):
+            lstride = int(field["linear_stride_bytes"])
+            lsym = str(field["linear_symbol"])
+            displacement = f"tl.cast(dim_{lsym}, tl.int64) * {lstride}"
+            offset = (displacement if offset == "0"
+                      else f"({offset} + {displacement})")
         if field.get("row_stride_bytes"):
             # The planner binds a bank row to its group's index-0 member and
             # records the group identity so codegen can reach the other rows;
@@ -367,8 +423,12 @@ def constant_binding_value(module, buffer_id):
     raise CodegenError("A shared GPU entry requires a typed constant or root scalar argument.")
 
 
-def pointer_binding(source, dtype, offset=0, stride=0):
-    return dict(kind="pointer", source=source, dtype=dtype, byte_offset=offset, scope_stride_bytes=stride)
+def pointer_binding(source, dtype, offset=0, stride=0, *, linear_source=None, linear_stride=0):
+    binding = dict(kind="pointer", source=source, dtype=dtype, byte_offset=offset, scope_stride_bytes=stride)
+    if linear_stride:
+        binding["linear_source"] = linear_source
+        binding["linear_stride_bytes"] = int(linear_stride)
+    return binding
 
 
 def typed_call_bindings(module, root, signature, callee, physical, pool_plan):
@@ -392,8 +452,13 @@ def typed_call_bindings(module, root, signature, callee, physical, pool_plan):
                 raise CodegenError("Shared GPU entries require a root-addressable view offset.")
             value = expert_bank_pointer_binding(pools.get(abi["storage"], {}), abi)
             if value is None:
-                value = pointer_binding(edge["actual_runtime_argument"], abi["scalar_dtype"],
-                                 int(abi.get("pool_byte_offset", 0)), int(abi.get("pool_scope_stride_bytes", 0)))
+                linear = abi.get("pool_byte_offset_linear")
+                value = pointer_binding(
+                    edge["actual_runtime_argument"], abi["scalar_dtype"],
+                    int(abi.get("pool_byte_offset", 0)), int(abi.get("pool_scope_stride_bytes", 0)),
+                    linear_source=(None if linear is None else f"dim_{linear['symbol']}"),
+                    linear_stride=(0 if linear is None else int(linear["stride_bytes"])),
+                )
         actuals[argument["name"]] = value
     frames = {f["memory_space"]: f for f in physical["memory_pools"]}
     for pool in callee["pools"]:
@@ -402,9 +467,13 @@ def typed_call_bindings(module, root, signature, callee, physical, pool_plan):
         storage = pool["storage"]
         parent = pools[storage]
         frame = frames.get(storage)
+        linear = frame.get("offset_linear") if frame else None
         actuals[pool["name"]] = pointer_binding(
             parent["name"], "uint8", int(frame["offset"]) if frame else 0,
-            int(parent.get("scope_nbytes", 0)) if frame and int(parent.get("scope_count", 1)) > 1 else 0)
+            int(parent.get("scope_nbytes", 0)) if frame and int(parent.get("scope_count", 1)) > 1 else 0,
+            linear_source=(None if linear is None else f"dim_{linear['symbol']}"),
+            linear_stride=(0 if linear is None else int(linear["stride_bytes"])),
+        )
     plan = pool_plan
     if OFFSET_TABLE in signature:
         actuals[OFFSET_TABLE] = dict(kind="argument", source=OFFSET_TABLE)

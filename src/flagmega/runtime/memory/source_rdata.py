@@ -427,7 +427,9 @@ def load_expert_bank(artifact, descriptor, bank, *, device, dynamic_cache=False,
             required = resident_bytes + other_roots
             if required > free:
                 raise ArtifactError(f"ModelOpt expert bank requires {required} available device bytes, found {free}.")
+        vmm_arena = None
         if dynamic_cache:
+            from flagmega.runtime.memory.cuda_vmm import VmmResidentArena, vmm_supported
             from flagmega.runtime.memory.expert_cache import cache_tables
 
             if victim_layers is not None and profile_path:
@@ -435,7 +437,14 @@ def load_expert_bank(artifact, descriptor, bank, *, device, dynamic_cache=False,
                     bank.nvfp4, tables["expert_offsets"], victim_layers, dynamic_slots, profile_path,
                 )
             alloc_bytes = resident_bytes if repacked else max(resident_bytes, bank.roots["resident_base"].nbytes)
-            resident = torch.empty(alloc_bytes, dtype=torch.uint8, device=device)
+            dev_obj = torch.device(device)
+            dev_index = 0 if dev_obj.index is None else int(dev_obj.index)
+            if repacked and reclaim_plan and dev_obj.type == "cuda" and vmm_supported(dev_index):
+                vmm_arena = VmmResidentArena(dev_index, alloc_bytes, core_bytes=reclaim_plan[0][0])
+                unwind.callback(vmm_arena.close)
+                resident = vmm_arena.tensor
+            else:
+                resident = torch.empty(alloc_bytes, dtype=torch.uint8, device=device)
             values["resident_base"] = resident
             cache_data, cache_shadows = cache_tables(
                 bank.nvfp4, tables["expert_offsets"], resident.data_ptr(), bank.cold_bytes,
@@ -491,6 +500,7 @@ def load_expert_bank(artifact, descriptor, bank, *, device, dynamic_cache=False,
             if reclaim_plan:
                 values["_tail_borrow"] = TailBorrowController(
                     values["resident_base"], values["expert_offsets"], mapping, slot_bytes, reclaim_plan,
+                    vmm_arena=vmm_arena,
                 )
         unwind.pop_all()
     return values, mapping

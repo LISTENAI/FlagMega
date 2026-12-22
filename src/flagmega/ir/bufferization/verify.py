@@ -417,11 +417,34 @@ def _verify_nonoverlap(plan: BufferPlan) -> None:
                 int(lhs.live_start) <= int(rhs.live_end)
                 and int(rhs.live_start) <= int(lhs.live_end)
             )
+            if not time_overlap or not lhs.nbytes or not rhs.nbytes:
+                continue
+            if lhs.affine is not None or rhs.affine is not None:
+                if lhs.affine is None or rhs.affine is None or lhs.affine.symbol != rhs.affine.symbol:
+                    raise IRVerificationError(
+                        f"Physical allocations {lhs.id!r} and {rhs.id!r} have inconsistent affine symbols in "
+                        f"@{lhs.function}."
+                    )
+                la, ra = lhs.affine, rhs.affine
+                lhs_before_rhs = (
+                    la.start_base + la.size_base <= ra.start_base
+                    and la.start_stride + la.size_stride <= ra.start_stride
+                )
+                rhs_before_lhs = (
+                    ra.start_base + ra.size_base <= la.start_base
+                    and ra.start_stride + ra.size_stride <= la.start_stride
+                )
+                if not (lhs_before_rhs or rhs_before_lhs):
+                    raise IRVerificationError(
+                        f"Affine physical allocations {lhs.id!r} and {rhs.id!r} may overlap while live in "
+                        f"@{lhs.function}."
+                    )
+                continue
             byte_overlap = (
                 lhs.offset < rhs.offset + rhs.nbytes
                 and rhs.offset < lhs.offset + lhs.nbytes
             )
-            if time_overlap and byte_overlap and lhs.nbytes and rhs.nbytes:
+            if byte_overlap:
                 raise IRVerificationError(
                     f"Physical allocations {lhs.id!r} and {rhs.id!r} overlap while live in "
                     f"@{lhs.function}."
@@ -589,6 +612,19 @@ def _verify_call_frames(call, function, allocations, expected_pools):
             raise IRVerificationError(
                 f"Call {call.call!r} {memory_space!r} frame offset is inconsistent."
             )
+        if pool.affine != allocation.affine:
+            raise IRVerificationError(
+                f"Call {call.call!r} {memory_space!r} affine frame differs from its allocation."
+            )
+        if pool.affine is not None and (
+            callee_pool.affine is None
+            or pool.affine.symbol != callee_pool.affine.symbol
+            or pool.affine.size_base != callee_pool.affine.fixed_bytes
+            or pool.affine.size_stride != callee_pool.affine.linear_bytes
+        ):
+            raise IRVerificationError(
+                f"Call {call.call!r} {memory_space!r} affine frame size differs from @{call.callee}."
+            )
 
 
 def _verify_function_pools(plan, function, abi, allocations):
@@ -625,6 +661,10 @@ def _verify_function_pools(plan, function, abi, allocations):
                 f"@{function.name} pool {pool.memory_space!r} is not a "
                 "function-scoped runtime memory space."
             )
+        if pool.affine is not None and pool.scope_bytes != pool.affine.nbytes_for(pool.affine.upper_bound):
+            raise IRVerificationError(
+                f"@{function.name} affine pool {pool.memory_space!r} upper bound disagrees with scope_bytes."
+            )
         for allocation_id in pool.allocations:
             allocation = allocations.get(allocation_id)
             if (
@@ -645,6 +685,24 @@ def _verify_function_pools(plan, function, abi, allocations):
                 raise IRVerificationError(
                     f"@{function.name} allocation {allocation_id!r} exceeds "
                     f"its {pool.memory_space!r} base alignment."
+                )
+            if pool.affine is not None:
+                pa = allocation.affine
+                if (
+                    pa is None
+                    or pa.symbol != pool.affine.symbol
+                    or allocation.offset != pa.start_at(pool.affine.upper_bound)
+                    or allocation.nbytes != pa.size_at(pool.affine.upper_bound)
+                    or pa.start_base + pa.size_base > pool.affine.fixed_bytes
+                    or pa.start_stride + pa.size_stride > pool.affine.linear_bytes
+                ):
+                    raise IRVerificationError(
+                        f"@{function.name} allocation {allocation_id!r} violates its affine "
+                        f"{pool.memory_space!r} pool bounds."
+                    )
+            elif allocation.affine is not None:
+                raise IRVerificationError(
+                    f"@{function.name} allocation {allocation_id!r} carries affine bounds in a static pool."
                 )
     for allocation_id in listed_allocations:
         allocation = allocations.get(allocation_id)

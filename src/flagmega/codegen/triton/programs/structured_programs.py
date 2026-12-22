@@ -69,14 +69,23 @@ def _walk(statement):
         yield from _walk(child)
 
 
-def _pointer(base, dtype, offset=0, stride=0):
+def _pointer(base, dtype, offset=0, stride=0, *, linear_source=None, linear_stride=0):
     if base['kind'] not in {'argument', 'pointer'}:
         raise CodegenError('Structured pointer bindings require a physical root allocation.')
     previous = base.get('scope_stride_bytes', 0)
     if previous and stride and previous != stride:
         raise CodegenError('Structured frames have incompatible physical scope strides.')
-    return dict(kind='pointer', source=base['source'], dtype=dtype,
-                byte_offset=base.get('byte_offset', 0)+offset, scope_stride_bytes=previous or stride)
+    prev_lin_source = base.get('linear_source')
+    prev_lin_stride = int(base.get('linear_stride_bytes', 0))
+    if prev_lin_stride and linear_stride and prev_lin_source != linear_source:
+        raise CodegenError('Structured frames have incompatible symbolic linear offset sources.')
+    binding = dict(kind='pointer', source=base['source'], dtype=dtype,
+                   byte_offset=base.get('byte_offset', 0)+offset, scope_stride_bytes=previous or stride)
+    total_linear = prev_lin_stride + int(linear_stride)
+    if total_linear:
+        binding['linear_source'] = prev_lin_source if prev_lin_stride else linear_source
+        binding['linear_stride_bytes'] = total_linear
+    return binding
 
 
 def _compose(binding, environment):
@@ -86,7 +95,11 @@ def _compose(binding, environment):
     if binding['kind'] == 'argument':
         return dict(base)
     if binding['kind'] == 'pointer':
-        return _pointer(base, binding['dtype'], binding['byte_offset'], binding['scope_stride_bytes'])
+        linear_source = binding.get('linear_source')
+        if linear_source is not None and linear_source in environment:
+            linear_source = environment[linear_source]['source']
+        return _pointer(base, binding['dtype'], binding['byte_offset'], binding['scope_stride_bytes'],
+                        linear_source=linear_source, linear_stride=int(binding.get('linear_stride_bytes', 0)))
     if binding['kind'] == 'scalar_argument':
         if base['kind'] == 'immediate':
             return {**base, 'value': base['value']+binding['add'] if binding['add'] else base['value']}
@@ -268,8 +281,12 @@ class _StructuredPrograms:
                                  dtype=edge['formal_abi']['scalar_dtype'], add=0), environment)
         if 'view_byte_offset' in abi:
             raise CodegenError('Structured entries require a typed root-addressable view offset.')
+        linear = abi.get('pool_byte_offset_linear')
+        linear_source = environment[f"dim_{linear['symbol']}"]['source'] if linear else None
+        linear_stride = int(linear['stride_bytes']) if linear else 0
         return _pointer(base, abi['scalar_dtype'], int(abi.get('pool_byte_offset', 0)),
-                        int(abi.get('pool_scope_stride_bytes', 0)))
+                        int(abi.get('pool_scope_stride_bytes', 0)),
+                        linear_source=linear_source, linear_stride=linear_stride)
 
     def call_environment(self, caller, call, environment, induction):
         parent, callee = self.bindings[caller], self.bindings[call.callee]
@@ -284,8 +301,12 @@ class _StructuredPrograms:
             frame = frames.get(pool['storage'])
             parent_pool = pools[pool['storage']]
             stride = int(parent_pool.get('scope_nbytes', 0)) if int(parent_pool.get('scope_count', 1)) > 1 else 0
+            linear = frame.get('offset_linear') if frame else None
+            linear_source = environment[f"dim_{linear['symbol']}"]['source'] if linear else None
+            linear_stride = int(linear['stride_bytes']) if linear else 0
             actuals[pool['name']] = _pointer(environment[parent_pool['name']], 'uint8',
-                                            int(frame['offset']) if frame else 0, stride)
+                                             int(frame['offset']) if frame else 0, stride,
+                                             linear_source=linear_source, linear_stride=linear_stride)
         for name in runtime_dimension_arguments(callee).values():
             actuals[name] = dict(environment[name])
         definition = self.definitions[call.callee]
@@ -356,7 +377,8 @@ class _StructuredPrograms:
         dynamic = [
             i
             for i, binding in enumerate(bindings)
-            if binding["kind"] != "immediate" and binding["source"] in self.dynamic
+            if binding["kind"] != "immediate"
+            and (binding["source"] in self.dynamic or binding.get("linear_source") in self.dynamic)
         ]
         prefix = (
             f"flagmega_{self.module.entry}_invocation_"

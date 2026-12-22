@@ -13,6 +13,7 @@ from flagmega.ir import (
     IRModule,
     Node,
     TupleType,
+    ceil_div,
     local_tensor_type,
     tensor_type,
 )
@@ -62,7 +63,7 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
 
     if family == GROUPED_FAMILY:
         _, _, _, offsets, ids, _, hidden = (tensor_of(module.node_map[value].type) for value in node.inputs)
-        shapes = grouped_workspace_shapes(ids.shape[0].maximum, ids.shape[1].fixed_value,
+        shapes = grouped_workspace_shapes(ids.shape[0], ids.shape[1].fixed_value,
                                           offsets.shape[1].fixed_value, hidden.shape[1].fixed_value,
                                           node.attrs["intermediate_dim"])
         for name, (dtype, shape) in shapes.items():
@@ -246,7 +247,7 @@ def _reserve_attention_workspaces(family, variant, module, node, topology, candi
         config = paged_attention_state_config_from_type(module.node_map[node.inputs[2]].type)
         max_tokens = query.shape[0].maximum
         if config.max_sequence_length > 2048 and max_tokens is not None and max_tokens > 1:
-            n_tiles = (max_tokens + 3) // 4
+            n_tiles = ceil_div(query.shape[0], 4)
             workspace("union_blocks", DType.INT32, (n_tiles, 2048))
             workspace("union_masks", DType.UINT8, (n_tiles, 2048))
             workspace("union_counts", DType.INT32, (n_tiles,))
@@ -311,7 +312,7 @@ def _reserve_block_scaled_workspaces(family, variant, node, module, workspace):
     if family == "block_fp8" and variant in ("prefill_mma", "hc8_mma"):
         activation = tensor_of(module.node_map[node.inputs[0]].type)
         packed = tensor_of(module.node_map[node.inputs[1]].type)
-        workspace("dense_value", DType.BFLOAT16, (activation.shape[0].maximum, activation.shape[1]))
+        workspace("dense_value", DType.BFLOAT16, (activation.shape[0], activation.shape[1]))
         workspace("dense_weight", DType.BFLOAT16, (packed.shape[0], activation.shape[1]))
 
     if family == "block_fp8" and node.attrs.get("int8_plane_screen"):
@@ -341,9 +342,9 @@ def _reserve_recurrent_workspaces(family, node, module, workspace, variant, cand
 
     if family == "gdn_recurrent" and variant == "sm120_chunked_wy":
         shape = tensor_of(node.type.fields[0]).shape
-        workspace("core_scratch", DType.FLOAT32, (shape[0].maximum, shape[1].fixed_value), 128)
-        rows = -(-shape[0].maximum // 32) * 32
-        workspace("wy_scratch", DType.FLOAT16, (32, rows, 336), 128)
+        workspace("core_scratch", DType.FLOAT32, (shape[0], shape[1].fixed_value), 128)
+        chunks = ceil_div(shape[0], 32)
+        workspace("wy_scratch", DType.FLOAT16, (chunks, 32, 32, 336), 128)
     elif family == "gdn_recurrent" and variant in {"whole_head_sm90_phased_v4", "whole_head_sm90_phased_v5"}:
         from flagmega.codegen.triton.catalogs.recurrent.gdn import sm90_head_geometry, sm90_phased_scratch_for
 

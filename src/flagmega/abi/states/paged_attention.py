@@ -70,13 +70,7 @@ class PagedAttentionState:
         dtype = getattr(torch, self.config.cache_dtype.value)
         expected = self.config.storage_shape
         shape = tuple(self.kv_caches.shape)
-        elastic_ok = (
-            not self.config.is_ragged
-            and len(shape) == len(expected)
-            and 1 <= shape[0] <= expected[0]
-            and shape[1:] == expected[1:]
-        )
-        if not elastic_ok and shape != expected or self.kv_caches.dtype != dtype:
+        if shape != expected or self.kv_caches.dtype != dtype:
             raise EvaluationError(
                 f"Packed KV cache must be {self.config.cache_dtype.value}{expected}, got "
                 f"{self.kv_caches.dtype}{shape}.")
@@ -241,14 +235,11 @@ def create_paged_attention_state(
     config: PagedAttentionStateConfig,
     *,
     device: str = "cpu",
-    initial_blocks: int | None = None,
+    pool=None,
 ) -> PagedAttentionState:
     torch = _torch()
-    blocks = config.num_blocks if initial_blocks is None else min(int(initial_blocks), config.num_blocks)
-    if blocks <= 0:
-        raise EvaluationError("Paged-attention initial_blocks must be positive.")
-    shape = (blocks, *config.storage_shape[1:])
-    pool = torch.zeros(shape, dtype=getattr(torch, config.cache_dtype.value), device=device)
+    if pool is None:
+        pool = torch.zeros(config.storage_shape, dtype=getattr(torch, config.cache_dtype.value), device=device)
     if config.is_ragged:
         return PagedAttentionState(pool, None, None, None, None, config)
     state = PagedAttentionState(

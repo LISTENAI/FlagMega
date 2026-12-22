@@ -290,11 +290,13 @@ def emit_storage_pointer(
             )
         itemsize = int(abi["scalar_itemsize"])
         byte_offset = int(abi["pool_byte_offset"])
+        linear = abi.get("pool_byte_offset_linear")
+        linear_stride = 0 if linear is None else int(linear["stride_bytes"])
         scope_stride = int(abi.get("pool_scope_stride_bytes", 0))
         scope_index = abi.get("pool_scope_index")
-        if itemsize <= 0 or byte_offset % itemsize or scope_stride % itemsize:
+        if itemsize <= 0 or byte_offset % itemsize or scope_stride % itemsize or linear_stride % itemsize:
             raise CodegenError(
-                f"Pooled buffer offset/stride {byte_offset}/{scope_stride} is not aligned to "
+                f"Pooled buffer offset/stride {byte_offset}/{scope_stride}/{linear_stride} is not aligned to "
                 f"{itemsize}-byte {abi.get('scalar_dtype')} elements."
             )
         base = f"{argument}.to(tl.int64)" if abi.get("address_cast") else argument
@@ -306,6 +308,8 @@ def emit_storage_pointer(
             terms.append(f"({scope_index}) * {scope_stride // itemsize}")
         if byte_offset:
             terms.append(str(byte_offset // itemsize))
+        if linear_stride:
+            terms.append(f"tl.cast(dim_{linear['symbol']}, tl.int64) * {linear_stride // itemsize}")
         if terms:
             pointer = f"({pointer} + {' + '.join(terms)})"
     else:
@@ -370,7 +374,7 @@ def emit_remote_storage_pointer(
             "A per-scope replicated pool has no single peer-side instance; "
             "remote reads require a chip-scoped pool."
         )
-    if "view_byte_offset" in abi:
+    if "view_byte_offset" in abi or "pool_byte_offset_linear" in abi:
         raise CodegenError(
             "A runtime-indexed view offset is local state; remote reads "
             "require a statically addressed pool buffer."

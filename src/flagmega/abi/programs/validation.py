@@ -348,7 +348,10 @@ def _expected_dynamic(spec, codegen):
         source = binding.get("source")
         if kind not in {"argument", "pointer", "scalar_argument"} or type(source) is not int or not 0 <= source < count:
             raise ArtifactError("Shared entry argument binding has no typed signature root.")
-        if source in dynamic:
+        linear_source = binding.get("linear_source")
+        if linear_source is not None and (type(linear_source) is not int or not 0 <= linear_source < count):
+            raise ArtifactError("Shared entry linear pointer binding has no typed dimension root.")
+        if source in dynamic or linear_source in dynamic:
             indices.append(index)
     return tuple(indices)
 
