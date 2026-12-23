@@ -108,6 +108,18 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
         `codegen["kernels"]`, see ITERATION.md Trial 31-32) get one spec per
         list entry instead.
         """
+        if getattr(self.ir_module, "is_serve_artifact", False):
+            raw_kernels = self.codegen.get("kernels")
+            if raw_kernels is not None:
+                return tuple(dict(spec) for spec in raw_kernels)
+            return (
+                {
+                    "dynamic_argument_indices": tuple(
+                        int(value) for value in self.codegen["dynamic_argument_indices"]
+                    ),
+                    "grid": tuple(int(value) for value in self.codegen["grid"]),
+                },
+            )
         if "kernel_program_schema" in self.codegen:
             return verified_kernel_programs(
                 self.codegen, self.kernels, self.ir_module,
@@ -160,7 +172,7 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
         self._diagnostic_resources = context
 
     def bind_frozen_native(self, context) -> None:
-        from flagmega.runtime.memory.frozen_native import BoundFrozenNative
+        from flagmega.runtime.backends.triton.frozen_native import BoundFrozenNative
         if type(context) is not BoundFrozenNative:
             raise ArtifactError("Frozen native selection requires a verified per-artifact binding.")
         context.verify_artifact(self.artifact, self.manifest, self.codegen)
@@ -232,8 +244,23 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
         target = self.manifest.get("target", "")
         stager = self._create_cold_stager(specs)
         staged_entries = stager.entry_variants() if stager is not None else {}
-        program_context = self._triton_hal_method("triton_program_context")(self.ir_module)
-        with self._device_hal.compilation_knobs(target):
+        is_serve_artifact = getattr(self.ir_module, "is_serve_artifact", False)
+        program_context = (
+            None if is_serve_artifact else self._triton_hal_method("triton_program_context")(self.ir_module)
+        )
+        from flagmega.runtime.backends.triton.precompiled_cubins import (
+            active_cubin_recorder,
+            use_precompiled_cubins,
+        )
+
+        bucket_hash = str(self.manifest.get("semantic_hash") or "")
+        recorder = active_cubin_recorder()
+        if recorder is not None:
+            recorder.record_bucket_metadata(self.manifest, self._function_offset_specs, self.kernels)
+
+        with self._device_hal.compilation_knobs(target), use_precompiled_cubins(
+            self.artifact, bucket_semantic_hash=bucket_hash,
+        ):
             prepared, grid_functions = [], []
             for index, (kernel, spec) in enumerate(zip(self.kernels, specs, strict=True)):
                 grid = spec['grid']
@@ -262,9 +289,21 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
                     device=self._device,
                     capability_snapshot=self._capability_snapshot, diagnostic_resources=context,
                 )
-                contract, options = self._triton_hal_method("triton_program_options")(
-                    self.ir_module, target, self._device, spec, grid, contract, program_context,
-                )
+                if is_serve_artifact and "resolved_launch_options" in spec:
+                    from dataclasses import replace
+
+                    contract = replace(
+                        contract,
+                        resident_blocks_per_sm=int(spec.get("resolved_resident_blocks_per_sm", 1)),
+                        registers_per_thread_limit=int(
+                            spec.get("resolved_registers_per_thread_limit", contract.registers_per_thread_limit)
+                        ),
+                    )
+                    options = dict(spec["resolved_launch_options"])
+                else:
+                    contract, options = self._triton_hal_method("triton_program_options")(
+                        self.ir_module, target, self._device, spec, grid, contract, program_context,
+                    )
                 from flagmega.runtime.programs.program_arguments import BoundProgram, project_arguments
                 bindings = spec.get("argument_bindings")
                 bound_arguments = arguments if bindings is None else project_arguments(bindings, arguments)
@@ -293,7 +332,8 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
                         allocation_device=self._device,
                         **options,
                     )
-                self._triton_hal_method("verify_triton_program_resources")(spec, instance, program_context)
+                if not is_serve_artifact:
+                    self._triton_hal_method("verify_triton_program_resources")(spec, instance, program_context)
                 static_roots = (
                     None
                     if bindings is None
@@ -374,7 +414,8 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
                 variant, (*arguments, *stage_args), dyn_indices,
                 grid=stage_grid, contract=contract, allocation_device=self._device, **options,
             )
-            self._triton_hal_method("verify_triton_program_resources")(spec, alternative, program_context)
+            if not getattr(self.ir_module, "is_serve_artifact", False):
+                self._triton_hal_method("verify_triton_program_resources")(spec, alternative, program_context)
             if dynamic_weights:
                 prepared.append(_DynamicWeightStagedProgram(
                     alternative, bindings, spec["dynamic_argument_indices"],
@@ -389,6 +430,21 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
 
     def _runtime_grid_function(self, kernel, spec, recipe, cores):
         if recipe.program_kind.value == "ordinary":
+            if getattr(kernel, "is_direct_cubin_proxy", False):
+                from flagmega.ir.types.dim_expr import Dimension, evaluate_dim
+
+                axes = tuple(
+                    Dimension.from_data(axis) if isinstance(axis, Mapping) else int(axis)
+                    for axis in spec["dynamic_grid_expressions"]
+                )
+
+                def resolve(dims):
+                    return tuple(
+                        evaluate_dim(axis, dims) if isinstance(axis, Dimension) else axis
+                        for axis in axes
+                    )
+
+                return resolve
             name = f"_flagmega_grid_{spec['symbol']}"
             function = getattr(getattr(kernel, "fn", kernel), "__globals__", {}).get(name)
             if not callable(function):

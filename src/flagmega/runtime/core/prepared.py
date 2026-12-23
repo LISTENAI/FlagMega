@@ -49,14 +49,24 @@ class PreparedKernel:
         self.grid = _normalize_grid(grid)
         self.contract = contract
         if contract.uses_gpu_occupancy or contract.requires_grid_wide_sync:
-            from triton.experimental.tle.grid_barrier_runtime import validate_launch_contract
-
-            validate_launch_contract(compiled_kernel.metadata, self.grid)
+            _validate_tle_launch_contract(
+                compiled_kernel.metadata,
+                self.grid,
+                direct_only=bool(getattr(compiled_kernel, "is_direct_cubin", False)),
+            )
         self._global_scratch = _prepare_global_scratch(compiled_kernel, self._arguments, self.grid,
                                                      allocation_device=allocation_device)
         self._scratch_stream = None
-        self._launch_admission = _rdna_launch_admission(compiled_kernel, self.grid, allocation_device)
-        self._launcher = _instance_launcher(compiled_kernel, self._launch_admission)
+        if getattr(compiled_kernel, "is_direct_cubin", False):
+            self._launch_admission = None
+            self._launcher = None
+            self._direct_session = compiled_kernel.bind_session(
+                self._arguments, self._dynamic_indices, self._global_scratch,
+            )
+        else:
+            self._direct_session = None
+            self._launch_admission = _rdna_launch_admission(compiled_kernel, self.grid, allocation_device)
+            self._launcher = _instance_launcher(compiled_kernel, self._launch_admission)
         self._allocation_device = allocation_device
         if len(set(self._dynamic_indices)) != len(self._dynamic_indices):
             raise RuntimeContractError("Prepared dynamic argument indices must be unique.")
@@ -138,6 +148,23 @@ class PreparedKernel:
     def _launch(self, arguments: Sequence[object], *, stream=None, grid=None) -> None:
         compiled = self.compiled_kernel
         grid = self.grid if grid is None else grid
+        direct_session = getattr(self, "_direct_session", None)
+        if direct_session is not None:
+            if stream is None:
+                import torch
+
+                stream_ptr = int(torch.cuda.current_stream(self._allocation_device).cuda_stream)
+            else:
+                stream_ptr = int(stream_pointer(stream))
+            if self._global_scratch is not None:
+                if self._scratch_stream is None:
+                    self._scratch_stream = stream_ptr
+                elif self._scratch_stream != stream_ptr:
+                    raise RuntimeContractError(
+                        "A prepared kernel with compiler global scratch is bound to its first launch stream; "
+                        "prepare another instance for concurrent or different-stream execution.")
+            direct_session.launch(arguments, grid, stream_ptr)
+            return
         if stream is None:
             from triton.runtime.driver import driver
 
@@ -195,6 +222,13 @@ def _compiled_pointer_alignments(compiled, arguments):
     argument in the compiled AST source. An unspecialized pointer has no such
     requirement. Integer divisibility is a separate scalar specialization.
     """
+    direct_alignments = getattr(compiled, "pointer_alignments", None)
+    if isinstance(direct_alignments, dict):
+        return {
+            int(index): int(align)
+            for index, align in direct_alignments.items()
+            if 0 <= int(index) < len(arguments) and callable(getattr(arguments[int(index)], "data_ptr", None))
+        }
     attributes = getattr(getattr(compiled, "src", None), "attrs", {})
     result = {}
     for path, facts in attributes.items():
@@ -334,16 +368,35 @@ def prepare_jit_kernel(
 
             context = device_namespace(torch, allocation_device).device(allocation_device)
     with context:
-        compiled = kernel.run(
-            *arguments,
-            grid=normalized_grid,
-            warmup=True,
-            **launch_options,
+        from flagmega.runtime.backends.triton.precompiled_cubins import (
+            active_cubin_bundle,
+            active_cubin_recorder,
+        )
+
+        bundle = active_cubin_bundle()
+        compiled = (
+            None
+            if bundle is None
+            else bundle.load_compiled(kernel, arguments, launch_options, device=allocation_device)
         )
         if compiled is None:
-            raise RuntimeContractError("Triton compilation returned no compiled kernel.")
-        if hasattr(compiled, "result"):
-            compiled = compiled.result()
+            if getattr(kernel, "is_direct_cubin_proxy", False):
+                raise RuntimeContractError(
+                    f"Precompiled cubin bundle is missing specialization for {getattr(kernel, '__name__', 'kernel')!r}."
+                )
+            compiled = kernel.run(
+                *arguments,
+                grid=normalized_grid,
+                warmup=True,
+                **launch_options,
+            )
+            if compiled is None:
+                raise RuntimeContractError("Triton compilation returned no compiled kernel.")
+            if hasattr(compiled, "result"):
+                compiled = compiled.result()
+            recorder = active_cubin_recorder()
+            if recorder is not None:
+                recorder.record(kernel, arguments, launch_options, compiled)
         _validate_resources(compiled, contract, normalized_grid)
         return PreparedKernel(
             compiled,
@@ -540,6 +593,38 @@ def _normalize_grid(grid: Sequence[int]) -> tuple[int, int, int]:
     if not values or len(values) > 3 or any(value <= 0 for value in values):
         raise RuntimeContractError(f"Prepared grid must contain one to three positive dimensions, got {values}.")
     return values + (1, ) * (3 - len(values))
+
+
+def _validate_tle_launch_contract(
+    metadata,
+    grid: tuple[int, int, int],
+    *,
+    direct_only: bool = False,
+) -> None:
+    """Validate flags32 cooperative launch contract without importing Triton when unnecessary."""
+    raw = getattr(metadata, "tle_flags_launch_contract", None)
+    if raw is None:
+        return
+    if not direct_only:
+        try:
+            from triton.experimental.tle.grid_barrier_runtime import validate_launch_contract
+        except ImportError:
+            pass
+        else:
+            validate_launch_contract(metadata, grid)
+            return
+    parts = str(raw).split(":")
+    if len(parts) < 2 or parts[0] != "flags32":
+        raise ValueError(f"Unsupported tle_flags_launch_contract: {raw!r}")
+    dims = tuple(int(v) for v in parts[-1].split("x"))
+    if (
+        getattr(metadata, "num_ctas", None) != 1
+        or tuple(getattr(metadata, "cluster_dims", (1, 1, 1))) != (1, 1, 1)
+        or getattr(metadata, "launch_cooperative_grid", None) is not True
+    ):
+        raise ValueError("flags32 requires a single-CTA cluster and cooperative grid launch")
+    if tuple(int(v) for v in grid) != dims:
+        raise ValueError(f"flags32 launch grid {grid} does not match compiled grid {dims}")
 
 
 def _stream_identity(stream: object) -> object:

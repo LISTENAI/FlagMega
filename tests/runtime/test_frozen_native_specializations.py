@@ -43,7 +43,7 @@ class Pointer:
 
 @pytest.fixture
 def fixture(tmp_path, monkeypatch):
-    from flagmega.runtime.memory import frozen_native as frozen
+    from flagmega.runtime.backends.triton import frozen_native as frozen
     from triton.compiler.compiler import ASTSource
     root = tmp_path
     source = root / 'entry.py'
@@ -100,7 +100,7 @@ def fixture(tmp_path, monkeypatch):
 
 
 def _bundle(data):
-    from flagmega.runtime.memory.frozen_native import FrozenNativeSpecializations
+    from flagmega.runtime.backends.triton.frozen_native import FrozenNativeSpecializations
     return FrozenNativeSpecializations.from_data(data)
 
 
@@ -196,7 +196,7 @@ def test_raw_metadata_target_numeric_aliases_reject(fixture, value):
 
 
 def test_loaded_runtime_path_or_mapping_mismatch_rejects(fixture, monkeypatch):
-    from flagmega.runtime.memory import frozen_native as frozen
+    from flagmega.runtime.backends.triton import frozen_native as frozen
     monkeypatch.setattr(frozen, '_runtime_library_path', lambda: Path('/different/runtime.so'))
     with pytest.raises(ArtifactError, match='loaded extension'):
         _bound(fixture)

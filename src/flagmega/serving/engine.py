@@ -64,8 +64,33 @@ class TextGenerationEngine:
         self.backend.append(token)
         self._consumed.append(token)
 
+    def _common_prefix_length(self, prompt):
+        if not getattr(self.backend, "supports_prefix_reuse", True):
+            return 0
+        common = 0
+        overlap = min(len(self._consumed), len(prompt))
+        for actual, requested in zip(self._consumed[:overlap], prompt[:overlap], strict=True):
+            if actual != requested:
+                break
+            common += 1
+        # Even an entirely cached prompt needs its final token evaluated:
+        # the logits buffer may currently describe a later cached position.
+        return min(common, len(prompt) - 1)
+
+    def _prefill_suffix(self, suffix):
+        batched = getattr(self.backend, "prefill", None)
+        if callable(batched) and (
+            not self._consumed or getattr(self.backend, "supports_incremental_prefill", False)
+        ):
+            batched(suffix)
+            self._consumed.extend(suffix)
+            return
+        for token in suffix:
+            self.backend.append(token)
+            self._consumed.append(token)
+
     def generate(self, prompt_tokens, *, max_new_tokens=128, ignore_eos=False,
-                 on_token=None, started_at=None, tokenization_ms=0.0):
+                 on_token=None, stop_predicate=None, started_at=None, tokenization_ms=0.0):
         if self._generating:
             raise RuntimeError("Concurrent or reentrant generation is not supported")
         started = time.perf_counter() if started_at is None else started_at
@@ -81,29 +106,12 @@ class TextGenerationEngine:
             raise RuntimeError("Backend state and cached token history disagree")
         self._generating = True
         try:
-            common = 0
-            overlap = min(len(self._consumed), len(prompt))
-            for actual, requested in zip(self._consumed[:overlap], prompt[:overlap], strict=True):
-                if actual != requested:
-                    break
-                common += 1
-            # Even an entirely cached prompt needs its final token evaluated:
-            # the logits buffer may currently describe a later cached position.
-            common = min(common, len(prompt) - 1)
-            if not getattr(self.backend, "supports_prefix_reuse", True):
-                common = 0
+            common = self._common_prefix_length(prompt)
             self.backend.rewind(common)
             del self._consumed[common:]
             self.backend.synchronize()
             prefill_started = time.perf_counter()
-            batched = getattr(self.backend, "prefill", None)
-            if callable(batched) and (common == 0 or getattr(self.backend, "supports_incremental_prefill", False)):
-                batched(prompt[common:])
-                self._consumed.extend(prompt[common:])
-            else:
-                for token in prompt[common:]:
-                    self.backend.append(token)
-                    self._consumed.append(token)
+            self._prefill_suffix(prompt[common:])
             self.backend.synchronize()
             prefill_ms = (time.perf_counter() - prefill_started) * 1000
             generated, intervals = [], []
@@ -118,16 +126,17 @@ class TextGenerationEngine:
                     self._consume_token(token)
                 if on_token is not None:
                     on_token(token)
+                custom_stop = not stop and stop_predicate is not None and bool(stop_predicate())
                 now = time.perf_counter()
                 if index == 0:
                     ttft_ms = (now - started) * 1000
-                    if advance:
+                    if advance and not custom_stop:
                         self._consume_token(token)
                 else:
                     intervals.append((now - previous) * 1000)
                 previous = now
-                if stop:
-                    reason = "eos"
+                if stop or custom_stop:
+                    reason = "eos" if stop else "stop"
                     break
             metrics = GenerationMetrics(len(prompt), common, len(prompt) - common, len(generated),
                                         prefill_ms, ttft_ms, tuple(intervals),

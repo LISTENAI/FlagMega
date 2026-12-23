@@ -251,6 +251,16 @@ def _read_artifact(
 
     artifact = Path(path).resolve()
     manifest = read_artifact_manifest(artifact)
+    from flagmega.artifacts.serve_package import SERVE_ARTIFACT_SCHEMA, verify_serve_artifact
+
+    if manifest.get("schema") == SERVE_ARTIFACT_SCHEMA:
+        if expert_bank_pins is not None:
+            raise ArtifactError("Minimal serve artifacts do not accept expert bank pins.")
+        return verify_serve_artifact(
+            artifact,
+            verify_payloads=verify_rdata_payload,
+            trust_verified=trust_verified,
+        )
     if manifest.get("schema") == ARTIFACT_SCHEMA_V3:
         if expert_bank_pins is not None:
             raise ArtifactError("Multi-bucket artifacts do not accept expert bank pins.")

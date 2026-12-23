@@ -274,27 +274,44 @@ class TensorDescriptorCache:
                 f"Tensor-map table {slot} requires CUDA storage, got {device}."
             )
         import torch
-        import triton
 
         from flagmega.runtime.hal.nvidia.tensor_map import (
+            encode_tma_descriptor,
             encode_tma_descriptor_for_driver,
         )
 
-        driver_utils = triton.runtime.driver.active.utils
+        try:
+            import triton
+
+            driver_utils = triton.runtime.driver.active.utils
+        except ImportError:
+            driver_utils = None
         payload = bytearray()
         item_size = _dtype_item_size(dtype)
         for index, (base, shape, strides, entry_block, entry_swizzle) in enumerate(prepared):
-            encoded = encode_tma_descriptor_for_driver(
-                driver_utils,
-                int(base.data_ptr()),
-                entry_swizzle,
-                item_size,
-                host_dtype,
-                entry_block,
-                shape,
-                strides,
-                1 if padding == "nan" else 0,
-            )
+            if driver_utils is not None:
+                encoded = encode_tma_descriptor_for_driver(
+                    driver_utils,
+                    int(base.data_ptr()),
+                    entry_swizzle,
+                    item_size,
+                    host_dtype,
+                    entry_block,
+                    shape,
+                    strides,
+                    1 if padding == "nan" else 0,
+                )
+            else:
+                encoded = encode_tma_descriptor(
+                    int(base.data_ptr()),
+                    entry_swizzle,
+                    item_size,
+                    host_dtype,
+                    entry_block,
+                    shape,
+                    strides,
+                    1 if padding == "nan" else 0,
+                )
             if len(encoded) != entry_size:
                 raise RuntimeContractError(
                     f"Tensor-map table {slot} entry {index} encoded to an "

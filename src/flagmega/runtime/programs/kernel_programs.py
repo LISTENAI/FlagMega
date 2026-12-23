@@ -30,13 +30,16 @@ def verified_kernel_programs(
         raise ArtifactError(message) from error
     if len(launches) != len(kernels):
         raise ArtifactError("Kernel program entries differ from the source or TIR partition.")
-    if trust_verified:
+    direct_proxies = bool(kernels) and all(getattr(kernel, "is_direct_cubin_proxy", False) for kernel in kernels)
+    if trust_verified or direct_proxies:
         entries = {}
         for spec, kernel in zip(launches, kernels, strict=True):
             function = getattr(kernel, "fn", kernel)
             entry = spec.get("entry_symbol", spec["symbol"])
             if getattr(function, "__name__", None) != entry or entries.setdefault(entry, kernel) is not kernel:
                 raise ArtifactError("Kernel calls must resolve their verified physical entry definition.")
+        if direct_proxies and not trust_verified:
+            verify_launch_identity(codegen, module, package=package, message=message)
         return launches
     verify_source_program_literals(codegen, codegen["kernels"], kernels)
     _verify_shared_entries(codegen, launches, kernels)

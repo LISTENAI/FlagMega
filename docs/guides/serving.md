@@ -1,12 +1,147 @@
 # Serving
 
-FlagMega serves full-vocabulary text decoder artifacts directly. The chat CLI loads the
-tokenizer and config from the checkpoint and uses the weights packed into the artifact.
-Multi-bucket `flagmega.artifact/v3` executables support chunked prefill, single-token CUDA
-Graph decode, and continuous batching. Legacy single-token artifacts still serve prompts
-through the compiled causal token scan.
+FlagMega serves full-vocabulary text decoder artifacts directly — both through an
+Ollama-compatible HTTP server (`flagmega serve`) with automatic hardware-matched downloads
+from Hugging Face, ModelScope, or direct URLs, and through a standalone interactive chat
+CLI (`python -m flagmega.serving.chat_cli`). Multi-bucket `flagmega.artifact/v3` executables
+support chunked prefill, single-token CUDA Graph decode, and continuous batching. Legacy
+single-token artifacts still serve prompts through the compiled causal token scan.
 
-## Run
+## Ollama-compatible HTTP serving (`flagmega serve`)
+
+Start the server (default `http://127.0.0.1:11434`) with automatic hardware detection:
+
+```sh
+# Inspect detected hardware model and FlagMega target
+flagmega serve --show-hardware --json
+
+# Pull a hardware-matched artifact from Hugging Face and serve it
+flagmega serve flagos/Qwen4-35B-A3B-FlagMega
+
+# Pull from a full Hugging Face or ModelScope URL, or specify an exact card model explicitly
+flagmega serve https://huggingface.co/flagos/Qwen4-35B-A3B-FlagMega --hardware nvidia-rtx5060ti
+flagmega serve https://modelscope.cn/models/flagos/Qwen4-35B-A3B-FlagMega --hardware amd-r9700
+
+# Serve an already-compiled local artifact directory
+flagmega serve "$ARTIFACT" --checkpoint "$CHECKPOINT" --name my-model
+
+# Start an empty server and pull models dynamically via /api/pull
+flagmega serve --host 0.0.0.0 --port 11434
+```
+
+Query the server with Ollama (`/api/chat`, `/api/generate`), OpenAI (`/v1/chat/completions`),
+or Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) APIs — all three support
+structured tool calling (`tools`, `tool_use` / `tool_calls`, `tool_result`) and separated
+thinking/reasoning output:
+
+```sh
+curl http://127.0.0.1:11434/api/pull -d '{"model": "FlagRelease/Qwen4-35B-A3B-FlagMega"}'
+curl http://127.0.0.1:11434/api/tags
+curl http://127.0.0.1:11434/api/chat -d '{
+  "model": "FlagRelease/Qwen4-35B-A3B-FlagMega",
+  "messages": [{"role": "user", "content": "Explain paged attention in one sentence."}],
+  "stream": false
+}'
+```
+
+### Connecting Claude Code (`/v1/messages`)
+
+Start `flagmega serve` with a tool-capable model, then point Claude Code at the local server:
+
+```sh
+# Terminal 1: start FlagMega server
+flagmega serve FlagRelease/Qwen4-35B-A3B-FlagMega --fast-load
+
+# Terminal 2: launch Claude Code against FlagMega
+ANTHROPIC_BASE_URL=http://127.0.0.1:11434 \
+ANTHROPIC_API_KEY=local \
+ANTHROPIC_MODEL=FlagRelease/Qwen4-35B-A3B-FlagMega \
+claude
+```
+
+When Claude Code sends background requests using Anthropic model names (such as
+`claude-haiku-*`), `/v1/messages` and `/v1/messages/count_tokens` automatically fall back
+to the model being served. Context overflows return structured HTTP 400 errors (never
+silently truncating conversation history), allowing clients like Claude Code to trigger
+their own compaction cleanly.
+
+### Hub repository layout (branch-per-variant)
+
+A Hugging Face or ModelScope repository publishes precompiled FlagMega artifacts using a
+branch-per-variant layout:
+
+- **Index branch (`main` on Hugging Face, `master` on ModelScope)**: holds `README.md`
+  (model card + hardware/dtype matrix), `flagmega-hub.json` (`flagmega.hub-index/v1`), and
+  optionally a shared `tokenizer/` folder.
+- **Variant branches (one branch per `<card-model>-<dtype>`)**: each branch has
+  `artifact.json` directly at the branch root alongside its compiled kernels, ABI files,
+  and packed weights (`assets/rdata.bin`).
+
+```json
+{
+  "schema": "flagmega.hub-index/v1",
+  "model": "Qwen4-35B-A3B",
+  "default_tokenizer_path": "tokenizer",
+  "tokenizer_repo": "Qwen/Qwen4-35B-A3B",
+  "variants": [
+    {
+      "id": "nvidia-rtx5060ti-nvfp4",
+      "hardware": ["nvidia-rtx5060ti"],
+      "target": "nvidia-sm120",
+      "quantization": "nvfp4",
+      "revision": "nvidia-rtx5060ti-nvfp4",
+      "min_vram_gb": 16,
+      "backend": "triton"
+    },
+    {
+      "id": "nvidia-rtx5060ti-iq4_xs",
+      "hardware": ["nvidia-rtx5060ti"],
+      "target": "nvidia-sm120",
+      "quantization": "iq4_xs",
+      "revision": "nvidia-rtx5060ti-iq4_xs",
+      "min_vram_gb": 16,
+      "backend": "triton"
+    },
+    {
+      "id": "nvidia-h800-sxm-bf16",
+      "hardware": ["nvidia-h800-sxm"],
+      "target": "nvidia-sm90",
+      "quantization": "bf16",
+      "revision": "nvidia-h800-sxm-bf16",
+      "min_vram_gb": 80,
+      "backend": "triton"
+    }
+  ]
+}
+```
+
+When multiple data types exist for the same card model, list the recommended default first;
+users can select another data type with `:quantization` (for example
+`flagmega serve FlagRelease/Qwen4-35B-A3B-FlagMega:iq4_xs`). Only the matched variant
+branch and tokenizer files are downloaded, and every downloaded artifact is verified
+against its manifest, card model, and section digests before being registered in the local
+store (`~/.cache/flagmega/models` or `FLAGMEGA_MODELS_DIR`).
+
+### Publishing minimal precompiled serve artifacts (Triton-free)
+
+Use `flagmega artifact publish` to precompile direct-launch `.cubin` binaries (into a
+2-file `assets/cubins/` bundle), bake `assets/sources/` into a single flat dense
+`assets/rdata.bin`, strip all compilation-only files (`programs/*.py`, `buckets/*/ir/`,
+`*_abi.json`, `assets/sources/`), verify every file's SHA-256, and push the minimal
+`flagmega.serve-artifact/v1` binary package to a Hugging Face variant branch (private by
+default). End users run `flagmega serve` directly via `libcuda.so.1` with zero Triton
+dependency and zero cold JIT compilation:
+
+```sh
+flagmega artifact publish /path/to/compiled-artifact \
+  --repo FlagRelease/Qwen4-35B-A3B-FlagMega \
+  --hardware nvidia-rtx5060ti \
+  --quantization nvfp4 \
+  --checkpoint /path/to/tokenizer-checkpoint \
+  --private
+```
+
+## Interactive chat CLI
 
 ```sh
 python -m flagmega.serving.chat_cli \

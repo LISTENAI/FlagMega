@@ -223,6 +223,15 @@ class ArtifactBackend:
         self._cpu_token = torch.empty((1,), dtype=torch.int32, device="cpu",
                                       pin_memory=self.device.type == "cuda")
 
+    def set_sampling(self, sampling: SamplingConfig):
+        """Update per-request sampling settings without reloading the artifact."""
+        self._require_open()
+        if not isinstance(sampling, SamplingConfig):
+            raise ValueError("sampling must be a SamplingConfig")
+        self.sampling = sampling
+        if self.generator is not None:
+            self.generator.manual_seed(sampling.seed)
+
     def _initialize_ragged(self, cuda_graph, warmups):
         started = time.perf_counter()
         self._ragged = RaggedExecutor(self.model, cuda_graph=cuda_graph)

@@ -179,7 +179,7 @@ def load_with_registry(path, packages, resolve_hal, *, device=None, shared_rdata
                        trust_verified: bool = False):
     artifact = Path(path).resolve()
     if frozen_native is not None:
-        from flagmega.runtime.memory.frozen_native import FrozenNativeSpecializations
+        from flagmega.runtime.backends.triton.frozen_native import FrozenNativeSpecializations
         if type(frozen_native) is not FrozenNativeSpecializations:
             raise ArtifactError("frozen_native requires typed FrozenNativeSpecializations.")
     if diagnostic_resources is not None:
@@ -204,11 +204,15 @@ def load_with_registry(path, packages, resolve_hal, *, device=None, shared_rdata
         shared.update({key: manifest[key] for key in ("host_staging", "expert_bank") if key in manifest})
         host_staged = "host_staging" in shared
 
+        from flagmega.runtime.backends.triton.precompiled_cubins import artifact_semantic_hash_of
+
+        root_hash = artifact_semantic_hash_of(manifest)
         children = tuple(
             (bucket.spec, _create_runtime(
                 artifact, {**bucket.manifest, **shared}, bucket.module, bucket.package, packages, resolve_hal,
                 multi_bucket=not (host_staged and bucket.spec.id == "decode"),
                 trust_verified=trust_verified,
+                root_semantic_hash=root_hash,
             ))
             for bucket in package.buckets
         )
@@ -231,7 +235,7 @@ def load_with_registry(path, packages, resolve_hal, *, device=None, shared_rdata
 
 def _create_runtime(artifact, manifest, module, package, packages, resolve_hal, *,
                     multi_bucket=False, diagnostic_resources=None, frozen_native=None,
-                    trust_verified=False):
+                    trust_verified=False, root_semantic_hash=None):
     codegen = manifest.get("codegen")
     if manifest.get("status") != "executable" or not isinstance(codegen, Mapping):
         raise ArtifactError("FlagMega artifact does not contain an executable package.")
@@ -260,14 +264,24 @@ def _create_runtime(artifact, manifest, module, package, packages, resolve_hal, 
     if not adapter.python_source:
         kernel = None
     else:
-        source = resolve_artifact_path(artifact, str(codegen.get("source", "")))
-        module_name = f"_flagmega_artifact_{manifest['semantic_hash'][:16]}"
-        records = program_source_records(codegen)
-        if records:
-            generated = _load_program_sources(artifact, codegen, records, module_name)
-        else:
-            generated = _import_source(source, module_name)
-        kernel = _resolve_kernel(generated, codegen, source)
+        kernel = None
+        if frozen_context is None and diagnostic_context is None:
+            from flagmega.runtime.backends.triton.precompiled_cubins import PrecompiledCubinBundle
+
+            kernel = PrecompiledCubinBundle.try_build_direct_proxies(
+                artifact,
+                root_semantic_hash or str(manifest.get("semantic_hash") or ""),
+                manifest,
+            )
+        if kernel is None:
+            source = resolve_artifact_path(artifact, str(codegen.get("source", "")))
+            module_name = f"_flagmega_artifact_{manifest['semantic_hash'][:16]}"
+            records = program_source_records(codegen)
+            if records:
+                generated = _load_program_sources(artifact, codegen, records, module_name)
+            else:
+                generated = _import_source(source, module_name)
+            kernel = _resolve_kernel(generated, codegen, source)
     result = adapter.factory(artifact, manifest, module, kernel, **options)
     if trust_verified:
         result._trust_verified = True

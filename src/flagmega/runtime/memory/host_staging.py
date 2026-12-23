@@ -369,53 +369,104 @@ class ArtifactHostLookupTable:
 class ArtifactHostTokenEmbedding:
     """Keep the vocabulary in host memory and stage one decoded row per step."""
 
+    _CACHE_ROWS = 4096
+
     def __init__(self, path, descriptor, vocab_size, *, pin_memory):
         torch = _torch()
         width = descriptor["host_shape"][1]
-        q8_0 = descriptor.get("encoding") == "q8_0"
-        host_dtype = descriptor.get("host_dtype", "bfloat16")
-        dtype = getattr(torch, host_dtype)
+        self._q8_0 = descriptor.get("encoding") == "q8_0"
+        self._host_dtype = descriptor.get("host_dtype", "bfloat16")
+        dtype = getattr(torch, self._host_dtype)
         self._row_bytes = width * dtype.itemsize
-        self._weight = torch.empty((vocab_size, width), dtype=dtype, device="cpu",
-                                   pin_memory=pin_memory and not q8_0)
-        self._bytes = memoryview(self._weight.view(torch.uint8).numpy()).cast("B")
         self._padding_idx = descriptor["padding_idx"]
-        self._zeros = bytes(width * dtype.itemsize)
+        self._zeros = bytes(self._row_bytes)
+        self._vocab_size = vocab_size
+        self._packed_stride = descriptor["row_bytes"] if self._q8_0 else 0
+        self._mapping = None
+        self._q8_view = None
+        self._q8_rows = None
+        self._cache = OrderedDict()
+        self._weight = None
+        self._bytes = None
         try:
-            with open(path, "rb") as source:
-                source.seek(descriptor["offset"])
-                if q8_0:
-                    packed_stride = descriptor["row_bytes"]
-                    for row in range(0, vocab_size, 2048):
-                        count = min(2048, vocab_size - row)
-                        payload = source.read(count * packed_stride)
-                        if len(payload) != count * packed_stride:
-                            raise RuntimeContractError(f"Short host token embedding read from {path}.")
-                        start = row * self._row_bytes
-                        self._bytes[start:start + count * self._row_bytes] = dequantize_q8_0_rows(
-                            payload, count, host_dtype,
-                        )
-                elif source.readinto(self._bytes) != descriptor["nbytes"]:
+            if self._q8_0:
+                import numpy as np
+
+                offset = descriptor["offset"]
+                expected_nbytes = vocab_size * self._packed_stride
+                with open(path, "rb") as source:
+                    self._mapping = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ)
+                if offset + expected_nbytes > len(self._mapping):
                     raise RuntimeContractError(f"Short host token embedding read from {path}.")
+                self._q8_view = memoryview(self._mapping)[offset:offset + expected_nbytes]
+                self._q8_rows = np.frombuffer(self._q8_view, dtype=np.uint8).reshape(vocab_size, self._packed_stride)
+            else:
+                self._weight = torch.empty((vocab_size, width), dtype=dtype, device="cpu", pin_memory=pin_memory)
+                self._bytes = memoryview(self._weight.view(torch.uint8).numpy()).cast("B")
+                with open(path, "rb") as source:
+                    source.seek(descriptor["offset"])
+                    if source.readinto(self._bytes) != descriptor["nbytes"]:
+                        raise RuntimeContractError(f"Short host token embedding read from {path}.")
         except BaseException:
             self.close()
             raise
 
     def gather_into(self, token, context, out_bytes):
-        start = token * self._row_bytes
         if token == self._padding_idx:
             out_bytes[:] = self._zeros
-        else:
-            out_bytes[:] = self._bytes[start:start + self._row_bytes]
+            return
+        if self._q8_0:
+            row_bytes = self._cache.get(token)
+            if row_bytes is None:
+                start = token * self._packed_stride
+                row_bytes = dequantize_q8_0_rows(
+                    self._q8_view[start:start + self._packed_stride], 1, self._host_dtype,
+                )
+                self._cache[token] = row_bytes
+                if len(self._cache) > self._CACHE_ROWS:
+                    self._cache.popitem(last=False)
+            out_bytes[:] = row_bytes
+            return
+        start = token * self._row_bytes
+        out_bytes[:] = self._bytes[start:start + self._row_bytes]
 
     def gather_batch_into(self, tokens, context, output):
         torch = _torch()
+        if self._q8_0:
+            import numpy as np
+
+            indices = tokens.to(device="cpu", dtype=torch.int64).reshape(-1).numpy()
+            destination = output.view(torch.uint8).numpy().reshape(indices.size, self._row_bytes)
+            if indices.size:
+                unique, inverse = np.unique(indices, return_inverse=True)
+                packed = self._q8_rows[unique]
+                values = q8_0_float_rows(packed, len(unique))
+                if self._host_dtype == "bfloat16":
+                    rounded = torch.from_numpy(values).to(torch.bfloat16).view(torch.uint16).numpy()
+                    np.copyto(rounded, 0x7fc0, where=np.isnan(values))
+                    decoded = rounded.astype("<u2", copy=False).view(np.uint8).reshape(len(unique), self._row_bytes)
+                else:
+                    decoded = values.astype("<f4", copy=False).view(np.uint8).reshape(len(unique), self._row_bytes)
+                np.take(decoded, inverse, axis=0, out=destination, mode="clip")
+            if self._padding_idx is not None:
+                output.masked_fill_((tokens == self._padding_idx)[:, None], 0)
+            return
         torch.index_select(self._weight, 0, tokens, out=output)
         if self._padding_idx is not None:
             output.masked_fill_((tokens == self._padding_idx)[:, None], 0)
 
     def close(self):
-        self._bytes.release()
+        self._cache.clear()
+        self._q8_rows = None
+        if self._q8_view is not None:
+            self._q8_view.release()
+            self._q8_view = None
+        if self._mapping is not None:
+            self._mapping.close()
+            self._mapping = None
+        if self._bytes is not None:
+            self._bytes.release()
+            self._bytes = None
         self._weight = None
 
 
@@ -1113,6 +1164,19 @@ class HostStagedDecodeEntry:
             if isinstance(table, ArtifactHostLookupTable)
         )
         if not fast_indices or not slow_indices or len(fast_indices) + len(slow_indices) != len(self._staged_rows):
+            return
+        precomputed_split = self.codegen.get("bank_graph_split_plan")
+        if (
+            isinstance(precomputed_split, (list, tuple))
+            and len(precomputed_split) == 2
+            and len(precomputed_split[0]) + len(precomputed_split[1]) == len(self._prepared)
+        ):
+            self._bank_graph_split_plan = (
+                tuple(int(i) for i in precomputed_split[0]),
+                tuple(int(i) for i in precomputed_split[1]),
+            )
+            self._fast_stage_indices = fast_indices
+            self._slow_stage_indices = slow_indices
             return
         slow_names = {
             self._function.parameters[self._staged_rows[i][1]["rows_parameter_index"]][0]

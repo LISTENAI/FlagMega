@@ -313,12 +313,19 @@ def test_q8_staging_batches_unique_misses_and_predecodes_embeddings(tmp_path, mo
         weight, {**desc, "host_shape": [1, 32], "offset": 0, "nbytes": 204, "padding_idx": 0}, 6, pin_memory=True,
     )
     try:
-        assert not embedding._weight.is_pinned()
+        # Q8_0 token embeddings stay mmap-backed and decode rows lazily on demand.
+        assert embedding._weight is None
+        assert batch_sizes == [3, 2]
         output = bytearray(stride)
         for token in range(6):
             embedding.gather_into(token, (), output)
             assert output == (bytes(stride) if token == 0 else decoded[token])
-        assert batch_sizes == [3, 2, 6]
+        # Padding token (0) skips decoding; tokens 1..5 decode once each and hit LRU cache on repeat.
+        assert batch_sizes == [3, 2, 1, 1, 1, 1, 1]
+        for token in range(6):
+            embedding.gather_into(token, (), output)
+            assert output == (bytes(stride) if token == 0 else decoded[token])
+        assert batch_sizes == [3, 2, 1, 1, 1, 1, 1]
     finally:
         embedding.close()
 
@@ -422,5 +429,44 @@ def test_host_embedding_batch_matches_tokenwise_padding(tmp_path, padding_idx):
         for index, token in enumerate(tokens.tolist()):
             embedding.gather_into(token, (), memoryview(expected[index].view(torch.uint8).numpy()).cast("B"))
         torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    finally:
+        embedding.close()
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("padding_idx", [None, 0])
+def test_q8_host_embedding_lazy_batch_matches_tokenwise(tmp_path, dtype, padding_idx):
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    from flagmega.runtime.memory.host_staging import ArtifactHostTokenEmbedding
+
+    rng = np.random.default_rng(123)
+    packed = rng.integers(0, 256, (16, 4, 34), dtype=np.uint8)
+    scales = rng.uniform(-2, 2, (16, 4)).astype("<f2")
+    scales[1, :] = [0.0, -0.0, np.nan, 1.0]
+    packed[..., :2] = scales.view(np.uint8).reshape(16, 4, 2)
+    path = tmp_path / "q8_embedding.bin"
+    path.write_bytes(packed.tobytes())
+    row_bytes = packed[0].nbytes
+    descriptor = {
+        "encoding": "q8_0",
+        "host_dtype": dtype,
+        "host_shape": [1, 128],
+        "row_bytes": row_bytes,
+        "offset": 0,
+        "nbytes": packed.nbytes,
+        "padding_idx": padding_idx,
+    }
+    embedding = ArtifactHostTokenEmbedding(path, descriptor, 16, pin_memory=True)
+    try:
+        tokens = torch.tensor([0, 1, 5, 1, 15, 0, 7])
+        tdtype = getattr(torch, dtype)
+        output = torch.empty((len(tokens), 128), dtype=tdtype)
+        expected = torch.empty_like(output)
+        embedding.gather_batch_into(tokens, (), output)
+        for index, token in enumerate(tokens.tolist()):
+            embedding.gather_into(token, (), memoryview(expected[index].view(torch.uint8).numpy()).cast("B"))
+        assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
     finally:
         embedding.close()

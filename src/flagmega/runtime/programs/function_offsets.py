@@ -71,6 +71,13 @@ def verify_function_offset_source(kernel, specs, *, existing_names):
     validated payload also detects manifest changes without hashing weights
     or introducing another integrity mechanism.
     """
+    if getattr(kernel, "is_direct_cubin_proxy", False):
+        from flagmega.runtime.backends.triton.precompiled_cubins import canonical_function_offset_sha256
+
+        expected_sha = getattr(kernel, "function_offset_tables_sha256", "")
+        if not expected_sha or expected_sha != canonical_function_offset_sha256(specs):
+            raise ArtifactError("Function offset tables do not match the verified precompiled cubin manifest.")
+        return
     function = getattr(kernel, "fn", kernel)
     raw = getattr(function, "__globals__", {}).get("FLAGMEGA_FUNCTION_OFFSET_TABLES", ())
     source_specs = validate_function_offset_tables(raw, existing_names=existing_names)

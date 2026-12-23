@@ -8,15 +8,18 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
-def load_tokenizer(checkpoint, backend):
+def load_tokenizer(checkpoint, backend, *, require_config=True):
     from transformers import AutoTokenizer
     checkpoint = Path(checkpoint)
-    config = json.loads((checkpoint / "config.json").read_text())
-    config = config.get("text_config", config)
-    if config.get("vocab_size") != backend.vocab_size:
-        raise ValueError("Tokenizer checkpoint and artifact vocabulary sizes differ")
-    if config.get("num_hidden_layers") != backend.num_layers:
-        raise ValueError("Text serving requires the complete checkpoint, not a layer-only artifact")
+    config_path = checkpoint / "config.json"
+    config = {}
+    if config_path.is_file() or require_config:
+        config = json.loads(config_path.read_text())
+        config = config.get("text_config", config)
+        if config.get("vocab_size") != backend.vocab_size:
+            raise ValueError("Tokenizer checkpoint and artifact vocabulary sizes differ")
+        if config.get("num_hidden_layers") != backend.num_layers:
+            raise ValueError("Text serving requires the complete checkpoint, not a layer-only artifact")
     tokenizer_root = checkpoint
     if not (checkpoint / "tokenizer.json").is_file() and (checkpoint / "tokenizer-compat" / "tokenizer.json").is_file():
         tokenizer_root = checkpoint / "tokenizer-compat"
@@ -33,9 +36,10 @@ class TextStream:
 
     _COMPACT_WINDOW = 16
 
-    def __init__(self, tokenizer, write):
+    def __init__(self, tokenizer, write, *, skip_special_tokens: bool = True):
         self.tokenizer = tokenizer
         self.write = write
+        self.skip_special_tokens = bool(skip_special_tokens)
         self.tokens = []
         self.emitted = 0
         self.text = ""
@@ -44,10 +48,15 @@ class TextStream:
 
     def put(self, token):
         self.tokens.append(token)
-        tail = self.tokenizer.decode(self.tokens[self._committed_tokens:], skip_special_tokens=True,
-                                     clean_up_tokenization_spaces=False)
+        tail = self.tokenizer.decode(
+            self.tokens[self._committed_tokens:],
+            skip_special_tokens=self.skip_special_tokens,
+            clean_up_tokenization_spaces=False,
+        )
         self.text = self._committed_text + tail
         boundary = max(self.text.rfind(" "), self.text.rfind("\n")) + 1
+        if not self.skip_special_tokens:
+            boundary = max(boundary, self.text.rfind(">") + 1)
         # CJK text does not generally delimit words with spaces.
         if self.text and ("\u4e00" <= self.text[-1] <= "\u9fff"):
             boundary = len(self.text)

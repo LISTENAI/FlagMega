@@ -75,7 +75,11 @@ class BaseCallGraphRuntime(RuntimeModule):
             (edge, tuple(Dimension.from_data(axis) for axis in edge["logical_shape"]))
             for edge in binding.get("external_dim_bindings", ())
         )
-        self.buffer_plan = verify_buffer_plan(ir_module)
+        self.buffer_plan = (
+            ir_module.serve_buffer_plan
+            if getattr(ir_module, "is_serve_artifact", False)
+            else verify_buffer_plan(ir_module)
+        )
         self._expert_bank = self.buffer_plan.expert_bank if ir_module.metadata.get("expert_bank") is not None else None
         if self._expert_bank is not None:
             from flagmega.abi.package.package_plan import plain_package_value
@@ -87,7 +91,7 @@ class BaseCallGraphRuntime(RuntimeModule):
                 bank_schemas = {KERNEL_PROGRAM_STRUCTURED_SCHEMA}
             binding_mismatch = (
                 False
-                if self._trust_verified
+                if self._trust_verified or getattr(ir_module, "is_serve_artifact", False)
                 else plain_package_value(describe_function_runtime_binding(ir_module)) != plain_package_value(binding)
             )
             if (binding_mismatch
@@ -332,8 +336,12 @@ class BaseCallGraphRuntime(RuntimeModule):
             specs = self._kernel_launch_specs()
             self._bank_launch_specs = specs
             self._bank_external_writes = (
-                frozenset(index for spec in specs for index in spec["external_writes"])
-                if self._expert_bank.nvfp4 is None else self._structured_bank_external_writes()
+                frozenset(int(index) for index in self.codegen["external_writes"])
+                if "external_writes" in self.codegen
+                else (
+                    frozenset(index for spec in specs for index in spec["external_writes"])
+                    if self._expert_bank.nvfp4 is None else self._structured_bank_external_writes()
+                )
             )
             try:
                 return self._load_pools(device, shared_rdata, workspace, workspace_pools, shared_expert_bank)
@@ -550,9 +558,12 @@ class BaseCallGraphRuntime(RuntimeModule):
                 if namespace is not None:
                     namespace.current_stream(device).synchronize()
             if storage in zeroed_spaces:
-                views = memory_pool_view_specs(
-                    self.buffer_plan, entry=self.ir_module.entry, memory_space=storage, role=zeroed_role,
-                )
+                if getattr(self.ir_module, "is_serve_artifact", False):
+                    views = self.buffer_plan.zeroed_views.get(storage, ())
+                else:
+                    views = memory_pool_view_specs(
+                        self.buffer_plan, entry=self.ir_module.entry, memory_space=storage, role=zeroed_role,
+                    )
                 scope_bytes = int(pool.get("scope_nbytes", nbytes))
                 scope_count = int(pool.get("scope_count", 1))
                 scopes = pools[name][:scope_count * scope_bytes].view(scope_count, scope_bytes)
@@ -1078,6 +1089,23 @@ class BaseCallGraphRuntime(RuntimeModule):
             full_image = shared_rdata._bind_artifact_tensor(self.artifact, device, expected_nbytes)
             if full_image is not None:
                 return full_image
+        rdata_desc = self.manifest.get("rdata") or self.manifest.get("shared_readonly")
+        if isinstance(rdata_desc, Mapping) and isinstance(rdata_desc.get("dense_image"), str):
+            from flagmega.artifacts.manifest import hash_file, resolve_artifact_path
+
+            dense_path = resolve_artifact_path(self.artifact, rdata_desc["dense_image"])
+            segment_nbytes = int(rdata_desc.get("segment_nbytes", rdata_desc["nbytes"]))
+            if segment_nbytes != expected_nbytes or dense_path.stat().st_size != segment_nbytes:
+                raise ArtifactError("Dense serve rdata image size does not match its runtime binding.")
+            if (
+                not self._trust_verified
+                and isinstance(rdata_desc.get("sha256"), str)
+                and hash_file(dense_path) != rdata_desc["sha256"]
+            ):
+                raise ArtifactError("Dense serve rdata image SHA-256 digest mismatch.")
+            host = torch.from_file(str(dense_path), shared=False, size=segment_nbytes, dtype=torch.uint8)
+            pool = host.to(device=device)
+            return self._transform_readonly_pool(pool)
         assets = self.artifact / "assets"
         published = read_rdata_index(assets)
         chip = _runtime_chip_index(int(published.get("chip_count", 1)))

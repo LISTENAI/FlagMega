@@ -75,6 +75,19 @@ CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 | `CODEX_HOME` | `~/.codex` | Where Codex looks for skills; the developer skill goes under `$CODEX_HOME/skills`. |
 | `FLAGMEGA_CODEX_SANDBOX` | `danger-full-access` | Sandbox mode passed to `codex exec -s` for `flagmega opt dispatch --kind codex`. An empty value uses the default. |
 
+## Serving and Hub downloads
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `FLAGMEGA_MODELS_DIR` | `~/.cache/flagmega/models` | Local model store directory for `flagmega serve`. |
+| `FLAGMEGA_SERVE_HOST` | `127.0.0.1` | Default bind host (or `host:port`) for `flagmega serve` (also falls back to `OLLAMA_HOST`). |
+| `FLAGMEGA_SERVE_PORT` | `11434` | Default bind port for `flagmega serve`. |
+| `FLAGMEGA_HUB` | `huggingface` | Default model hub (`huggingface` or `modelscope`) for short `owner/repo` references. |
+| `HF_ENDPOINT` | `https://huggingface.co` | Custom Hugging Face endpoint or mirror URL. |
+| `HF_TOKEN` | — | Optional Hugging Face authentication token. |
+| `MODELSCOPE_ENDPOINT` | `https://modelscope.cn` | Custom ModelScope endpoint URL. |
+| `MODELSCOPE_API_TOKEN` | — | Optional ModelScope authentication token. |
+
 ## Documentation build
 
 | Variable | Default | Effect |

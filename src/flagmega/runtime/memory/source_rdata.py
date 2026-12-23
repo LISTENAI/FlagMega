@@ -694,7 +694,36 @@ def load_source_rdata(root, index, module, *, chip, device, pool=None, buffer_id
     return pool
 
 
+def _prefer_host_source_gather(root: Path) -> bool:
+    import os
+
+    if os.environ.get("FLAGMEGA_DISABLE_DIRECT_CUBIN") == "1":
+        return False
+    return (root / "assets" / "cubins" / "manifest.json").is_file()
+
+
+def _materialize_program_via_host_gather(torch, np, pool, root, index, program, layouts) -> None:
+    """Gather non-contiguous source rdata on CPU and copy to device without Triton."""
+    sources = [np.memmap(root / source["path"], dtype=np.uint8, mode="r") for source in index["sources"]]
+    try:
+        for offset, shape, maps in layouts:
+            total = prod(shape)
+            for start in range(0, total, 1024 * 1024):
+                count = min(1024 * 1024, total - start)
+                child, addresses, valid = byte_addresses(program, shape, maps, start, count)
+                piece = np.zeros(count, dtype=np.uint8)
+                for i, operand in enumerate(program["operands"]):
+                    selected = valid & (child == i)
+                    piece[selected] = sources[operand["source"]][operand["offset"] + addresses[selected]]
+                pool.narrow(0, offset + start, count).copy_(torch.from_numpy(piece), non_blocking=False)
+    finally:
+        for mm in sources:
+            mm._mmap.close()
+
+
 def _materialize_device_sources(torch, target, programs, buffers, chip, index, size, pool, source_view, np, root):
+    use_host_gather = _prefer_host_source_gather(root)
+    gather_source_bytes = None
     with torch.cuda.device(target):
         for program in programs:
             layouts = list(component_layouts(buffers[program["buffer"]], chip))
@@ -703,7 +732,18 @@ def _materialize_device_sources(torch, target, programs, buffers, chip, index, s
                 source, offset, destination, count = direct
                 _copy_source_bytes(pool, source_view(source), offset, destination, count)
                 continue
-            from flagmega.runtime.memory.source_rdata_kernel import gather_source_bytes
+            if not use_host_gather and gather_source_bytes is None:
+                try:
+                    from flagmega.runtime.memory.source_rdata_kernel import (
+                        gather_source_bytes as triton_gather_source_bytes,
+                    )
+
+                    gather_source_bytes = triton_gather_source_bytes
+                except ImportError:
+                    use_host_gather = True
+            if use_host_gather:
+                _materialize_program_via_host_gather(torch, np, pool, root, index, program, layouts)
+                continue
             shape = tuple(layouts[0][1])
             maps = layouts[0][2]
             stages = tuple(tuple((block, shards, capacity) for _, block, shards, capacity in axis[1]) for axis in maps)

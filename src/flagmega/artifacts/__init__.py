@@ -15,13 +15,16 @@ from flagmega.artifacts.reader import (
     verify_artifact,
     verify_multi_bucket_artifact,
 )
+from flagmega.artifacts.serve_package import SERVE_ARTIFACT_SCHEMA, ServeExportResult, verify_serve_artifact
 
 __all__ = [
     "ARTIFACT_SCHEMA",
     "ARTIFACT_SCHEMA_V3",
     "ARTIFACT_VERSION",
     "RDATA_INDEX_SCHEMA",
+    "SERVE_ARTIFACT_SCHEMA",
     "ArtifactSection",
+    "ServeExportResult",
     "load_artifact",
     "module_abi",
     "pack_rdata",
@@ -31,6 +34,7 @@ __all__ = [
     "verify_artifact",
     "verify_multi_bucket_artifact",
     "verify_rdata",
+    "verify_serve_artifact",
     "write_artifact",
     "write_multi_bucket_artifact",
 ]

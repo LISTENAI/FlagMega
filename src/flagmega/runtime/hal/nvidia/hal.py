@@ -47,12 +47,17 @@ class NvidiaDeviceHal(BaseDeviceHal):
 
     def compilation_options(self, contract, target, *, floating_point_contract=None,
                             num_stages=None, launch_pdl=None):
-        from triton.backends.nvidia.distributed import Distributed
-
         options = super().compilation_options(
             contract, target, floating_point_contract=floating_point_contract, num_stages=num_stages,
         )
-        libraries = Distributed().get_extern_libs()
+        libraries: dict[str, str] = {}
+        if not self._direct_cubin_active():
+            try:
+                from triton.backends.nvidia.distributed import Distributed
+
+                libraries = Distributed().get_extern_libs()
+            except ImportError:
+                libraries = {}
         if libraries:
             # Dependencies must participate in the JIT cache key.
             options["extern_libs"] = dict(sorted(libraries.items()))
@@ -160,11 +165,19 @@ class NvidiaDeviceHal(BaseDeviceHal):
         _, _, _, down_calls = context
         if 'launch_pdl' in spec:
             import torch
-            from triton.backends.nvidia.compiler import CUDAOptions
 
             pdl = spec['launch_pdl']
+            if self._direct_cubin_active():
+                supports_pdl = True
+            else:
+                try:
+                    from triton.backends.nvidia.compiler import CUDAOptions
+
+                    supports_pdl = 'launch_pdl' in CUDAOptions.__dataclass_fields__
+                except ImportError:
+                    supports_pdl = True
             if (type(pdl) is not bool
-                    or 'launch_pdl' not in CUDAOptions.__dataclass_fields__
+                    or not supports_pdl
                     or (pdl and (contract.requires_grid_wide_sync
                                  or torch.cuda.get_device_capability(device)[0] < 9))):
                 raise ArtifactError('launch_pdl requires a strict bool and a compatible NVIDIA backend/device.')
@@ -198,8 +211,16 @@ class NvidiaDeviceHal(BaseDeviceHal):
         if 'enable_static_shared' in spec:
             if type(spec['enable_static_shared']) is not bool:
                 raise ArtifactError('enable_static_shared requires a strict bool and NVIDIA target.')
-            from triton.backends.nvidia.compiler import CUDAOptions
-            if 'enable_static_shared' not in CUDAOptions.__dataclass_fields__:
+            if self._direct_cubin_active():
+                supports_static_shared = True
+            else:
+                try:
+                    from triton.backends.nvidia.compiler import CUDAOptions
+
+                    supports_static_shared = 'enable_static_shared' in CUDAOptions.__dataclass_fields__
+                except ImportError:
+                    supports_static_shared = True
+            if not supports_static_shared:
                 raise ArtifactError('Backend has no enable_static_shared compilation option.')
             options['enable_static_shared'] = spec['enable_static_shared']
         if (target == "nvidia-sm120" and len(spec.get("calls", ())) == 1
@@ -221,6 +242,13 @@ class NvidiaDeviceHal(BaseDeviceHal):
                 if dispatch is not None and dispatch.microkernel.facts.get("phased_whole_head") is True:
                     return True
         return False
+
+    @staticmethod
+    def _direct_cubin_active() -> bool:
+        from flagmega.runtime.backends.triton.precompiled_cubins import active_cubin_bundle
+
+        bundle = active_cubin_bundle()
+        return bundle is not None and bundle.direct_launch
 
     def verify_triton_program_resources(self, spec, instance, context):
         nvidia_residency.verify_prepared_residency(spec, instance)

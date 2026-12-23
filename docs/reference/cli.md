@@ -52,12 +52,16 @@ Exit codes are part of the contract:
 | `resume` | Continue from a Python checkpoint. |
 | `replay` | Alias of `resume` with the same behavior. |
 | `artifact verify` | Verify an artifact directory. |
+| `artifact compact-sources` | Export a serve-ready artifact with unreferenced raw checkpoint bytes stripped from `assets/sources/`. |
+| `artifact precompile-cubins` | Precompile and bundle Triton kernel binaries (`.cubin`/`.hsaco`) into `assets/cubins/` for zero-JIT startup. |
+| `artifact publish` | Compact a serve-only artifact and publish it to Hugging Face in branch-per-variant layout. |
 | `artifact refresh-codegen` | Rebuild Triton code against verified readonly assets. |
 | `artifact run` | Run an executable artifact on a device; optionally dump TTGIR. |
 | `analyze` | Analyze every kernel of an artifact; collect pinned TTGIR evidence. |
 | `lint` | Check the source architecture, taxonomy, and style. |
 | `query` | Look up source definitions, dependencies, placement, and change recipes. |
 | `opt` | Drive an optimization run (task contract, loops, jobs, gates, figures). |
+| `serve` | Pull hardware-matched artifacts from model hubs and serve an Ollama-compatible HTTP API. |
 
 ## Shared compiler options
 
@@ -223,6 +227,47 @@ flagmega artifact verify PATH [--json]
 
 Loads the manifest and final IR, checks the artifact/schema version, and verifies recorded
 sections. It does not re-run codegen.
+
+## artifact precompile-cubins
+
+```sh
+flagmega artifact precompile-cubins PATH [--device cuda:0] [--fast-load] [--json]
+```
+
+Compiles every kernel specialization across all buckets on `--device` and packs the
+resulting `.cubin` binaries, metadata JSON, and direct CUDA Driver launch ABI into a
+2-file verified bundle (`PATH/assets/cubins/kernels.bin` and `manifest.json`). Serving
+machines execute these cubins directly through `libcuda.so.1` without installing Triton
+or running cold JIT compilation.
+
+## artifact export-serve
+
+```sh
+flagmega artifact export-serve PATH --output DIR [--precompile-cubins] [--device cuda:0] [--fast-load] [--json]
+```
+
+Exports a minimal serve-only binary artifact (`flagmega.serve-artifact/v1`) containing
+only runtime-required files: a compact `artifact.json`, a single flat dense
+`assets/rdata.bin` (with all `assets/sources/` tensors baked in), packed expert banks and
+host staging tables, and the 2-file `assets/cubins/` bundle. All compilation-only files
+(`programs/*.py`, `buckets/*/ir/final.py`, `final.script`, `*_abi.json`, `assets/sources/`)
+are stripped and every remaining binary file is SHA-256 verified.
+
+## artifact publish
+
+```sh
+flagmega artifact publish PATH --repo OWNER/REPO --hardware SKU --quantization DTYPE
+  [--model-name NAME] [--branch BRANCH] [--checkpoint DIR] [--tokenizer-repo REPO]
+  [--min-vram-gb GB] [--flagtree-ref SHA] [--private | --no-private]
+  [--endpoint URL] [--token TOKEN | --token-file FILE] [--staging-dir DIR]
+  [--workers N] [--device cuda:0] [--dry-run] [--json]
+```
+
+Exports a precompiled minimal serve-only binary artifact (`flagmega.serve-artifact/v1`,
+precompiling cubins on `--device` if not already present), verifies every file's SHA-256,
+pushes only the minimal binary files to the variant branch (`<hardware>-<quantization>`
+by default) in branch-per-variant layout, and updates `flagmega-hub.json` and `README.md`
+on `main`. Defaults to `--private`.
 
 ## artifact refresh-codegen
 
@@ -530,6 +575,36 @@ the orchestrator everything it still has to record.
 Exit codes: 0 success, 1 refused by the state, 10 invalid task or input, 30 a decision the user
 must make, 40 a figure that failed validation, 50 artifact verification failed, 60 job or
 resource failure.
+
+## serve
+
+```sh
+flagmega serve [MODEL] [--name ALIAS] [--checkpoint DIR]
+  [--host ADDR] [--port PORT]
+  [--hardware SKU | auto] [--device DEV | auto]
+  [--hub auto|huggingface|modelscope|local] [--revision REV] [--token TOKEN]
+  [--models-dir DIR] [-c CTX] [--cuda-graph | --no-cuda-graph]
+  [--fast-load] [--warmups N] [--keep-alive DURATION] [--max-loaded-models N]
+  [--preload | --no-preload] [--auto-pull]
+  [--pull-only | --list-models | --remove-model NAME | --show-hardware] [--json]
+```
+
+Starts an Ollama-compatible HTTP server (default `127.0.0.1:11434`) backed by verified
+FlagMega executable artifacts. When `MODEL` is a Hugging Face repository (`owner/repo`,
+`owner/repo:dtype`, `hf://owner/repo`, `https://huggingface.co/owner/repo`) or ModelScope
+repository (`ms://owner/repo`, `https://modelscope.cn/models/owner/repo`), `flagmega serve`
+reads `flagmega-hub.json` (`flagmega.hub-index/v1`) from the index branch, detects the
+exact accelerator card model (or uses explicit `--hardware`, such as `nvidia-rtx5060ti`,
+`nvidia-h800-sxm`, or `amd-r9700`), downloads only the matching variant branch (whose root
+contains `artifact.json`) and tokenizer files, verifies the artifact sections and manifest,
+and caches it under `--models-dir` (default `~/.cache/flagmega/models`). Bare architecture
+names such as `nvidia-sm120` are rejected because FlagMega artifacts are specialized per
+card model.
+
+Supported HTTP endpoints include Ollama's `/`, `/api/version`, `/api/tags`, `/api/ps`,
+`/api/show`, `/api/pull`, `/api/delete`, `/api/generate`, and `/api/chat`, plus
+`/api/hardware` and OpenAI-compatible `/v1/models`, `/v1/chat/completions`, and
+`/v1/completions`. See [Serving](../guides/serving.md) for Hub repository layout details.
 
 ## Examples
 

@@ -217,6 +217,72 @@ def _parser() -> argparse.ArgumentParser:
         help="Dump every compiled program's TTGIR into this directory and pin a hashed manifest")
     _json_option(artifact_run)
 
+    artifact_precompile = artifact_subparsers.add_parser(
+        "precompile-cubins",
+        help="Precompile and bundle direct-launch kernel binaries (.cubin) into assets/cubins/",
+    )
+    artifact_precompile.add_argument("path", help="Executable artifact directory")
+    artifact_precompile.add_argument("--device", default="cuda:0", help="Target accelerator device (default: cuda:0)")
+    artifact_precompile.add_argument(
+        "--fast-load", action="store_true",
+        help="Skip redundant integrity re-hashing for an already-verified local artifact",
+    )
+    _json_option(artifact_precompile)
+
+    artifact_export_serve = artifact_subparsers.add_parser(
+        "export-serve",
+        help="Export a minimal serve-only binary artifact (flagmega.serve-artifact/v1) with dense rdata and cubins",
+    )
+    artifact_export_serve.add_argument("path", help="Source executable artifact directory")
+    artifact_export_serve.add_argument("--output", required=True, help="Output directory for minimal serve artifact")
+    artifact_export_serve.add_argument("--device", default="cuda:0", help="Target accelerator device (default: cuda:0)")
+    artifact_export_serve.add_argument(
+        "--precompile-cubins", action="store_true",
+        help="Capture direct-launch cubins on --device before exporting if not already present",
+    )
+    artifact_export_serve.add_argument(
+        "--fast-load", action="store_true",
+        help="Skip redundant integrity re-hashing on an already-verified local source artifact",
+    )
+    _json_option(artifact_export_serve)
+
+    artifact_publish = artifact_subparsers.add_parser(
+        "publish",
+        help="Export a precompiled minimal serve-only binary artifact and publish it to Hugging Face (Option B branch)",
+    )
+    artifact_publish.add_argument("path", help="Source executable artifact directory")
+    artifact_publish.add_argument("--repo", required=True, help="Target Hub repository (owner/repo)")
+    artifact_publish.add_argument(
+        "--hardware", required=True, help="Exact hardware card model (for example nvidia-rtx5060ti)",
+    )
+    artifact_publish.add_argument(
+        "--quantization", required=True, help="Data type / quantization label (for example nvfp4, iq4_xs, bf16)",
+    )
+    artifact_publish.add_argument("--model-name", help="Display model name for flagmega-hub.json and README")
+    artifact_publish.add_argument("--branch", help="Override variant branch name (default: <hardware>-<quantization>)")
+    artifact_publish.add_argument("--checkpoint", help="Optional local checkpoint directory to upload tokenizer/ from")
+    artifact_publish.add_argument("--tokenizer-repo", help="Optional upstream Hub repo for tokenizer files")
+    artifact_publish.add_argument("--min-vram-gb", type=float, help="Optional minimum VRAM requirement in GB")
+    artifact_publish.add_argument("--flagtree-ref", help="Optional pinned FlagTree revision recorded in index")
+    artifact_publish.add_argument(
+        "--private", action=argparse.BooleanOptionalAction, default=True,
+        help="Create/require a private Hugging Face repository (default: true)",
+    )
+    artifact_publish.add_argument(
+        "--endpoint", default="https://huggingface.co", help="Hub endpoint (default: https://huggingface.co)",
+    )
+    artifact_publish.add_argument("--token", help="Hub token (defaults to HF_TOKEN / HUGGING_FACE_HUB_TOKEN)")
+    artifact_publish.add_argument("--token-file", help="Path to a file containing the Hub auth token")
+    artifact_publish.add_argument("--staging-dir", help="Temporary staging directory on the same filesystem")
+    artifact_publish.add_argument("--workers", type=int, default=8, help="Concurrent upload workers (default: 8)")
+    artifact_publish.add_argument(
+        "--device", default="cuda:0", help="Accelerator device for precompiling cubins if needed (default: cuda:0)",
+    )
+    artifact_publish.add_argument(
+        "--dry-run", action="store_true", help="Export and verify locally without uploading to the Hub",
+    )
+    _json_option(artifact_publish)
+
     from flagmega.lint import command as lint_command
 
     lint_command.add_options(subparsers.add_parser("lint", help=lint_command.HELP))
@@ -224,6 +290,10 @@ def _parser() -> argparse.ArgumentParser:
 
     opt = subparsers.add_parser("opt", help="SOTA-first optimization workflow")
     _optimize_cli.add_parser(opt)
+
+    from flagmega.serving.server import add_serve_subparser
+
+    add_serve_subparser(subparsers)
     return parser
 
 
@@ -764,6 +834,58 @@ def _handle_artifact_run(args: argparse.Namespace) -> dict[str, Any]:
         runtime.close(synchronize=False)
 
 
+def _handle_artifact_precompile_cubins(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.serving.publish import precompile_artifact_cubins
+
+    summary = precompile_artifact_cubins(
+        args.path, device=args.device, trust_verified=bool(args.fast_load),
+    )
+    return _ok("artifact.precompile-cubins", **summary.to_dict())
+
+
+def _handle_artifact_export_serve(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.serving.publish import precompile_artifact_cubins
+    from flagmega.serving.serve_export import export_serve_artifact
+
+    src = Path(args.path).expanduser().resolve()
+    cubin_manifest = src / "assets" / "cubins" / "manifest.json"
+    if args.precompile_cubins and not cubin_manifest.is_file():
+        precompile_artifact_cubins(src, device=args.device, trust_verified=bool(args.fast_load))
+    result = export_serve_artifact(
+        src, args.output, device=args.device, verify=True, trust_verified=bool(args.fast_load),
+    )
+    return _ok("artifact.export-serve", **result.to_dict())
+
+
+def _handle_artifact_publish(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.serving.publish import publish_artifact_to_hub
+
+    token = args.token
+    if not token and args.token_file:
+        token = Path(args.token_file).expanduser().read_text(encoding="utf-8").strip()
+    result = publish_artifact_to_hub(
+        args.path,
+        repo_id=args.repo,
+        hardware=args.hardware,
+        quantization=args.quantization,
+        model_name=args.model_name,
+        branch=args.branch,
+        checkpoint=args.checkpoint,
+        tokenizer_repo=args.tokenizer_repo,
+        min_vram_gb=args.min_vram_gb,
+        flagtree_ref=args.flagtree_ref,
+        private=bool(args.private),
+        endpoint=args.endpoint,
+        token=token,
+        staging_dir=args.staging_dir,
+        num_workers=int(args.workers),
+        verify=True,
+        device=args.device,
+        dry_run=bool(args.dry_run),
+    )
+    return _ok("artifact.publish", **result.to_dict())
+
+
 def _run(args: argparse.Namespace) -> dict[str, Any]:
     command = (args.command, args.artifact_command) if args.command == "artifact" else args.command
     handler = _COMMAND_HANDLERS.get(command)
@@ -1029,6 +1151,9 @@ _COMMAND_HANDLERS = {
     ('artifact', 'verify'): _handle_artifact_verify,
     ('artifact', 'refresh-codegen'): _handle_artifact_refresh,
     ('artifact', 'run'): _handle_artifact_run,
+    ('artifact', 'precompile-cubins'): _handle_artifact_precompile_cubins,
+    ('artifact', 'export-serve'): _handle_artifact_export_serve,
+    ('artifact', 'publish'): _handle_artifact_publish,
 }
 
 
@@ -1061,6 +1186,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from flagmega.lint import command as lint_command
 
         return lint_command.run(args)
+    if args.command == "serve":
+        from flagmega.serving.server import run_serve_command
+
+        return run_serve_command(args)
     try:
         result = _run(args)
     except Exception as error:

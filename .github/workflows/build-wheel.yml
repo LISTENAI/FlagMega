@@ -1,0 +1,118 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build the FlagMega Python wheel, verify its packaged assets and CLI entry
+# point in an isolated environment, and upload the wheel + SHA-256 checksum as
+# a GitHub Actions workflow artifact.
+
+name: Build-FlagMega-Wheel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-wheel:
+    name: Build FlagMega wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout FlagMega
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip build
+
+      - name: Build wheel
+        run: |
+          rm -rf dist
+          python -m build --wheel --outdir dist
+
+      - name: Verify wheel contents and generate SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import pathlib
+          import zipfile
+
+          wheels = sorted(pathlib.Path("dist").glob("flagmega-*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"expected exactly one flagmega wheel in dist/, found {wheels}")
+          wheel = wheels[0]
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          with zipfile.ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+          required = (
+              "flagmega/__main__.py",
+              "flagmega/ir/functional.pyi",
+              "flagmega/pattern_match/functional.pyi",
+              "flagmega/serving/server.py",
+          )
+          missing = [entry for entry in required if entry not in names]
+          if missing:
+              raise SystemExit(f"wheel is missing required files: {missing}")
+          if not any(name.endswith(".jinja") for name in names):
+              raise SystemExit("wheel is missing Jinja templates")
+          if not any(name.startswith("flagmega/codegen/cpp/ftt/include/") and name.endswith(".h") for name in names):
+              raise SystemExit("wheel is missing C++/FTT headers")
+          checksum_file = wheel.parent / "SHA256SUMS.txt"
+          checksum_file.write_text(f"{digest}  {wheel.name}\n", encoding="utf-8")
+          print(f"wheel: {wheel.name} ({wheel.stat().st_size} bytes)")
+          print(f"sha256: {digest}")
+          print(f"entries: {len(names)}")
+          PY
+
+      - name: Smoke-test installed wheel in a clean venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/wheel-smoke"
+          "${RUNNER_TEMP}/wheel-smoke/bin/pip" install --upgrade pip
+          "${RUNNER_TEMP}/wheel-smoke/bin/pip" install dist/flagmega-*.whl
+          "${RUNNER_TEMP}/wheel-smoke/bin/flagmega" --help > /dev/null
+          "${RUNNER_TEMP}/wheel-smoke/bin/flagmega" serve --help > /dev/null
+          "${RUNNER_TEMP}/wheel-smoke/bin/flagmega" serve --show-hardware --hardware nvidia-rtx5060ti --json
+
+      - name: Upload FlagMega wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flagmega-wheel
+          path: |
+            dist/*.whl
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write workflow summary
+        if: success()
+        shell: bash
+        run: |
+          {
+            echo "### FlagMega Wheel"
+            echo ""
+            echo "| File | Size (bytes) | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            while read -r sha name; do
+              size=$(stat -c%s "dist/${name}")
+              echo "| \`${name}\` | ${size} | \`${sha}\` |"
+            done < dist/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
