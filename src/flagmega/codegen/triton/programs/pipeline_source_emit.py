@@ -152,6 +152,8 @@ def build_pipeline_source_schedule(
             "logical_signature_arguments": list(signature),
             "typed_signature_arguments": list(source_signature),
             "function_pool_abi": pool_abi,
+            **({"listenai_typed_pool_views": bindings[name]["listenai_typed_pool_views"]}
+               if bindings[name].get("listenai_typed_pool_views") else {}),
             "host_tensor_descriptor_specs": builder.descriptor_specs,
             "schedule": schedule,
             **({'host_control_scope': True, 'native_program_schedules': native_schedules}

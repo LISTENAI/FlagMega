@@ -1,0 +1,6 @@
+{# Copyright 2026 FlagOS Contributors #}
+{# SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: paged_attention_combine/decode platform=listenai architecture=nebula
+{% if render_calls is defined %}
+{% include "kernels/attention/paged_attention_combine/platforms/listenai/nebula/_function.py.jinja" %}
+{% endif %}

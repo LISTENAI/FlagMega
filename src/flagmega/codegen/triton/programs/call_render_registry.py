@@ -399,6 +399,8 @@ def prepare_kernel_calls(
             call["signature"] = ", ".join(call["arguments"])
         if platform == "ascend":
             encoder_raw = _ascend_encoder_arguments(encoder_raw)
+        elif platform == "listenai":
+            encoder_raw = {**encoder_raw, "platform": "listenai"}
         call.update(encoder(encoder_raw))
         _bind_explicit_task_recipe(call, raw)
         call["participation_active"] = _exclusive_participation_active(raw)
@@ -412,6 +414,24 @@ def prepare_kernel_calls(
                 else f"({participation}) & ({norm_owner})"
             )
         _bind_rendered_operands(call, raw, family)
+        if platform == "listenai":
+            typed_roots = []
+            typed_pool_arguments = set()
+            for group in ("inputs", "outputs", "workspaces"):
+                for formal in encoder_raw.get(group, ()):
+                    for binding in formal.get("buffers", ()):
+                        abi = binding.get("abi", {})
+                        root = abi.get("listenai_typed_pool_argument")
+                        if isinstance(root, str) and root not in typed_roots:
+                            typed_roots.append(root)
+                        if isinstance(root, str) and abi.get("pooled") is True:
+                            typed_pool_arguments.add(str(binding.get("runtime_argument", "")))
+            if typed_roots:
+                call["arguments"] = [
+                    *(argument for argument in call["arguments"] if argument not in typed_pool_arguments),
+                    *(root for root in typed_roots if root not in call["arguments"]),
+                ]
+            call["signature"] = ", ".join(call["arguments"])
         calls.append(call)
     return calls
 __all__ = ["prepare_kernel_calls", "register_family_encoder", "supports_vectorized_q8"]

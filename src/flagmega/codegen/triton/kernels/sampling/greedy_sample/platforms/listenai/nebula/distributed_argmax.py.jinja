@@ -1,0 +1,74 @@
+{# Copyright 2026 FlagOS Contributors #}
+{# SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: greedy_sample/distributed_argmax platform=listenai architecture=nebula
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "greedy_sample" and call.variant == "distributed_argmax" %}
+{{ require_codegen(call.partial_owner_count == 1, "ListenAI scalar argmax requires one complete local vocabulary owner.") }}
+{{ require_codegen(call.local_capacity == call.vocab_size, "ListenAI scalar argmax requires the full vocabulary in the local owner.") }}
+{{ require_codegen(call.batch_capacity == 1 and call.result_capacity == 1, "ListenAI scalar argmax currently requires one decode row.") }}
+{% set listenai_argmax_active = call.active
+    | replace("batch_local", "listenai_argmax_batch")
+    | replace("vocab_offsets", "listenai_argmax_vocab") %}
+{% set listenai_argmax_offset = call.logits_offset
+    | replace("batch_local", "listenai_argmax_batch")
+    | replace("vocab_offsets", "listenai_argmax_vocab") %}
+{% set listenai_argmax_index = call.logical_index
+    | replace("batch_local", "listenai_argmax_batch")
+    | replace("vocab_offsets", "listenai_argmax_vocab") %}
+{% set listenai_argmax_result_offset = call.result_offset
+    | replace("result_batch", "listenai_argmax_batch") %}
+{% set listenai_argmax_result_active = call.result_active
+    | replace("result_batch", "listenai_argmax_batch") %}
+{{ entry.kernel_decorator(call, prefer_inline=true) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    listenai_argmax_batch = 0
+    listenai_argmax_best = -float("inf")
+    listenai_argmax_index = {{ call.vocab_size }}
+    for listenai_argmax_vocab in tl.range(0, {{ call.local_capacity }}):
+        listenai_argmax_valid = {{ listenai_argmax_active }}
+        listenai_argmax_value = tl.load(
+            {{ call.logits }} + ({{ listenai_argmax_offset }}),
+            mask=listenai_argmax_valid,
+            other=-float("inf"),
+        ).to(tl.float32)
+        listenai_argmax_candidate = tl.where(
+            listenai_argmax_valid,
+            ({{ listenai_argmax_index }}).to(tl.int32),
+            {{ call.vocab_size }},
+        )
+        listenai_argmax_best_is_nan = listenai_argmax_best != listenai_argmax_best
+        listenai_argmax_value_is_nan = listenai_argmax_value != listenai_argmax_value
+        listenai_argmax_tie = (
+            (listenai_argmax_best == listenai_argmax_value)
+            | (listenai_argmax_best_is_nan & listenai_argmax_value_is_nan)
+        )
+        listenai_argmax_take_value = (
+            (listenai_argmax_value_is_nan & ~listenai_argmax_best_is_nan)
+            | (
+                ~listenai_argmax_value_is_nan
+                & ~listenai_argmax_best_is_nan
+                & (listenai_argmax_value > listenai_argmax_best)
+            )
+            | (
+                listenai_argmax_tie
+                & (listenai_argmax_candidate < listenai_argmax_index)
+            )
+        )
+        listenai_argmax_best = tl.where(
+            listenai_argmax_take_value,
+            listenai_argmax_value,
+            listenai_argmax_best,
+        )
+        listenai_argmax_index = tl.where(
+            listenai_argmax_take_value,
+            listenai_argmax_candidate,
+            listenai_argmax_index,
+        )
+    tl.store(
+        {{ call.result }} + ({{ listenai_argmax_result_offset }}),
+        listenai_argmax_index.to(tl.int32),
+        mask=({{ call.result_writer }}) & ({{ listenai_argmax_result_active }}),
+    )
+
+{% endfor %}

@@ -1,0 +1,26 @@
+{# Copyright 2026 FlagOS Contributors #}
+{# SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: add_norm_stats/persistent_rms platform=listenai architecture=nebula
+{% set add_norm_stats_variant = "persistent_rms" %}
+@triton.jit
+def _flagmega_add_norm_stats_persistent_rms(
+    source, residual, destination, stats_output,
+    ELEMENTS: tl.constexpr, NORM_SIZE: tl.constexpr, TILE: tl.constexpr,
+):
+    # Scalar loops avoid Triton reductions and vector loop-carried state in
+    # FlagTree's current RISC-V tile lowering. The exact bound handles the
+    # final short tile without an out-of-range vector access.
+    for norm_row in tl.range(0, ELEMENTS // NORM_SIZE):
+        square_sum = 0.0
+        for lane in tl.range(0, NORM_SIZE):
+            offset = norm_row * NORM_SIZE + lane
+            value = (
+                tl.load(source + offset) + tl.load(residual + offset)
+            ).to(destination.dtype.element_ty)
+            tl.store(destination + offset, value)
+            value_fp32 = value.to(tl.float32)
+            square_sum += value_fp32 * value_fp32
+        tl.store(stats_output + norm_row, square_sum)
+{% if render_calls is defined %}
+{% include "kernels/norm/add_norm_stats/_function.py.jinja" %}
+{% endif %}

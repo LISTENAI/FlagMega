@@ -96,7 +96,7 @@ def {{ call.symbol }}({{ call.signature }}):
         {{ call.weight }} + ({{ call.weight_offset }}),
         mask=local_mask,
         other=0,
-    ).to({{ "tl.uint8" if call.weight_scalar_dtype == "tl.uint8" else "tl.bfloat16" }})
+    ).to({{ call.native_value_type | default("tl.uint8" if call.weight_scalar_dtype == "tl.uint8" else "tl.bfloat16") }})
 {% endif %}
     if {{ call.padding_idx }} >= 0:
         value = tl.where(

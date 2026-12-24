@@ -140,8 +140,11 @@ class PreparedKernel:
             import torch
 
             namespace = device_namespace(torch, self._allocation_device)
-            with namespace.device(self._allocation_device):
+            if namespace is None:
                 self._launch(arguments, stream=stream, grid=grid)
+            else:
+                with namespace.device(self._allocation_device):
+                    self._launch(arguments, stream=stream, grid=grid)
         else:
             self._launch(arguments, stream=stream, grid=grid)
 
@@ -366,7 +369,9 @@ def prepare_jit_kernel(
         if allocation_device is not None:
             import torch
 
-            context = device_namespace(torch, allocation_device).device(allocation_device)
+            namespace = device_namespace(torch, allocation_device)
+            if namespace is not None:
+                context = namespace.device(allocation_device)
     with context:
         from flagmega.runtime.backends.triton.precompiled_cubins import (
             active_cubin_bundle,
@@ -468,8 +473,14 @@ def _required_ub_bytes(compiled) -> int:
 def _validate_resources(compiled, contract: ResourceContract, grid: Sequence[int] = (1,)) -> None:
     if not contract.uses_gpu_occupancy:
         metadata = compiled.metadata
-        if getattr(getattr(metadata, "target", None), "backend", None) != "npu":
+        target_backend = getattr(getattr(metadata, "target", None), "backend", None)
+        if target_backend not in {"npu", "listenai"}:
             raise RuntimeContractError("An Ascend resource contract requires an NPU kernel.")
+        if target_backend == "listenai":
+            from flagmega.runtime.hal.listenai.hal import validate_compiled_resources
+
+            validate_compiled_resources(compiled, contract)
+            return
         if hasattr(metadata, "tle_flags_launch_contract"):
             raise RuntimeContractError("Ascend runtime does not support GPU tle_flags_launch_contract metadata.")
         if contract.requires_grid_wide_sync or getattr(metadata, "launch_cooperative_grid", False):

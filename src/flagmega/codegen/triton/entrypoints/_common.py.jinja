@@ -25,7 +25,12 @@
     _flagmega_node_rank = tle.shard_id(FLAGMEGA_GRID_MESH, "node", device_dptr=device_dptr).to(tl.int64)
 {% endif %}
 {% for axis in range(effective_mesh_rank) %}
-{% if (mesh_axis_sources | default(effective_mesh_levels))[axis] == "device" %}
+{% if singleton_mesh_axis_is_static | default(false) and mesh_hierarchy[axis] == 1 %}
+    {# A singleton mesh axis has a statically known coordinate and does not
+       need a runtime shard lookup. This also keeps single-owner backends
+       independent of distributed Triton mesh support. #}
+    shard_coord{{ axis }} = tl.full((), 0, tl.int64)
+{% elif (mesh_axis_sources | default(effective_mesh_levels))[axis] == "device" %}
     shard_coord{{ axis }} = ((_flagmega_device_rank // {{ mesh_coordinate_strides[axis] }}) % {{ mesh_hierarchy[axis] }})
 {% elif (mesh_axis_sources | default(effective_mesh_levels))[axis] == "node" %}
     shard_coord{{ axis }} = ((_flagmega_node_rank // {{ mesh_coordinate_strides[axis] }}) % {{ mesh_hierarchy[axis] }})
@@ -97,7 +102,8 @@ def {{ call.symbol }}({{ call.signature }}):
 {%- endmacro %}
 
 {% macro stage_barrier(axis_group_key=none, census=none) -%}
-{% if distributed_entry %}    tle.distributed_barrier({% if axis_group_key %}FLAGMEGA_GRID_AXIS_GROUP_{{ axis_group_key }}{% else %}FLAGMEGA_GRID_MESH{% endif %}{% if mesh_requires_device_dptr | default(false) %}, device_dptr=device_dptr{% endif %}{% if census is not none %}, census={{ census }}{% endif %})
+{% if not supports_device_barrier | default(true) %}{# The target has no device barrier operation. #}
+{% elif distributed_entry | default(false) %}    tle.distributed_barrier({% if axis_group_key %}FLAGMEGA_GRID_AXIS_GROUP_{{ axis_group_key }}{% else %}FLAGMEGA_GRID_MESH{% endif %}{% if mesh_requires_device_dptr | default(false) %}, device_dptr=device_dptr{% endif %}{% if census is not none %}, census={{ census }}{% endif %})
 {% else %}    tl.debug_barrier()
 {% endif %}{%- endmacro %}
 

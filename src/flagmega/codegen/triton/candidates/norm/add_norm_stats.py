@@ -80,7 +80,9 @@ class AddNormStatsCandidateProvider:
                 },
             )
             if fused_requirements is None:
-                return None
+                if getattr(context.target, "codegen_platform", None) != "listenai":
+                    return None
+                fused_requirements = {}
         value_contract = vectorization_contract(Node(
             node.id,
             "math.add",
@@ -145,6 +147,14 @@ class AddNormStatsCandidateProvider:
                     ),
                     "explicit_norm_stats_result": True,
                     "placement_owner_count": owner_count,
+                    **(
+                        {"listenai_scalar_fused_fallback": True}
+                        if isinstance(residual_add, str)
+                        and isinstance(norm_consumer, str)
+                        and not fused_requirements
+                        and getattr(context.target, "codegen_platform", None) == "listenai"
+                        else {}
+                    ),
                 },
             )
             for implementation in implementations

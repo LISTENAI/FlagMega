@@ -111,6 +111,13 @@ def _embedding_call(raw) -> dict[str, object]:
     if encoding == "Q8_0" and local_shape[0] == 1 and not post.get("fusion_post_lines"):
         # Decode the selected row in one pass for the usual decode widths.
         tile = max(tile, min(2048, 1 << (local_capacity - 1).bit_length()))
+    native_output_type = raw.get("semantic_attrs", {}).get("output_data_type")
+    if native_output_type is None:
+        native_output_type = (
+            result_abi.get("scalar_dtype", "bfloat16")
+            if raw.get("platform") == "listenai"
+            else "bfloat16"
+        )
     return {
         **post,
         "indices": _pointer(indices),
@@ -144,7 +151,7 @@ def _embedding_call(raw) -> dict[str, object]:
         "weight_encoding":
         encoding,
         "weight_scalar_dtype": _triton_dtype(str(weight_abi["scalar_dtype"])),
-        "native_value_type": _triton_dtype(raw.get("semantic_attrs", {}).get("output_data_type", "bfloat16")),
+        "native_value_type": _triton_dtype(native_output_type),
         "weight_block_bytes":
         block_bytes,
     }

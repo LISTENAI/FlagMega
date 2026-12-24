@@ -216,7 +216,14 @@ class TritonTirLoweringPolicy:
         # Logical broadcast does not imply one CTA: an implementation can
         # partition a complete chip tensor internally and publish chip writes.
         # Keep that selected execution requirement separate from SBP ownership.
-        distributed_grid = requires_distributed_grid(module)
+        distributed_grid = requires_distributed_grid(
+            module,
+            singleton_axes_are_replicated=bool(getattr(
+                getattr(getattr(target, "machine", None), "capability", None),
+                "singleton_mesh_axis_is_static",
+                False,
+            )),
+        )
         cooperative_grid = distributed_grid or any(
             "cooperative_grid" in node.attrs.get("facts", node.attrs.get("semantic_facts", {})).get("requires", ())
             for node in nodes if node.op == "tir.kernel"

@@ -1,0 +1,6 @@
+{# Copyright 2026 FlagOS Contributors #}
+{# SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: qkv_rope_with_cache/decode platform=listenai
+{% if render_calls is defined %}
+{% include "kernels/attention/qkv_rope_with_cache/platforms/listenai/nebula/_function.py.jinja" %}
+{% endif %}

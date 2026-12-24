@@ -17,6 +17,18 @@ from flagmega.errors import CodegenError
 from flagmega.ir import IRModule
 
 
+def _listenai_typed_pool_call_expressions(caller_binding, callee_binding, call_event):
+    views = callee_binding.get("listenai_typed_pool_views", ())
+    if not views:
+        return {}
+    from flagmega.abi.platforms.listenai.typed_pool_views import typed_view_call_expression
+
+    return {
+        str(view["name"]): typed_view_call_expression(caller_binding, view, call_event)
+        for view in views
+    }
+
+
 def emit_function_call_arguments(
     module: IRModule,
     caller_binding: Mapping[str, object],
@@ -66,6 +78,8 @@ def emit_function_call_arguments(
     }
     for pool in callee_binding["pools"]:
         storage = str(pool["storage"])
+        if any(str(view["storage"]) == storage for view in callee_binding.get("listenai_typed_pool_views", ())):
+            continue
         try:
             caller_pool = caller_pools[storage]
         except KeyError as error:
@@ -85,10 +99,13 @@ def emit_function_call_arguments(
             expression = caller_pool_name
         expressions[str(pool["name"])] = expression
 
+    expressions.update(_listenai_typed_pool_call_expressions(caller_binding, callee_binding, call_event))
+
     callee_dims = runtime_dimension_arguments(callee_binding)
     try:
+        source_signature = callee_binding.get("listenai_source_signature", callee_binding["signature"])
         result = tuple(
-            expressions[str(name)] for name in callee_binding["signature"]
+            expressions[str(name)] for name in source_signature
             if name not in {"device_dptr", COUNTER_SLOT_ARGUMENT} and name not in callee_dims.values()
         )
     except KeyError as error:

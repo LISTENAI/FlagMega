@@ -115,6 +115,30 @@ def _dense_matmul_core(raw) -> dict[str, object]:
         global_n="dense_global_n[:, None]",
         global_k="dense_global_k[None, :]",
     )
+    listenai_scalar_access = None
+    if raw.get("platform") == "listenai" and variant == "gemv":
+        scalar_source = _scalar_last_axis_domain(
+            source_abi, "dense_local_k_scalar", owner="DenseMatMul lhs", row_coordinate=row_coordinate,
+        )
+        scalar_result = _scalar_last_axis_domain(
+            result_abi, "dense_local_n_scalar", owner="DenseMatMul result", row_coordinate=row_coordinate,
+        )
+        _, scalar_weight_offset = _dense_weight_access(
+            weight,
+            packed_layout=None if packed_layout is None else str(packed_layout),
+            transpose_b=bool(raw.get("semantic_attrs", {}).get("transpose_b", False)),
+            local_n="dense_local_n_scalar",
+            local_k="dense_local_k_scalar",
+            global_n="dense_global_n_scalar",
+            global_k="dense_global_k_scalar",
+        )
+        listenai_scalar_access = {
+            "source_offset_scalar": scalar_source["offset"],
+            "weight_offset_scalar": scalar_weight_offset,
+            "result_offset_scalar": scalar_result["offset"],
+            "global_n_scalar": scalar_result["global_scalar"],
+            "global_k_scalar": scalar_source["global_scalar"],
+        }
     helper_by_variant = {
         "gemv": "_flagmega_dense_matmul_gemv_accumulate",
         "tensor_descriptor_gemv": ("_flagmega_dense_matmul_tensor_descriptor_gemv_accumulate"),
@@ -165,6 +189,7 @@ def _dense_matmul_core(raw) -> dict[str, object]:
     )
 
     result = {
+        **(listenai_scalar_access or {}),
         **producer_post_program(
             raw, "dense_accumulator" if variant == "packed_tensor_descriptor_smem_pipeline_gemv" else "dense_result"
         ),

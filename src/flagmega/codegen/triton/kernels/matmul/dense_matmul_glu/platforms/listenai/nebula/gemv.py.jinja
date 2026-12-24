@@ -1,0 +1,7 @@
+{# Copyright 2026 FlagOS Contributors #}
+{# SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: dense_matmul_glu/gemv platform=listenai architecture=nebula
+{% set dense_matmul_glu_variant = "gemv" %}
+{% if render_calls is defined %}
+{% include "kernels/matmul/dense_matmul_glu/platforms/listenai/nebula/_function.py.jinja" %}
+{% endif %}

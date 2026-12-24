@@ -42,3 +42,26 @@ def test_scalar_mesh_coordinates_are_direct_and_keep_int64(hierarchy, levels, di
         assert index == ast.unparse(ast.parse(expected, mode="eval").body)
     else:
         assert index == "0"
+
+
+def test_singleton_distributed_block_axis_keeps_generic_shard_lookup_by_default():
+    context = _mesh_context({"hierarchy": (1, ), "hierarchy_levels": "b", "name": "x"})
+    source = TritonTemplateRegistry().environment.from_string(
+        '{% import "entrypoints/_common.py.jinja" as entry with context %}\n'
+        'def coordinates():\n{{ entry.mesh_coordinates() }}\n').render(**context, distributed_entry=True)
+
+    assert "shard_coord0 = tle.shard_id" in source
+
+
+def test_listenai_singleton_distributed_block_axis_uses_static_coordinate():
+    context = _mesh_context({"hierarchy": (1, ), "hierarchy_levels": "b", "name": "x"})
+    source = TritonTemplateRegistry().environment.from_string(
+        '{% import "entrypoints/_common.py.jinja" as entry with context %}\n'
+        'def coordinates():\n{{ entry.mesh_coordinates() }}\n').render(
+            **context,
+            distributed_entry=True,
+            singleton_mesh_axis_is_static=True,
+        )
+
+    assert "shard_coord0 = tl.full((), 0, tl.int64)" in source
+    assert "tle.shard_id" not in source

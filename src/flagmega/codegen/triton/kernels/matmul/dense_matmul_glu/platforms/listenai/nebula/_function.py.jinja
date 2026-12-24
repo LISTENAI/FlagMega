@@ -1,0 +1,73 @@
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "dense_matmul_glu" and call.variant == dense_matmul_glu_variant %}
+{{ require_codegen(call.local_m_capacity == 1, "ListenAI scalar dense GLU supports one input row per program.") }}
+{{ require_codegen(call.local_n_capacity == call.global_n_size, "ListenAI scalar dense GLU requires a complete output row per program.") }}
+{% set dense_glu_source_offset = call.source_offset
+    | replace("dense_glu_local_k_offsets", "dense_glu_local_k_scalar") %}
+{% set dense_glu_result_offset = call.result_offset
+    | replace("dense_glu_local_n_offsets", "dense_glu_local_n_scalar") %}
+{% set dense_glu_global_n = call.global_n
+    | replace("dense_glu_local_n_offsets", "dense_glu_local_n_scalar") %}
+{% set dense_glu_global_k = call.global_k
+    | replace("dense_glu_local_k_offsets", "dense_glu_local_k_scalar") %}
+{% set dense_glu_gate_offset = call.gate_weight_offset
+    | replace("dense_glu_global_n[:, None]", "dense_glu_global_n_scalar")
+    | replace("dense_glu_global_k[None, :]", "dense_glu_global_k_scalar")
+    | replace("dense_glu_local_n_offsets[:, None]", "dense_glu_local_n_scalar")
+    | replace("dense_glu_local_k_offsets[None, :]", "dense_glu_local_k_scalar")
+    | replace("dense_glu_local_n_offsets", "dense_glu_local_n_scalar")
+    | replace("dense_glu_local_k_offsets", "dense_glu_local_k_scalar") %}
+{% set dense_glu_up_offset = call.up_weight_offset
+    | replace("dense_glu_global_n[:, None]", "dense_glu_global_n_scalar")
+    | replace("dense_glu_global_k[None, :]", "dense_glu_global_k_scalar")
+    | replace("dense_glu_local_n_offsets[:, None]", "dense_glu_local_n_scalar")
+    | replace("dense_glu_local_k_offsets[None, :]", "dense_glu_local_k_scalar")
+    | replace("dense_glu_local_n_offsets", "dense_glu_local_n_scalar")
+    | replace("dense_glu_local_k_offsets", "dense_glu_local_k_scalar") %}
+{% set dense_glu_source = call.source ~ " + (" ~ dense_glu_source_offset ~ ")" %}
+{% set dense_glu_gate = call.gate_weight ~ " + (" ~ dense_glu_gate_offset ~ ")" %}
+{% set dense_glu_up = call.up_weight ~ " + (" ~ dense_glu_up_offset ~ ")" %}
+{{ entry.kernel_decorator(call, prefer_inline=true) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    for dense_glu_local_n_scalar in tl.range(0, {{ call.local_n_capacity }}):
+        dense_glu_global_n_scalar = {{ dense_glu_global_n }}
+        dense_glu_gate_sum = 0.0
+        dense_glu_up_sum = 0.0
+        for dense_glu_local_k_scalar in tl.range(0, {{ call.local_k_capacity }}):
+            dense_glu_global_k_scalar = {{ dense_glu_global_k }}
+            dense_glu_source_value = tl.load(
+                {{ dense_glu_source }},
+            ).to(tl.float32)
+            dense_glu_gate_value = tl.load(
+                {{ dense_glu_gate }},
+            ).to(tl.float32)
+            dense_glu_up_value = tl.load(
+                {{ dense_glu_up }},
+            ).to(tl.float32)
+            dense_glu_gate_sum += dense_glu_gate_value * dense_glu_source_value
+            dense_glu_up_sum += dense_glu_up_value * dense_glu_source_value
+        dense_glu_gate_sum = dense_glu_gate_sum.to({{ call.output_type }}).to(tl.float32)
+        dense_glu_up_sum = dense_glu_up_sum.to({{ call.output_type }}).to(tl.float32)
+{% if call.gate_clamp_max is not none %}
+        dense_glu_gate_sum = tl.minimum(dense_glu_gate_sum, {{ call.gate_clamp_max }})
+{% endif %}
+{% if call.up_clamp is not none %}
+        dense_glu_up_sum = tl.clamp(dense_glu_up_sum, -{{ call.up_clamp }}, {{ call.up_clamp }})
+{% endif %}
+        dense_glu_sigmoid = 1.0 / (
+            1.0 + tl.exp2(-dense_glu_gate_sum * 1.4426950408889634)
+        )
+        dense_glu_activated = dense_glu_gate_sum * dense_glu_sigmoid
+{% if call.round_activation | default(true) %}
+        dense_glu_activated = dense_glu_activated.to({{ call.output_type }}).to(tl.float32)
+{% endif %}
+        dense_glu_value = dense_glu_activated * dense_glu_up_sum
+        tl.store(
+            {{ call.result }} + ({{ dense_glu_result_offset }}),
+            dense_glu_value.to({{ call.output_type }}),
+        )
+
+{% endif %}
+{% endfor %}

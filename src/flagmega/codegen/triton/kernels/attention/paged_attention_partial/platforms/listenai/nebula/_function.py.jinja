@@ -1,0 +1,94 @@
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "paged_attention_partial" and call.variant == "decode_t1" %}
+{% set _ = require_codegen(
+    call.probability_rounding == "normalized" and call.softmax_traversal == "forward",
+    "ListenAI scalar attention currently requires normalized forward softmax.",
+) %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    for attention_state_start in tl.range(0, {{ call.local_capacity }}):
+        attention_state_offsets = attention_state_start
+        if {{ call.active }}:
+            attention_head = {{ call.head }}
+            attention_query_token = {{ call.query_token }}
+            if attention_head < {{ call.num_query_heads }}:
+{% if call.sequence_lengths is defined %}
+                attention_context_length = tl.load({{ call.sequence_lengths }}).to(tl.int32)
+{% else %}
+                attention_context_length = tl.load({{ call.slot_mapping }}).to(tl.int32) + attention_query_token + 1
+{% endif %}
+                attention_token_begin = (attention_context_length * {{ call.context_shard }}) // {{ call.context_shards }}
+                attention_token_end = (attention_context_length * ({{ call.context_shard }} + 1)) // {{ call.context_shards }}
+                attention_kv_head = attention_head // ({{ call.num_query_heads }} // {{ call.num_kv_heads }})
+                attention_running_max = -float("inf")
+                attention_running_sum = 0.0
+                for attention_dimension in tl.range(0, {{ call.head_dim }}):
+                    tl.store(
+                        {{ call.partial_accumulator }}
+                        + attention_dimension * {{ call.accumulator_dim_stride }},
+                        0.0,
+                    )
+                attention_steps = tl.cdiv(attention_token_end - attention_token_begin, 1)
+                for attention_step in tl.range(0, attention_steps):
+                    attention_token = attention_token_begin + attention_step
+                    attention_logical_block = attention_token // {{ call.block_size }}
+                    attention_block_offset = attention_token % {{ call.block_size }}
+                    attention_physical_block = tl.load({{ call.block_table }} + attention_logical_block)
+                    attention_physical_block = tl.minimum(
+                        tl.maximum(attention_physical_block, 0), {{ call.num_blocks }} - 1,
+                    )
+                    attention_key_base = (
+                        ((((attention_physical_block * {{ call.num_layers }} + {{ call.layer_id }}) * 2)
+                           * {{ call.block_size }} + attention_block_offset) * {{ call.num_kv_heads }}
+                          + attention_kv_head) * {{ call.head_dim }}
+                    )
+                    attention_value_base = attention_key_base + (
+                        {{ call.block_size }} * {{ call.num_kv_heads }} * {{ call.head_dim }}
+                    )
+                    attention_score = 0.0
+                    for attention_dimension in tl.range(0, {{ call.head_dim }}):
+                        attention_query_offset = (
+                            (attention_dimension // {{ call.query_lanes }}) * {{ call.query_dim_stride }}
+                            + attention_dimension % {{ call.query_lanes }}
+                        )
+                        attention_query_value = tl.load(
+                            {{ call.query }} + attention_query_offset,
+                        ).to(tl.float32)
+                        attention_key_value = tl.load(
+                            {{ call.kv_cache }} + attention_key_base + attention_dimension,
+                        ).to(tl.float32)
+                        attention_score = attention_score + attention_query_value * attention_key_value
+                    attention_score = attention_score * {{ call.scale }}
+                    attention_updated_max = tl.maximum(attention_running_max, attention_score)
+                    attention_previous_scale = tl.exp2(
+                        (attention_running_max - attention_updated_max) * 1.4426950408889634
+                    )
+                    attention_probability = tl.exp2(
+                        (attention_score - attention_updated_max) * 1.4426950408889634
+                    )
+                    for attention_dimension in tl.range(0, {{ call.head_dim }}):
+                        attention_accumulator_pointer = (
+                            {{ call.partial_accumulator }}
+                            + attention_dimension * {{ call.accumulator_dim_stride }}
+                        )
+                        attention_accumulator = tl.load(attention_accumulator_pointer)
+                        attention_value = tl.load(
+                            {{ call.kv_cache }} + attention_value_base + attention_dimension,
+                        ).to(tl.float32)
+                        tl.store(
+                            attention_accumulator_pointer,
+                            attention_accumulator * attention_previous_scale
+                            + attention_probability * attention_value,
+                        )
+                    attention_running_sum = (
+                        attention_running_sum * attention_previous_scale + attention_probability
+                    )
+                    attention_running_max = attention_updated_max
+                tl.store({{ call.partial_max }}, attention_running_max)
+                tl.store({{ call.partial_sum }}, attention_running_sum)
+
+
+{% endif %}
+{% endfor %}

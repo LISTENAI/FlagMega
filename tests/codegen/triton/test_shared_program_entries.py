@@ -123,6 +123,41 @@ def test_entry_identity_preserves_the_position_of_device_fences():
     assert launches[0]["entry_symbol"] != launches[1]["entry_symbol"]
 
 
+@pytest.mark.parametrize(
+    "descriptor,expected_linear_source",
+    [
+        ({"platform": "nvidia", "runtime_binding": {}, "listenai_typed_pool_views": ()}, "dim_tokens"),
+        ({"platform": "listenai", "runtime_binding": {},
+          "listenai_typed_pool_views": ({"name": "typed_workspace"},)}, 1),
+    ],
+)
+def test_linear_offset_source_projection_preserves_generic_and_listenai_contracts(
+    descriptor, expected_linear_source,
+):
+    from flagmega.codegen.triton.programs.function_programs import _bind_function_program_signature
+
+    bindings, parameters, *_ = _bind_function_program_signature(
+        ("typed_workspace",),
+        descriptor,
+        {"typed_workspace": 0, "dim_tokens": 1},
+        {
+            "typed_workspace": {
+                "kind": "pointer",
+                "source": "typed_workspace",
+                "dtype": "float32",
+                "byte_offset": 0,
+                "scope_stride_bytes": 0,
+                "linear_source": "dim_tokens",
+                "linear_stride_bytes": 4,
+            },
+        },
+    )
+
+    assert parameters == ["typed_workspace"]
+    assert bindings[0]["source"] == 0
+    assert bindings[0]["linear_source"] == expected_linear_source
+
+
 @pytest.mark.gpu
 def test_device_shared_pool_records_select_distinct_weights_and_rebind_inputs(tmp_path):
     torch = pytest.importorskip("torch")

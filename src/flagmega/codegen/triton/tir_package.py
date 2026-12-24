@@ -81,7 +81,7 @@ def describe_tir_package(
 ) -> dict[str, object]:
     """Derive source-generation facts from executable TIR contracts."""
     platform, architecture = module_template_target(module)
-    pool_function_arguments = pool_function_arguments and platform != "ascend"
+    pool_function_arguments = pool_function_arguments and platform not in {"ascend", "listenai"}
     abi = describe_execution_package(module, pool_function_arguments=pool_function_arguments)
     registry = TritonTemplateRegistry()
 

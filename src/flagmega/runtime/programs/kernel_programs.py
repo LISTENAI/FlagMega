@@ -17,7 +17,10 @@ def verified_kernel_programs(
     message = _launch_error(codegen, module)
     try:
         abi = package.abi if package is not None else describe_execution_package(
-            module, pool_function_arguments=module.metadata["codegen_template_target"]["platform"] != "ascend",
+            module,
+            pool_function_arguments=module.metadata["codegen_template_target"]["platform"] not in {
+                "ascend", "listenai",
+            },
         )
         if not trust_verified:
             verify_runtime_binding(codegen.get("runtime_binding"), abi.runtime_bindings[module.entry], message=message)

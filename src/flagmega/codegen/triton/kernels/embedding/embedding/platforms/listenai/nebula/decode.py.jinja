@@ -1,0 +1,9 @@
+{# Copyright 2026 FlagOS Contributors #}
+{# SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: embedding/decode platform=listenai
+{% for call in render_calls %}
+{% if call.family == "embedding" and call.variant == "decode" %}
+{{ require_codegen(call.weight_encoding is none, "ListenAI embedding currently requires unpacked floating-point weights.") }}
+{% endif %}
+{% endfor %}
+{% include "kernels/embedding/embedding/_function.py.jinja" %}

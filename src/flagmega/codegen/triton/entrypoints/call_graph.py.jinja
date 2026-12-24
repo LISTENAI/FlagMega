@@ -47,7 +47,8 @@ def {{ call.symbol }}__prefetch({{ call.signature }}):
 {%- endmacro %}
 
 {% macro scoped_barrier(scope, axis_group_key=none, census=none) -%}
-{% if scope == "device" %}{{ entry.device_barrier() }}
+{% if not supports_device_barrier | default(true) %}{# The target has no device barrier operation. #}
+{% elif scope == "device" %}{{ entry.device_barrier() }}
 {% elif scope == "grid" %}{{ stage_barrier(axis_group_key, census) }}
 {% else %}    tl.debug_barrier()
 {% endif %}{%- endmacro %}

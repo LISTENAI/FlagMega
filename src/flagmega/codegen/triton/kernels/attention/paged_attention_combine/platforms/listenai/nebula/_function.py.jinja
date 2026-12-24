@@ -1,0 +1,34 @@
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "paged_attention_combine" and call.variant == "decode" %}
+{% set _ = require_codegen(call.context_shards == 1, "ListenAI scalar attention combine requires one context shard.") %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    for attention_output_offsets in tl.range(0, {{ call.local_capacity }}):
+        if {{ call.active }} and {{ call.writer_active }}:
+            attention_head = {{ call.head }}
+            attention_dimension = {{ call.dimension }}
+            attention_part = 0
+            attention_index = {{ call.partial_owner }}
+            attention_sum_index = {{ call.partial_sum_owner }}
+            attention_accumulator_index = {{ call.partial_accumulator_owner }}
+            attention_sum = tl.load(
+                {{ call.partial_sum }}
+                + attention_sum_index * {{ call.partial_sum_owner_stride }}
+                + ({{ call.partial_sum_offset }}),
+            ).to(tl.float32)
+            attention_value = tl.load(
+                {{ call.partial_accumulator }}
+                + attention_accumulator_index * {{ call.partial_accumulator_owner_stride }}
+                + ({{ call.partial_accumulator_offset }}),
+            ).to(tl.float32)
+            attention_output = attention_value / tl.where(attention_sum > 0.0, attention_sum, 1.0)
+            tl.store(
+                {{ call.result }} + ({{ call.result_offset }}),
+                attention_output.to({{ call.output_dtype }}),
+            )
+
+
+{% endif %}
+{% endfor %}

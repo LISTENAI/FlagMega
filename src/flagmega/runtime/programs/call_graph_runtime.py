@@ -19,7 +19,7 @@ from flagmega.abi.package.runtime_binding import (
     runtime_dimension_arguments,
 )
 from flagmega.artifacts.rdata import read_rdata_index, verify_rdata
-from flagmega.errors import ArtifactError, IRVerificationError, RuntimeContractError
+from flagmega.errors import ArtifactError, CodegenError, IRVerificationError, RuntimeContractError
 from flagmega.ir import RefType, VectorType, verify_buffer_plan
 from flagmega.ir.types.dim_expr import Dimension
 from flagmega.runtime.core.device_backend import device_namespace
@@ -44,6 +44,40 @@ class _CapturedCallGraph(NamedTuple):
     stream: object
     pre_graph: object = None
     post_graph: object = None
+
+
+def _validate_listenai_pool_view_specs(manifest, binding, codegen, pools):
+    views = tuple(codegen.get("listenai_typed_pool_views", ()))
+    binding_views = tuple(binding.get("listenai_typed_pool_views", ()))
+    if bool(views) != bool(binding_views):
+        raise ArtifactError("ListenAI typed pool views differ from the runtime binding.")
+    if not views:
+        return ()
+    if manifest.get("target") != "listenai-nebula" or binding_views != views:
+        raise ArtifactError("ListenAI typed pool views differ from the runtime binding.")
+    pool_records = {str(pool["storage"]): pool for pool in pools}
+    names = set()
+    for view in views:
+        if not isinstance(view, Mapping):
+            raise ArtifactError("ListenAI typed pool view entries must be mappings.")
+        name, storage, dtype = (str(view.get(key, "")) for key in ("name", "storage", "dtype"))
+        itemsize = int(view.get("itemsize", 0))
+        nbytes = int(view.get("nbytes", -1))
+        pool = pool_records.get(storage)
+        expected_itemsize = {"bfloat16": 2, "float32": 4, "int32": 4}.get(dtype)
+        if (
+            not name.isidentifier()
+            or name in names
+            or pool is None
+            or str(view.get("pool_name")) != str(pool["name"])
+            or expected_itemsize is None
+            or itemsize != expected_itemsize
+            or nbytes != int(pool["nbytes"])
+            or nbytes % itemsize
+        ):
+            raise ArtifactError(f"Invalid ListenAI typed pool view {storage}/{dtype}.")
+        names.add(name)
+    return views
 
 
 class BaseCallGraphRuntime(RuntimeModule):
@@ -152,6 +186,11 @@ class BaseCallGraphRuntime(RuntimeModule):
             raise ArtifactError(
                 "TIR runtime binding signature does not match arguments and pools."
             )
+        self._listenai_typed_pool_views = _validate_listenai_pool_view_specs(
+            self.manifest, binding, self.codegen, pools,
+        )
+        typed_pool_names = {str(view["pool_name"]) for view in self._listenai_typed_pool_views}
+        source_roots = tuple(name for name in expected if name not in typed_pool_names)
         raw_specs = self.codegen.get("host_tensor_descriptor_specs", ())
         if not isinstance(raw_specs, (tuple, list)):
             raise ArtifactError(
@@ -190,11 +229,13 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._counter_values = None
         self._function_offset_specs = validate_function_offset_tables(
             self.codegen.get("function_offset_tables", ()),
-            existing_names=(*expected, "device_dptr", *self._context_argument_names,
+            existing_names=(*expected, *(view["name"] for view in self._listenai_typed_pool_views),
+                            "device_dptr", *self._context_argument_names,
                             *self._counter_argument_names, *descriptor_names),
         )
         expected_codegen_signature = (
-            *expected,
+            *source_roots,
+            *(str(view["name"]) for view in self._listenai_typed_pool_views),
             *self._context_argument_names,
             *self._counter_argument_names,
             *descriptor_names,
@@ -212,7 +253,10 @@ class BaseCallGraphRuntime(RuntimeModule):
                 "host tensor descriptors and function offset tables."
             )
         external_names = {str(value["name"]) for value in arguments}
-        descriptor_base = len(expected) + len(self._context_argument_names) + len(self._counter_argument_names)
+        descriptor_base = (
+            len(source_roots) + len(self._listenai_typed_pool_views)
+            + len(self._context_argument_names) + len(self._counter_argument_names)
+        )
         self._dynamic_descriptor_indices = tuple(
             index
             for index, spec in enumerate(self._descriptor_specs)
@@ -1304,10 +1348,22 @@ class BaseCallGraphRuntime(RuntimeModule):
         # been materialized but before kernel preparation consumes its dptr.
         if self._needs_device_dptr and self._device_dptr is None:
             self._initialize_device_context(_torch(), self._device)
+        typed_pool_names = {str(view["pool_name"]) for view in self._listenai_typed_pool_views}
         pool_arguments = tuple(
             self._pool_values[str(pool["name"])]
             for pool in self.runtime_binding["pools"]
+            if str(pool["name"]) not in typed_pool_names
         )
+        typed_pool_arguments = ()
+        if self._listenai_typed_pool_views:
+            from flagmega.abi.platforms.listenai.typed_pool_views import materialize_pool_views
+
+            try:
+                typed_pool_arguments = materialize_pool_views(
+                    _torch(), self._pool_values, self._listenai_typed_pool_views,
+                )
+            except (CodegenError, RuntimeError, TypeError, ValueError) as error:
+                raise RuntimeContractError(f"Could not materialize ListenAI typed pool views: {error}") from error
         if self.codegen.get("q8_schedule", {}).get("resolved") == "vectorized":
             # Named offsets and lengths are verified from final IR at reload.
             # Confirm the alignment premise at the prepared device bases.
@@ -1318,7 +1374,9 @@ class BaseCallGraphRuntime(RuntimeModule):
         descriptors = self._materialize_tensor_descriptors(
             external_arguments
         )
-        arguments = (*external_arguments, *pool_arguments)
+        arguments = (
+            *external_arguments, *pool_arguments, *typed_pool_arguments,
+        )
         if self._needs_device_dptr:
             if self._device_dptr is None:
                 raise RuntimeContractError(

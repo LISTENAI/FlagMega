@@ -13,6 +13,7 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_local_scalar_offset,
     emit_logical_coordinate,
     emit_storage_pointer,
+    simplify_affine_index,
 )
 from flagmega.codegen.triton.renderers.common import (
     _access_in_result_domain,
@@ -1012,6 +1013,11 @@ def _norm_apply_context(
         f"(({coordinate}) < ({emit_active_extent(result_abi, index)}))"
         for index, coordinate in enumerate(local_coordinates)
     ) or "True"
+    active_extents = tuple(emit_active_extent(result_abi, index) for index in range(len(local_shape)))
+    active_fully_covers_capacity = (
+        lane_count == 1
+        and active_extents == tuple(str(extent) for extent in local_shape)
+    )
     domain = {
         "local_coordinates": local_coordinates,
         "logical_coordinates": logical_coordinates,
@@ -1024,6 +1030,16 @@ def _norm_apply_context(
         logical_coordinates,
         use_mean,
     )
+    def norm_offset(expression):
+        if raw.get("platform") == "listenai" and lane_count == 1:
+            return simplify_affine_index(
+                expression,
+                bounded_vars={flat: scalar_capacity},
+                _truncating=True,
+            )
+        return expression
+
+    stats_offsets = tuple(norm_offset(value) for value in stats_offsets)
     gate_context: dict[str, object] = {}
     if gate_formal is not None:
         gate = _buffer(raw, "inputs", gate_formal)
@@ -1066,14 +1082,16 @@ def _norm_apply_context(
         "local_capacity": scalar_capacity,
         "accurate_math": attrs.get("math_mode", "fast") == "accurate",
         "active": active,
+        "active_fully_covers_capacity": active_fully_covers_capacity,
+        "listenai_single_writer": int(result_abi.get("owner_count", 1)) == 1,
         "writer_active": _canonical_writer_active(result_abi),
-        "source_offset": _access_in_result_domain(
+        "source_offset": norm_offset(_access_in_result_domain(
             source_abi, result_abi, domain,
             lane_coordinate=lane_coordinate,
-        ),
+        )),
         "stats_sum_offset": stats_offsets[0] if use_mean else None,
         "stats_square_sum_offset": stats_offsets[-1],
-        "scale_offset": _norm_apply_parameter_offset(
+        "scale_offset": norm_offset(_norm_apply_parameter_offset(
             scale_abi,
             result_abi,
             axis,
@@ -1081,10 +1099,10 @@ def _norm_apply_context(
             logical_coordinates,
             lane_coordinate,
             "scale",
-        ),
+        )),
         "bias_broadcast_scalar": lane_count == 1 and all(
             extent == 1 for extent in _static_shape(bias_abi, "local_capacity_shape")),
-        "bias_offset": _norm_apply_parameter_offset(
+        "bias_offset": norm_offset(_norm_apply_parameter_offset(
             bias_abi,
             result_abi,
             axis,
@@ -1092,13 +1110,16 @@ def _norm_apply_context(
             logical_coordinates,
             lane_coordinate,
             "bias",
-        ),
-        "result_offset": emit_local_scalar_offset(
+        )),
+        "result_offset": norm_offset(emit_local_scalar_offset(
             result_abi,
             local_coordinates,
             lane_coordinate=lane_coordinate,
-        ),
+        )),
         "normalization_size": prod(extent.fixed_value for extent in logical_shape[axis:]) * lane_count,
+        "normalization_reciprocal": repr(1.0 / (prod(
+            extent.fixed_value for extent in logical_shape[axis:]
+        ) * lane_count)),
         **({"active_elements": _active_prefix_size(result_abi, None, scale=lane_count)}
            if result_abi.get("active_shape_data") else {}),
         "tile": _bounded_vector_tile(

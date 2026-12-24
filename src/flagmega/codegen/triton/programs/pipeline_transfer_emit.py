@@ -708,7 +708,10 @@ def function_call_storage_roots(
             ) from error
         if edge.get("actual_runtime_value_kind") != "pointer":
             continue
-        local_root = str(edge["actual_runtime_argument"])
+        actual_abi = edge["actual_abi"]
+        local_root = str(
+            actual_abi.get("listenai_typed_pool_argument") or edge["actual_runtime_argument"]
+        )
         try:
             root_name, root_offset = caller_roots[local_root]
         except KeyError as error:
@@ -716,7 +719,6 @@ def function_call_storage_roots(
                 f"TIR nested call {event['call']!r} cannot resolve caller "
                 f"storage root {local_root!r}."
             ) from error
-        actual_abi = edge["actual_abi"]
         storage = str(actual_abi.get("storage"))
         byte_offset = (
             int(actual_abi.get("pool_byte_offset", 0))
@@ -731,12 +733,35 @@ def function_call_storage_roots(
         str(pool["storage"]): pool
         for pool in caller_binding["pools"]
     }
+    caller_typed_views = {
+        (str(view["storage"]), str(view["dtype"])): view
+        for view in caller_binding.get("listenai_typed_pool_views", ())
+    }
+    callee_typed_views = tuple(callee_binding.get("listenai_typed_pool_views", ()))
     frames = {
         str(frame["memory_space"]): frame
         for frame in event["memory_pools"]
     }
     for pool in callee_binding["pools"]:
         storage = str(pool["storage"])
+        local_views = tuple(view for view in callee_typed_views if str(view["storage"]) == storage)
+        if local_views:
+            from flagmega.abi.platforms.listenai.typed_pool_views import typed_view_call_binding
+
+            for local_view in local_views:
+                caller_view = caller_typed_views.get((storage, str(local_view["dtype"])))
+                if caller_view is None:
+                    raise CodegenError(
+                        f"TIR nested call {event['call']!r} has no caller typed root "
+                        f"for {storage}/{local_view['dtype']}."
+                    )
+                typed_binding = typed_view_call_binding(caller_binding, local_view, event)
+                root_name, root_offset = caller_roots[str(caller_view["name"])]
+                result[str(local_view["name"])] = (
+                    root_name,
+                    root_offset + int(typed_binding["byte_offset"]),
+                )
+            continue
         try:
             caller_pool = caller_pools[storage]
             caller_pool_name = str(caller_pool["name"])

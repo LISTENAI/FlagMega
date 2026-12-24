@@ -299,8 +299,14 @@ def emit_storage_pointer(
                 f"Pooled buffer offset/stride {byte_offset}/{scope_stride}/{linear_stride} is not aligned to "
                 f"{itemsize}-byte {abi.get('scalar_dtype')} elements."
             )
-        base = f"{argument}.to(tl.int64)" if abi.get("address_cast") else argument
-        pointer = f"{base}.to(tl.pointer_type({scalar_dtype}))"
+        typed_root = abi.get("listenai_typed_pool_argument")
+        if typed_root is not None:
+            if not isinstance(typed_root, str) or not typed_root.isidentifier():
+                raise CodegenError("ListenAI typed pool pointer root is invalid.")
+            pointer = typed_root
+        else:
+            base = f"{argument}.to(tl.int64)" if abi.get("address_cast") else argument
+            pointer = f"{base}.to(tl.pointer_type({scalar_dtype}))"
         terms = []
         if scope_stride:
             if not isinstance(scope_index, str) or not scope_index:

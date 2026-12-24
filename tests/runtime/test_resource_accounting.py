@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from flagmega.errors import RuntimeContractError
-from flagmega.runtime.core.prepared import PreparedKernel, ResourceContract, _validate_resources
+from flagmega.runtime.core.prepared import PreparedKernel, ResourceContract, _validate_resources, prepare_jit_kernel
 
 
 def _compiled(*, local_words=10, stack=40, stores=0, loads=0):
@@ -78,6 +78,47 @@ def test_non_ptxas_backend_with_no_spills_is_accepted():
     report = prepared.resource_report
     assert report["spill_bytes"] == report["local_memory_bytes"] == 0
     assert report["stack_frame_bytes"] == 0
+
+
+def test_non_gpu_prepared_launch_does_not_enter_a_host_device_context():
+    launched = []
+    prepared = object.__new__(PreparedKernel)
+    prepared.contract = SimpleNamespace(uses_gpu_occupancy=False)
+    prepared._allocation_device = "cpu"
+    prepared._arguments = ()
+    prepared._dynamic_indices = ()
+    prepared._pointer_alignments = {}
+    prepared._launch = lambda arguments, stream=None, grid=None: launched.append(arguments)
+
+    prepared.launch()
+
+    assert launched == [[]]
+
+
+def test_non_gpu_preparation_does_not_enter_a_host_device_context():
+    compiled = SimpleNamespace(
+        name="listenai-entry",
+        n_spills=0,
+        run=lambda: None,
+        metadata=SimpleNamespace(
+            target=SimpleNamespace(backend="listenai"),
+            num_warps=1,
+            shared=0,
+            global_scratch_size=0,
+        ),
+    )
+
+    class Kernel:
+        def run(self, *arguments, **options):
+            return compiled
+
+    prepared = prepare_jit_kernel(
+        Kernel(), (), (), grid=(1,),
+        contract=ResourceContract(1, 1, uses_gpu_occupancy=False, shared_memory_capacity_bytes=2 * 1024 * 1024),
+        allocation_device="cpu",
+    )
+
+    assert prepared.compiled_kernel is compiled
 
 
 def test_non_ptxas_backend_missing_n_spills_is_not_silently_accepted():

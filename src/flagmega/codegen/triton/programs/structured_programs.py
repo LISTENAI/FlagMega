@@ -113,8 +113,14 @@ class _StructuredPrograms:
         self.module, self.descriptor = module, descriptor
         self.plan = verify_program_execution(module)
         self.functions = {f.function: f for f in self.plan.functions}
-        self.bindings = {name: describe_function_runtime_binding(module, function_name=name)
-                         for name in self.functions}
+        self.bindings = {}
+        for name in self.functions:
+            binding = describe_function_runtime_binding(module, function_name=name)
+            if descriptor.get("platform") == "listenai":
+                from flagmega.abi.platforms.listenai.typed_pool_views import annotate_runtime_binding
+
+                annotate_runtime_binding(binding, tuple(descriptor.get("listenai_typed_pool_views", ())))
+            self.bindings[name] = binding
         self.definitions = {d['function']: d for d in descriptor['device_functions']}
         self.programs, self.launches = [], []
         self.templates, self.variants, self.utilities = {}, {}, {}
@@ -275,18 +281,25 @@ class _StructuredPrograms:
         if kind == 'immediate':
             return dict(kind='immediate', dtype=edge['formal_abi']['scalar_dtype'],
                         value=constant_binding_value(self.module, edge['actual']))
-        base = environment[edge['actual_runtime_argument']]
+        typed_root = abi.get('listenai_typed_pool_argument')
+        base_name = str(typed_root or edge['actual_runtime_argument'])
+        base = environment[base_name]
         if kind == 'scalar':
-            return _compose(dict(kind='scalar_argument', source=edge['actual_runtime_argument'],
+            return _compose(dict(kind='scalar_argument', source=base_name,
                                  dtype=edge['formal_abi']['scalar_dtype'], add=0), environment)
         if 'view_byte_offset' in abi:
             raise CodegenError('Structured entries require a typed root-addressable view offset.')
         linear = abi.get('pool_byte_offset_linear')
+        itemsize = int(abi.get('scalar_itemsize', 1)) if typed_root else 1
+        byte_offset = int(abi.get('pool_byte_offset', 0))
+        scope_stride = int(abi.get('pool_scope_stride_bytes', 0))
+        linear_stride = 0 if linear is None else int(linear['stride_bytes'])
+        if typed_root and any(value % itemsize for value in (byte_offset, scope_stride, linear_stride)):
+            raise CodegenError('ListenAI typed pool call frame is not element aligned.')
         linear_source = environment[f"dim_{linear['symbol']}"]['source'] if linear else None
-        linear_stride = int(linear['stride_bytes']) if linear else 0
-        return _pointer(base, abi['scalar_dtype'], int(abi.get('pool_byte_offset', 0)),
-                        int(abi.get('pool_scope_stride_bytes', 0)),
-                        linear_source=linear_source, linear_stride=linear_stride)
+        return _pointer(base, abi['scalar_dtype'], byte_offset // itemsize,
+                        scope_stride // itemsize,
+                        linear_source=linear_source, linear_stride=linear_stride // itemsize)
 
     def call_environment(self, caller, call, environment, induction):
         parent, callee = self.bindings[caller], self.bindings[call.callee]
@@ -297,7 +310,12 @@ class _StructuredPrograms:
                    for argument in callee['arguments']}
         pools = {p['storage']: p for p in parent['pools']}
         frames = {f['memory_space']: f for f in physical['memory_pools']}
+        typed_storages = {
+            str(view['storage']) for view in callee.get('listenai_typed_pool_views', ())
+        }
         for pool in callee['pools']:
+            if str(pool['storage']) in typed_storages:
+                continue
             frame = frames.get(pool['storage'])
             parent_pool = pools[pool['storage']]
             stride = int(parent_pool.get('scope_nbytes', 0)) if int(parent_pool.get('scope_count', 1)) > 1 else 0
@@ -307,6 +325,13 @@ class _StructuredPrograms:
             actuals[pool['name']] = _pointer(environment[parent_pool['name']], 'uint8',
                                              int(frame['offset']) if frame else 0, stride,
                                              linear_source=linear_source, linear_stride=linear_stride)
+        if callee.get("listenai_typed_pool_views"):
+            from flagmega.abi.platforms.listenai.typed_pool_views import typed_view_call_binding
+
+            for view in callee["listenai_typed_pool_views"]:
+                actuals[str(view["name"])] = _compose(
+                    typed_view_call_binding(parent, view, physical), environment,
+                )
         for name in runtime_dimension_arguments(callee).values():
             actuals[name] = dict(environment[name])
         definition = self.definitions[call.callee]

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from flagmega import ir as fm
+from flagmega.targets.listenai.nebula import ListenAINebulaTarget
 from flagmega.targets import NvidiaSm90Target
 
 
@@ -226,3 +227,62 @@ def test_sharded_partial_combine_has_a_reviewed_local_shard_collective():
     assert candidate.parameters["partial_owner_count"] == 16
     assert candidate.parameters["owner_count"] == 128
     assert candidate.facts["distributed_output"] is True
+
+
+def test_listenai_materialized_combine_keeps_scalar_candidate_without_fused_vector_proof():
+
+    class _ScalarFusedCombine(fm.Module):
+
+        def __init__(self):
+            super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
+
+        def forward(self):
+            placement = fm.Placement((1,), "x", "b")
+            value_type = fm.DistributedType(
+                fm.tensor_type("bfloat16", (1, 16)),
+                (fm.SBP.broadcast(), fm.SBP.broadcast()),
+                placement,
+            )
+            parameter_type = fm.DistributedType(
+                fm.tensor_type("bfloat16", (16,)),
+                (fm.SBP.broadcast(),),
+                placement,
+            )
+            projection = self.input("projection", value_type, id="projection")
+            residual = self.input("residual", value_type, id="residual")
+            scale = self.input("scale", parameter_type, id="scale")
+            residual_add = fm.F.math.add(projection, residual, name="residual_add")
+            combined = fm.F.ftt.add_norm_stats(
+                projection,
+                residual,
+                axis=-1,
+                use_mean=False,
+                name="combined",
+                metadata={"residual_add": "residual_add", "norm_consumer": "norm_consumer"},
+            )
+            value = fm.F.tensors.get_item(combined, 0, name="value")
+            stats = fm.F.tensors.get_item(combined, 1, name="stats")
+            bias = fm.F.builtin.splat_const(parameter_type, 0.0, name="bias")
+            normalized = fm.F.nn.norm_apply(
+                value,
+                stats,
+                scale,
+                bias,
+                axis=-1,
+                epsilon=1e-6,
+                use_mean=False,
+                name="norm_consumer",
+                metadata={
+                    "selected_vectorization": "vectorization.norm_apply.reduction_axis",
+                    "selected_vector_axes": (1,),
+                    "selected_vector_lanes": (8,),
+                },
+            )
+            self.function("main", (projection, residual, scale), (residual_add, normalized))
+
+    proposed = ListenAINebulaTarget().propose_tir(_ScalarFusedCombine().build())
+    point = next(value for value in proposed.selection_points if value.id == "tir.combined")
+
+    assert len(point.candidates) == 1
+    assert point.candidates[0].id == "tir.add_norm_stats.persistent_rms"
+    assert point.candidates[0].facts["listenai_scalar_fused_fallback"] is True

@@ -1,0 +1,27 @@
+{# Copyright 2026 FlagOS Contributors #}
+{# SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: dense_matmul/gemv platform=listenai architecture=nebula
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls if call.family == "dense_matmul" and call.variant == "gemv" %}
+{{ require_codegen(call.local_m_capacity == 1 and call.local_k_capacity == call.global_k_size and call.local_n_capacity == call.global_n_size, "ListenAI scalar GEMV requires complete one-row input and output capacities.") }}
+{{ entry.kernel_decorator(call, prefer_inline=true) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    for dense_local_n_scalar in tl.range(0, {{ call.local_n_capacity }}):
+        dense_global_n_scalar = {{ call.global_n_scalar }}
+        dense_result_scalar = 0.0
+        for dense_local_k_scalar in tl.range(0, {{ call.local_k_capacity }}):
+            dense_global_k_scalar = {{ call.global_k_scalar }}
+            dense_source_value = tl.load(
+                {{ call.source }} + ({{ call.source_offset_scalar }}),
+            ).to(tl.float32)
+            dense_weight_value = tl.load(
+                {{ call.weight }} + ({{ call.weight_offset_scalar }}),
+            ).to(tl.float32)
+            dense_result_scalar += dense_weight_value * dense_source_value
+        tl.store(
+            {{ call.result }} + ({{ call.result_offset_scalar }}),
+            dense_result_scalar.to({{ call.output_type }}),
+        )
+
+{% endfor %}

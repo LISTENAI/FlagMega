@@ -1,0 +1,46 @@
+{# Copyright 2026 FlagOS Contributors #}
+{# SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: norm_stats/local platform=listenai
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "norm_stats" and call.variant == "local" %}
+{{ require_codegen(not call.ordered_tree, "ListenAI NormStats does not implement ordered reductions.") }}
+{{ require_codegen(call.norm_stats_reduction_algorithm == "tree" and call.norm_stats_reduction_layout == "default", "ListenAI NormStats requires the default reduction layout and algorithm.") }}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    for norm_outer_index in tl.range(0, {{ call.active_outer | default(call.outer_capacity) }}):
+{% if call.use_mean %}
+        norm_sum = 0.0
+{% endif %}
+        # Scalar addresses and scalar loop state match the Nebula RISC-V lowering.
+        norm_square_sum = 0.0
+        for norm_reduction_offsets in tl.range(0, {{ call.reduction_capacity }}):
+            norm_value = tl.load(
+                {{ call.source }} + ({{ call.source_offset }}),
+                mask=({{ call.source_active }}), other=0.0,
+            ).to(tl.float32)
+{% if call.use_mean %}
+            norm_sum += norm_value
+{% endif %}
+            norm_square_sum += norm_value * norm_value
+        norm_store_mask = ({{ call.outer_active }}) & ({{ call.writer_active }})
+{% if call.use_mean %}
+        tl.store(
+            {{ call.result }} + ({{ call.result_offsets[0] }}),
+            norm_sum, mask=norm_store_mask,
+        )
+        tl.store(
+            {{ call.result }} + ({{ call.result_offsets[1] }}),
+            norm_square_sum, mask=norm_store_mask,
+        )
+{% else %}
+        tl.store(
+            {{ call.result }} + ({{ call.result_offsets[0] }}),
+            norm_square_sum, mask=norm_store_mask,
+        )
+{% endif %}
+
+
+{% endif %}
+{% endfor %}

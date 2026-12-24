@@ -143,7 +143,13 @@ def verify_runtime_binding(binding, typed, *, message="Runtime binding differs f
     expected = plain_package_value(typed)
     expected["signature"] = [name for name in expected["signature"]
                              if name not in {"device_dptr", "_flagmega_counters"}]
-    if plain_package_value(binding) != expected:
+    actual = plain_package_value(binding)
+    # ListenAI typed pool roots are source/runtime aliases declared separately
+    # from the physical byte-pool allocation ABI. Their exact table is checked
+    # by _verify_root_signature after this physical binding comparison.
+    if isinstance(actual, dict):
+        actual.pop("listenai_typed_pool_views", None)
+    if actual != expected:
         raise ArtifactError(message)
 
 
@@ -742,7 +748,18 @@ def _verify_cpp_root_threads(codegen, abi):
 
 
 def _verify_root_signature(codegen, binding, *, device_context):
-    root = list(binding["signature"])
+    typed_views = tuple(codegen.get("listenai_typed_pool_views", ()))
+    typed_storages = {str(view["storage"]) for view in typed_views}
+    typed_pool_names = {
+        str(pool["name"]) for pool in binding.get("pools", ())
+        if str(pool["storage"]) in typed_storages
+    }
+    root = [str(name) for name in binding["signature"] if str(name) not in typed_pool_names]
+    runtime_binding = codegen.get("runtime_binding", {})
+    binding_views = tuple(runtime_binding.get("listenai_typed_pool_views", ()))
+    if typed_views != binding_views:
+        raise ArtifactError("ListenAI typed pool views differ from the typed runtime binding.")
+    root.extend(str(view["name"]) for view in typed_views)
     if bool(codegen.get("distributed_device_dptr")) != device_context:
         raise ArtifactError("Executable device context differs from the typed TIR launch contract.")
     if device_context and "device_dptr" not in root:

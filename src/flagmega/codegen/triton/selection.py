@@ -75,7 +75,14 @@ class TritonTirSelectionPolicy:
             projection_logits_matches=find_projection_logits_argmax_matches(module),
             norm_consumer_matches=find_norm_consumer_matches(module),
             reusable_node_ids=reusable_function_node_ids(module),
-            cooperative_grid=requires_distributed_grid(module),
+            cooperative_grid=requires_distributed_grid(
+                module,
+                singleton_axes_are_replicated=bool(getattr(
+                    getattr(getattr(target, "machine", None), "capability", None),
+                    "singleton_mesh_axis_is_static",
+                    False,
+                )),
+            ),
             implementation_model=_admitted_implementation_model(target),
             codegen_backend=getattr(target, "codegen_backend", None),
         )

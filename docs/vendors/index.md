@@ -38,6 +38,11 @@ compilation contracts cover device-specific preparation such as cooperative laun
 and graph replay. The built-in path emits generated Python and independently compiled
 program sources.
 
+The ListenAI Nebula adapter follows this layout at `listenai/nebula`. Its compiler target
+and portable TIR catalog are registered in FlagMega. Runtime execution requires the matching
+FlagTree ListenAI build and simulator runtime. See [ListenAI Nebula](listenai.md) for the
+supported boundary and current validation status.
+
 ```sh
 flagmega query where --role microkernel --platform nvidia/sm120 --category quantized --json
 flagmega query where --role template --platform nvidia/sm120 --category attention --json

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind one-owner ragged kernels to bufferized scalar storage."""
 
+from math import log2
+
 from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_local_scalar_offset
 from flagmega.codegen.triton.renderers.common import (
     _buffer,
@@ -54,7 +56,9 @@ def rotary_positions_call(raw):
         "cos": _pointer(_output(raw, "result_0")),
         "sin": _pointer(_output(raw, "result_1")),
         "width": width, "tile": _next_power_of_two(width),
-        "theta": repr(attrs["theta"]), "scale": repr(attrs["attention_scaling"]),
+        "theta": repr(attrs["theta"]),
+        "log2_theta": repr(log2(float(attrs["theta"]))),
+        "scale": repr(attrs["attention_scaling"]),
         "accurate": attrs.get("math_mode") == "accurate",
         "frequencies": tuple(repr(value) for value in attrs.get("inverse_frequencies", ())),
         "table": _pointer(table) if table else None,

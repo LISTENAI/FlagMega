@@ -1,0 +1,97 @@
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "norm_apply" and call.variant == "local" %}
+{{ entry.kernel_decorator(call) }}
+def {{ call.symbol }}({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    for norm_apply_start in tl.range(
+        0, {{ call.active_elements | default(call.local_capacity) }}, {{ call.tile }}
+    ):
+        norm_apply_local_offsets = (
+            norm_apply_start + tl.arange(0, {{ call.tile }})
+        )
+{% if call.active_fully_covers_capacity %}
+        norm_apply_mask = tl.full(({{ call.tile }},), True, tl.int1)
+{% else %}
+        norm_apply_mask = (
+            (norm_apply_local_offsets < {{ call.local_capacity }})
+            & ({{ call.active }})
+        )
+{% endif %}
+        norm_apply_inner_count = {{ call.normalization_size }} + 0.0
+{% if call.use_mean %}
+        norm_apply_mean_sum = tl.load(
+            {{ call.stats }} + (norm_apply_stats_vector_offsets + ({{ call.stats_sum_offset }}) - ({{ call.stats_square_sum_offset }})),
+{% if not call.active_fully_covers_capacity %}
+            mask=norm_apply_mask,
+            other=0.0,
+{% endif %}
+        ).to(tl.float32)
+        norm_apply_mean = norm_apply_mean_sum * {{ call.normalization_reciprocal }}
+{% else %}
+        norm_apply_mean = 0.0
+{% endif %}
+        norm_apply_square_sum = tl.load(
+            {{ call.stats }} + ({{ call.stats_square_sum_offset }}),
+{% if not call.active_fully_covers_capacity %}
+            mask=norm_apply_mask,
+            other=0.0,
+{% endif %}
+        ).to(tl.float32)
+        norm_apply_variance = norm_apply_square_sum * {{ call.normalization_reciprocal }}
+{% if call.use_mean %}
+        norm_apply_variance -= norm_apply_mean * norm_apply_mean
+{% endif %}
+        norm_apply_variance = tl.maximum(norm_apply_variance, 0.0)
+        norm_apply_inverse_std = 1.0 / tl.sqrt(
+            norm_apply_variance + {{ call.epsilon }}
+        )
+        norm_apply_value = tl.load(
+            {{ call.source }} + ({{ call.source_offset }}),
+{% if not call.active_fully_covers_capacity %}
+            mask=norm_apply_mask,
+            other=0.0,
+{% endif %}
+        ).to(tl.float32)
+{% if call.input_conversion_type is not none %}
+        norm_apply_value = norm_apply_value.to({{ call.input_conversion_type }}).to(tl.float32)
+{% endif %}
+        norm_apply_scale = tl.load(
+            {{ call.scale }} + ({{ call.scale_offset }}),
+{% if not call.active_fully_covers_capacity %}
+            mask=norm_apply_mask,
+            other=0.0,
+{% endif %}
+        ).to(tl.float32)
+        norm_apply_bias = tl.load(
+{% if call.bias_broadcast_scalar %}
+            tl.broadcast_to({{ call.bias }} + ({{ call.bias_offset }}), ({{ call.tile }},)),
+{% else %}
+            {{ call.bias }} + ({{ call.bias_offset }}),
+{% endif %}
+{% if not call.active_fully_covers_capacity %}
+            mask=norm_apply_mask,
+            other=0.0,
+{% endif %}
+        ).to(tl.float32)
+        norm_apply_normalized = (
+            (norm_apply_value - norm_apply_mean)
+            * norm_apply_inverse_std
+        )
+{% if call.round_before_scale %}
+        norm_apply_normalized = norm_apply_normalized.to({{ call.input_type }}).to(tl.float32)
+{% endif %}
+        norm_apply_output = norm_apply_normalized * norm_apply_scale + norm_apply_bias
+        tl.store(
+            {{ call.result }} + ({{ call.result_offset }}),
+            norm_apply_output.to({{ call.input_type }}).to({{ call.output_type }}),
+{% if call.active_fully_covers_capacity and call.listenai_single_writer %}
+            # The single-owner ListenAI output has no competing writer.
+{% else %}
+            mask=norm_apply_mask & ({{ call.writer_active }}),
+{% endif %}
+        )
+
+
+{% endif %}
+{% endfor %}

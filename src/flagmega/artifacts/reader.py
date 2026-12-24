@@ -195,7 +195,7 @@ def _verify_executable_abi(artifact, manifest, module, backend_name, sections, r
         data = parsed_abi.to_data()
         abi = describe_execution_package(
             module, pool_function_arguments=(backend_name != "cpp"
-                and module.metadata.get("codegen_template_target", {}).get("platform") != "ascend"),
+                and module.metadata.get("codegen_template_target", {}).get("platform") not in {"ascend", "listenai"}),
         )
         if data != abi.to_data():
             raise ArtifactError("Execution package ABI differs from the artifact IR launch contract.")
