@@ -25,9 +25,26 @@ up as a codegen error instead of wrong arithmetic.
 from __future__ import annotations
 
 import ast
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
+from flagmega.codegen.cpp.hexagon_chunks import lookup_rdata_chunk
 from flagmega.errors import CodegenError
+
+_CPP_SCALAR_SIZES: Mapping[str, int] = {
+    "bool": 1,
+    "signed char": 1,
+    "unsigned char": 1,
+    "short": 2,
+    "unsigned short": 2,
+    "_Float16": 2,
+    "ftt::bfloat16_t": 2,
+    "int": 4,
+    "unsigned int": 4,
+    "float": 4,
+    "long long": 8,
+    "unsigned long long": 8,
+    "double": 8,
+}
 
 # Scalar dtype spellings. Only the types the generated kernels actually load
 # are listed; an unlisted dtype must raise rather than guess a C++ name.
@@ -114,7 +131,14 @@ def cpp_scalar_type(dtype: str) -> str:
         ) from error
 
 
-def translate(expression: object, *, scalar_types: Mapping[str, str] | None = None) -> str:
+def translate(
+    expression: object,
+    *,
+    scalar_types: Mapping[str, str] | None = None,
+    rdata_chunks: Sequence[tuple[int, int]] | None = None,
+    used_chunks: set[int] | None = None,
+    allow_bare_rdata: bool = False,
+) -> str:
     """Translate one renderer expression string into a C++ expression."""
 
     # The renderers emit multi-line expressions and indented argument lists, so
@@ -127,15 +151,31 @@ def translate(expression: object, *, scalar_types: Mapping[str, str] | None = No
         raise CodegenError(
             f"Cannot parse renderer expression for C++ codegen: {text!r} ({error})."
         ) from error
-    return _Translator(text, scalar_types=scalar_types).visit(tree.body)
+    if allow_bare_rdata and isinstance(tree.body, ast.Name) and tree.body.id == "rdata":
+        return "rdata"
+    return _Translator(
+        text,
+        scalar_types=scalar_types,
+        rdata_chunks=rdata_chunks,
+        used_chunks=used_chunks,
+    ).visit(tree.body)
 
 
 class _Translator:
     """Recursive-descent emitter over the renderer's expression grammar."""
 
-    def __init__(self, source: str, *, scalar_types: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        source: str,
+        *,
+        scalar_types: Mapping[str, str] | None = None,
+        rdata_chunks: Sequence[tuple[int, int]] | None = None,
+        used_chunks: set[int] | None = None,
+    ) -> None:
         self.source = source
         self.scalar_types = {} if scalar_types is None else scalar_types
+        self.rdata_chunks = tuple((int(lo), int(hi)) for lo, hi in rdata_chunks) if rdata_chunks else None
+        self.used_chunks = used_chunks
 
     def reject(self, node: ast.AST, reason: str):
         raise CodegenError(
@@ -177,6 +217,8 @@ class _Translator:
         self.reject(node, f"a {type(value).__name__} literal")
 
     def _Name(self, node: ast.Name) -> str:
+        if self.rdata_chunks is not None and node.id == "rdata":
+            self.reject(node, "an unsupported rdata reference in chunked Hexagon codegen")
         return node.id
 
     def _Attribute(self, node: ast.Attribute) -> str:
@@ -204,7 +246,69 @@ class _Translator:
         joined = f" {operator} ".join(self.visit(value) for value in node.values)
         return f"({joined})"
 
+    def _nonneg_int_const(self, node: ast.AST) -> int | None:
+        if isinstance(node, ast.Constant) and type(node.value) is int and node.value >= 0:
+            return int(node.value)
+        return None
+
+    def _rdata_pointer_cast_type(self, node: ast.AST) -> str | None:
+        if not isinstance(node, ast.Call) or node.keywords or len(node.args) != 1:
+            return None
+        func = node.func
+        if not (isinstance(func, ast.Attribute) and func.attr == "to"):
+            return None
+        if not (isinstance(func.value, ast.Name) and func.value.id == "rdata"):
+            return None
+        arg = node.args[0]
+        if (
+            not isinstance(arg, ast.Call)
+            or self._dotted_name(arg.func) != "tl.pointer_type"
+            or len(arg.args) != 1
+        ):
+            return None
+        element = self._dotted_name(arg.args[0])
+        return _TRITON_TO_CPP_SCALAR.get(element)
+
+    def _emit_chunked_rdata_ptr(self, node: ast.AST, spelling: str, elem_offset: int, *, byte_scaled: bool) -> str:
+        assert self.rdata_chunks is not None
+        elem_size = _CPP_SCALAR_SIZES.get(spelling)
+        if elem_size is None:
+            self.reject(node, f"unsupported chunked rdata pointer type {spelling!r}")
+        byte_offset = elem_offset if byte_scaled else elem_offset * elem_size
+        try:
+            chunk_idx, rel_bytes = lookup_rdata_chunk(self.rdata_chunks, byte_offset, elem_size)
+        except ValueError as error:
+            self.reject(node, str(error))
+        if chunk_idx == 0:
+            if byte_scaled:
+                return (
+                    f"reinterpret_cast<{spelling} *>(reinterpret_cast<unsigned char *>(rdata) + {rel_bytes}LL)"
+                    if rel_bytes
+                    else f"reinterpret_cast<{spelling} *>(rdata)"
+                )
+            return (
+                f"(reinterpret_cast<{spelling} *>(rdata) + {elem_offset}LL)"
+                if elem_offset
+                else f"reinterpret_cast<{spelling} *>(rdata)"
+            )
+        if self.used_chunks is not None:
+            self.used_chunks.add(chunk_idx - 1)
+        return f"reinterpret_cast<{spelling} *>(ftt_rdata_chunk[{chunk_idx - 1}] + {rel_bytes}LL)"
+
     def _BinOp(self, node: ast.BinOp) -> str:
+        if self.rdata_chunks is not None and isinstance(node.op, ast.Add):
+            spelling = self._rdata_pointer_cast_type(node.left)
+            if spelling is not None:
+                offset = self._nonneg_int_const(node.right)
+                if offset is None:
+                    self.reject(node, "a non-constant offset from rdata in chunked Hexagon codegen")
+                return self._emit_chunked_rdata_ptr(node, spelling, offset, byte_scaled=False)
+            spelling = self._rdata_pointer_cast_type(node.right)
+            if spelling is not None:
+                offset = self._nonneg_int_const(node.left)
+                if offset is None:
+                    self.reject(node, "a non-constant offset from rdata in chunked Hexagon codegen")
+                return self._emit_chunked_rdata_ptr(node, spelling, offset, byte_scaled=False)
         left = self.visit(node.left)
         right = self.visit(node.right)
         if isinstance(node.op, ast.FloorDiv):
@@ -328,6 +432,19 @@ class _Translator:
             spelling = _TRITON_TO_CPP_SCALAR[element]
         except KeyError:
             self.reject(node, f"pointer element type {element!r}")
+        if self.rdata_chunks is not None:
+            target_val = node.func.value
+            if isinstance(target_val, ast.Name) and target_val.id == "rdata":
+                return self._emit_chunked_rdata_ptr(node, spelling, 0, byte_scaled=False)
+            if (
+                isinstance(target_val, ast.BinOp)
+                and isinstance(target_val.op, ast.Add)
+                and self._rdata_pointer_cast_type(target_val.left) == "unsigned char"
+            ):
+                    offset = self._nonneg_int_const(target_val.right)
+                    if offset is None:
+                        self.reject(node, "a non-constant byte offset from rdata in chunked Hexagon codegen")
+                    return self._emit_chunked_rdata_ptr(node, spelling, offset, byte_scaled=True)
         base = self.visit(node.func.value)
         return f"reinterpret_cast<{spelling} *>({base})"
 

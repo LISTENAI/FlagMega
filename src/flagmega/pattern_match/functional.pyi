@@ -755,7 +755,24 @@ class _math:
         condition: Condition = ...,
     ) -> CallPattern: ...
     @staticmethod
+    def is_scale(
+        value: PatternInput = ...,
+        *,
+        scale: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
     def is_sigmoid(
+        value: PatternInput = ...,
+        *,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_signed_root_sigmoid(
         value: PatternInput = ...,
         *,
         target_name: str | None = ...,
@@ -1219,6 +1236,7 @@ class _nn:
         output_gate: Any = ...,
         b_weight_encoding: Any = ...,
         a_weight_encoding: Any = ...,
+        projection_activation_quantization: Any = ...,
         value_head_order: Any = ...,
         packed_projection_q8_1: Any = ...,
         preprojected_gates: Any = ...,
@@ -2323,6 +2341,30 @@ class _nn:
         activation_quantization: Any = ...,
         activation: Any = ...,
         output_dtype: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_routed_experts(
+        value: PatternInput = ...,
+        router_weight: PatternInput = ...,
+        gate_weight: PatternInput = ...,
+        up_weight: PatternInput = ...,
+        down_weight: PatternInput = ...,
+        shared: PatternInput = ...,
+        shared_gate_weight: PatternInput = ...,
+        router_bias: PatternInput = ...,
+        *,
+        top_k: Any = ...,
+        intermediate_size: Any = ...,
+        gate_encoding: Any = ...,
+        up_encoding: Any = ...,
+        down_encoding: Any = ...,
+        activation_quantization: Any = ...,
+        normalize: Any = ...,
+        scoring: Any = ...,
+        scaling: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,

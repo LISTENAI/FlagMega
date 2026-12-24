@@ -603,7 +603,11 @@ class _math:
         metadata: Metadata = ...,
     ) -> Node: ...
     @staticmethod
+    def scale(value: Node, *, scale: Any, name: str | None = ..., metadata: Metadata = ...) -> Node: ...
+    @staticmethod
     def sigmoid(value: Node, *, name: str | None = ..., metadata: Metadata = ...) -> Node: ...
+    @staticmethod
+    def signed_root_sigmoid(value: Node, *, name: str | None = ..., metadata: Metadata = ...) -> Node: ...
     @staticmethod
     def silu(value: Node, *, math_mode: Any = ..., name: str | None = ..., metadata: Metadata = ...) -> Node: ...
     @staticmethod
@@ -1020,6 +1024,7 @@ class _nn:
         output_gate: Any = ...,
         b_weight_encoding: Any = ...,
         a_weight_encoding: Any = ...,
+        projection_activation_quantization: Any = ...,
         value_head_order: Any = ...,
         packed_projection_q8_1: Any = ...,
         preprojected_gates: Any = ...,
@@ -2037,6 +2042,29 @@ class _nn:
         activation_quantization: Any = ...,
         activation: Any = ...,
         output_dtype: Any = ...,
+        name: str | None = ...,
+        metadata: Metadata = ...,
+    ) -> Node: ...
+    @staticmethod
+    def routed_experts(
+        value: Node,
+        router_weight: Node,
+        gate_weight: Node,
+        up_weight: Node,
+        down_weight: Node,
+        shared: Node,
+        shared_gate_weight: Node,
+        router_bias: Node,
+        *,
+        top_k: Any,
+        intermediate_size: Any,
+        gate_encoding: Any,
+        up_encoding: Any,
+        down_encoding: Any,
+        activation_quantization: Any = ...,
+        normalize: Any = ...,
+        scoring: Any = ...,
+        scaling: Any = ...,
         name: str | None = ...,
         metadata: Metadata = ...,
     ) -> Node: ...

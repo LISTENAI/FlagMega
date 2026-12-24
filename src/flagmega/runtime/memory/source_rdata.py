@@ -12,7 +12,7 @@ from itertools import pairwise
 from math import prod
 from pathlib import Path
 
-from flagmega.artifacts.source_layout import component_layouts
+from flagmega.artifacts.source_layout import component_layouts, source_file
 from flagmega.errors import ArtifactError
 from flagmega.runtime.memory.source_rdata_windows import source_transfers
 
@@ -665,19 +665,23 @@ def load_source_rdata(root, index, module, *, chip, device, pool=None, buffer_id
     host = torch.from_file(str(root / index["image"]), shared=False, size=index["nbytes"], dtype=torch.uint8)
     _copy_packed_source_chunks(shared, buffer_ids, index, selected, buffers, chip, pool, host, size)
     if target.type == "cpu":
-        sources = [np.memmap(root / source["path"], dtype=np.uint8, mode="r") for source in index["sources"]]
-        output = pool.numpy()
-        for program in programs:
-            for offset, shape, maps in component_layouts(buffers[program["buffer"]], chip):
-                for start in range(0, prod(shape), 1024 * 1024):
-                    count = min(1024 * 1024, prod(shape) - start)
-                    child, addresses, valid = byte_addresses(program, shape, maps, start, count)
-                    piece = np.zeros(count, dtype=np.uint8)
-                    for i, operand in enumerate(program["operands"]):
-                        selected = valid & (child == i)
-                        piece[selected] = sources[operand["source"]][operand["offset"] + addresses[selected]]
-                    output[offset + start:offset + start + count] = piece
-        return pool
+        sources = [np.memmap(source_file(root, source), dtype=np.uint8, mode="r") for source in index["sources"]]
+        try:
+            output = pool.numpy()
+            for program in programs:
+                for offset, shape, maps in component_layouts(buffers[program["buffer"]], chip):
+                    for start in range(0, prod(shape), 1024 * 1024):
+                        count = min(1024 * 1024, prod(shape) - start)
+                        child, addresses, valid = byte_addresses(program, shape, maps, start, count)
+                        piece = np.zeros(count, dtype=np.uint8)
+                        for i, operand in enumerate(program["operands"]):
+                            selected = valid & (child == i)
+                            piece[selected] = sources[operand["source"]][operand["offset"] + addresses[selected]]
+                        output[offset + start:offset + start + count] = piece
+            return pool
+        finally:
+            for mm in sources:
+                mm._mmap.close()
     if target.type != "cuda":
         raise ArtifactError(f"Source-composed rdata does not support device {target}.")
     source_views = {}
@@ -686,7 +690,7 @@ def load_source_rdata(root, index, module, *, chip, device, pool=None, buffer_id
         if source not in source_views:
             descriptor = index["sources"][source]
             source_views[source] = torch.from_file(
-                str(root / descriptor["path"]), shared=False,
+                str(source_file(root, descriptor)), shared=False,
                 size=descriptor["nbytes"], dtype=torch.uint8)
         return source_views[source]
 
@@ -704,7 +708,7 @@ def _prefer_host_source_gather(root: Path) -> bool:
 
 def _materialize_program_via_host_gather(torch, np, pool, root, index, program, layouts) -> None:
     """Gather non-contiguous source rdata on CPU and copy to device without Triton."""
-    sources = [np.memmap(root / source["path"], dtype=np.uint8, mode="r") for source in index["sources"]]
+    sources = [np.memmap(source_file(root, source), dtype=np.uint8, mode="r") for source in index["sources"]]
     try:
         for offset, shape, maps in layouts:
             total = prod(shape)
@@ -774,7 +778,7 @@ def _materialize_device_sources(torch, target, programs, buffers, chip, index, s
                     for window in transfer.windows:
                         length = window.end - window.begin
                         try:
-                            mapping = _RegisteredFile(root / index["sources"][window.source]["path"],
+                            mapping = _RegisteredFile(source_file(root, index["sources"][window.source]),
                                                       window.begin, length)
                         except _ReadonlyRegistrationUnsupportedError:
                             view = source_view(window.source)

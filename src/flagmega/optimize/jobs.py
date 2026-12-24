@@ -15,7 +15,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import fcntl
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import os
 import re
@@ -192,7 +196,8 @@ def _read_int(path: Path) -> int | None:
 def _file_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 
 

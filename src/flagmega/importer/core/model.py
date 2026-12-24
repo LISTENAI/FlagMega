@@ -29,6 +29,34 @@ from flagmega.ir.schemas.shape_bucket import DECLARATION_SCHEMA_V2, parse_shape_
 importer_registry = ModelImporterRegistry()
 
 
+def _is_in_place_gguf(source: Checkpoint) -> bool:
+    return bool(getattr(source, "references_sources", False)) and isinstance(source.config.get("gguf"), Mapping)
+
+
+def _import_ggml_decoder_layer(source: Checkpoint, layer: int, revision: str | None) -> IRModule:
+    from flagmega.importer.ggml_decoder import GgmlDecoderImporter
+
+    return GgmlDecoderImporter(source, layers=(layer,), revision=revision or "ggml-gguf").import_module()
+
+
+def _import_ggml_decoder_model(source: Checkpoint, revision: str | None) -> IRModule:
+    from flagmega.importer.ggml_decoder import GgmlDecoderImporter
+
+    return GgmlDecoderImporter(source, revision=revision or "ggml-gguf").import_module()
+
+
+def _import_qwen4_exp_layer(source: Checkpoint, layer: int, revision: str | None) -> IRModule:
+    from flagmega.importer.qwen4_exp import Qwen4ExpImporter
+
+    return Qwen4ExpImporter(source, layers=(layer,), revision=revision or "qwen4exp-gguf").import_module()
+
+
+def _import_qwen4_exp_model(source: Checkpoint, revision: str | None) -> IRModule:
+    from flagmega.importer.qwen4_exp import Qwen4ExpImporter
+
+    return Qwen4ExpImporter(source, revision=revision or "qwen4exp-gguf").import_module()
+
+
 def register_builtin_importers(registry: ModelImporterRegistry) -> None:
     registry.register(ModelImporterSpec(
         "llama3", frozenset({"LlamaForCausalLM"}), frozenset({"llama"}),
@@ -59,12 +87,16 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
         "qwen3",
         frozenset({"Qwen3ForCausalLM"}),
         frozenset({"qwen3"}),
-        lambda source, layer, revision, **options: Qwen3LayerImporter(
-            source, layer=layer, revision=revision, **options
-        ).import_module(),
-        lambda source, revision, **options: Qwen3ModelImporter(
-            source, revision=revision, **options
-        ).import_module(),
+        lambda source, layer, revision, **options: (
+            _import_ggml_decoder_layer(source, layer, revision)
+            if _is_in_place_gguf(source)
+            else Qwen3LayerImporter(source, layer=layer, revision=revision, **options).import_module()
+        ),
+        lambda source, revision, **options: (
+            _import_ggml_decoder_model(source, revision)
+            if _is_in_place_gguf(source)
+            else Qwen3ModelImporter(source, revision=revision, **options).import_module()
+        ),
         numerical_profiles={VLLM_INDUCTOR_LEVEL3: apply_qwen3_vllm_profile},
     ))
     registry.register(
@@ -72,9 +104,16 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
             "qwen3.5",
             frozenset({"Qwen3_5ForConditionalGeneration"}),
             frozenset({"qwen3_5"}),
-            _import_qwen35_layer,
-            lambda source, revision, **options: Qwen35DenseImporter(
-                source, revision=revision, **options).import_module(),
+            lambda source, layer, revision, **options: (
+                _import_ggml_decoder_layer(source, layer, revision)
+                if _is_in_place_gguf(source)
+                else _import_qwen35_layer(source, layer, revision, **options)
+            ),
+            lambda source, revision, **options: (
+                _import_ggml_decoder_model(source, revision)
+                if _is_in_place_gguf(source)
+                else Qwen35DenseImporter(source, revision=revision, **options).import_module()
+            ),
         ))
     registry.register(ModelImporterSpec(
         "glm5_moe",
@@ -89,23 +128,43 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
             "qwen3.5_moe",
             frozenset({"Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"}),
             frozenset({"qwen3_5_moe", "qwen3_5_moe_text"}),
-            lambda source, layer, revision, **options: Qwen35MoeImporter(source, layer=layer, revision=revision, **
-                                                                         options).import_module(),
-            lambda source, revision, **options: Qwen35MoeImporter(source, revision=revision, **options).import_module(),
+            lambda source, layer, revision, **options: (
+                _import_ggml_decoder_layer(source, layer, revision)
+                if _is_in_place_gguf(source)
+                else Qwen35MoeImporter(source, layer=layer, revision=revision, **options).import_module()
+            ),
+            lambda source, revision, **options: (
+                _import_ggml_decoder_model(source, revision)
+                if _is_in_place_gguf(source)
+                else Qwen35MoeImporter(source, revision=revision, **options).import_module()
+            ),
             numerical_profiles={VLLM_AE10_INDUCTOR_LEVEL3: apply_qwen35_moe_vllm_profile},
         ))
-
+    registry.register(ModelImporterSpec(
+        "minicpm5_moe",
+        frozenset({"MiniCPM5MoEForCausalLM"}),
+        frozenset({"minicpm5_moe"}),
+        lambda source, layer, revision, **options: _import_ggml_decoder_layer(source, layer, revision),
+        lambda source, revision, **options: _import_ggml_decoder_model(source, revision),
+    ))
     registry.register(ModelImporterSpec(
         "qwen4_moe",
         frozenset({"Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
                    "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}),
         frozenset({"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4exp"}),
-        lambda source, layer, revision, **options: Qwen4MoeImporter(
-            source, layer=layer, revision=revision).import_module(),
-        lambda source, revision, **options: Qwen4MoeImporter(
-            source, revision=revision, buckets=options.get("buckets"),
-            cuda_graph_decode=options.get("cuda_graph_decode", True),
-        ).import_module(),
+        lambda source, layer, revision, **options: (
+            _import_qwen4_exp_layer(source, layer, revision)
+            if _is_in_place_gguf(source)
+            else Qwen4MoeImporter(source, layer=layer, revision=revision).import_module()
+        ),
+        lambda source, revision, **options: (
+            _import_qwen4_exp_model(source, revision)
+            if _is_in_place_gguf(source)
+            else Qwen4MoeImporter(
+                source, revision=revision, buckets=options.get("buckets"),
+                cuda_graph_decode=options.get("cuda_graph_decode", True),
+            ).import_module()
+        ),
     ))
 
 
@@ -130,10 +189,11 @@ def import_model_layer(
     buckets: Sequence[tuple[str, int, int]] | None = None,
     enable_shape_bucket: bool = True,
     entry: str | None = None,
+    in_place_gguf: bool = False,
 ) -> IRModule:
     """Import one layer after resolving the architecture from the checkpoint."""
     return _import(checkpoint, layer, revision, numerical_profile, max_batched_tokens, max_num_seqs,
-                   shape_bucket, buckets, enable_shape_bucket, entry, True)
+                   shape_bucket, buckets, enable_shape_bucket, entry, True, in_place_gguf)
 
 
 def import_model(
@@ -148,15 +208,22 @@ def import_model(
     enable_shape_bucket: bool = True,
     entry: str | None = None,
     cuda_graph_decode: bool = True,
+    in_place_gguf: bool = False,
 ) -> IRModule:
     """Import a complete supported model after architecture dispatch."""
     return _import(checkpoint, None, revision, numerical_profile, max_batched_tokens, max_num_seqs,
-                   shape_bucket, buckets, enable_shape_bucket, entry, cuda_graph_decode)
+                   shape_bucket, buckets, enable_shape_bucket, entry, cuda_graph_decode, in_place_gguf)
 
 
-def _import(checkpoint, layer, revision, profile, token_limit, seq_limit, shape_bucket, buckets, enable, entry,
-            cuda_graph_decode):
-    source = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
+def _import(
+    checkpoint, layer, revision, profile, token_limit, seq_limit, shape_bucket, buckets, enable, entry,
+    cuda_graph_decode=True, in_place_gguf=False,
+):
+    source = (
+        checkpoint_from_path(checkpoint, in_place_gguf=in_place_gguf)
+        if isinstance(checkpoint, (str, Path))
+        else checkpoint
+    )
     spec = importer_registry.resolve(source.config, full_model=layer is None)
     transform = spec.numerical_transform(profile)
     if shape_bucket is not None and buckets is not None:

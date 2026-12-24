@@ -1,0 +1,50 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen3.5-4b-qualcomm-qcs9075-q4_k_m",
+  "model": {
+    "name": "Qwen3.5-4B",
+    "family": "qwen3_5",
+    "task": "llm-prefill-decode",
+    "checkpoint": "Qwen3.5-4B-Q4_K_M.gguf"
+  },
+  "hardware": {
+    "vendor": "Qualcomm",
+    "device": "Qualcomm QCS9075 (Hexagon v73)",
+    "target": "hexagon-v73",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "Q4_K_M",
+    "format": "gguf"
+  },
+  "backend": "cpp-ftt",
+  "performance": {
+    "metric": "Median decode latency",
+    "value": "67.18",
+    "unit": "ms/token",
+    "boundary": "one step = one token through the model plus the greedy token back on the host",
+    "flagtree_ref": "N/A (native C++/FTT, FlagMega 3c73cb7)",
+    "workload": "W4A16 (Q4_K_M), 64 decode steps",
+    "baseline": {
+      "name": "llama.cpp Hexagon (e8906e6, HTP0-2)",
+      "value": "99.58",
+      "speedup": "1.48x"
+    }
+  },
+  "commands": {
+    "setup": "$FLAGMEGA/src/flagmega/runtime/device/hexagon_host/transport/build.sh ~/fm-transport",
+    "compile": "python $TUTORIAL/build.py --gguf Qwen3.5-4B-Q4_K_M.gguf --out ~/q35-4b-w4a16",
+    "run": "python benchmark.py q35-4b-w4a16 --llama-json lp-w4a16.json --out w4a16.json"
+  },
+  "figures": [
+    "figures/qwen3.5-qcs9075-decode.svg"
+  ],
+  "published_artifact": null,
+  "flagrelease": {
+    "release_id": "qwen3.5-4b-qualcomm-qcs9075-q4_k_m",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

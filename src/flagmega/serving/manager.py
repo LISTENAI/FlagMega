@@ -18,6 +18,7 @@ from flagmega.serving.backend import ArtifactBackend
 from flagmega.serving.chat import TextStream, load_tokenizer
 from flagmega.serving.engine import GenerationResult, TextGenerationEngine
 from flagmega.serving.hardware import HardwareProfile, resolve_hardware
+from flagmega.serving.hexagon_ggml import HEXAGON_GGML_BACKEND, HexagonGgmlServerSession
 from flagmega.serving.hub import ProgressCallback, parse_model_ref
 from flagmega.serving.protocol import (
     ParsedToolCall,
@@ -248,6 +249,13 @@ class CompletionOutput:
 
 
 def _default_backend_loader(record: InstalledModel, config: ServeConfig) -> Any:
+    if record.backend == HEXAGON_GGML_BACKEND:
+        return HexagonGgmlServerSession.load(
+            record.artifact_dir,
+            gguf_override=config.checkpoint_override,
+            ctx_size=config.ctx_size,
+            trust_verified=config.fast_load,
+        )
     device = config.device or config.hardware.device or "cuda:0"
     use_graph = config.cuda_graph and str(device).startswith("cuda")
     options: dict[str, Any] = {
@@ -493,8 +501,12 @@ class ModelManager:
         started = time.perf_counter()
         backend = self._backend_loader(record, self.config)
         try:
-            tokenizer, eos = self._tokenizer_loader(record, backend, self.config)
-            engine = TextGenerationEngine(backend, eos_token_ids=eos, context_size=self.config.ctx_size)
+            if getattr(backend, "is_text_bridge", False):
+                tokenizer, eos = None, ()
+                engine = backend.engine_view
+            else:
+                tokenizer, eos = self._tokenizer_loader(record, backend, self.config)
+                engine = TextGenerationEngine(backend, eos_token_ids=eos, context_size=self.config.ctx_size)
         except BaseException:
             backend.close()
             raise
@@ -587,6 +599,8 @@ class ModelManager:
     ) -> int:
         """Count the exact tokenized prompt length for a chat request."""
         loaded, _ = self.ensure_loaded(model_name, fallback_model=fallback_model)
+        if getattr(loaded.backend, "is_text_bridge", False):
+            return loaded.backend.count_chat_tokens(messages, tools=tools)
         tokens, _ = self._encode_messages(
             loaded.tokenizer,
             messages,
@@ -701,18 +715,35 @@ class ModelManager:
         with self._infer_lock:
             loaded, load_ns = self.ensure_loaded(model_name, keep_alive=keep_alive, allow_auto_pull=allow_auto_pull)
             try:
-                started = time.perf_counter()
-                tokens = self._encode_prompt(loaded.tokenizer, prompt, system=system, raw=raw)
-                tokenization_ms = (time.perf_counter() - started) * 1000
-                output = self._run_tokens(
-                    loaded,
-                    tokens,
-                    options=options,
-                    on_chunk=on_chunk,
-                    load_ns=load_ns,
-                    started=started,
-                    tokenization_ms=tokenization_ms,
-                )
+                if getattr(loaded.backend, "is_text_bridge", False):
+                    text, reason, result = loaded.backend.generate_text(
+                        prompt,
+                        system=system,
+                        raw=raw,
+                        options=options,
+                        on_chunk=on_chunk,
+                    )
+                    output = CompletionOutput(
+                        model=loaded.record.name,
+                        text=text,
+                        done_reason=reason,
+                        context=(),
+                        load_duration_ns=load_ns,
+                        result=result,
+                    )
+                else:
+                    started = time.perf_counter()
+                    tokens = self._encode_prompt(loaded.tokenizer, prompt, system=system, raw=raw)
+                    tokenization_ms = (time.perf_counter() - started) * 1000
+                    output = self._run_tokens(
+                        loaded,
+                        tokens,
+                        options=options,
+                        on_chunk=on_chunk,
+                        load_ns=load_ns,
+                        started=started,
+                        tokenization_ms=tokenization_ms,
+                    )
             finally:
                 self._apply_keep_alive_post(loaded, keep_alive)
             return output
@@ -769,27 +800,51 @@ class ModelManager:
                 fallback_model=fallback_model,
             )
             try:
-                started = time.perf_counter()
-                tokens, starts_in_thinking = self._encode_messages(
-                    loaded.tokenizer,
-                    messages,
-                    tools=tools,
-                    template_kwargs=template_kwargs,
-                )
-                tokenization_ms = (time.perf_counter() - started) * 1000
-                output = self._run_tokens(
-                    loaded,
-                    tokens,
-                    options=options,
-                    on_chunk=on_chunk,
-                    on_delta=on_delta,
-                    parse_structured=True,
-                    starts_in_thinking=starts_in_thinking,
-                    tool_id_prefix=tool_id_prefix,
-                    load_ns=load_ns,
-                    started=started,
-                    tokenization_ms=tokenization_ms,
-                )
+                if getattr(loaded.backend, "is_text_bridge", False):
+                    text, thinking, reason, result = loaded.backend.chat_text(
+                        messages,
+                        tools=tools,
+                        options=options,
+                        on_chunk=on_chunk,
+                        on_delta=on_delta,
+                    )
+                    parsed = parse_assistant_output(
+                        text,
+                        starts_in_thinking=False,
+                        id_prefix=tool_id_prefix,
+                    )
+                    output = CompletionOutput(
+                        model=loaded.record.name,
+                        text=parsed.content,
+                        done_reason=reason,
+                        context=(),
+                        load_duration_ns=load_ns,
+                        result=result,
+                        thinking=thinking or parsed.thinking,
+                        tool_calls=parsed.tool_calls,
+                    )
+                else:
+                    started = time.perf_counter()
+                    tokens, starts_in_thinking = self._encode_messages(
+                        loaded.tokenizer,
+                        messages,
+                        tools=tools,
+                        template_kwargs=template_kwargs,
+                    )
+                    tokenization_ms = (time.perf_counter() - started) * 1000
+                    output = self._run_tokens(
+                        loaded,
+                        tokens,
+                        options=options,
+                        on_chunk=on_chunk,
+                        on_delta=on_delta,
+                        parse_structured=True,
+                        starts_in_thinking=starts_in_thinking,
+                        tool_id_prefix=tool_id_prefix,
+                        load_ns=load_ns,
+                        started=started,
+                        tokenization_ms=tokenization_ms,
+                    )
             finally:
                 self._apply_keep_alive_post(loaded, keep_alive)
             return output

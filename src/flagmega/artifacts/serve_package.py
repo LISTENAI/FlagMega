@@ -123,12 +123,13 @@ class ServeExportResult:
     total_bytes: int
     manifest_bytes: int
     rdata_bytes: int
+    artifact_schema: str = SERVE_ARTIFACT_SCHEMA
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "source_dir": str(self.source_dir),
             "output_dir": str(self.output_dir),
-            "schema": SERVE_ARTIFACT_SCHEMA,
+            "artifact_schema": self.artifact_schema,
             "file_count": self.file_count,
             "total_bytes": self.total_bytes,
             "manifest_bytes": self.manifest_bytes,
@@ -755,6 +756,43 @@ def write_serve_artifact(
     )
 
 
+def verify_serve_file_entries(
+    root: Path,
+    files: Mapping[str, Any],
+    *,
+    verify_payloads: bool,
+    trust_verified: bool,
+    required_files: Sequence[str] = (),
+) -> None:
+    """Verify every file record in a serve artifact manifest against disk size and SHA-256."""
+    for required in required_files:
+        if required not in files:
+            raise ArtifactError(f"Serve artifact is missing required file {required!r}.")
+    for rel_path, desc in files.items():
+        if not isinstance(rel_path, str) or not rel_path:
+            raise ArtifactError(f"Invalid relative file path {rel_path!r} in serve artifact manifest.")
+        if not isinstance(desc, Mapping) or "nbytes" not in desc or "sha256" not in desc:
+            raise ArtifactError(f"Malformed file entry {rel_path!r} in serve artifact manifest.")
+        target = resolve_artifact_path(root, rel_path)
+        if not target.is_file():
+            raise ArtifactError(f"Missing serve artifact file {rel_path!r}.")
+        expected_nbytes = int(desc["nbytes"])
+        actual_nbytes = target.stat().st_size
+        if actual_nbytes != expected_nbytes:
+            raise ArtifactError(
+                f"Size mismatch for serve artifact file {rel_path!r}: "
+                f"expected {expected_nbytes} bytes, got {actual_nbytes}."
+            )
+        if verify_payloads and not trust_verified:
+            expected_sha = str(desc["sha256"]).strip().lower()
+            actual_sha = hash_file(target).lower()
+            if actual_sha != expected_sha:
+                raise ArtifactError(
+                    f"SHA-256 digest mismatch for serve artifact file {rel_path!r}: "
+                    f"expected {expected_sha}, got {actual_sha}."
+                )
+
+
 def _verify_serve_files(
     root: Path,
     files: Mapping[str, Any],
@@ -763,23 +801,14 @@ def _verify_serve_files(
     verify_payloads: bool,
     trust_verified: bool,
 ) -> None:
-    if require_cubins:
-        for required in ("assets/cubins/manifest.json", "assets/cubins/kernels.bin"):
-            if required not in files:
-                raise ArtifactError(f"Serve artifact is missing required precompiled cubin file {required!r}.")
-    for rel_path, desc in files.items():
-        if not isinstance(desc, Mapping):
-            raise ArtifactError(f"Malformed file entry {rel_path!r} in serve artifact manifest.")
-        target = resolve_artifact_path(root, str(rel_path))
-        if not target.is_file():
-            raise ArtifactError(f"Missing serve artifact file {rel_path!r}.")
-        expected_nbytes = int(desc.get("nbytes", -1))
-        if target.stat().st_size != expected_nbytes:
-            raise ArtifactError(f"Size mismatch for serve artifact file {rel_path!r}.")
-        if verify_payloads and not trust_verified:
-            expected_sha = str(desc.get("sha256") or "")
-            if hash_file(target) != expected_sha:
-                raise ArtifactError(f"SHA-256 digest mismatch for serve artifact file {rel_path!r}.")
+    required_files = ("assets/cubins/manifest.json", "assets/cubins/kernels.bin") if require_cubins else ()
+    verify_serve_file_entries(
+        root,
+        files,
+        verify_payloads=verify_payloads,
+        trust_verified=trust_verified,
+        required_files=required_files,
+    )
 
 
 def _verify_serve_cpp_libraries(root: Path, manifest: Mapping[str, Any], files: Mapping[str, Any]) -> None:
@@ -892,5 +921,6 @@ __all__ = [
     "ServeIRModuleProxy",
     "materialize_dense_rdata",
     "verify_serve_artifact",
+    "verify_serve_file_entries",
     "write_serve_artifact",
 ]

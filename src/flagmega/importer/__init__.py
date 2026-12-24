@@ -19,6 +19,8 @@ from flagmega.importer.core.source import (
     attach_import_source_locations,
     source_location_of,
 )
+from flagmega.importer.ggml_decoder import GgmlDecoderConfig, GgmlDecoderImporter
+from flagmega.importer.gguf_in_place import InPlaceGGUFCheckpoint
 from flagmega.importer.models.qwen3.importer import (
     Qwen3LayerConfig,
     Qwen3LayerImporter,
@@ -33,6 +35,7 @@ from flagmega.importer.models.qwen3_5.dflash import DFlashImporter, import_dflas
 from flagmega.importer.models.qwen3_5.moe import Qwen35MoeImporter
 from flagmega.importer.models.qwen3_5.mtp import Qwen35MTPImporter, import_qwen35_mtp
 from flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3, VLLM_INDUCTOR_LEVEL3
+from flagmega.importer.qwen4_exp import Qwen4ExpConfig, Qwen4ExpImporter
 
 __all__ = [
     "Checkpoint",
@@ -54,6 +57,11 @@ __all__ = [
     "import_dflash",
     "Qwen35MoeConfig",
     "Qwen35MoeImporter",
+    "GgmlDecoderConfig",
+    "GgmlDecoderImporter",
+    "InPlaceGGUFCheckpoint",
+    "Qwen4ExpConfig",
+    "Qwen4ExpImporter",
     "TensorInfo",
     "TensorByteRange",
     "checkpoint_from_path",

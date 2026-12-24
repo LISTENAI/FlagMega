@@ -195,8 +195,64 @@ def evaluate_routed_experts(cls, node, arguments, context):
     return evaluate(node, arguments, context)
 
 
+def evaluate_native_routed_experts(cls, node, arguments, context):
+    from flagmega.ir.formats.block_scaled import block_scaled_linear
+
+    torch = context.torch
+    attrs = node.attrs
+    value = cls.value.read(arguments)
+    logits = value.float() @ cls.router_weight.read(arguments).float().T
+    shared = cls.shared.read(arguments).float()
+    shared_gate_w = cls.shared_gate_weight.read(arguments)
+    shared_gate = None if shared_gate_w is None else torch.sigmoid(value.float() @ shared_gate_w.float())
+    router_bias_w = cls.router_bias.read(arguments)
+    stacks = {name: getattr(cls, name + "_weight").read(arguments) for name in ("gate", "up", "down")}
+    hidden, inter, top_k = value.shape[1], attrs["intermediate_size"], attrs["top_k"]
+    quant = (
+        {}
+        if attrs["activation_quantization"] is None
+        else {"activation_quantization": attrs["activation_quantization"]}
+    )
+    scoring = attrs.get("scoring", "softmax")
+    scaling = float(attrs.get("scaling", 1.0))
+
+    def project(x, name, expert, n, k):
+        scale = torch.ones(((n + 127) // 128, (k + 127) // 128), dtype=torch.float32)
+        return block_scaled_linear(
+            x[None, :],
+            stacks[name][expert],
+            scale,
+            block_n=128,
+            block_k=128,
+            output_dtype=torch.float32,
+            weight_encoding=attrs[name + "_encoding"],
+            **quant,
+        )[0]
+
+    result = torch.zeros((value.shape[0], hidden), dtype=torch.float32)
+    probabilities = torch.sigmoid(logits) if scoring == "sigmoid" else logits.softmax(dim=-1)
+    selection = probabilities + router_bias_w.float() if router_bias_w is not None else probabilities
+    for t in range(value.shape[0]):
+        _, ids = selection[t].topk(top_k)
+        weights = probabilities[t, ids]
+        if attrs["normalize"]:
+            denom = weights.sum().clamp(min=6.103515625e-5) if scoring == "sigmoid" else weights.sum()
+            weights = weights / denom
+        if scaling != 1.0:
+            weights = weights * scaling
+        x = value[t]
+        for weight, expert in zip(weights.tolist(), ids.tolist(), strict=True):
+            gate = project(x, "gate", expert, inter, hidden)
+            up = project(x, "up", expert, inter, hidden)
+            activation = gate * torch.sigmoid(gate) * up
+            result[t] += weight * project(activation, "down", expert, hidden, inter)
+        result[t] += shared[t] if shared_gate is None else (shared_gate[t] * shared[t])
+    return result
+
+
 HANDLERS = {
     "nn.partitioned_sparse_experts_down": evaluate_partitioned_sparse_experts_down,
+    "nn.routed_experts": evaluate_native_routed_experts,
     "nn.routed_bank_down": evaluate_routed_bank_down,
     "nn.routed_bank_gate_up": evaluate_routed_bank_gate_up,
     "nn.router_staged_topk": evaluate_router_staged_top_k,

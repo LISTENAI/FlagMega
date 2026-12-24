@@ -3,14 +3,19 @@
 
 from __future__ import annotations
 
-from flagmega.abi.package.vectorization import ELEMENTWISE_OP_NAMES, configured_vector_schedule, vectorization_contract
+from flagmega.abi.package.vectorization import (
+    ELEMENTWISE_OP_NAMES,
+    NATIVE_ELEMENTWISE_OP_NAMES,
+    configured_vector_schedule,
+    vectorization_contract,
+)
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal, _default_proposal
 from flagmega.codegen.triton.families.fixed_tensor_tiles import uses_fixed_tensor_tiles
 from flagmega.ir import Node
 
 
 class ElementwiseCandidateProvider:
-    op_names = ELEMENTWISE_OP_NAMES
+    op_names = ELEMENTWISE_OP_NAMES | NATIVE_ELEMENTWISE_OP_NAMES
 
     def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
         contract = vectorization_contract(node)

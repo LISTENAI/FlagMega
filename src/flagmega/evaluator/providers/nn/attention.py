@@ -182,6 +182,31 @@ def paged_attention_scalar_value(
     return from_seq_head_dim(result, layout).contiguous()
 
 
+def _online_fp16_row(torch, query, keys, values, length, scale, block):
+    """One query row's attention with the online softmax in FP16 (llama.cpp's flash-attention form)."""
+    half = torch.float16
+    scale2 = (
+        torch.tensor(scale, dtype=torch.float32) * torch.tensor(1.4426950408889634, dtype=torch.float32)
+    ).to(half).float()
+    heads = query.shape[0]
+    maximum = torch.full((heads, 1), -float("inf"), device=query.device, dtype=torch.float32)
+    denominator = torch.zeros_like(maximum)
+    accumulator = torch.zeros(query.shape, device=query.device, dtype=torch.float32)
+    for start in range(0, length, block):
+        stop = min(start + block, length)
+        score = torch.einsum("hd,hsd->hs", query.to(half).float(), keys[:, start:stop].float())
+        score = (score.to(half).float() * scale2).to(half).float()
+        updated = torch.maximum(maximum, score.max(-1, keepdim=True).values)
+        probability = torch.exp2((score - updated).to(half).float()).to(half).float()
+        correction = torch.exp2(maximum - updated)
+        denominator = denominator * correction + probability.sum(-1, keepdim=True)
+        accumulator = accumulator * correction + torch.einsum(
+            "hs,hsd->hd", probability, values[:, start:stop].float(),
+        ).to(half).float()
+        maximum = updated
+    return (accumulator / denominator).to(query.dtype)
+
+
 def _attend_query_chunk(query_value, key_history, value_history, *, scale, context,
                         probability_rounding, softmax_block_size, softmax_traversal):
     tokens, query_heads, head_dim = query_value.shape
@@ -196,6 +221,10 @@ def _attend_query_chunk(query_value, key_history, value_history, *, scale, conte
     results = []
     for row, query in enumerate(query_value):
         length = base_position + row + 1
+        if probability_rounding == "online_fp16":
+            results.append(_online_fp16_row(context.torch, query, expanded_key, expanded_value, length, scale,
+                                            softmax_block_size))
+            continue
         if probability_rounding == "online_bf16":
             torch = context.torch
             maximum = torch.full((query_heads, 1), -float("inf"), device=query.device, dtype=torch.float32)

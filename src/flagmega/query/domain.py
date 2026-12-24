@@ -278,7 +278,9 @@ def _implementation_scope(contract: str, module: ModuleInfo, cls: ClassInfo) -> 
         return module.domain == "targets" and cls.name.endswith("Capability")
     if contract == "StageRegistryProtocol":
         return module.domain in {"stages", "passes", "hosting"}
-    if contract == "TirSelectionPolicy" and ".microkernels." in module.module:
+    if contract == "TirSelectionPolicy" and (
+        ".microkernels." in module.module or cls.name.endswith("PackingPolicy")
+    ):
         return False
     if contract in _TIR_POLICIES:
         return cls.name.endswith("Policy") and module.domain.startswith(("codegen", "targets"))

@@ -6,6 +6,20 @@
 #include <ftt/ftt.h>
 #include <ftt/runtime.h>
 #include <cstdint>
+{% if platform == "hexagon" %}
+// The worker pool behind the kernels' parallel loops (entrypoints/_common.cpp.jinja).
+#include <ftt/arch/hexagon/pool.h>
+{% if hexagon_rdata_chunks | default(()) %}
+{% if hexagon_report_chunks | default(false) %}
+extern "C" __attribute__((weak)) void ftt_hexagon_chunk_done(const void *base);
+{% endif %}
+static unsigned char *ftt_rdata_chunk[{{ (hexagon_rdata_chunks | length) - 1 }}];
+{% endif %}
+{% if hexagon_calls | default({}) %}
+// The calls the schedule fuses or chains (entrypoints/call_graph.cpp.jinja).
+#include <ftt/arch/hexagon/hc_decode.h>
+{% endif %}
+{% endif %}
 {% if distributed_entry and platform != "nvidia" %}
 
 // Grid-barrier arrival counters. Declared before the kernel templates because

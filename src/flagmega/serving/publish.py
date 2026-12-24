@@ -23,6 +23,11 @@ from flagmega.runtime.backends.triton.precompiled_cubins import (
 )
 from flagmega.serving.backend import ArtifactBackend
 from flagmega.serving.hardware import normalize_token, resolve_hardware
+from flagmega.serving.hexagon_ggml import (
+    HEXAGON_GGML_SERVE_SCHEMA,
+    is_hexagon_ggml_manifest,
+    verify_hexagon_ggml_artifact,
+)
 from flagmega.serving.hub import HUB_INDEX_FILENAME, HUB_INDEX_SCHEMA, parse_hub_index
 from flagmega.serving.serve_export import export_serve_artifact
 
@@ -248,6 +253,17 @@ def publish_artifact_to_hub(
 
     src = Path(artifact_dir).expanduser().resolve()
     manifest = read_artifact_manifest(src)
+    is_hexagon_src = is_hexagon_ggml_manifest(manifest)
+    if is_hexagon_src:
+        metadata = manifest.get("metadata")
+        declared_quantization = metadata.get("quantization") if isinstance(metadata, Mapping) else None
+        if declared_quantization is not None and (
+            not isinstance(declared_quantization, str)
+            or normalize_token(declared_quantization) != quant_norm
+        ):
+            raise ArtifactError(
+                f"Artifact quantization {declared_quantization!r} does not match --quantization {quantization!r}."
+            )
     artifact_target = str(manifest.get("target") or "")
     if artifact_target and normalize_token(artifact_target) != normalize_token(profile.target):
         raise ArtifactError(
@@ -255,8 +271,8 @@ def publish_artifact_to_hub(
             f"(target {profile.target!r})."
         )
 
-    variant_id = f"{profile.hardware}-{quant_norm}"
-    variant_branch = branch or variant_id
+    variant_branch = branch or f"{profile.hardware}-{quant_norm}"
+    variant_id = branch or f"{profile.hardware}-{quant_norm}"
     resolved_model_name = model_name or repo_id.split("/")[-1]
     backend = str(manifest.get("codegen_backend") or "triton")
     variant_entry: dict[str, Any] = {
@@ -287,7 +303,22 @@ def publish_artifact_to_hub(
             except (OSError, ValueError):
                 has_direct_cubins = False
 
-        if is_minimal_src:
+        if is_hexagon_src:
+            if verify:
+                verify_hexagon_ggml_artifact(src, verify_payloads=True, trust_verified=False)
+            publish_dir = src
+            all_files = [p for p in src.rglob("*") if p.is_file()]
+            gguf_info = (manifest.get("runtime") or {}).get("gguf") or {}
+            export_result = ServeExportResult(
+                source_dir=src,
+                output_dir=src,
+                file_count=len(all_files),
+                total_bytes=sum(p.stat().st_size for p in all_files),
+                manifest_bytes=(src / "artifact.json").stat().st_size,
+                rdata_bytes=int(gguf_info.get("bytes") or 0),
+                artifact_schema=HEXAGON_GGML_SERVE_SCHEMA,
+            )
+        elif is_minimal_src:
             if verify:
                 verify_serve_artifact(src, verify_payloads=True, trust_verified=False)
             publish_dir = src

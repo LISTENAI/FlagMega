@@ -1,0 +1,8 @@
+# Pin LF line endings for files whose byte contents are hashed by figure
+# provenance or checked directly by lint/stub verification across platforms.
+src/flagmega/optimize/render/*.py text eol=lf
+src/flagmega/optimize/assets/workspace-figures/*.json text eol=lf
+src/flagmega/ir/functional.pyi text eol=lf
+src/flagmega/pattern_match/functional.pyi text eol=lf
+examples/**/benchmark/*.json text eol=lf
+examples/**/figures/*.svg text eol=lf

@@ -466,14 +466,15 @@ def gated_delta_net_recurrent_core(
     if int(qkv.shape[-1]) != conv_dim or int(z.shape[-1]) != value_dim:
         raise EvaluationError("GatedDeltaNet recurrent QKV/Z dimensions do not match attributes.")
     recurrent_state = state.recurrent_layer(0).float()
-    from flagmega.ir.formats.block_scaled import ggml_q8_1_dequantize
+    from flagmega.ir.formats.block_scaled import ggml_q8_1_dequantize, quantize_native_activation
     from flagmega.ir.formats.quantized import native_linear
     def project(weight, encoding):
         if encoding is not None:
             if attrs.get("packed_projection_q8_1", False):
                 return native_linear(ggml_q8_1_dequantize(projection_input), weight, encoding,
                                      output_dtype=torch.float32)
-            return native_linear(projection_input, weight, encoding, output_dtype=projection_input.dtype)
+            operand = quantize_native_activation(projection_input, attrs.get("projection_activation_quantization"))
+            return native_linear(operand, weight, encoding, output_dtype=projection_input.dtype)
         return torch.matmul(projection_input, weight.to(projection_input.dtype).transpose(0, 1))
     if attrs.get("preprojected_gates"):
         b_projection, a_projection = b_weight, a_weight

@@ -28,6 +28,7 @@ from flagmega.serving.hardware import (
     normalize_token,
     select_matching_variant,
 )
+from flagmega.serving.hexagon_ggml import is_hexagon_ggml_manifest, verify_hexagon_ggml_artifact
 
 HUB_INDEX_SCHEMA = "flagmega.hub-index/v1"
 HUB_INDEX_FILENAME = "flagmega-hub.json"
@@ -732,6 +733,8 @@ def verify_artifact_directory(
                 f"Downloaded artifact was built for hardware card {declared_hw!r}, which does not match "
                 f"requested/detected card model {expected_profile.hardware!r}."
             )
+    if is_hexagon_ggml_manifest(manifest):
+        return verify_hexagon_ggml_artifact(artifact_dir, verify_payloads=strict_full_verify)
     if strict_full_verify:
         verified_manifest, _ = load_artifact(artifact_dir)
         return dict(verified_manifest)

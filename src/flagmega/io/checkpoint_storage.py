@@ -138,6 +138,30 @@ class CheckpointStorage(Protocol):
 
     def raw_tensor_meta(self, key: str) -> RawTensorMeta: ...
 
+    @property
+    def alignment(self) -> int:
+        return int(self._reader.alignment)
+
+    def metadata(self, key: str, default: Any = None) -> Any:
+        return self._metadata(key, default)
+
+    def raw_tensor_range(self, key: str) -> TensorByteRange:
+        """Return the raw GGUF file byte range for any stored tensor (quantized or scalar)."""
+        raw = self._aliases.get(key, key)
+        tensor = self._raw.get(raw)
+        if tensor is None:
+            raise ImporterError(f"GGUF tensor {key!r} is missing.")
+        raw_type = str(tensor.tensor_type.name)
+        quant_type = raw_type if raw_type in self._QUANTIZED else None
+        return TensorByteRange(self._tensor_files[raw], int(tensor.data_offset), int(tensor.n_bytes), quant_type)
+
+    def read_raw_bytes(self, key: str, offset: int, nbytes: int) -> bytes:
+        """Read ``nbytes`` starting at ``offset`` bytes inside raw GGUF tensor ``key``."""
+        span = self.raw_tensor_range(key)
+        reader = self._readers[span.path]
+        start = span.offset + offset
+        return bytes(reader.data[start:start + nbytes])
+
     def tensor_byte_range(self, key: str) -> TensorByteRange | None: ...
 
     def load_tensor(self, key: str, *, device: str = "cpu") -> Any: ...
@@ -791,6 +815,30 @@ class GgufStorage:
 
     def _transform_loaded_values(self, key, values):
         return values
+
+    @property
+    def alignment(self) -> int:
+        return int(self._reader.alignment)
+
+    def metadata(self, key: str, default: Any = None) -> Any:
+        return self._metadata(key, default)
+
+    def raw_tensor_range(self, key: str) -> TensorByteRange:
+        """Return the raw GGUF file byte range for any stored tensor (quantized or scalar)."""
+        raw = self._aliases.get(key, key)
+        tensor = self._raw.get(raw)
+        if tensor is None:
+            raise ImporterError(f"GGUF tensor {key!r} is missing.")
+        raw_type = str(tensor.tensor_type.name)
+        quant_type = raw_type if raw_type in self._QUANTIZED else None
+        return TensorByteRange(self._tensor_files[raw], int(tensor.data_offset), int(tensor.n_bytes), quant_type)
+
+    def read_raw_bytes(self, key: str, offset: int, nbytes: int) -> bytes:
+        """Read ``nbytes`` starting at ``offset`` bytes inside raw GGUF tensor ``key``."""
+        span = self.raw_tensor_range(key)
+        reader = self._readers[span.path]
+        start = span.offset + offset
+        return bytes(reader.data[start:start + nbytes])
 
     def tensor_byte_range(self, key: str) -> TensorByteRange | None:
         info = self.raw_tensor_meta(key)

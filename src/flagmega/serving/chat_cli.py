@@ -20,7 +20,14 @@ from .sampling import SamplingConfig
 
 def create_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifact", type=Path, required=True)
+    parser.add_argument(
+        "--artifact", type=Path, required=True,
+        help="Artifact directory; Hexagon pipelined parts as a comma-separated list in order",
+    )
+    parser.add_argument(
+        "--prefill-artifact",
+        help="Hexagon: prefill chunk artifacts, one per --artifact part, comma-separated",
+    )
     parser.add_argument(
         "--checkpoint", type=Path, required=True, help="Local tokenizer/config checkpoint; weights come from artifact"
     )
@@ -60,6 +67,31 @@ def create_parser():
     return parser
 
 
+def _artifact_target(artifact):
+    manifest = Path(artifact) / "artifact.json"
+    return json.loads(manifest.read_text()).get("target") if manifest.is_file() else None
+
+
+def _load_chat_backend(args, parser, sampling):
+    parts = [Path(part) for part in str(args.artifact).split(",")]
+    if str(_artifact_target(parts[0])).startswith("hexagon-"):
+        from .hexagon_backend import HexagonPipelineBackend
+        prefill = [Path(part) for part in args.prefill_artifact.split(",")] if args.prefill_artifact else []
+        return HexagonPipelineBackend.load(parts, prefill=prefill, sampling=sampling)
+    if len(parts) != 1:
+        parser.error("Several artifacts form a pipeline only for a Hexagon target")
+    from .backend import ArtifactBackend
+    load_options = {
+        "device": args.device,
+        "sampling": sampling,
+        "cuda_graph": args.cuda_graph,
+        "warmups": args.warmups,
+    }
+    if args.fast_load:
+        load_options["trust_verified"] = True
+    return ArtifactBackend.load(args.artifact, **load_options)
+
+
 def main(argv=None):
     parser = create_parser()
     args = parser.parse_args(argv)
@@ -82,13 +114,8 @@ def main(argv=None):
 
     import torch
 
-    from .backend import ArtifactBackend
     torch.set_num_threads(args.threads)
-    load_options = {"device": args.device, "sampling": sampling,
-                    "cuda_graph": args.cuda_graph, "warmups": args.warmups}
-    if args.fast_load:
-        load_options["trust_verified"] = True
-    backend = ArtifactBackend.load(args.artifact, **load_options)
+    backend = _load_chat_backend(args, parser, sampling)
     output = None
     try:
         tokenizer, eos = load_tokenizer(args.checkpoint, backend)

@@ -110,6 +110,7 @@ def write_artifact(
     backend_options: Mapping[str, object] | None = None,
     cpp_max_registers: int | None = None,
     cpp_operator_profile: str | None = None,
+    cpp_build_library: bool = True,
     triton_trace=None,
     readonly_layout_policy=None,
     dumper: Dumper | None = None,
@@ -124,7 +125,13 @@ def write_artifact(
 
     The explicit policy crosses the asset worker boundary. It does not prohibit
     ordinary checkpoint materialization or copying small metadata files.
+
+    ``cpp_build_library=False`` writes a Hexagon C++ intermediate for a caller
+    that links several programs into one library. The linked library is
+    required to run the programs.
     """
+    if not cpp_build_library and (codegen_backend != "cpp" or not emit_executable):
+        raise ArtifactError("cpp_build_library=False requires an executable C++ artifact.")
     if type(require_reflink) is not bool:
         raise TypeError("require_reflink must be a bool")
     backend = _registered_codegen_backend(codegen_backend, backend)
@@ -132,6 +139,7 @@ def write_artifact(
     options.update({key: value for key, value in (
         ("cpp_max_registers", cpp_max_registers),
         ("cpp_operator_profile", cpp_operator_profile),
+        ("cpp_build_library", None if cpp_build_library else False),
         ("triton_trace", triton_trace),
         ("readonly_layout_policy", readonly_layout_policy),
     ) if value is not None})
@@ -212,7 +220,6 @@ def write_artifact(
         launch_section = _write_launch_abi(destination, module, codegen)
         if launch_section is not None:
             sections.append(launch_section)
-
     manifest = {
         "flagmega_artifact_version": ARTIFACT_VERSION,
         "schema": ARTIFACT_SCHEMA,
@@ -224,8 +231,8 @@ def write_artifact(
         "semantic_hash": module.semantic_hash,
         "abi": module_abi(module),
         "sections": [section.to_data() for section in (*sections, *bank_sections, *host_staging_sections)],
-        "final_ir": str(final_ir.relative_to(destination)),
-        "final_text": str(final_ir.with_suffix(companion_suffix(module)).relative_to(destination)),
+        "final_ir": final_ir.relative_to(destination).as_posix(),
+        "final_text": final_ir.with_suffix(companion_suffix(module)).relative_to(destination).as_posix(),
         "selections": [record.to_data() for record in module.selections],
         "metadata": _to_data(module.metadata),
         "rdata": None if rdata is None else {
@@ -258,6 +265,8 @@ def _readonly_sections(destination, rdata):
         kind=_image_kind(rdata.get("digest_kind")), known_sha256=rdata["sha256"], known_nbytes=rdata["nbytes"],
     )
     for index, source in enumerate(rdata.get("sources", [])):
+        if "external" in source:
+            continue  # referenced in place, not part of the artifact (verified against the index at load)
         yield record_section(
             destination, destination / "assets" / source["path"], name=f"rdata.source.{index}", kind="rdata.source/v1",
             known_sha256=source["sha256"], known_nbytes=source["nbytes"],

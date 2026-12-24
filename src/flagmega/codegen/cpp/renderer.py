@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import ast
 import hashlib
-from collections.abc import Callable, Mapping
+import os
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,6 +26,8 @@ from flagmega.abi.native.program_abi import (
 from flagmega.abi.package.package_descriptor import describe_execution_package
 from flagmega.abi.package.runtime_binding import runtime_dimension_arguments
 from flagmega.abi.package.safe_expr import SafeExpressionError, parse_arithmetic_expr
+from flagmega.codegen.cpp.hexagon_chunks import chunk_table_words, plan_finished_chunks
+from flagmega.codegen.cpp.hexagon_fusion import apply_hexagon_fusions, hexagon_launch_flags
 from flagmega.codegen.cpp.templates import (
     CppKernelTemplateSpec,
     CppTemplateRegistry,
@@ -172,6 +175,7 @@ def _cpp_block_threads(descriptor, capability, config: CppCodegenConfig) -> int:
     threads = config.block_threads
     if threads is None:
         threads = (CPP_BLOCK_THREADS if descriptor["platform"] == "iluvatar"
+                   else 1 if descriptor["platform"] == "hexagon"
                    else int(descriptor["num_warps"]) * int(capability.warp_size))
     if threads <= 0 or threads % capability.warp_size or threads > capability.max_threads_per_block:
         raise CodegenError(
@@ -230,6 +234,33 @@ def describe_cpp_package(
     return _describe_cpp_entry(module, descriptor, config=active, capability_snapshot=capability_snapshot)
 
 
+def _apply_sme_call_hints(descriptor, block_threads: int, warp_size: int, config: CppCodegenConfig) -> None:
+    for call in descriptor.get("render_calls", ()):
+        if call.get("cpp_shard_major_weight") and call.get("variant") == "packed_k_major_gemv_norm_stats":
+            groups = call["local_k_capacity"] // call["weight_k_lane"]
+            tiles = call["local_n_capacity"] * call["weight_k_lane"] // 512
+            concurrency = block_threads // warp_size // tiles
+            if groups % (6 * concurrency) == 0:
+                call["sme_slots"] = 6
+        if call.get("family") == "qkv_parallel_linear":
+            outputs = call.get("outputs", ())
+            source_walk = _affine_source_walk(call.get("source_offset", ""), "qkv_local_k_offsets")
+            if source_walk is not None:
+                call["cpp_sme_source_base"], call["cpp_sme_source_stride"] = source_walk
+            call["cpp_fused_sme"] = (
+                block_threads == 1024 and config.sme_pad == 0
+                and call.get("k_lane") == 16
+                and call.get("n_lane") == 4
+                and [o["local_n_capacity"] for o in outputs] == [128, 64, 64]
+                and [o["weight_group_start"] for o in outputs] == [0, 32, 48]
+                and call.get("k_predicate_redundant")
+                and call.get("local_k_capacity", 0) % 256 == 0
+                and call.get("weight_n_group_stride") == 64
+                and call.get("weight_k_group_stride") == 4096
+                and source_walk is not None and source_walk[1] == 1
+                and call.get("weight_owner_stride") == (call.get("local_k_capacity", 0) // 16) * 4096)
+
+
 def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capability_snapshot=None):
     descriptor = dict(descriptor)
     platform = str(descriptor.get("platform", ""))
@@ -259,6 +290,9 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capabil
     _reject_unsupported_constructs(descriptor, module)
     if descriptor.get("distributed_entry") and tuple(descriptor["grid"][1:]) != (1, 1):
         raise CodegenError("C++ distributed mesh addressing requires a one-dimensional physical launch grid.")
+    if platform == "hexagon":
+        apply_hexagon_fusions(descriptor)
+        _require_hexagon_kernels(descriptor, module)
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)
@@ -282,30 +316,7 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capabil
         descriptor.update(block_threads=block_threads, warp_size=warp_size,
                           sme_slots=config.sme_slots, sme_pad=config.sme_pad)
         descriptor["readonly_device_layout"] = select_readonly_layouts(module, descriptor)
-        for call in descriptor.get("render_calls", ()):
-            if call.get("cpp_shard_major_weight") and call.get("variant") == "packed_k_major_gemv_norm_stats":
-                groups = call["local_k_capacity"] // call["weight_k_lane"]
-                tiles = call["local_n_capacity"] * call["weight_k_lane"] // 512
-                concurrency = block_threads // warp_size // tiles
-                if groups % (6 * concurrency) == 0:
-                    call["sme_slots"] = 6
-            if call.get("family") == "qkv_parallel_linear":
-                outputs = call.get("outputs", ())
-                source_walk = _affine_source_walk(call.get("source_offset", ""), "qkv_local_k_offsets")
-                if source_walk is not None:
-                    call["cpp_sme_source_base"], call["cpp_sme_source_stride"] = source_walk
-                call["cpp_fused_sme"] = (
-                    block_threads == 1024 and config.sme_pad == 0
-                    and call.get("k_lane") == 16
-                    and call.get("n_lane") == 4
-                    and [o["local_n_capacity"] for o in outputs] == [128, 64, 64]
-                    and [o["weight_group_start"] for o in outputs] == [0, 32, 48]
-                    and call.get("k_predicate_redundant")
-                    and call.get("local_k_capacity", 0) % 256 == 0
-                    and call.get("weight_n_group_stride") == 64
-                    and call.get("weight_k_group_stride") == 4096
-                    and source_walk is not None and source_walk[1] == 1
-                    and call.get("weight_owner_stride") == (call.get("local_k_capacity", 0) // 16) * 4096)
+        _apply_sme_call_hints(descriptor, block_threads, warp_size, config)
         # A schedule barrier immediately after the call drains every CTA's
         # partial readers before any following call can reuse shared storage.
         # Standalone calls and schedules without that proof retain the exit
@@ -325,8 +336,10 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capabil
         # mis-sizing the buffers.
         "warp_size": warp_size,
         "warps": block_threads // warp_size,
-        "launch_admission": "cuda-occupancy-cooperative/v1" if platform == "nvidia" else "corex-sm-bound/v1",
+        "launch_admission": ("cuda-occupancy-cooperative/v1" if platform == "nvidia"
+                             else "hexagon-sequential/v1" if platform == "hexagon" else "corex-sm-bound/v1"),
         "launch_abi_version": 2 if platform == "nvidia" else 1,
+        **({"hexagon_launch_flags": hexagon_launch_flags(descriptor)} if platform == "hexagon" else {}),
         "launch_scratch": ({
             "kind": "grid-barrier-counters/v1",
             "count": _grid_barrier_counter_slots(descriptor),
@@ -946,6 +959,141 @@ def _argument_types(
     return types
 
 
+def _split_top_level_args(text: str) -> list[str]:
+    arguments: list[str] = []
+    depth = 0
+    start = 0
+    for index, character in enumerate(text):
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            depth -= 1
+        elif character == "," and depth == 0:
+            arguments.append(text[start:index])
+            start = index + 1
+    arguments.append(text[start:])
+    return [arg for arg in arguments if arg.strip()]
+
+
+def _collect_chunks_from_expr(
+    expr: object, chunks: Sequence[tuple[int, int]], *, allow_bare_rdata: bool = False,
+) -> set[int]:
+    from flagmega.codegen.cpp.expressions import translate
+
+    if not isinstance(expr, str) or "rdata" not in expr:
+        return set()
+    used: set[int] = set()
+    translate(expr, rdata_chunks=chunks, used_chunks=used, allow_bare_rdata=allow_bare_rdata)
+    return used
+
+
+def _collect_chunks_from_nested(value: object, chunks: Sequence[tuple[int, int]]) -> set[int]:
+    used: set[int] = set()
+    if isinstance(value, str):
+        if "rdata.to(" in value:
+            return _collect_chunks_from_expr(value, chunks, allow_bare_rdata=True)
+        return set()
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if key in {"abi", "inputs", "outputs", "semantic_attrs", "parameters", "arguments"}:
+                continue
+            used.update(_collect_chunks_from_nested(item, chunks))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            used.update(_collect_chunks_from_nested(item, chunks))
+    return used
+
+
+def _event_used_rdata_chunks(
+    event: Mapping[str, object],
+    chunks: Sequence[tuple[int, int]],
+    hexagon_calls: Mapping[str, Mapping[str, object]],
+    calls_by_symbol: Mapping[str, Mapping[str, object]],
+    dev_fn_chunks: Mapping[str, set[int]],
+) -> set[int]:
+    used: set[int] = set()
+    kind = event.get("kind")
+    if kind == "function_call":
+        for arg in _split_top_level_args(str(event.get("arguments") or "")):
+            used.update(_collect_chunks_from_expr(arg, chunks, allow_bare_rdata=True))
+        callee = str(event.get("callee") or "")
+        used.update(dev_fn_chunks.get(callee, ()))
+        return used
+    if kind == "loop_copy":
+        for field in ("result", "source", "value"):
+            used.update(_collect_chunks_from_expr(event.get(field), chunks))
+        return used
+    if kind == "barrier":
+        return used
+    symbol = str(event.get("symbol") or "")
+    if symbol in hexagon_calls:
+        used.update(_collect_chunks_from_nested(hexagon_calls[symbol], chunks))
+    if symbol in calls_by_symbol:
+        used.update(_collect_chunks_from_nested(calls_by_symbol[symbol], chunks))
+    return used
+
+
+def attach_hexagon_rdata_chunks(
+    descriptor: Mapping[str, object],
+    chunks: Sequence[tuple[int, int]],
+    *,
+    emit_table: bool = True,
+    report_chunks: bool = False,
+) -> dict[str, object]:
+    """Attach native Hexagon rdata chunk layout metadata onto a C++ package descriptor."""
+    if descriptor.get("platform") != "hexagon":
+        raise CodegenError("Hexagon rdata chunking requires a Hexagon C++ descriptor.")
+    normalized = tuple((int(lo), int(hi)) for lo, hi in chunks)
+    if len(normalized) < 2:
+        raise CodegenError("Hexagon rdata chunking requires a head chunk and at least one payload chunk.")
+    updated = dict(descriptor)
+    updated["hexagon_rdata_chunks"] = normalized
+    updated["hexagon_report_chunks"] = bool(report_chunks)
+    if emit_table:
+        updated["hexagon_rdata_chunk_table_words"] = chunk_table_words(normalized)
+    else:
+        updated.pop("hexagon_rdata_chunk_table_words", None)
+
+    if report_chunks:
+        hexagon_calls = descriptor.get("hexagon_calls") or {}
+        calls_by_symbol = {str(call.get("symbol") or ""): call for call in descriptor.get("render_calls", ())}
+        dev_fn_chunks: dict[str, set[int]] = {}
+        for fn in descriptor.get("device_functions", ()):
+            fn_used: set[int] = set()
+            for ev in (fn.get("schedule") or {}).get("consumer_events", ()):
+                fn_used.update(_event_used_rdata_chunks(ev, normalized, hexagon_calls, calls_by_symbol, {}))
+            dev_fn_chunks[str(fn.get("function") or "")] = fn_used
+        entry_events = [dict(ev) for ev in descriptor.get("entry_events", ())]
+        event_chunks = [
+            _event_used_rdata_chunks(ev, normalized, hexagon_calls, calls_by_symbol, dev_fn_chunks)
+            for ev in entry_events
+        ]
+        finished = plan_finished_chunks(event_chunks)
+        for idx, chunk_ids in finished.items():
+            entry_events[idx]["hexagon_finished_chunks"] = chunk_ids
+        updated["entry_events"] = entry_events
+    return updated
+
+
+def render_hexagon_chunked_source(
+    module: IRModule,
+    chunks: Sequence[tuple[int, int]],
+    *,
+    emit_table: bool = True,
+    report_chunks: bool = False,
+    config: CppCodegenConfig | None = None,
+    capability_snapshot: Mapping[str, object] | None = None,
+) -> str:
+    """Render a Hexagon C++ source package natively with chunked rdata addressing."""
+    verify_module(module, expected_stage="bufferized_tir", expected_dialect="bufferized_tir")
+    verify_buffer_plan(module)
+    descriptor = describe_cpp_package(module, config=config, capability_snapshot=capability_snapshot)
+    chunked = attach_hexagon_rdata_chunks(
+        descriptor, chunks, emit_table=emit_table, report_chunks=report_chunks,
+    )
+    return render_cpp_package(chunked, CPP_RENDERER_VERSION)
+
+
 def render_cpp_package(
     descriptor: Mapping[str, object], renderer_version: str
 ) -> str:
@@ -966,6 +1114,16 @@ def _grid_total_blocks(descriptor: Mapping[str, object]) -> int:
     for extent in grid:
         total *= int(extent)
     return total
+
+
+def _require_hexagon_kernels(descriptor: dict, module: IRModule) -> None:
+    """Under ``FLAGMEGA_HEXAGON_REQUIRE_KERNELS=1`` a call that would run the scalar loops stops the build."""
+    scalar = descriptor.get("hexagon_scalar_calls") or ()
+    if scalar and os.environ.get("FLAGMEGA_HEXAGON_REQUIRE_KERNELS") == "1":
+        listed = "; ".join(f"{item['call']}: {item['reason']}" for item in scalar[:8])
+        raise CodegenError(f"{len(scalar)} call(s) have no Hexagon vector kernel and would run scalar loops: {listed}. "
+                           "FLAGMEGA_HEXAGON_REQUIRE_KERNELS=0 accepts them.",
+                           stage=module.stage)
 
 
 def _reject_unsupported_constructs(
@@ -990,9 +1148,9 @@ def _reject_unsupported_constructs(
         str(call.get("call"))
         for call in descriptor.get("render_calls", ())
         if ((call.get("family") in {"block_fp8", "matmul_glu", "interleaved_projection"}
-             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K"})
+             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"})
             or (call.get("family") == "embedding"
-                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K"}))
+                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}))
     )
     if unsupported_encodings:
         raise CodegenError(
@@ -1068,7 +1226,7 @@ def render_cpp_source_package(
         descriptor = configure_descriptor(descriptor, cpp_operator_profile)
     source = render_cpp_package(descriptor, CPP_RENDERER_VERSION)
     source_path = destination / "generated_kernels.cpp"
-    source_path.write_text(source, encoding="utf-8")
+    source_path.write_text(source, encoding="utf-8", newline="\n")
     package = {
         "renderer": CPP_RENDERER_VERSION,
         "renderer_spec": "bufferized-tir-cpp",
@@ -1115,7 +1273,9 @@ __all__ = [
     "CPP_PACKAGE_DESCRIPTOR_SCHEMA",
     "CPP_RENDERER_VERSION",
     "CppCodegenConfig",
+    "attach_hexagon_rdata_chunks",
     "describe_cpp_package",
     "render_cpp_package",
     "render_cpp_source_package",
+    "render_hexagon_chunked_source",
 ]

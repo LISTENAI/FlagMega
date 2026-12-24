@@ -585,11 +585,32 @@ class _MaterializationBudget:
             # If the host cannot report available pages, reserve one recipe
             # at a time until a platform memory limit is available.
             available = 0
-            for key in ("SC_AVPHYS_PAGES", "SC_PHYS_PAGES"):
-                with suppress(OSError, ValueError):
-                    available = os.sysconf(key) * os.sysconf("SC_PAGE_SIZE")
-                    if available > 0:
-                        break
+            if hasattr(os, "sysconf"):
+                for key in ("SC_AVPHYS_PAGES", "SC_PHYS_PAGES"):
+                    with suppress(OSError, ValueError):
+                        available = os.sysconf(key) * os.sysconf("SC_PAGE_SIZE")
+                        if available > 0:
+                            break
+            else:
+                import ctypes
+
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+
+                stat = _MEMORYSTATUSEX(dwLength=ctypes.sizeof(_MEMORYSTATUSEX))
+                windll = getattr(ctypes, "windll", None)
+                ok = windll is not None and bool(windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)))
+                available = stat.ullAvailPhys if ok else 8 * 1024**3
             try:
                 for line in Path("/proc/meminfo").read_text().splitlines():
                     if line.startswith("MemAvailable:"):
@@ -857,6 +878,8 @@ def _pack_rdata_cached(
             for path in (image, index_path, staging / "cache.json"):
                 path.chmod(0o444)
             for source in index.get("sources", []):
+                if "external" in source:
+                    continue
                 path = staging / source["path"]
                 before = _verified_snapshot_identity(
                     path, source["sha256"], require_existing=readonly_source is not None
@@ -894,6 +917,8 @@ def _pack_rdata_cached(
         _clone_file(entry / "rdata.bin", destination / "rdata.bin")
     _clone_file(entry / "rdata.index.json", destination / "rdata.index.json")
     for source in index.get("sources", []):
+        if "external" in source:
+            continue
         target = destination / source["path"]
         target.parent.mkdir(parents=True, exist_ok=True)
         original = entry / source["path"]

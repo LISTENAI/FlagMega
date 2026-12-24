@@ -30,6 +30,9 @@ class GatedDeltaNetStateDimKind(str, Enum):
     VALUE_HEAD_DIM = "value_head_dim"
 
 
+GDN_ACTIVATION_DTYPES = frozenset({DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32})
+
+
 @dataclass(frozen=True)
 class GatedDeltaNetStateConfig:
     """Logical layout and trailing-lane storage contract copied from nncase."""
@@ -87,8 +90,9 @@ class GatedDeltaNetStateConfig:
             raise IRSchemaError("GDN convolution kernel size must be at least two.")
         if self.num_value_heads % self.num_key_heads:
             raise IRSchemaError("GDN value heads must be divisible by key heads.")
-        if self.activation_dtype not in (DType.BFLOAT16, DType.FLOAT32):
-            raise IRSchemaError("GDN state requires BF16 or F32 activations.")
+        object.__setattr__(self, "activation_dtype", DType(self.activation_dtype))
+        if self.activation_dtype not in GDN_ACTIVATION_DTYPES:
+            raise IRSchemaError("GDN convolution state requires BF16, FP16 or FP32 activations.")
         self._validate_layout(
             GatedDeltaNetStateKind.CONVOLUTION,
             self.convolution_layout,

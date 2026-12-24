@@ -57,7 +57,9 @@ def render_cpp_package_artifact(
     dumper: Dumper | None = None,
     config: CppCodegenConfig | None = None,
     capability_snapshot: Mapping[str, object] | None = None,
+    build_library: bool = True,
 ) -> dict[str, object]:
+    """``build_library=False`` writes the source only, for a caller that links several programs into one library."""
     validate_cpp_max_registers(cpp_max_registers, target=target)
     if cpp_operator_profile is not None:
         from .operator_profile import validate_option
@@ -69,6 +71,8 @@ def render_cpp_package_artifact(
     )
     if target == K3_TARGET and package.get("platform") != "spacemit":
         raise CodegenError("SpacemiT K3 requires its native launch ABI.")
+    if not build_library:
+        return {**cpp_runtime_metadata(package), "library": None, "library_sha256": None}
     provenance: dict[str, object] = {}
     library = build_cpp_package(
         destination / str(package["source"]),

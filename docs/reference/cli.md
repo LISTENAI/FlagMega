@@ -53,6 +53,8 @@ Exit codes are part of the contract:
 | `replay` | Alias of `resume` with the same behavior. |
 | `artifact verify` | Verify an artifact directory. |
 | `artifact compact-sources` | Export a serve-ready artifact with unreferenced raw checkpoint bytes stripped from `assets/sources/`. |
+| `artifact build-hexagon` | Compile a GGUF model recipe into one linked Hexagon program library and per-part `ggml-flagos` manifests. |
+| `artifact export-serve` | Export a minimal serve-only binary artifact (`flagmega.serve-artifact/v1` or `flagmega.hexagon-ggml-serve/v1`). |
 | `artifact precompile-cubins` | Precompile and bundle Triton kernel binaries (`.cubin`/`.hsaco`) into `assets/cubins/` for zero-JIT startup. |
 | `artifact publish` | Compact a serve-only artifact and publish it to Hugging Face in branch-per-variant layout. |
 | `artifact refresh-codegen` | Rebuild Triton code against verified readonly assets. |
@@ -85,7 +87,7 @@ Codegen options:
 
 | Option | Meaning |
 | --- | --- |
-| `--codegen-backend {triton,cpp}` | Selects the backend for backend-specific passes and proposals, and for executable source when emitted. On `compile`, `resume`, and `replay`, ESP32-P4 defaults to `cpp` and other built-in targets default to `triton`. On `stage`, omitting the flag leaves `codegen_backend` unset (`None`) and preserves target-defined stage defaults. |
+| `--codegen-backend {triton,cpp}` | Selects the backend for backend-specific passes and proposals, and for executable source when emitted. On `compile`, `resume`, and `replay`, ESP32-P4 and Hexagon (`hexagon-v73`, `hexagon-v81`) default to `cpp` and other built-in targets default to `triton`. On `stage`, omitting the flag leaves `codegen_backend` unset (`None`) and preserves target-defined stage defaults. |
 | `--cpp-operator-profile {...}` | Separate eager diagnostic timestamps that are ineligible for ordinary timing. Available on `compile`, `resume`, and `replay` for supported GPU C++ targets. The ESP32-P4 example captures operator times through its board runner. |
 | `--cpp-max-registers N` | Optional NVIDIA C++ register limit per thread (1–255) when emitting an executable on `compile`, `resume`, or `replay`. |
 
@@ -141,7 +143,7 @@ with `stage --decisions`.
 flagmega import --model PATH [--revision REV] [--numerical-profile NAME]
   [--layer N | --full-model] [--entry NAME] [--bucket ID]
   [--buckets RANGES | --no-shape-bucket] [--max-batched-tokens N] [--max-num-seqs N]
-  --output FILE.py [--json]
+  [--in-place-gguf] --output FILE.py [--json]
 ```
 
 | Option | Default | Notes |
@@ -155,6 +157,7 @@ flagmega import --model PATH [--revision REV] [--numerical-profile NAME]
 | `--entry NAME` | Model default | Select a named entry in a multi-entry module. |
 | `--bucket ID` | Declaration default | Record a single bucket selection by id or zero-based index. |
 | `--numerical-profile` | `nncase` | Import contract; recorded in metadata. |
+| `--in-place-gguf` | off | Load a GGUF checkpoint in place via `InPlaceGGUFCheckpoint` instead of the default GGUF checkpoint loader, keeping raw quantized weight ranges referenced on disk. |
 
 Writes `FILE.py` and its readable companion.
 
@@ -178,7 +181,7 @@ For example, `nvidia-sm90` can form DSA attention with the backend unset. An exp
 flagmega compile (--model PATH | --input FILE.py) --output DIR \
   [--full-model | --layer N] [--entry NAME] [--bucket ID]
   [--buckets RANGES | --no-shape-bucket] [--max-batched-tokens N] [--max-num-seqs N]
-  [--numerical-profile NAME] [--revision REV]
+  [--numerical-profile NAME] [--revision REV] [--in-place-gguf]
   [--checkpoint PATH] [--stop-after BOUNDARY] [--emit-executable]
   [--dump-stages all|none|STAGE,...]
   [--checkpoint-integrity-report FILE] [--rdata-cache-dir DIR | --no-rdata-cache]
@@ -194,6 +197,7 @@ flagmega compile (--model PATH | --input FILE.py) --output DIR \
 | `--emit-executable` | Emit generated kernels; otherwise the artifact is `compiler_ir`. |
 | `--dump-stages all\|none\|STAGE,...` | In an `opt` job, keep all stage boundaries, choose stage names or output states, or disable capture. |
 | `--revision REV` | Passed to the importer. |
+| `--in-place-gguf` | Load a GGUF `--model` or `--checkpoint` in place via `InPlaceGGUFCheckpoint` instead of the default GGUF loader. |
 | `--numerical-profile` | With `--input`, must match the saved IR. |
 | `--bucket ID` | Refine one bucket by id or index. Also available on `stage`, `resume`, and `replay`. |
 | `--entry NAME` | Select a named entry when compiling a model or imported IR. |
@@ -208,7 +212,7 @@ read-only data.
 
 ```sh
 flagmega resume --input FILE.py --output DIR \
-  [--stop-after BOUNDARY] [--checkpoint PATH] [--emit-executable | --emit-source]
+  [--stop-after BOUNDARY] [--checkpoint PATH] [--in-place-gguf] [--emit-executable | --emit-source]
   [--dump-stages all|none|STAGE,...]
   [--checkpoint-integrity-report FILE] [--rdata-cache-dir DIR | --no-rdata-cache]
   [codegen options] [compiler options]
@@ -216,7 +220,8 @@ flagmega resume --input FILE.py --output DIR \
 
 Continues from a checkpoint. It does not replay history; it runs the remaining stages.
 `--emit-source` includes hashed generated Triton source in a bufferized `compiler_ir`
-artifact for inspection and publication. It requires no checkpoint.
+artifact for inspection and publication. It requires no checkpoint. Pass `--in-place-gguf`
+when `--checkpoint` is a GGUF file that should be opened via `InPlaceGGUFCheckpoint`.
 `replay` is the same command under a second name.
 
 ## artifact verify
@@ -243,15 +248,40 @@ or running cold JIT compilation.
 ## artifact export-serve
 
 ```sh
-flagmega artifact export-serve PATH --output DIR [--precompile-cubins] [--device cuda:0] [--fast-load] [--json]
+flagmega artifact export-serve PATH --output DIR [--precompile-cubins] [--device cuda:0] [--fast-load] \
+  [--hardware SKU] [--quantization DTYPE] [--gguf FILE] [--gguf-sha256 HEX] \
+  [--model-family NAME] [--parameter-size SIZE] [--hardlink-gguf | --no-hardlink-gguf] [--json]
 ```
 
-Exports a minimal serve-only binary artifact (`flagmega.serve-artifact/v1`) containing
-only runtime-required files: a compact `artifact.json`, a single flat dense
-`assets/rdata.bin` (with all `assets/sources/` tensors baked in), packed expert banks and
-host staging tables, and the 2-file `assets/cubins/` bundle. All compilation-only files
-(`programs/*.py`, `buckets/*/ir/final.py`, `final.script`, `*_abi.json`, `assets/sources/`)
-are stripped and every remaining binary file is SHA-256 verified.
+Exports a minimal serve-only binary artifact containing only runtime-required files:
+
+- For a compiled FlagMega artifact (`artifact.json`), emits `flagmega.serve-artifact/v1` with a compact
+  `artifact.json`, a single flat dense `assets/rdata.bin` (with all `assets/sources/` tensors baked in),
+  packed expert banks and host staging tables, and the 2-file `assets/cubins/` bundle. Compilation-only
+  files (`programs/*.py`, `buckets/*/ir/final.py`, `final.script`, `*_abi.json`, `assets/sources/`) are
+  stripped and every remaining binary file is SHA-256 verified.
+- For an unpacked Hexagon `ggml-flagos` runtime bundle (`release.json` without `artifact.json`), emits
+  `flagmega.hexagon-ggml-serve/v1` with `artifact.json` and `assets/` layout. Derives and validates KV
+  context length, `kv_layout=llama`, target, and `block_count` across all compiled
+  `decode-s*/assets/ggml/manifest.txt` files, defaults `--quantization` from `release.json` (rejecting
+  disagreements if `--quantization` is also passed, and falling back to `q4_k_m` only when omitted from both),
+  verifies all launcher/provider binaries, DSP skeleton, catalog, and per-part assets
+  (`manifest.txt`, `derived.bin`, `init.bin`), hashes all bundled files (including `--gguf`), and swaps the
+  output directory atomically.
+
+## artifact build-hexagon
+
+```sh
+flagmega artifact build-hexagon --model RECIPE.json --target TARGET --gguf MODEL.gguf \
+  --out DIR [--context N] [--force] [--keep-weights] [--json]
+```
+
+Compiles a JSON-described GGUF decoder model recipe (`flagmega.hosting.hexagon_build`) into a
+single linked Hexagon program library (`DIR/<library>`), per-part `ggml-flagos` manifests
+(`DIR/decode-s*/assets/ggml/{manifest.txt,derived.bin,init.bin}`), and `DIR/parts.txt`. Verifies
+each freshly rendered part artifact before removing temporary `rdata.bin` copies (pass
+`--keep-weights` to retain them) and validates `build_inputs.json`—plus retained part artifacts and
+`rdata.bin` payloads when `--keep-weights` is set—before reusing cached parts.
 
 ## artifact publish
 

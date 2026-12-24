@@ -1016,7 +1016,7 @@ def run_serve_command(
             )
             return 0
 
-        model_store = store or ModelStore(args.models_dir)
+        model_store = store or ModelStore(args.models_dir, strict_full_verify=not bool(args.fast_load))
         if args.list_models:
             models = [item.to_ollama_tag() for item in model_store.list_models()]
             _emit_cli_payload(

@@ -152,3 +152,43 @@ def test_variant_selection_requires_exact_card_model_without_arch_fallback():
     cpu_profile = HardwareProfile("cpu", "cpu", "cpu", "cpu", "cpu", detected=True)
     with pytest.raises(ArtifactError, match="Pass --hardware"):
         select_matching_variant(variants, cpu_profile)
+
+
+def test_qualcomm_x2_elite_extreme_resolution_and_matching():
+    assert parse_hardware_spec("x2ee") == ("qualcomm", "hexagon-v81", "v81", "qualcomm-x2-elite-extreme")
+    assert parse_hardware_spec("x2e94100") == ("qualcomm", "hexagon-v81", "v81", "qualcomm-x2-elite-extreme")
+    assert parse_hardware_spec("x2-elite") == ("qualcomm", "hexagon-v81", "v81", "qualcomm-x2-elite")
+
+    resolved = resolve_hardware(hardware="qualcomm-x2-elite-extreme")
+    assert resolved.vendor == "qualcomm"
+    assert resolved.target == "hexagon-v81"
+    assert resolved.arch == "v81"
+    assert resolved.device == "hexagon:0"
+    assert "hexagon-v81" not in resolved.match_keys()
+
+    with pytest.raises(ArtifactError, match="architecture target, not a specific hardware card model"):
+        resolve_hardware(hardware="hexagon-v81")
+
+    x2ee_profile = HardwareProfile(
+        vendor="qualcomm",
+        target="hexagon-v81",
+        hardware="qualcomm-x2-elite-extreme",
+        arch="v81",
+        device="hexagon:0",
+        vram_bytes=48 * 1024**3,
+        detected=True,
+    )
+    variants = [
+        {"id": "nvidia-rtx5060ti-nvfp4", "target": "nvidia-sm120", "hardware": ["nvidia-rtx5060ti"], "quantization": "nvfp4"},
+        {
+            "id": "qualcomm-x2-elite-extreme-q4_k_m",
+            "target": "hexagon-v81",
+            "hardware": ["qualcomm-x2-elite-extreme"],
+            "quantization": "q4_k_m",
+            "min_vram_gb": 48,
+            "backend": "hexagon-ggml",
+        },
+    ]
+    assert select_matching_variant(variants, x2ee_profile)["id"] == "qualcomm-x2-elite-extreme-q4_k_m"
+    assert select_matching_variant(variants, x2ee_profile, variant_hint="q4_k_m")["id"] == "qualcomm-x2-elite-extreme-q4_k_m"
+

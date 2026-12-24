@@ -47,14 +47,26 @@ from flagmega.errors import (
 )
 from flagmega.ir import local_shard_descriptor, type_from_data
 from flagmega.ir.formats.block_scaled import (
+    NATIVE_ACTIVATION_QUANTIZATIONS,
     block_scaled_mma_supports_precision,
     normalize_block_scaled_precision,
     normalize_glu_activation_quantization,
 )
+from flagmega.ir.formats.quantized import BLOCK_BYTES, block_elements
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.types.dim_expr import ceil_div
 
 Q8_1_RECORD_BYTES = 36
+
+
+def _require_native_activation(precision, value_abis, owner: str) -> bool:
+    """True for an activation quantization that native GGUF weights define (Hexagon); its activations are scalar."""
+    if precision.get("activation_quantization") not in NATIVE_ACTIVATION_QUANTIZATIONS:
+        return False
+    if any(abi["scalar_dtype"] not in {"float16", "bfloat16", "float32"} or int(abi.get("scalar_lane_count", 1)) != 1
+           for abi in value_abis):
+        raise CodegenError(f"{owner} native activation quantization requires scalar F16/BF16/F32 activations.")
+    return True
 
 
 def _native_gguf_row_start(
@@ -276,7 +288,12 @@ def _block_fp8_call(raw) -> dict[str, object]:
         )
     # IQ4_XS SIMT can replay every row when the row-limited Q8 variants are
     # inapplicable. The native one-row schedules check their shape below.
-    if local_m > _MAX_OWNER_LOCAL_ROWS and encoding != "IQ4_XS" and not dynamic_rows:
+    if (
+        local_m > _MAX_OWNER_LOCAL_ROWS
+        and encoding != "IQ4_XS"
+        and not dynamic_rows
+        and raw.get("platform") != "hexagon"
+    ):
         raise CodegenError(f"TIR block-FP8 supports at most {_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}.")
     if local_m != 1 and prod(value_local[:-1], start=1) != local_m:
         raise CodegenError("TIR block-FP8 activation/result owner-local rows must match.")
@@ -855,6 +872,7 @@ def _validate_block_fp8_operands(
     if q8_activations and (encoding != "IQ4_XS" or value_abi["scalar_dtype"] != "bfloat16"
                            or int(value_abi.get("scalar_lane_count", 1)) != 1):
         raise CodegenError("TIR block-FP8 q8_1_rne activations require scalar BF16 activations and IQ4_XS weights.")
+    _require_native_activation(precision, (value_abi,), "TIR block-FP8")
     int8_weight_only = (encoding is None and weight["abi"]["scalar_dtype"] in {"int8", "uint8"}
                         and precision == {"activation_quantization": "none"})
     if paired_swiglu and not (encoding == "Q6_K" and prequantized) and (not int8_weight_only or local_m != 1
@@ -1171,7 +1189,7 @@ def _matmul_glu_call(raw) -> dict[str, object]:
         raise CodegenError(
             f"TIR MatMulGlu {raw.get('variant')!r} variant requires exactly one owner-local row; got {local_m}."
         )
-    if local_m > _MAX_OWNER_LOCAL_ROWS and not dynamic_rows:
+    if local_m > _MAX_OWNER_LOCAL_ROWS and not dynamic_rows and raw.get("platform") != "hexagon":
         raise CodegenError(f"TIR MatMulGlu supports at most {_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}.")
     if local_m != 1 and prod(value_local[:-1], start=1) != local_m:
         raise CodegenError("TIR MatMulGlu activation/result owner-local rows must match.")
@@ -1196,7 +1214,8 @@ def _matmul_glu_call(raw) -> dict[str, object]:
     up_encoding = raw.get("semantic_attrs", {}).get("up_weight_encoding")
     if gate_encoding != up_encoding:
         raise CodegenError("Native GGUF MatMulGlu requires matching gate/up encodings.")
-    if gate_encoding not in (None, "IQ4_XS", "Q4_K"):
+    supported = (None, *BLOCK_BYTES) if raw.get("platform") == "hexagon" else (None, "IQ4_XS", "Q4_K")
+    if gate_encoding not in supported:
         raise CodegenError(f"Unsupported native GGUF MatMulGlu encoding {gate_encoding!r}.")
     try:
         precision = normalize_glu_activation_quantization(raw.get("semantic_attrs", {}), "TIR MatMulGlu")
@@ -1209,9 +1228,10 @@ def _matmul_glu_call(raw) -> dict[str, object]:
         or int(value["abi"].get("scalar_lane_count", 1)) != 1
     ):
         raise CodegenError("TIR MatMulGlu q8_1_rne activations require scalar BF16 activations and IQ4_XS weights.")
+    native_activations = _require_native_activation(precision, (value["abi"],), "TIR MatMulGlu")
     if (
         precision
-        and not q8_activations
+        and not (q8_activations or native_activations)
         and (
             value["abi"]["scalar_dtype"] != "bfloat16"
             or int(value["abi"].get("scalar_lane_count", 1)) != 1
@@ -1224,8 +1244,9 @@ def _matmul_glu_call(raw) -> dict[str, object]:
     ):
         raise CodegenError("SM90 reciprocal MatMulGlu requires scalar BF16 activations, FP8 weights and FP32 scales.")
     if gate_encoding is not None:
-        if global_k_size % 256:
-            raise CodegenError("Native GGUF quantized MatMulGlu requires K divisible by 256.")
+        elements = block_elements(gate_encoding)
+        if global_k_size % elements:
+            raise CodegenError(f"Native GGUF quantized MatMulGlu requires K divisible by {elements}.")
         if value_domain["capacity"] != global_k_size:
             # The packed kernel walks whole GGUF blocks from K = 0.
             raise CodegenError("Native GGUF quantized MatMulGlu requires an unsharded K axis.")
@@ -1277,6 +1298,8 @@ def _matmul_glu_call(raw) -> dict[str, object]:
         "tile_n": int(raw["parameters"]["tile_n"]),
         "weight_encoding": gate_encoding,
     }
+    if local_m > 1:
+        context["source_row_offset"] = value_domain["offset"]
     if raw.get("variant") == "cooperative_wgmma":
         from flagmega.codegen.triton.renderers.quantized.block_fp8.matmul_glu_cooperative import cooperative_glu_context
 

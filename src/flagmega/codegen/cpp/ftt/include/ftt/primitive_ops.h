@@ -245,6 +245,9 @@ FTT_DEVICE_INLINE bf16_run_t<Count> load_run(const bfloat16_t *source) {
     for (int i = 0; i < Count / 8; ++i) {
 #if defined(FTT_ARCH_ESPRESSIF_ESP32P4) || defined(FTT_ARCH_SPACEMIT_K3)
         __builtin_memcpy(&value.word[i * 4], source + i * 8, 16);
+#elif defined(FTT_ARCH_HEXAGON)
+        // No CUDA vector types: a 16-byte copy, which the compiler lowers to a wide load.
+        __builtin_memcpy(&value.word[i * 4], reinterpret_cast<const unsigned char *>(source) + i * 16, 16);
 #else
         float4 wide = reinterpret_cast<const float4 *>(source)[i];
         __builtin_memcpy(&value.word[i * 4], &wide, sizeof(wide));

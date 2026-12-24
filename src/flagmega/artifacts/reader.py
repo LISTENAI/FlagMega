@@ -146,10 +146,14 @@ def _verify_codegen_artifact(artifact, manifest, module, backend_name, sections)
         raise ArtifactError("Readonly layout section requires the Triton codegen backend.")
     records = verify_program_source_sections(codegen, sections, supported=backend_name == "triton")
     if backend_name == "cpp":
-        require_sections(sections, {"codegen.library": "codegen.cpp-library/v1"})
-        library = sections["codegen.library"]
-        if codegen.get("library") != library.path or codegen.get("library_sha256") != library.sha256:
-            raise ArtifactError("Artifact codegen descriptor does not match its built library section.")
+        if codegen.get("library") is None:
+            if "codegen.library" in sections or codegen.get("library_sha256") is not None:
+                raise ArtifactError("Source-only C++ artifact must not carry a library section.")
+        else:
+            require_sections(sections, {"codegen.library": "codegen.cpp-library/v1"})
+            library = sections["codegen.library"]
+            if codegen.get("library") != library.path or codegen.get("library_sha256") != library.sha256:
+                raise ArtifactError("Artifact codegen descriptor does not match its built library section.")
     if any("q8_schedule" in scope for scope in (manifest.get("metadata", {}), module.metadata, codegen)):
         schedule = plain_package_value(module.metadata.get("q8_schedule"))
         if backend_name != "triton" or schedule is None or schedule != codegen.get("q8_schedule") or (
@@ -596,7 +600,11 @@ def _verify_readonly_artifact_sections(rdata, by_name, artifact, module, verify_
         if index["sha256"] != image_section.sha256 or index["nbytes"] != image_section.nbytes:
             raise ArtifactError("FlagMega artifact rdata image section does not match its verified index.")
         source_sections = {name: section for name, section in by_name.items() if section.kind == "rdata.source/v1"}
-        expected_sources = {f"rdata.source.{i}": source for i, source in enumerate(index.get("sources", []))}
+        expected_sources = {
+            f"rdata.source.{i}": source
+            for i, source in enumerate(index.get("sources", []))
+            if "external" not in source
+        }
         if set(source_sections) != set(expected_sources):
             raise ArtifactError("FlagMega artifact source sections do not cover its rdata snapshots.")
         for name, source in expected_sources.items():

@@ -77,6 +77,13 @@ def render_triton_package(
             raise CodegenError(
                 f"Selected implementation {call.get('implementation')!r} requires codegen backend {required!r}."
             )
+        native = {"int16_block32", "int8_block32", "fp16_hmx"}
+        if (call.get("activation_quantization") in native
+                or call.get("projection_activation_quantization") in native):
+            raise CodegenError(
+                f"Triton kernels do not implement native activation quantization "
+                f"(call {call.get('call')!r}); use the C++ backend."
+            )
     prepared = spec.prepare(descriptor, RENDERER_VERSION) if spec.prepare is not None else descriptor
     source = spec.render(prepared, RENDERER_VERSION)
     source_path = destination / "generated_kernels.py"

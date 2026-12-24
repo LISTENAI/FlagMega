@@ -29,15 +29,14 @@ def evaluate_dense_mat_mul_glu(cls, node, arguments, context):
 
 
 def evaluate_interleaved_projection(cls, node, arguments, context):
+    output = context.torch_dtype(DType(node.attrs.get("output_data_type", "bfloat16")))
     projected = block_scaled_linear(
         *arguments,
         block_n=node.attrs["weight_block_n"],
         block_k=node.attrs["weight_block_k"],
         weight_encoding=node.attrs["weight_encoding"],
         activation_quantization=node.attrs.get("activation_quantization", "none"),
-        output_dtype=context.torch.float32
-        if node.attrs.get("output_data_type") == "float32"
-        else context.torch.bfloat16,
+        output_dtype=output,
     )
     heads, width = node.attrs["feature_shape"]
     projected = projected.reshape(projected.shape[0], heads, 2, width)

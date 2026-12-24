@@ -8,7 +8,10 @@ cannot share a proof. A publisher can register the proof supplied by its
 validated source and completed byte-preserving snapshot operation.
 """
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows has no POSIX fcntl; fall back to unlocked host receipts.
+    fcntl = None
 import hashlib
 import json
 import os
@@ -24,7 +27,7 @@ from flagmega.io.file_integrity import FileIdentity, file_identity, write_text_a
 _SCHEMA = "flagmega.verified-source-file/v2"
 # Linux uses the coarse realtime clock for inode updates. Clock IDs are
 # platform-specific; elsewhere use the local wall clock.
-_INODE_CLOCK = 5 if sys.platform.startswith("linux") else time.CLOCK_REALTIME
+_INODE_CLOCK = 5 if sys.platform.startswith("linux") else getattr(time, "CLOCK_REALTIME", None)
 
 
 @contextmanager
@@ -39,11 +42,13 @@ def _locked_receipt(identity, digest):
     key = hashlib.sha256(json.dumps([_SCHEMA, identity, digest], separators=(",", ":")).encode()).hexdigest()
     receipt = root / f"{key}.json"
     with (root / f"{key}.lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             yield receipt
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def _proof(identity, digest):
@@ -60,7 +65,12 @@ def _require_unchanged(path, identity):
 
 
 def _wait_past_ctime(ctime_ns: int) -> bool:
-    while time.clock_gettime_ns(_INODE_CLOCK) <= ctime_ns:
+    clock_gettime_ns = getattr(time, "clock_gettime_ns", None)
+    while (
+        clock_gettime_ns(_INODE_CLOCK)
+        if clock_gettime_ns is not None and _INODE_CLOCK is not None
+        else time.time_ns()
+    ) <= ctime_ns:
         # A future ctime can follow a wall-clock correction or come from a
         # remote mount. The local clock cannot qualify the receipt then.
         if ctime_ns > time.time_ns():

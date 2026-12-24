@@ -21,7 +21,13 @@ from flagmega.ir.core.model import (
 )
 from flagmega.ir.core.verify import verify_module
 from flagmega.ir.ops.core import get_definition
-from flagmega.ir.schemas.constant_recipe import ConstantPhase, ConstantRecipe, constant_phase, require_constants_open
+from flagmega.ir.schemas.constant_recipe import (
+    CONSTANT_FOLDING,
+    ConstantPhase,
+    ConstantRecipe,
+    constant_phase,
+    require_constants_open,
+)
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,7 @@ class ConstnessAnalysis:
             if (
                 definition.const_evaluable
                 and not node.metadata.get("defer_constant_materialization")
+                and node.metadata.get(CONSTANT_FOLDING) != "never"
                 and definition.deterministic
                 and node.effect.is_pure
                 and node.inputs
@@ -423,6 +430,7 @@ def _plain(value: Any) -> Any:
 
 
 __all__ = [
+    "CONSTANT_FOLDING",
     "ConstantCSEPass",
     "ConstnessAnalysis",
     "ConstnessResult",

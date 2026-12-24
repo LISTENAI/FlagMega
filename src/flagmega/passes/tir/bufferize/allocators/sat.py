@@ -11,16 +11,6 @@ from time import perf_counter
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir.bufferization import MemorySpace
-
-
-def _load_cp_model():
-    try:
-        from ortools.sat.python import cp_model
-    except ModuleNotFoundError as error:
-        raise IRVerificationError(
-            "FlagMega SAT buffer allocation requires OR-Tools CP-SAT; install ortools==9.10.4067."
-        ) from error
-    return cp_model
 from flagmega.passes.tir.bufferize.allocation import (
     AllocationObjective,
     AllocationResult,
@@ -35,6 +25,18 @@ from flagmega.passes.tir.bufferize.allocators.first_fit import first_fit_placeme
 
 # Compatibility import; both allocation algorithms return the same contract.
 SATAllocationResult = AllocationResult
+
+
+def _load_cp_model():
+    # Lazy import keeps SAT allocation optional when OR-Tools is unavailable
+    # (e.g. Windows ARM64 or RISC-V serve/first-fit installs).
+    try:
+        from ortools.sat.python import cp_model
+    except ImportError as error:
+        raise IRVerificationError(
+            "FlagMega SAT buffer allocation requires OR-Tools CP-SAT; install ortools==9.10.4067."
+        ) from error
+    return cp_model
 
 
 def _aligned_live_peak_lower_bound(lifetimes, granularity):
