@@ -1072,7 +1072,7 @@ class BaseCallGraphRuntime(RuntimeModule):
     def _load_rdata(self, torch, device: str, expected_nbytes: int, *, shared_rdata=None):
         if shared_rdata is not None and self._has_readonly_device_layout():
             raise ArtifactError("Shared readonly canonical pools cannot bind a distinct device layout.")
-        if self.manifest.get("rdata") is None:
+        if self.manifest.get("rdata") is None and self.manifest.get("shared_readonly") is None:
             raise ArtifactError(
                 "Executable TIR artifact requires a packed rdata image."
             )

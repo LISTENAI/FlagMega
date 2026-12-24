@@ -9,6 +9,7 @@ or type a number.
 2. Compare with the previous collection (`[PREVIOUS_REPORT]`, if any): which
    figures appeared, which changed, which values moved and by how much — quote
    the values from the new sources, with their measurement ids.
+   When both phases are recorded, report the prefill and decode charts by scenario.
 3. Check each new SVG renders: `flagmega opt figures render --source <source> --output /tmp/check.svg`.
 
 ## Produce `result.json` in the job directory (`$FLAGMEGA_JOB_DIR`)

@@ -513,6 +513,11 @@ def capture_device(device: str | None, work_dir: str | Path | None = None) -> st
     hardware = jobs.task_device(root) if root is not None else {}
     if hardware.get("vendor") == "espressif":
         raise StateError("Capture on ESP32-P4 with a dispatched board harness and record its profile or trace.")
+    if hardware.get("vendor") == "spacemit":
+        board = hardware.get("model") or "SpacemiT"
+        raise StateError(
+            f"Capture on {board} with a dispatched remote board harness and record its profile or trace."
+        )
     return "npu:0" if hardware.get("vendor") == "ascend" else "cuda:0"
 
 

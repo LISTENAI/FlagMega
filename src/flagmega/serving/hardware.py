@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+import os
+import platform
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from flagmega.errors import ArtifactError
@@ -34,6 +37,7 @@ _KNOWN_HARDWARE: Mapping[str, tuple[str, str, str, tuple[str, ...]]] = {
     "ascend-910b-24aic": ("ascend", "ascend-910", "910", ("ascend-910b", "910b", "910b-24aic")),
     "ascend-910b-20aic": ("ascend", "ascend-910", "910", ("910b-20aic",)),
     "iluvatar-bi-v150": ("iluvatar", "iluvatar-bi-v150", "bi-v150", ("bi-v150", "biv150")),
+    "spacemit-k3": ("spacemit", "spacemit-k3", "k3", ("k3", "spacemit-k3-pico-itx")),
 }
 
 # Architecture-only tokens that cannot uniquely identify a card model.
@@ -308,16 +312,71 @@ def _detect_ascend(torch: Any, device: str) -> HardwareProfile | None:
     )
 
 
+def _host_ram_bytes(*, proc_root: Path = Path("/proc")) -> int | None:
+    try:
+        for line in (proc_root / "meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _detect_spacemit_k3(
+    *,
+    machine: str | None = None,
+    proc_root: Path = Path("/proc"),
+) -> HardwareProfile | None:
+    arch_machine = (machine or platform.machine() or "").casefold()
+    if arch_machine != "riscv64":
+        return None
+    compat_text = ""
+    model_text = ""
+    for rel, target in (("device-tree/compatible", "compat"), ("device-tree/model", "model")):
+        try:
+            raw = (proc_root / rel).read_bytes().replace(b"\x00", b"\n").decode("utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if target == "compat":
+            compat_text = raw
+        else:
+            model_text = raw
+    haystack = f"{compat_text}\n{model_text}".casefold()
+    if "spacemit,k3" not in haystack and not ("spacemit" in haystack and "k3" in haystack):
+        return None
+    device_name = model_text.splitlines()[0].strip() if model_text else "SpacemiT K3"
+    return HardwareProfile(
+        vendor="spacemit",
+        target="spacemit-k3",
+        hardware="spacemit-k3",
+        arch="k3",
+        device="cpu",
+        device_name=device_name,
+        sm_count=os.cpu_count() or None,
+        vram_bytes=_host_ram_bytes(proc_root=proc_root),
+        compute_capability=None,
+        detected=True,
+    )
+
+
 def detect_hardware(device: str | None = None, *, torch_module: Any = None) -> HardwareProfile:
     """Auto-detect the active accelerator card model."""
     requested = None if device in (None, "", "auto") else str(device)
     if requested == "cpu":
+        k3 = _detect_spacemit_k3()
+        if k3 is not None:
+            return k3
         return HardwareProfile("cpu", "cpu", "cpu", "cpu", "cpu", device_name="CPU", detected=True)
     torch = torch_module
     if torch is None:
         try:
             import torch as imported_torch
         except ImportError:
+            k3 = _detect_spacemit_k3()
+            if k3 is not None:
+                return k3
             return HardwareProfile("cpu", "cpu", "cpu", "cpu", requested or "cpu", device_name="CPU", detected=True)
         torch = imported_torch
 
@@ -334,6 +393,10 @@ def detect_hardware(device: str | None = None, *, torch_module: Any = None) -> H
             profile = None
         if profile is not None:
             return profile
+
+    k3 = _detect_spacemit_k3()
+    if k3 is not None:
+        return k3
 
     return HardwareProfile("cpu", "cpu", "cpu", "cpu", requested or "cpu", device_name="CPU", detected=True)
 

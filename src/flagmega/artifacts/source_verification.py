@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import socket
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,8 +22,9 @@ from flagmega.errors import ArtifactError
 from flagmega.io.file_integrity import FileIdentity, file_identity, write_text_atomic
 
 _SCHEMA = "flagmega.verified-source-file/v2"
-# Linux uses this clock for inode updates on kernels with coarse timestamps.
-_CLOCK_REALTIME_COARSE = 5
+# Linux uses the coarse realtime clock for inode updates. Clock IDs are
+# platform-specific; elsewhere use the local wall clock.
+_INODE_CLOCK = 5 if sys.platform.startswith("linux") else time.CLOCK_REALTIME
 
 
 @contextmanager
@@ -58,7 +60,7 @@ def _require_unchanged(path, identity):
 
 
 def _wait_past_ctime(ctime_ns: int) -> bool:
-    while time.clock_gettime_ns(_CLOCK_REALTIME_COARSE) <= ctime_ns:
+    while time.clock_gettime_ns(_INODE_CLOCK) <= ctime_ns:
         # A future ctime can follow a wall-clock correction or come from a
         # remote mount. The local clock cannot qualify the receipt then.
         if ctime_ns > time.time_ns():

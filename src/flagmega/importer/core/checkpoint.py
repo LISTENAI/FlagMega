@@ -137,20 +137,26 @@ class GGUFCheckpoint(GgufStorage, _TypedCheckpoint):
             physical_shape = (1, *physical_shape)
         return shape, physical_shape
 
-    def _transform_loaded_values(self, key, values):
+    def _external_transform(self, key):
         if key in self._aliases and self._config["model_type"] != "qwen3":
-            # GGML stores the actual decay coefficient and RMS multiplier;
-            # HF's semantic graph expects A_log and a zero-centred norm weight.
-            # These tiny F32 parameters are unrelated to quantized matrices.
             if key.endswith("linear_attn.A_log"):
-                import numpy as np
+                return "log_neg"
+            if (key.endswith(("norm.weight", ".ple.norm_key.weight", ".ple.norm_query.weight",
+                              ".ple.norm_conv.weight")) and not key.endswith("linear_attn.norm.weight")):
+                return "subtract_one"
+        return "identity"
 
-                if not np.all(values < 0):
-                    raise ImporterError(f"GGUF SSM decay {key!r} must be strictly negative.")
-                values = np.log(-values)
-            elif (key.endswith(("norm.weight", ".ple.norm_key.weight", ".ple.norm_query.weight",
-                                ".ple.norm_conv.weight")) and not key.endswith("linear_attn.norm.weight")):
-                values = values - 1.0
+    def _transform_loaded_values(self, key, values):
+        # GGML stores the actual decay coefficient and RMS multiplier.
+        transform = self._external_transform(key)
+        if transform == "log_neg":
+            import numpy as np
+
+            if not np.all(values < 0):
+                raise ImporterError(f"GGUF SSM decay {key!r} must be strictly negative.")
+            return np.log(-values)
+        if transform == "subtract_one":
+            return values - 1.0
         return values
 
     def quantization_of(self, key: str) -> str | None:

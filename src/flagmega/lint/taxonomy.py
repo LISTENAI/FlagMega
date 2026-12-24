@@ -159,11 +159,12 @@ _ALLOWED_VENDORS: Mapping[str, frozenset[str]] = {
     "ascend": frozenset({"c220", "common"}),
     "iluvatar": frozenset({"bi_v150", "common"}),
     "espressif": frozenset({"esp32p4", "common"}),
+    "spacemit": frozenset({"k3", "common"}),
     "riscv64": frozenset({"rvv"}),
 }
 _DEPRECATED_PLATFORM_TOKENS = frozenset({"corex", "ascend_910"})
 _PLATFORM_TOKENS = frozenset({
-    "nvidia", "amd", "ascend", "iluvatar", "corex", "espressif", "esp32p4",
+    "nvidia", "amd", "ascend", "iluvatar", "corex", "espressif", "esp32p4", "spacemit", "k3",
     "sm89", "sm90", "sm120", "gfx1100", "gfx1201", "c220", "bi_v150",
 })
 _VENDOR_DIRS = frozenset(_ALLOWED_VENDORS)

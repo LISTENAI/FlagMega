@@ -131,6 +131,7 @@ def builtin_tir_backend_services():
     from flagmega.codegen.triton.catalogs.platforms.nvidia.common import _ordinary_portable_model
     from flagmega.codegen.triton.catalogs.platforms.nvidia.sm90 import _sm90_implementation_model
     from flagmega.codegen.triton.catalogs.platforms.nvidia.sm120 import sm120_catalog
+    from flagmega.codegen.triton.catalogs.platforms.spacemit.k3 import K3BufferPlanningSelection, bootstrap_catalog
     from flagmega.codegen.triton.layout.fusion import fusion_rules
     from flagmega.codegen.triton.lowering import TritonTirLoweringPolicy
     from flagmega.codegen.triton.microkernels import (
@@ -148,6 +149,7 @@ def builtin_tir_backend_services():
             "nvidia-sm120": sm120_catalog,
             "ascend": ascend_triton_implementation_model,
             "espressif-esp32p4": scalar_catalog,
+            "spacemit-k3": bootstrap_catalog,
             "iluvatar": iluvatar_triton_implementation_model,
         },
         selection=TritonTirSelectionPolicy,
@@ -155,6 +157,7 @@ def builtin_tir_backend_services():
         microkernel_selection=lambda: TritonMicroKernelSelectionPolicy(default_triton_microkernel_registry()),
         rebind_selection=rebind_selection_policy,
         selection_policies={
+            "spacemit-k3": K3BufferPlanningSelection,
             "nvidia-sm90-pdl": sm90_pdl_selection_policy,
             "nvidia-sm120": sm120_selection_policy,
         },

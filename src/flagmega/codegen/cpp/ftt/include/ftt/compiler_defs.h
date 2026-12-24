@@ -27,7 +27,7 @@
 #endif
 #endif
 
-#if (defined(FTT_ARCH_ILUVATAR) + defined(FTT_ARCH_NVIDIA) + defined(FTT_ARCH_ESPRESSIF_ESP32P4)) > 1
+#if (defined(FTT_ARCH_ILUVATAR) + defined(FTT_ARCH_NVIDIA) + defined(FTT_ARCH_ESPRESSIF_ESP32P4) + defined(FTT_ARCH_SPACEMIT_K3)) > 1
 #error "Select exactly one FTT architecture."
 
 #endif

@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING
 
 from flagmega.codegen.cpp.build import build_cpp_package, validate_cpp_max_registers
 from flagmega.codegen.cpp.platforms.espressif.esp32p4.package import RUNNER_NAME, TARGET
+from flagmega.codegen.cpp.platforms.spacemit.k3.package import TARGET as K3_TARGET
 from flagmega.codegen.cpp.renderer import render_cpp_source_package
+from flagmega.errors import CodegenError
 
 if TYPE_CHECKING:
     from flagmega.codegen.cpp.renderer import CppCodegenConfig
@@ -39,8 +41,10 @@ def cpp_runtime_metadata(package: Mapping[str, object]) -> dict[str, object]:
     Full contexts remain available from ``render_cpp_source_package`` and its
     CODEGEN dump, and can be reconstructed from that TIR by the normal renderer.
     """
-    return {key: value for key, value in package.items()
-            if key not in {"programs", "native_program_contexts"}}
+    excluded = {"programs", "native_program_contexts"}
+    if package.get("platform") == "spacemit":
+        excluded.update({"device_functions", "operators", "constant_recipes"})
+    return {key: value for key, value in package.items() if key not in excluded}
 
 
 def render_cpp_package_artifact(
@@ -63,6 +67,8 @@ def render_cpp_package_artifact(
         module, destination, dumper=dumper, cpp_operator_profile=cpp_operator_profile, config=config,
         capability_snapshot=capability_snapshot,
     )
+    if target == K3_TARGET and package.get("platform") != "spacemit":
+        raise CodegenError("SpacemiT K3 requires its native launch ABI.")
     provenance: dict[str, object] = {}
     library = build_cpp_package(
         destination / str(package["source"]),

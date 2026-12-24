@@ -7,6 +7,9 @@ from flagmega.codegen.artifact_sections import verify_program_source_sections
 from flagmega.codegen.backend_options import validate_builtin_options
 from flagmega.codegen.cpp.package import render_cpp_package_artifact
 from flagmega.codegen.cpp.platforms.espressif.esp32p4.package import RUNNER_NAME, TARGET
+from flagmega.codegen.cpp.platforms.spacemit.k3.build import is_riscv_elf
+from flagmega.codegen.cpp.platforms.spacemit.k3.package import LIBRARY_NAME, RUNNER_SCHEMA, RUNNER_SCHEMA_V1
+from flagmega.codegen.cpp.platforms.spacemit.k3.package import TARGET as K3_TARGET
 from flagmega.codegen.package_diagnostics import dump_schedules
 from flagmega.contracts.codegen import ArtifactSectionSpec, CodegenRenderRequest
 from flagmega.errors import ArtifactError, CodegenError
@@ -54,6 +57,11 @@ class CppCodegenBackend:
         library = sections_by_name["codegen.library"]
         if codegen.get("library") != library.path or codegen.get("library_sha256") != library.sha256:
             raise ArtifactError("Artifact codegen descriptor does not match its built library section.")
+        if manifest["target"] == K3_TARGET:
+            path = artifact / library.path
+            with path.open("rb") as handle:
+                if path.name != LIBRARY_NAME or not is_riscv_elf(handle.read(64)):
+                    raise ArtifactError("SpacemiT K3 requires an ELF64 RISC-V shared library.")
         if manifest["target"] == TARGET:
             if library.path != RUNNER_NAME:
                 raise ArtifactError("ESP32-P4 artifact is missing its bFLT runner.")
@@ -72,7 +80,7 @@ class CppCodegenBackend:
         ):
             raise ArtifactError("Artifact Q8_0 schedule requires the Triton codegen backend.")
 
-        if manifest["target"] == TARGET:
+        if manifest["target"] in {TARGET, K3_TARGET}:
             self._verify_runner_layout(manifest["codegen"], module)
 
     @staticmethod
@@ -84,9 +92,15 @@ class CppCodegenBackend:
             config = CppCodegenConfig.from_data(codegen["cpp_codegen_config"])
             expected = describe_cpp_package(module, config=config)["native_runner"]
         except (CodegenError, KeyError, TypeError, ValueError) as error:
-            raise ArtifactError(f"Invalid ESP32-P4 runner layout: {error}") from error
-        if expected != codegen.get("native_runner"):
-            raise ArtifactError("ESP32-P4 runner layout differs from the verified IR buffer plan.")
+            raise ArtifactError(f"Invalid native runner layout: {error}") from error
+        actual = codegen.get("native_runner")
+        if (isinstance(actual, dict) and actual.get("schema") == RUNNER_SCHEMA_V1
+                and expected.get("schema") == RUNNER_SCHEMA):
+            expected = {key: value for key, value in expected.items()
+                        if key not in {"compact_readonly", "unused_readonly"}}
+            expected["schema"] = RUNNER_SCHEMA_V1
+        if expected != actual:
+            raise ArtifactError("Native runner layout differs from the verified IR buffer plan.")
 
     def validate_refresh(self, manifest):
         raise ArtifactError("Codegen refresh requires a current executable Triton artifact.")

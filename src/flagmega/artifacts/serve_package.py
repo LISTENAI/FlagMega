@@ -310,6 +310,20 @@ def materialize_dense_rdata(
     if digest_kind != SOURCE_LAYOUT_DIGEST:
         src_image = resolve_artifact_path(src_assets, str(index["image"]))
         start = chip * segment_nbytes
+        if start == 0 and src_image.stat().st_size == segment_nbytes:
+            _link_or_copy(src_image, dst_rdata_path)
+            known_sha = index.get("sha256")
+            digest = (
+                known_sha
+                if isinstance(known_sha, str) and len(known_sha) == 64
+                else hash_file(dst_rdata_path)
+            )
+            return {
+                "dense_image": "assets/rdata.bin",
+                "segment_nbytes": segment_nbytes,
+                "nbytes": segment_nbytes,
+                "sha256": digest,
+            }
         hasher = hashlib.sha256()
         with src_image.open("rb") as reader, dst_rdata_path.open("wb") as writer:
             reader.seek(start)
@@ -516,6 +530,14 @@ def _strip_codegen_for_serve(
         "device_window_storage",
         "distributed_device_dptr",
         "triton_readonly_device_layout",
+        "library",
+        "library_sha256",
+        "launch_admission",
+        "launch_abi_version",
+        "block_threads",
+        "warp_size",
+        "signature_arguments",
+        "native_runtime_dimensions",
     ):
         if opt_key in codegen:
             result[opt_key] = codegen[opt_key]
@@ -528,10 +550,22 @@ def _strip_codegen_for_serve(
     return result
 
 
+def _is_riscv_elf_header(header: bytes) -> bool:
+    elf_type = int.from_bytes(header[16:18], "little")
+    return (
+        len(header) >= 64
+        and header[:7] == b"\x7fELF\x02\x01\x01"
+        and int.from_bytes(header[18:20], "little") == 243
+        and elf_type == 3
+    )
+
+
 def _copy_binary_assets(
     src_root: Path,
     dst_root: Path,
     manifest: Mapping[str, Any],
+    *,
+    multi_bucket_package: Any | None = None,
 ) -> dict[str, dict[str, Any]]:
     files: dict[str, dict[str, Any]] = {}
 
@@ -562,7 +596,23 @@ def _copy_binary_assets(
             if isinstance(source, Mapping) and isinstance(source.get("path"), str):
                 record_copied(source["path"], source.get("sha256"))
 
-    # Precompiled cubin bundle (mandatory for serve-only binary artifacts)
+    if str(manifest.get("codegen_backend") or "triton") == "cpp":
+        if multi_bucket_package is not None:
+            for bucket in multi_bucket_package.buckets:
+                codegen = bucket.manifest.get("codegen") or {}
+                lib = codegen.get("library")
+                if not isinstance(lib, str) or not lib:
+                    raise ArtifactError(f"C++ bucket {bucket.spec.id!r} codegen descriptor names no built library.")
+                record_copied(lib, codegen.get("library_sha256"))
+        else:
+            codegen = manifest.get("codegen") or {}
+            lib = codegen.get("library")
+            if not isinstance(lib, str) or not lib:
+                raise ArtifactError("C++ artifact codegen descriptor names no built library.")
+            record_copied(lib, codegen.get("library_sha256"))
+        return files
+
+    # Precompiled cubin bundle (mandatory for Triton serve-only binary artifacts)
     cubins_dir = src_root / "assets" / "cubins"
     cubin_manifest_path = cubins_dir / "manifest.json"
     cubin_blob_path = cubins_dir / "kernels.bin"
@@ -601,7 +651,9 @@ def write_serve_artifact(
         shutil.rmtree(dst_root)
     dst_root.mkdir(parents=True, exist_ok=True)
 
-    files = _copy_binary_assets(src_root, dst_root, source_manifest)
+    files = _copy_binary_assets(
+        src_root, dst_root, source_manifest, multi_bucket_package=multi_bucket_package,
+    )
 
     # Materialize single flat dense assets/rdata.bin (baking in all assets/sources/!).
     shared_readonly = source_manifest.get("shared_readonly") or source_manifest.get("rdata")
@@ -707,12 +759,14 @@ def _verify_serve_files(
     root: Path,
     files: Mapping[str, Any],
     *,
+    require_cubins: bool = True,
     verify_payloads: bool,
     trust_verified: bool,
 ) -> None:
-    for required in ("assets/cubins/manifest.json", "assets/cubins/kernels.bin"):
-        if required not in files:
-            raise ArtifactError(f"Serve artifact is missing required precompiled cubin file {required!r}.")
+    if require_cubins:
+        for required in ("assets/cubins/manifest.json", "assets/cubins/kernels.bin"):
+            if required not in files:
+                raise ArtifactError(f"Serve artifact is missing required precompiled cubin file {required!r}.")
     for rel_path, desc in files.items():
         if not isinstance(desc, Mapping):
             raise ArtifactError(f"Malformed file entry {rel_path!r} in serve artifact manifest.")
@@ -728,9 +782,27 @@ def _verify_serve_files(
                 raise ArtifactError(f"SHA-256 digest mismatch for serve artifact file {rel_path!r}.")
 
 
+def _verify_serve_cpp_libraries(root: Path, manifest: Mapping[str, Any], files: Mapping[str, Any]) -> None:
+    entries = manifest.get("buckets", (manifest,))
+    target = str(manifest.get("target") or "")
+    for entry in entries:
+        codegen = entry.get("codegen") or {}
+        lib = codegen.get("library")
+        if not isinstance(lib, str) or lib not in files:
+            raise ArtifactError(f"Serve C++ artifact is missing verified library entry {lib!r}.")
+        expected_sha = str(codegen.get("library_sha256") or "")
+        if expected_sha and expected_sha != str(files[lib].get("sha256") or ""):
+            raise ArtifactError(f"Serve C++ artifact library digest mismatch for {lib!r}.")
+        if target == "spacemit-k3":
+            lib_path = resolve_artifact_path(root, lib)
+            with lib_path.open("rb") as handle:
+                if lib_path.name != "libflagmega_generated.so" or not _is_riscv_elf_header(handle.read(64)):
+                    raise ArtifactError("SpacemiT K3 serve artifact requires an ELF64 RISC-V shared library.")
+
+
 def _build_serve_buckets(
     manifest: Mapping[str, Any],
-    cubin_buckets: Mapping[str, Any],
+    cubin_buckets: Mapping[str, Any] | None,
 ) -> tuple[ServeIRModuleProxy, Any]:
     from flagmega.artifacts.reader import VerifiedBucket, VerifiedMultiBucketPackage
 
@@ -743,7 +815,7 @@ def _build_serve_buckets(
     for b_data in manifest["buckets"]:
         bid = str(b_data["id"])
         b_hash = str(b_data["semantic_hash"])
-        if b_hash not in cubin_buckets:
+        if cubin_buckets is not None and b_hash not in cubin_buckets:
             raise ArtifactError(f"Serve artifact cubin bundle does not cover bucket {bid!r}.")
         ir_proxy = ServeIRModuleProxy(b_data["serve_ir"], b_data["serve_plan"])
         spec = specs_by_id.get(bid)
@@ -785,23 +857,30 @@ def verify_serve_artifact(
     files = manifest.get("files")
     if not isinstance(files, Mapping) or not files:
         raise ArtifactError("Serve artifact manifest is missing its verified files table.")
-    _verify_serve_files(root, files, verify_payloads=verify_payloads, trust_verified=trust_verified)
+    is_cpp = str(manifest.get("codegen_backend") or "triton") == "cpp"
+    _verify_serve_files(
+        root, files, require_cubins=not is_cpp, verify_payloads=verify_payloads, trust_verified=trust_verified,
+    )
 
-    cubin_manifest = json.loads((root / "assets" / "cubins" / "manifest.json").read_text(encoding="utf-8"))
-    if not cubin_manifest.get("direct_launch"):
-        raise ArtifactError("Serve artifact cubin bundle must enable direct_launch.")
-    if str(cubin_manifest.get("artifact_semantic_hash") or "") != str(manifest.get("artifact_semantic_hash") or ""):
-        raise ArtifactError("Serve artifact cubin manifest semantic hash does not match artifact.json.")
-    if str(cubin_manifest.get("blob_sha256") or "") != str(files["assets/cubins/kernels.bin"]["sha256"]):
-        raise ArtifactError("Serve artifact cubin blob SHA-256 differs between manifests.")
-    cubin_buckets = cubin_manifest.get("buckets") or {}
+    cubin_buckets: Mapping[str, Any] | None = None
+    if is_cpp:
+        _verify_serve_cpp_libraries(root, manifest, files)
+    else:
+        cubin_manifest = json.loads((root / "assets" / "cubins" / "manifest.json").read_text(encoding="utf-8"))
+        if not cubin_manifest.get("direct_launch"):
+            raise ArtifactError("Serve artifact cubin bundle must enable direct_launch.")
+        if str(cubin_manifest.get("artifact_semantic_hash") or "") != str(manifest.get("artifact_semantic_hash") or ""):
+            raise ArtifactError("Serve artifact cubin manifest semantic hash does not match artifact.json.")
+        if str(cubin_manifest.get("blob_sha256") or "") != str(files["assets/cubins/kernels.bin"]["sha256"]):
+            raise ArtifactError("Serve artifact cubin blob SHA-256 differs between manifests.")
+        cubin_buckets = cubin_manifest.get("buckets") or {}
 
     if "buckets" in manifest:
         anchor_module, package = _build_serve_buckets(manifest, cubin_buckets)
         return dict(manifest), anchor_module, package
 
     b_hash = str(manifest.get("semantic_hash") or "")
-    if b_hash not in cubin_buckets:
+    if cubin_buckets is not None and b_hash not in cubin_buckets:
         raise ArtifactError("Serve artifact cubin bundle does not cover the single-bucket module.")
     return dict(manifest), ServeIRModuleProxy(manifest["serve_ir"], manifest["serve_plan"]), None
 

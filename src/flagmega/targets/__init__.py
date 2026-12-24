@@ -13,6 +13,9 @@ from flagmega.targets.core.base import (
 )
 
 _EXPORT_MODULES = {
+    "SpacemitK3Target": "flagmega.targets.spacemit.k3.target",
+    "SpacemitK3Machine": "flagmega.targets.spacemit.k3.machine",
+    "SpacemitK3Capability": "flagmega.targets.spacemit.k3.capability",
     "EspressifEsp32p4Capability": "flagmega.targets.espressif.esp32p4.capability",
     "EspressifEsp32p4Machine": "flagmega.targets.espressif.esp32p4.machine",
     "EspressifEsp32p4Target": "flagmega.targets.espressif.esp32p4.target",
@@ -58,6 +61,7 @@ _EXPORT_MODULES = {
 }
 
 _BUILTIN_TARGETS = (
+    "SpacemitK3Target",
     "EspressifEsp32p4Target",
     "NvidiaSm90Target",
     "NvidiaSm120Target",
@@ -92,6 +96,9 @@ def __getattr__(name):
 
 
 __all__ = [
+    "SpacemitK3Target",
+    "SpacemitK3Machine",
+    "SpacemitK3Capability",
     "EspressifEsp32p4Capability",
     "EspressifEsp32p4Machine",
     "EspressifEsp32p4Target",

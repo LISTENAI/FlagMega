@@ -6,6 +6,10 @@ from functools import lru_cache
 from pathlib import Path
 
 from flagmega.errors import ArtifactError
+from flagmega.runtime.backends.cpp.platforms.spacemit.k3.runtime import (
+    SpacemitK3CallGraphRuntime,
+    create_spacemit_k3_runtime,
+)
 from flagmega.runtime.backends.cpp.runtime import CppCallGraphRuntime, create_cpp_tir_runtime
 from flagmega.runtime.backends.triton.runtime import TritonCallGraphRuntime, create_triton_tir_runtime
 from flagmega.runtime.core.loader import load_with_registry
@@ -35,6 +39,10 @@ class RuntimeHost:
                                    configure_host=True, python_source=False)
             host.packages.register("multi_bucket.tir_call_graph_cpp/v1", pattern, CppCallGraphRuntime,
                                    configure_host=True, python_source=False)
+        host.packages.register("tir_call_graph_cpp/v1", "spacemit-*", create_spacemit_k3_runtime,
+                               configure_host=True, python_source=False)
+        host.packages.register("multi_bucket.tir_call_graph_cpp/v1", "spacemit-*", SpacemitK3CallGraphRuntime,
+                               configure_host=True, python_source=False)
         return host
 
     def register_hal(self, hal: DeviceHal) -> None:

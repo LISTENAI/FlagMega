@@ -146,7 +146,7 @@ def write_artifact(
         emit_executable or checkpoint is not None or backend.name != "triton" or module.stage != "bufferized_tir"
     ):
         raise ArtifactError("Source-only emission requires bufferized Triton IR and no executable or checkpoint.")
-    if checkpoint is not None and module.stage != "bufferized_tir":
+    if checkpoint is not None and plan is None:
         raise ArtifactError("Readonly data can only be packed from bufferized_tir.")
     if emit_executable and plan is not None and plan.rdata_bytes and checkpoint is None:
         raise ArtifactError(
@@ -230,7 +230,7 @@ def write_artifact(
         "metadata": _to_data(module.metadata),
         "rdata": None if rdata is None else {
             "index": "assets/rdata.index.json",
-            "image": "assets/rdata.bin",
+            "image": None if rdata["image"] is None else "assets/rdata.bin",
             "nbytes": rdata["nbytes"],
             "sha256": rdata["sha256"],
             "digest_kind": rdata.get("digest_kind", "sha256"),
@@ -251,6 +251,8 @@ def write_artifact(
 def _readonly_sections(destination, rdata):
     yield record_section(destination, destination / "assets" / "rdata.index.json",
                          name="rdata.index", kind="rdata.index/v1")
+    if rdata["image"] is None:
+        return
     yield record_section(
         destination, destination / "assets" / "rdata.bin", name="rdata.image",
         kind=_image_kind(rdata.get("digest_kind")), known_sha256=rdata["sha256"], known_nbytes=rdata["nbytes"],
@@ -289,9 +291,14 @@ def write_multi_bucket_artifact(
 
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    descriptors = [
-        _write_bucket_package(destination, bucket, backend, target, options) for bucket in result.buckets
-    ]
+    def write_bucket(bucket):
+        return _write_bucket_package(destination, bucket, backend, target, options)
+
+    if len(result.buckets) > 1 and os.getenv("FLAGMEGA_PARALLEL_BUCKET_BUILD") == "1":
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="flagmega-bucket") as workers:
+            descriptors = list(workers.map(write_bucket, result.buckets))
+    else:
+        descriptors = [write_bucket(bucket) for bucket in result.buckets]
     anchor_descriptor = next(item for item in descriptors if item["id"] == anchor.spec.id)
     declaration = result.declaration
     declared = declaration is not None and declaration["schema"] == DECLARATION_SCHEMA_V2 and declaration["enable"]
@@ -312,7 +319,8 @@ def write_multi_bucket_artifact(
         index = pack_rdata(anchor.module, checkpoint, destination / "assets", cache_dir=rdata_cache_dir)
         sections.extend(_readonly_sections(destination, index))
         shared.update({
-            "index": "assets/rdata.index.json", "image": "assets/rdata.bin", "nbytes": index["nbytes"],
+            "index": "assets/rdata.index.json", "image": None if index["image"] is None else "assets/rdata.bin",
+            "nbytes": index["nbytes"],
             "sha256": index["sha256"], "digest_kind": index.get("digest_kind", "sha256"),
         })
     bank = verify_buffer_plan(anchor.module).expert_bank

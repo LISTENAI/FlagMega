@@ -8,7 +8,12 @@ from dataclasses import replace
 
 from flagmega.evaluator.providers.tensor_helpers import scaled_projection
 from flagmega.ir.core.model import Node
-from flagmega.ir.formats.block_scaled import block_scaled_linear, ggml_q8_1_dequantize
+from flagmega.ir.formats.block_scaled import (
+    Q8_1_RNE_HP,
+    block_scaled_linear,
+    ggml_q8_1_dequantize,
+    ggml_q8_1_hp_dequantize,
+)
 from flagmega.ir.formats.quantized import block_elements, native_linear
 from flagmega.ir.ops.math.matmul import MatMul
 from flagmega.ir.ops.nn.moe.sparse_experts_combine import evaluate_combine
@@ -44,33 +49,53 @@ def evaluate_partitioned_sparse_experts_down(cls, node, arguments, context):
 def evaluate_routed_bank_down(cls, node, arguments, context):
     value, ids, bank, scores = arguments
     torch = context.torch
-    selected = bank.index_select(0, ids.reshape(-1).long())
     encoding = node.attrs["weight_encoding"]
     block = block_elements(encoding)
     mode = node.attrs["activation_quantization"]
     scale = value.new_ones((bank.shape[1], value.shape[1] // block))
-    result = None
-    for activation, weight, score in zip(value.split(1), selected, scores[0], strict=True):
-        down = block_scaled_linear(
-            activation, weight, scale, block_n=1, block_k=block, output_dtype=torch.float32,
-            weight_encoding=encoding, activation_quantization="dynamic_fp8" if mode == "none" else mode,
-        )
-        weighted = down * score
-        result = weighted if result is None else result + weighted
-    return result
+    result = []
+    for activations, route_ids, route_scores in zip(
+        value.reshape(*ids.shape, -1), ids, scores, strict=True,
+    ):
+        total = None
+        for activation, expert, score in zip(activations, route_ids, route_scores, strict=True):
+            down = block_scaled_linear(
+                activation.unsqueeze(0), bank[int(expert)], scale, block_n=1, block_k=block,
+                output_dtype=torch.float32, weight_encoding=encoding, activation_quantization=mode,
+            )
+            weighted = down * score
+            total = weighted if total is None else total + weighted
+        result.append(total)
+    return torch.cat(result, dim=0)
 
 
 def evaluate_routed_bank_gate_up(cls, node, arguments, context):
     value, ids, gate, up = arguments
     torch = context.torch
-    if node.attrs["activation_quantization"] == "ggml_q8_1_fp32":
-        value = ggml_q8_1_dequantize(value, fp32=True)
+    mode = node.attrs["activation_quantization"]
+    if mode in ("ggml_q8_1_fp32", "ggml_q8_1"):
+        value = ggml_q8_1_dequantize(value, fp32=mode == "ggml_q8_1_fp32")
+    elif mode == Q8_1_RNE_HP:
+        value = ggml_q8_1_hp_dequantize(value)
     encoding = node.attrs["weight_encoding"]
-    chosen = ids.reshape(-1).long()
     rows = gate.shape[1]
-    gate, up = (native_linear(value, bank.index_select(0, chosen).flatten(0, 1), encoding).reshape(-1, rows)
-                for bank in (gate, up))
-    return torch.nn.functional.silu(gate) * up
+    def project(activation, weight):
+        if mode != "ggml_q8_1_ds4":
+            return native_linear(activation, weight, encoding)
+        block = block_elements(encoding)
+        scale = activation.new_ones((weight.shape[0], activation.shape[1] // block))
+        return block_scaled_linear(activation, weight, scale, block_n=1, block_k=block,
+                                   weight_encoding=encoding, activation_quantization=mode)
+
+    output = []
+    for activation, route_ids in zip(value.split(1), ids, strict=True):
+        chosen = route_ids.long()
+        gate_values, up_values = (
+            project(activation, bank.index_select(0, chosen).flatten(0, 1)).reshape(-1, rows)
+            for bank in (gate, up)
+        )
+        output.append(torch.nn.functional.silu(gate_values) * up_values)
+    return torch.cat(output, dim=0)
 
 
 def evaluate_router_staged_top_k(cls, node, arguments, context):

@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from flagmega.abi.native.config import validate_cpp_max_registers as validate_cpp_max_registers
+from flagmega.codegen.cpp.platforms.spacemit.k3.package import TARGET as K3_TARGET
 from flagmega.errors import CodegenError
 
 FTT_INCLUDE_DIR = Path(__file__).parent / "ftt" / "include"
@@ -155,6 +156,11 @@ def build_cpp_package(
 
         provenance = {} if build_provenance is None else build_provenance
         return build_runner(source_path, output_path, FTT_INCLUDE_DIR, provenance)
+    if target == K3_TARGET:
+        from flagmega.codegen.cpp.platforms.spacemit.k3.build import build_library
+
+        provenance = {} if build_provenance is None else build_provenance
+        return build_library(source_path, output_path, FTT_INCLUDE_DIR, provenance)
     toolchain = resolve_toolchain(target)
     command = toolchain.command(
         source_path, output_path, max_registers_per_thread=max_registers_per_thread)

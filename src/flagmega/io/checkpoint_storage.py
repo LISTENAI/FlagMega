@@ -583,20 +583,6 @@ class GgufStorage:
         self.path = Path(path).resolve()
         if not self.path.is_file() or self.path.suffix.lower() != ".gguf":
             raise ImporterError(f"GGUF checkpoint must be an existing .gguf file: {self.path}")
-        try:
-            from gguf import GGUFEndian, GGUFReader
-        except ImportError as error:
-            raise ImporterError("GGUF checkpoints require the optional 'gguf' package; "
-                                "install it with `python -m pip install gguf`.") from error
-        def read(file):
-            try:
-                reader = GGUFReader(file)
-            except Exception as error:
-                raise ImporterError(f"Failed to read GGUF checkpoint {file}: {error}") from error
-            if reader.endianess != GGUFEndian.LITTLE:
-                raise ImporterError(f"Native GGUF kernels require a little-endian checkpoint: {file}.")
-            return reader
-
         match = self._SPLIT_NAME.fullmatch(self.path.name)
         if match:
             stem, ordinal, count = match.groups()
@@ -607,7 +593,7 @@ class GgufStorage:
             self.path = files[0]
         else:
             stem, files = self.path.stem, (self.path,)
-        self._reader = read(self.path)
+        self._reader = self._read_shard(self.path)
         self._readers = {self.path: self._reader}
         self._source_digests: dict[Path, tuple[FileIdentity, str]] = {}
         self._raw = {}
@@ -624,7 +610,7 @@ class GgufStorage:
         if self._metadata("split.count", 1) != len(files):
             raise ImporterError(f"GGUF split.count does not match the shard filenames: {self.path}.")
         for index, file in enumerate(files):
-            reader = self._reader if index == 0 else read(file)
+            reader = self._reader if index == 0 else self._read_shard(file)
             self._readers[file] = reader
             if match and (self._reader_metadata(reader, "split.no") != index
                           or self._reader_metadata(reader, "split.count") != len(files)):
@@ -634,7 +620,7 @@ class GgufStorage:
         count = self._metadata("split.tensors.count")
         sidecar = self._ple_sidecar(arch, stem)
         if sidecar is not None:
-            reader = read(sidecar)
+            reader = self._read_shard(sidecar)
             if [tensor.name for tensor in reader.tensors] != ["per_layer_token_embd.weight"]:
                 raise ImporterError(f"Qwen4 PLE sidecar must contain only the token embedding table: {sidecar}.")
             self._readers[sidecar] = reader
@@ -644,6 +630,24 @@ class GgufStorage:
             raise ImporterError(f"GGUF split tensor count is {backbone_count}, expected {count}: {self.path}.")
         if not self._raw:
             raise ImporterError(f"GGUF checkpoint {self.path} contains no tensors.")
+        self._initialize_tensor_views(arch)
+
+    @staticmethod
+    def _read_shard(file):
+        try:
+            from gguf import GGUFEndian, GGUFReader
+        except ImportError as error:
+            raise ImporterError("GGUF checkpoints require the optional 'gguf' package; "
+                                "install it with `python -m pip install gguf`.") from error
+        try:
+            reader = GGUFReader(file)
+        except Exception as error:
+            raise ImporterError(f"Failed to read GGUF checkpoint {file}: {error}") from error
+        if reader.endianess != GGUFEndian.LITTLE:
+            raise ImporterError(f"Native GGUF kernels require a little-endian checkpoint: {file}.")
+        return reader
+
+    def _initialize_tensor_views(self, arch):
         self._aliases: dict[str, str] = {}
         self._row_slices: dict[str, slice] = {}
         self._virtual_scales: dict[str, str] = {}
@@ -761,7 +765,7 @@ class GgufStorage:
         # gguf stores dimensions in reverse order.  Scalar tensors are the
         # only values currently materialized by the compiler-side loader.
         import numpy as np
-        values = np.asarray(tensor.data)
+        values = np.asarray(self._tensor_data(self._aliases.get(key, key)))
         if key in self._row_slices:
             values = values[self._row_slices[key]]
         if str(tensor.tensor_type.name) == "BF16":
@@ -781,6 +785,9 @@ class GgufStorage:
             "int64": torch.int64,
         }[info.dtype_name]
         return result.to(device=device, dtype=dtype)
+
+    def _tensor_data(self, raw_key):
+        return self._raw[raw_key].data
 
     def _transform_loaded_values(self, key, values):
         return values

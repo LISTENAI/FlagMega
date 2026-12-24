@@ -624,6 +624,28 @@ def _render_series(data, rows, plot_width, compact, parts, line, text):
     return height
 
 
+def _bar_color(index):
+    return STATUS_COLORS["measured"] if index == 0 else COLORS[("simt", "store", "transfer", "sync")[index % 4]]
+
+
+def _render_bar_legend(frameworks, text, rect):
+    x, y = LEFT, 92
+    row_height = 20
+    max_chars = (WIDTH - RIGHT - LEFT - 36) // 7
+    for index, framework in enumerate(frameworks):
+        lines = textwrap.wrap(framework, width=max_chars)
+        width = 36 + 7 * max(map(len, lines))
+        if x > LEFT and x + width > WIDTH - RIGHT:
+            x, y = LEFT, y + row_height
+            row_height = 20
+        rect(x, y, 12, 12, _bar_color(index))
+        for offset, label in enumerate(lines):
+            text(x + 18, y + 10 + 15 * offset, label, 12)
+        x += width
+        row_height = max(row_height, 20 + 15 * (len(lines) - 1))
+    return y + row_height
+
+
 def _render_grouped_bars(data, rows, plot_width, line, text, rect):
     scenarios = data["scenarios"]
     frameworks = data["frameworks"]
@@ -632,24 +654,20 @@ def _render_grouped_bars(data, rows, plot_width, line, text, rect):
     require(values, "grouped bars need at least one measured value")
     maximum = max(row.get("high", row["value"]) for row in rows if row.get("value") is not None) or 1
     has_unavailable = any(row.get("value") is None for row in rows)
-    height, bottom, top = (490 if has_unavailable else 470), 360, 140
+    legend_bottom = _render_bar_legend(frameworks, text, rect)
+    axis_label_y = legend_bottom + 14
+    top = legend_bottom + 46
+    bottom = top + 220
+    height = bottom + (130 if has_unavailable else 110)
     def y(value):
         return bottom - value / maximum * (bottom - top)
-    text(LEFT, 108, f"{data['metric']} ({data['unit']})")
+    text(LEFT, axis_label_y, f"{data['metric']} ({data['unit']})")
     for tick in range(5):
         value = maximum * tick / 4
         line(LEFT, y(value), WIDTH - RIGHT, y(value))
         text(LEFT - 12, y(value) + 4, f'{value:.4g}', anchor='end')
     group_width = plot_width / len(scenarios)
     bar_width = min(64, group_width / (len(frameworks) + 1))
-    legend_x = LEFT
-    for index, framework in enumerate(frameworks):
-        color = (
-            STATUS_COLORS["measured"] if index == 0 else COLORS[("simt", "store", "transfer", "sync")[index % 4]]
-        )
-        rect(legend_x, 86, 12, 12, color)
-        text(legend_x + 18, 96, framework, 12)
-        legend_x += 30 + 7 * len(framework)
     for group_index, scenario in enumerate(scenarios):
         center = LEFT + group_width * (group_index + .5)
         text(center, bottom + 24, scenario, 12, anchor='middle')
@@ -664,23 +682,21 @@ def _render_grouped_bars(data, rows, plot_width, line, text, rect):
                      title=f'{scenario} / {framework}: unavailable — {row["reason"]}')
                 text(bx + bar_width * .4, bottom + 44, 'unavailable', 10, '#64748b', anchor='middle')
                 continue
-            color = (
-                STATUS_COLORS["measured"]
-                if index == 0
-                else COLORS[("simt", "store", "transfer", "sync")[index % 4]]
-            )
             rect(
                 bx,
                 y(row["value"]),
                 bar_width * 0.8,
                 bottom - y(row["value"]),
-                color,
+                _bar_color(index),
                 title=f"{scenario} / {framework}: {row['value']} {data['unit']} ({row['status']})",
             )
             if "low" in row:
                 line(bx, y(row["low"]), bx + bar_width * 0.8, y(row["low"]), "#0f172a", 2)
                 line(bx, y(row["high"]), bx + bar_width * 0.8, y(row["high"]), "#0f172a", 2)
-            text(bx + bar_width * 0.4, y(row["value"]) - 6, f"{row['value']:.4g}", 11, anchor="middle")
+            label = f"{row['value']:.4g}"
+            font_size = min(11, int((bar_width - 4) / (.65 * len(label))))
+            if font_size >= 8:
+                text(bx + bar_width * 0.4, y(row["value"]) - 6, label, font_size, anchor="middle")
     text((LEFT + WIDTH - RIGHT) / 2, bottom + (64 if has_unavailable else 48), data["x_axis"], anchor="middle")
     text(
         24,

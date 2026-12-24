@@ -69,7 +69,7 @@ def _ple_source_table(checkpoint, config, model_prefix, layer):
 
 
 def build_ple_host_staging_metadata(
-    checkpoint, config, model_prefix: str, ple_layer_ids: Sequence[int], *, token_embedding=None,
+    checkpoint, config, model_prefix: str, ple_layer_ids: Sequence[int], *, token_embedding=None, batched=False,
 ) -> dict[str, object]:
     """Describe checkpoint-backed rows in the same order as the decode ABI."""
     tables, scales = zip(*(
@@ -89,15 +89,34 @@ def build_ple_host_staging_metadata(
             sources.append({"path": path})
         return {"source": indices[path], "offset": span.offset, "nbytes": span.nbytes}
 
-    for table, table_scales in zip(metadata["tables"], scales, strict=True):
+    for layer, table, table_scales in zip(ple_layer_ids, metadata["tables"], scales, strict=True):
+        if checkpoint.config.get("gguf"):
+            key = f"{model_prefix}layers.{layer - 1}.ple.ple_embedding.weight"
+            table["ggml_type"] = checkpoint.tensor_info(key).quant_type
+            if batched:
+                table.update(host_dtype="float32", host_shape=[1, config.ple_embed_dim], encoding="gguf")
         if table_scales:
             table["source_dtype"] = "float8_e4m3fn"
             for shard, (span, per_row) in zip(table["shards"], table_scales, strict=True):
                 shard["weight_scale"] = {**span_record(span), "per_row": per_row}
     if token_embedding is not None:
         width = config.hidden_size
-        span = tensor_range(checkpoint, token_embedding["key"], "bfloat16", (config.vocab_size, width))
+        key = token_embedding["key"]
+        native = checkpoint.config.get("gguf")
+        extra = {}
+        if native:
+            span = checkpoint.tensor_byte_range(key)
+            info = checkpoint.tensor_info(key)
+            row_bytes = width // 32 * 34
+            if (info.quant_type != "Q8_0" or info.shape != (config.vocab_size, width) or width % 32
+                    or span is None or span.nbytes != config.vocab_size * row_bytes):
+                raise ImporterError("Host GGUF token embedding requires contiguous Q8_0 rows.")
+            extra = {"encoding": "q8_0", "ggml_type": "Q8_0", "block_size": 32,
+                     "row_bytes": row_bytes, "host_dtype": "float32"}
+        else:
+            span = tensor_range(checkpoint, key, "bfloat16", (config.vocab_size, width))
         metadata["token_embedding"] = {
+            **extra,
             **span_record(span), "padding_idx": config.padding_idx, "host_shape": [1, width],
             "rows_parameter_index": 4 + 2 * len(tables),
         }

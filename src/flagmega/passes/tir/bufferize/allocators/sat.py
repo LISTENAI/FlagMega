@@ -9,10 +9,18 @@ from heapq import heappop, heappush
 from math import isfinite
 from time import perf_counter
 
-from ortools.sat.python import cp_model
-
 from flagmega.errors import IRVerificationError
 from flagmega.ir.bufferization import MemorySpace
+
+
+def _load_cp_model():
+    try:
+        from ortools.sat.python import cp_model
+    except ModuleNotFoundError as error:
+        raise IRVerificationError(
+            "FlagMega SAT buffer allocation requires OR-Tools CP-SAT; install ortools==9.10.4067."
+        ) from error
+    return cp_model
 from flagmega.passes.tir.bufferize.allocation import (
     AllocationObjective,
     AllocationResult,
@@ -202,6 +210,7 @@ class SATBufferAllocator:
                 tuple((value.id, witness[value.id]) for value in lifetimes),
                 memory_space.allocation_bytes(lower_bound), "OPTIMAL", (), tuple(objectives)))
 
+        cp_model = _load_cp_model()
         model = cp_model.CpModel()
         pool_end = model.new_int_var(lower_bound, upper_bound, "pool_end")
         variables = {}
@@ -341,6 +350,7 @@ class SATBufferAllocator:
             model.minimize(sum(overlap_vars))
             bound = None
             if perf_counter() < deadline:
+                cp_model = _load_cp_model()
                 solver = self._solver(deadline)
                 status = solver.solve(model)
                 reuse_status = solver.status_name(status)
@@ -392,7 +402,7 @@ class SATBufferAllocator:
     def _solver_for_duration(self, remaining):
         if remaining <= 0:
             raise IRVerificationError("SAT allocation budget exhausted before a feasible solution was available.")
-        solver = cp_model.CpSolver()
+        solver = _load_cp_model().CpSolver()
         solver.parameters.max_time_in_seconds = remaining
         solver.parameters.num_search_workers = 1
         solver.parameters.random_seed = 0
@@ -400,6 +410,7 @@ class SATBufferAllocator:
 
     @staticmethod
     def _require_solution(status, solver, memory_space):
+        cp_model = _load_cp_model()
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             raise IRVerificationError(
                 f"SAT allocation for memory space {memory_space.name!r} failed with "

@@ -29,7 +29,10 @@ from flagmega.artifacts.source_verification import (
     verified_source_digest,
 )
 from flagmega.errors import ArtifactError
-from flagmega.io.checkpoint_storage import CheckpointStorage, TensorByteRange
+from flagmega.io.checkpoint_storage import (
+    CheckpointStorage,
+    TensorByteRange,
+)
 from flagmega.io.file_integrity import (
     _FICLONE as _FICLONE,
 )
@@ -69,7 +72,8 @@ RDATA_INDEX_SCHEMA_V2 = "flagmega.rdata-index/v2"
 # v1 lacks ``segment_sha256``.  Such an image can only be verified whole.
 RDATA_INDEX_SCHEMA_V1 = "flagmega.rdata-index/v1"
 _SUPPORTED_RDATA_INDEX_SCHEMAS = frozenset(
-    {SOURCE_LAYOUT_SCHEMA, RDATA_INDEX_SCHEMA, RDATA_INDEX_SCHEMA_V3, RDATA_INDEX_SCHEMA_V2, RDATA_INDEX_SCHEMA_V1}
+    {SOURCE_LAYOUT_SCHEMA, RDATA_INDEX_SCHEMA, RDATA_INDEX_SCHEMA_V3,
+     RDATA_INDEX_SCHEMA_V2, RDATA_INDEX_SCHEMA_V1}
 )
 RDATA_SEGMENT_DIGEST_KIND = "sha256-segments/v1"
 RDATA_CHUNK_DIGEST_KIND = "sha256-chunks/v1"
@@ -578,7 +582,14 @@ class _MaterializationBudget:
 
     def __init__(self, nbytes=None):
         if nbytes is None:
-            available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+            # If the host cannot report available pages, reserve one recipe
+            # at a time until a platform memory limit is available.
+            available = 0
+            for key in ("SC_AVPHYS_PAGES", "SC_PHYS_PAGES"):
+                with suppress(OSError, ValueError):
+                    available = os.sysconf(key) * os.sysconf("SC_PAGE_SIZE")
+                    if available > 0:
+                        break
             try:
                 for line in Path("/proc/meminfo").read_text().splitlines():
                     if line.startswith("MemAvailable:"):

@@ -10,6 +10,7 @@ unverified or numerically failed result never reaches a figure.
 from __future__ import annotations
 
 import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -258,6 +259,170 @@ def test_comparison_expands_per_mtp_scenarios_and_verifies_round_mean_provenance
     source.write_text(json.dumps(tampered), encoding="utf-8")
     assert cli.main(["opt", "figures", "render", "--source", str(source)]) == 40
     assert "derived throughput" in capsys.readouterr().err
+
+
+def _record_dual_phase_timings(state):
+    scenarios = (("prefill", ("pp64", "pp128", "pp256", "pp512")),
+                 ("decode", ("tg128@d64", "tg128@d128", "tg128@d256", "tg128@d512")))
+    extras = {
+        "a": "External backend A with a long build description, source revision, toolchain version and benchmark configuration",
+        "b": "External backend B with a long build description, source revision, toolchain version and benchmark configuration",
+    }
+    for kind in ("best", "sota_e2e"):
+        item = state["measurements"][kind]
+        runs = item["runs_ms"]
+        grid = {}
+        for phase, names in scenarios:
+            for idx, name in enumerate(reversed(names)):
+                times = [ms * (idx + 1) * (0.1 if phase == "prefill" else 1) for ms in runs]
+                grid[name] = {"runs_ms": times, "runs": [999.0] * len(runs)}
+        primary = "tg128@d512"
+        grid[primary] = {"runs": [1000.0 / ms for ms in runs]}
+        grid["pp512+tg128"] = {"runs_ms": runs}
+        directory = Path(state["jobs"][item["job"]]["job_file"])
+        path = directory / ("runs.json" if kind == "sota_e2e" else "timing.json")
+        doc = json.loads(path.read_text()) if path.exists() else {}
+        doc["scenarios"] = grid
+        if kind == "sota_e2e":
+            doc["all_stacks"] = {
+                "selected": {"label": "Selected alias", "software": "SOTA", "scenarios": grid},
+                "duplicate": {"label": "SOTA", "scenarios": grid},
+                **{
+                    key: {
+                        "label": label,
+                        "software": f"stack-{key}@abcdef0",
+                        "scenarios": {
+                            name: {"runs": [1000.0 / (ms * (idx + 2)) for ms in cell["runs_ms"]]}
+                            if "runs_ms" in cell else {"runs": [rate / (idx + 2) for rate in cell["runs"]]}
+                            for name, cell in grid.items()
+                        },
+                    }
+                    for idx, (key, label) in enumerate(extras.items())
+                },
+            }
+            doc["selected_stack"] = "selected"
+        path.write_text(json.dumps(doc), encoding="utf-8")
+    return dict(scenarios), list(extras.values())
+
+
+def test_dual_phase_comparisons_verify_every_framework(harness, capsys, tmp_path) -> None:
+    h = _two_loops(harness)
+    state = state_mod.load_state(h.work)
+    scenarios, extras = _record_dual_phase_timings(state)
+    collected = _collected(h)
+    assert "comparison" not in collected
+    directory = figures.figures_dir(h.work)
+    for phase, names in scenarios.items():
+        name = f"comparison-{phase}"
+        doc = collected[name]
+        assert (doc["title"], doc["metric"], doc["unit"], doc["x_axis"]) == (
+            f"{phase.title()} backend comparison", f"{phase.title()} throughput", "tokens/s", "scenario"
+        )
+        assert doc["scenarios"] == list(names)
+        assert doc["frameworks"] == ["FlagMega", "SOTA", *extras]
+        assert len(doc["rows"]) == 16
+        breakdown = json.loads((directory / "data" / f"{name}-scenarios.json").read_text())
+        assert breakdown["phase"] == phase
+        assert set(breakdown["extra_frameworks"]) == set(extras)
+        for kind in ("best", "sota_e2e"):
+            item = state["measurements"][kind]
+            entry = breakdown["measurements"][item["id"]]
+            assert entry["aggregation"] == "primary_scenario_ms"
+            assert entry["primary_scenario"] == "tg128@d512"
+            assert entry["primary_runs_ms"] == pytest.approx(item["runs_ms"])
+        source = directory / "sources" / f"{name}.json"
+        svg = ET.parse(directory / f"{name}.svg")
+        assert len(svg.findall(".//{*}rect/{*}title")) == 16
+        text_nodes = svg.findall(".//{*}text")
+        assert len({text.get("y") for text in text_nodes if text.text in doc["frameworks"]}) > 1
+        value_labels = [
+            text for text in text_nodes if text.get("text-anchor") == "middle"
+            and text.text in {f"{row['value']:.4g}" for row in doc["rows"]}
+        ]
+        assert len(value_labels) == 16
+        right_edge = 0
+        for text in sorted(value_labels, key=lambda node: float(node.get("x"))):
+            center = float(text.get("x"))
+            half_width = .65 * int(text.get("font-size")) * len(text.text) / 2
+            assert center - half_width > right_edge
+            right_edge = center + half_width
+        for index, row in enumerate(doc["rows"]):
+            item = state["measurements"]["best" if row["label"] == "FlagMega" else "sota_e2e"]
+            slowdown = (["FlagMega", "SOTA", *extras].index(row["label"]) or 1)
+            scale = len(names) - names.index(row["scenario"])
+            if phase == "prefill":
+                scale *= 0.1
+            expected = gates.summarize([1000.0 / (ms * scale * slowdown) for ms in item["runs_ms"]])
+            assert row["value"] == pytest.approx(expected)
+            tampered = json.loads(json.dumps(doc))
+            tampered["rows"][index]["value"] += 1
+            source.write_text(json.dumps(tampered), encoding="utf-8")
+            output = tmp_path / "tampered.svg"
+            assert cli.main(["opt", "figures", "render", "--source", str(source), "--output", str(output)]) == 40
+            assert "derived throughput" in capsys.readouterr().err
+            assert not output.exists()
+        tampered = json.loads(json.dumps(doc))
+        primary, extra = tampered["rows"][1:3]
+        extra["value"] = primary["value"]
+        extra["derivation"]["scenario_runs_ms"] = primary["derivation"]["scenario_runs_ms"]
+        source.write_text(json.dumps(tampered), encoding="utf-8")
+        assert cli.main(["opt", "figures", "render", "--source", str(source)]) == 40
+        assert "disagrees with pinned breakdown" in capsys.readouterr().err
+
+
+def test_publish_clean_replaces_legacy_comparison(harness, tmp_path, capsys) -> None:
+    h = _two_loops(harness)
+    state = state_mod.load_state(h.work)
+    output = tmp_path / "bundle"
+    command = ["opt", "figures", "publish", "--work-dir", str(h.work), "--output", str(output), "--clean", "--json"]
+    assert cli.main(command) == 0
+    assert (output / "comparison.svg").is_file()
+    capsys.readouterr()
+    _record_dual_phase_timings(state)
+    assert cli.main(command) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert str(output / "comparison.svg") in report["removed"]
+    assert not (output / "comparison.svg").exists()
+    assert not (output / "sources" / "comparison.json").exists()
+    for phase in ("prefill", "decode"):
+        name = f"comparison-{phase}"
+        source = output / "sources" / f"{name}.json"
+        redrawn = tmp_path / f"{name}.svg"
+        assert cli.main(["opt", "figures", "render", "--source", str(source), "--output", str(redrawn)]) == 0
+        assert redrawn.read_bytes() == (output / redrawn.name).read_bytes()
+
+
+def test_phased_breakdown_checks_single_scenario_and_primary_provenance(harness, tmp_path) -> None:
+    h = _two_loops(harness)
+    state = state_mod.load_state(h.work)
+    best = state["measurements"]["best"]
+    directory = Path(state["jobs"][best["job"]]["job_file"])
+    timing = directory / "scenarios.json"
+    timings = {
+        "short prompt": {"phase": "prefill", "runs_ms": [1.0] * len(best["runs_ms"])},
+        "generation": {"phase": "decode", "runs_ms": best["runs_ms"]},
+        "prefill+decode": {"phase": "decode", "runs_ms": best["runs_ms"]},
+    }
+    timing.write_text(json.dumps({"scenarios": timings}), encoding="utf-8")
+    collected = _collected(h)
+    assert collected["comparison-prefill"]["scenarios"] == ["short prompt"]
+    assert collected["comparison-decode"]["scenarios"] == ["generation"]
+    directory = figures.figures_dir(h.work)
+    for phase, field in (("prefill", "primary_runs_ms"), ("decode", "scenarios")):
+        breakdown_path = directory / "data" / f"comparison-{phase}-scenarios.json"
+        breakdown = json.loads(breakdown_path.read_text())
+        entry = breakdown["measurements"][best["id"]]
+        runs = entry[field] if field == "primary_runs_ms" else entry[field]["generation"]["runs_ms"]
+        runs[0] *= 2
+        with pytest.raises(FigureError, match="disagrees with measurement"):
+            figures._validate_scenario_breakdown(breakdown, {best["id"]: best}, tmp_path / "source.json")
+
+    timings["generation"]["runs_ms"] = [run * 2 for run in best["runs_ms"]]
+    timing.write_text(json.dumps({"scenarios": timings}), encoding="utf-8")
+    collected = _collected(h)
+    assert "comparison" in collected
+    assert "comparison-prefill" not in collected
+    assert "comparison-decode" not in collected
 
 
 def test_an_unverified_or_failed_result_never_reaches_a_figure(harness) -> None:

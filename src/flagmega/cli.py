@@ -578,6 +578,11 @@ def _import_from_args(args: argparse.Namespace) -> IRModule:
                    enable_shape_bucket=not args.no_shape_bucket, entry=args.entry,
                    **_read_import_buckets(args.buckets))
     if args.full_model:
+        target = getattr(args, "target", None)
+        if target is not None and getattr(get_target(target), "codegen_platform", "nvidia") not in {
+            "nvidia", "amd", "iluvatar",
+        }:
+            options["cuda_graph_decode"] = False
         return import_model(args.model, **options)
     return import_model_layer(args.model, layer=args.layer, **options)
 
@@ -651,6 +656,7 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
             and args.numerical_profile != source.metadata.get("numerical_contract", "nncase")):
         raise IRSchemaError("--numerical-profile does not match the saved IR; select the contract at import.")
     declaration = shape_bucket_declaration(source)
+    checkpoint_path = args.model if from_model else getattr(args, "checkpoint", None)
     fan_out = (args.emit_executable and args.stop_after is None and declaration is not None
                and declaration["enable"] and declaration["schema"] == DECLARATION_SCHEMA_V2
                and len(declaration["buckets"]) > 1 and "bucket" not in declaration
@@ -660,14 +666,12 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
         observer = capture.record if capture is not None else None
         multi = None
         if fan_out:
-            multi = compiler.compile_buckets(source, on_boundary=observer)
+            multi = compiler.compile_buckets(source, stop_after=args.stop_after, on_boundary=observer)
             result = multi.anchor.result
         else:
             result = compiler.compile(source, stop_after=args.stop_after, on_boundary=observer)
         if capture is not None:
             capture.check_requested()
-        checkpoint_path = (args.model if args.command == "compile" and args.model is not None else getattr(
-            args, "checkpoint", None))
         checkpoint = None if checkpoint_path is None else checkpoint_from_path(checkpoint_path)
         integrity_report = getattr(args, "checkpoint_integrity_report", None)
         if integrity_report is not None:
@@ -677,7 +681,8 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
             attach_report(integrity_report)
         # An early stop writes an editable IR artifact. Keep the original
         # checkpoint available to resume, when readonly buffers exist.
-        if args.stop_after is not None and not args.emit_executable and result.module.stage != "bufferized_tir":
+        if (args.stop_after is not None and not args.emit_executable
+                and getattr(result.module, "stage", None) != "bufferized_tir"):
             checkpoint = None
         rdata_cache_dir = _rdata_cache_dir(args, checkpoint)
         if multi is not None:
@@ -844,12 +849,18 @@ def _handle_artifact_precompile_cubins(args: argparse.Namespace) -> dict[str, An
 
 
 def _handle_artifact_export_serve(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.artifacts.reader import read_artifact_manifest
     from flagmega.serving.publish import precompile_artifact_cubins
     from flagmega.serving.serve_export import export_serve_artifact
 
     src = Path(args.path).expanduser().resolve()
+    src_manifest = read_artifact_manifest(src)
     cubin_manifest = src / "assets" / "cubins" / "manifest.json"
-    if args.precompile_cubins and not cubin_manifest.is_file():
+    if (
+        str(src_manifest.get("codegen_backend") or "triton") != "cpp"
+        and args.precompile_cubins
+        and not cubin_manifest.is_file()
+    ):
         precompile_artifact_cubins(src, device=args.device, trust_verified=bool(args.fast_load))
     result = export_serve_artifact(
         src, args.output, device=args.device, verify=True, trust_verified=bool(args.fast_load),

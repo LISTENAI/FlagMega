@@ -124,14 +124,14 @@ flagmega opt figures publish     # clean self-contained bundle in DIR/figures/ (
 flagmega opt artifact publish    # lightweight IR/TIR + generated_kernels.py in DIR/artifacts/ (no .bin weights)
 ```
 
-Rate charts plot decode throughput in tokens/s from raw `runs_ms`; kernel charts
-keep their own metric. In `DONE`, profile the final best artifact if the closing
+`flagmega opt figures collect` compares backends across scenarios. When both phases
+are recorded, it emits `comparison-prefill.svg` and `comparison-decode.svg` in tokens/s.
+In `DONE`, profile the final best artifact if the closing
 loop changed it, run `flagmega opt artifact publish`, then `flagmega opt report
 --file README.md` (which refreshes and cleans `DIR/figures/` and verifies every
 embedded `figures/*.svg` link) and `flagmega opt gate --stage done`.
 
 ## When something is wrong
-
 `flagmega opt brief` names the next action; `flagmega opt status --json` has
 the detail. Exit codes: 10 invalid task or artifact, 30 decision required from
 you, 50 artifact verification failed, 60 job or resource failure, 1 state. A

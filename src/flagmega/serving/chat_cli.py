@@ -113,7 +113,8 @@ def main(argv=None):
             output.flush()
         prefill = info.get("prefill", "compiled_token_scan").replace("_", " ")
         load_mode = " | fast-load" if args.fast_load else ""
-        print(f"FlagMega | {info['gpu']} | context {engine.capacity} | prefill: {prefill}{load_mode}\n"
+        device_label = info["gpu"] or info["device"]
+        print(f"FlagMega | {device_label} | context {engine.capacity} | prefill: {prefill}{load_mode}\n"
               f"load {backend.load_ms:.2f} ms; prepare/JIT/graph {backend.prepare_ms:.2f} ms",
               file=sys.stderr, flush=True)
         last = None

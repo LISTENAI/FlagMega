@@ -45,30 +45,59 @@ def linear(value, weight, *, name=None, output_dtype=None, paired_swiglu=False):
     n, k = weight.type.shape[0].fixed_value, value.type.shape[1].fixed_value
     block = block_elements(encoding)
     scale = F.builtin.splat_const(tensor_type("float32", (n, k // block)), 1.0)
-    quantization = "dynamic_fp8"
-    if encoding == "IQ4_XS":
-        quantization = "ggml_q8_1_fp32"
-    elif encoding == "Q5_K":
-        quantization = "ggml_q8_1_ds4"
-    elif encoding in GGML_Q8_1_WEIGHTS:
-        quantization = "ggml_q8_1"
+    quantization = weight.metadata.get("gguf_activation_quantization", _gguf_activation_quantization(encoding))
     return F.math.block_scaled_matmul(value, weight, scale, weight_block_n=1, weight_block_k=block,
                                       weight_encoding=encoding, name=name, output_data_type=output_dtype,
                                       activation_quantization=quantization, paired_swiglu=paired_swiglu)
+
+
+def _gguf_activation_quantization(encoding, *, default="dynamic_fp8"):
+    if encoding == "IQ4_XS":
+        return "ggml_q8_1_fp32"
+    if encoding == "Q5_K":
+        return "ggml_q8_1_ds4"
+    return "ggml_q8_1" if encoding in GGML_Q8_1_WEIGHTS else default
 
 
 def feature_slice(value, start, stop, *, name=None):
     return F.tensors.slice(value, starts=(start,), ends=(stop,), axes=(-1,), name=name)
 
 
-def packed_moe(value, weights, config, *, prefix):
-    """Select expert matrices by copying packed rows, then run native GEMVs."""
+def packed_moe(value, weights, config, *, prefix, routed_bank=False):
+    """Route tokens through native GGUF expert banks."""
     count = config.num_experts_per_tok
     logits = linear(value, weights["mlp.gate.weight"], output_dtype="float32", name=f"{prefix}_router_logits")
     probabilities = F.nn.softmax(logits, axis=-1)
     scores, ids = F.tensors.get_items(F.tensors.top_k(probabilities, k=count), 0, 1)
     scores = F.math.div(scores, F.tensors.broadcast_to(F.math.reduce_sum(scores, axes=(-1,), keep_dims=True),
-                                                      shape=(1, count)))
+                                                      shape=(value.type.shape[0], count)))
+    result = (_routed_bank_moe(value, weights, ids, scores) if routed_bank
+              else _gathered_expert_moe(value, weights, ids, scores, config))
+    shared_gate = F.math.sigmoid(linear(value, weights["mlp.shared_expert_gate.weight"], output_dtype="float32"))
+    shared = dense_shared_expert(F.tensors.cast(value, "float32"), weights, shared_gate, prefix=prefix)
+    return F.tensors.cast(F.math.add(result, shared), value.type.dtype, name=f"{prefix}_moe_output")
+
+
+def _routed_bank_moe(value, weights, ids, scores):
+    gate, up, down = (weights[f"mlp.experts.{part}_proj"] for part in ("gate", "up", "down"))
+    encoding = gate.metadata["gguf_encoding"]
+    if up.metadata["gguf_encoding"] != encoding:
+        from flagmega.errors import ImporterError
+
+        raise ImporterError("Qwen4 routed gate and up banks must share a GGUF encoding.")
+    gate_mode = gate.metadata.get("gguf_activation_quantization",
+                                  _gguf_activation_quantization(encoding, default="none"))
+    hidden = F.nn.routed_bank_gate_up(value, ids, gate, up, weight_encoding=encoding,
+                                      activation_quantization=gate_mode)
+    encoding = down.metadata["gguf_encoding"]
+    down_mode = down.metadata.get("gguf_activation_quantization",
+                                  _gguf_activation_quantization(encoding, default="none"))
+    return F.nn.routed_bank_down(hidden, ids, down, scores, weight_encoding=encoding,
+                                 activation_quantization=down_mode)
+
+
+def _gathered_expert_moe(value, weights, ids, scores, config):
+    count = config.num_experts_per_tok
     banks = {}
     for part in ("gate", "up", "down"):
         weight = weights[f"mlp.experts.{part}_proj"]
@@ -92,9 +121,7 @@ def packed_moe(value, weights, config, *, prefix):
     result = routed[0]
     for contribution in routed[1:]:
         result = F.math.add(result, contribution)
-    shared_gate = F.math.sigmoid(linear(value, weights["mlp.shared_expert_gate.weight"], output_dtype="float32"))
-    shared = dense_shared_expert(F.tensors.cast(value, "float32"), weights, shared_gate, prefix=prefix)
-    return F.tensors.cast(F.math.add(result, shared), value.type.dtype, name=f"{prefix}_moe_output")
+    return result
 
 
 def nvfp4_route_plan(value, router, config, bank, roots, layer, *, fp32_router=False):

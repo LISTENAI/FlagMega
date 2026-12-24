@@ -30,6 +30,7 @@ class FttTarget(ABC):
     policy_version: str
     codegen_platform: str
     codegen_architecture: str
+    specializes_buckets_before_fusion: bool = False
 
     def pre_post_ops_rules(self) -> tuple:
         """Backend overrides register only implemented kernel boundaries."""

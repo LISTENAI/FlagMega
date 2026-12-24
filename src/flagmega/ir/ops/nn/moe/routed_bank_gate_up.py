@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""One-token SwiGLU over selected native expert rows."""
+"""Token-wise SwiGLU over selected native expert rows."""
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.memory_effect import MemoryEffect
@@ -19,7 +19,15 @@ from flagmega.ir.ops.nn.moe.sparse_experts_common import role_axes
 from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, tensor_of
 from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
+# Defaults for the existing one-token fusion rules.
 ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "none"}
+_ALLOWED_ACTIVATION_QUANTIZATIONS = {
+    **dict.fromkeys(("Q6_K", "Q8_0"), frozenset({"ggml_q8_1", "none"})),
+    "Q4_K": frozenset({"ggml_q8_1", "q8_1_rne_hp", "none"}),
+    "Q5_K": frozenset({"ggml_q8_1", "ggml_q8_1_ds4", "none"}),
+    "IQ4_XS": frozenset({"ggml_q8_1_fp32", "none"}),
+    "Q4_0": frozenset({"none"}),
+}
 
 
 @op_definition("nn.routed_bank_gate_up", namespace="nn", functional_name="routed_bank_gate_up")
@@ -39,10 +47,9 @@ class RoutedBankGateUp(OpDefinition):
     @classmethod
     def normalize_attrs(cls, attributes):
         attrs = super().normalize_attrs(attributes)
-        mode = ACTIVATION_QUANTIZATION.get(attrs["weight_encoding"])
+        modes = _ALLOWED_ACTIVATION_QUANTIZATIONS.get(attrs["weight_encoding"], ())
         if (
-            mode is None
-            or attrs["activation_quantization"] != mode
+            attrs["activation_quantization"] not in modes
             or attrs["activation"] != "silu"
             or attrs["output_dtype"] != "float32"
         ):
@@ -55,20 +62,22 @@ class RoutedBankGateUp(OpDefinition):
     def infer_type(cls, inputs, attrs):
         types = tuple(node.type for node in inputs)
         value, ids, gate, up = map(tensor_of, types)
-        tensors = (value, ids, gate, up)
-        if not all(dim.is_fixed and dim.fixed_value > 0 for tensor in tensors for dim in tensor.shape):
-            raise IRSchemaError("Routed gate/up requires positive static extents.")
-        token, width = (dim.fixed_value for dim in value.shape)
-        index_token, routes = (dim.fixed_value for dim in ids.shape)
+        token, width_dim = value.shape
+        index_token, route_dim = ids.shape
+        if (token.minimum is None or token.minimum < 1 or token.maximum is None
+                or not all(dim.is_fixed and dim.fixed_value > 0
+                           for dim in (width_dim, route_dim, *gate.shape, *up.shape))):
+            raise IRSchemaError("Routed gate/up requires bounded positive tokens and positive static bank extents.")
+        width, routes = width_dim.fixed_value, route_dim.fixed_value
         experts, rows, row_bytes = (dim.fixed_value for dim in gate.shape)
         encoding = attrs["weight_encoding"]
         block = block_elements(encoding)
-        if (token != 1 or index_token != 1 or routes > experts
+        if (token != index_token or routes > experts
                 or value.dtype != DType.FLOAT32 or ids.dtype not in {DType.INT32, DType.INT64}
                 or gate.dtype != DType.UINT8 or gate != up
                 or width % block or row_bytes != width // block * BLOCK_BYTES[encoding]):
-            raise IRSchemaError("Routed gate/up requires one FP32 token, integer route IDs and matching native banks.")
-        result = tensor_type("float32", (routes, rows))
+            raise IRSchemaError("Routed gate/up requires FP32 tokens, integer route IDs and matching native banks.")
+        result = tensor_type("float32", (token * routes, rows))
         placement = placement_of(*types)
         if placement is None:
             return result
@@ -80,6 +89,7 @@ class RoutedBankGateUp(OpDefinition):
         route, feature = ids_type.axis_policies[1], gate_type.axis_policies[1]
         role_axes(route, feature)
         if (not all_broadcast(value_type) or ids_type.axis_policies[0] != broad
+                or (token.value != 1 and route != broad)
                 or gate_type.axis_policies != (broad, feature, broad)
                 or up_type.axis_policies != gate_type.axis_policies):
             raise IRSchemaError("Routed gate/up requires matching intermediate feature and route owners.")

@@ -7,6 +7,7 @@ from math import lcm
 from flagmega.abi.formats.q4_0.routed_layout import planar_routed_q4_bindings
 from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
 from flagmega.codegen.triton.implementation import TritonImplementation
+from flagmega.ir.ops.nn.moe.routed_bank_gate_up import ACTIVATION_QUANTIZATION
 from flagmega.ir.schemas.execution_mesh import ExecutionMeshKind, effective_execution_mesh
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.types.distributed_inference import tensor_of
@@ -159,6 +160,9 @@ class RoutedBankGateUpCandidateProvider:
         mesh = effective_execution_mesh(context.module, node)
         if mesh is None or mesh.kind is not ExecutionMeshKind.DYNAMIC:
             return None
+        ids = tensor_of(context.module.node_map[node.inputs[1]].type)
+        if ids.shape[0].value != 1:
+            return None
         routes, rows = (dim.fixed_value for dim in tensor_of(node.type).shape)
         width = tensor_of(context.module.node_map[node.inputs[0]].type).shape[1].fixed_value
         architecture = context.target.codegen_architecture
@@ -166,6 +170,7 @@ class RoutedBankGateUpCandidateProvider:
             context.configure_implementation(implementation, semantic_parameters=parameters)
             for implementation in context.implementations(FAMILY)
             if implementation.contract.get("architecture", architecture) == architecture
+            and node.attrs["activation_quantization"] == ACTIVATION_QUANTIZATION.get(node.attrs["weight_encoding"])
             and supports_routed_bank_gate_up(implementation, node.attrs["weight_encoding"], routes, width, rows)
             and supports_routed_bank_layout(implementation, node, context.module, (2, 3))
             and (parameters := routed_bank_parameters(context.target, implementation, rows, width, routes,

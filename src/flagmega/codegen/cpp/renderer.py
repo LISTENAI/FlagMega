@@ -195,6 +195,10 @@ def describe_cpp_package(
     # convention rather than teaching every template to undo it.
     active = CppCodegenConfig.from_env_or_defaults() if config is None else config
     abi = describe_execution_package(module, pool_function_arguments=False)
+    if abi.target_platform == "spacemit" and abi.target_architecture == "k3":
+        from flagmega.codegen.cpp.platforms.spacemit.k3.package import describe
+
+        return describe(module, abi, active)
     registry = CppTemplateRegistry()
 
     def resolve_templates(specs, platform, architecture):
@@ -945,6 +949,8 @@ def _argument_types(
 def render_cpp_package(
     descriptor: Mapping[str, object], renderer_version: str
 ) -> str:
+    if descriptor.get("platform") == "spacemit":
+        return CppTemplateRegistry().render(descriptor["entry_template"], descriptor)
     if descriptor.get("cpp_programs"):
         from .programs import render_program_package
         return render_program_package(descriptor, renderer_version)

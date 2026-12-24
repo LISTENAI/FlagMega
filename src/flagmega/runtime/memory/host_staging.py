@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from math import prod
 from operator import is_
+from threading import Lock
 from typing import Any
 
 from flagmega.artifacts.host_staging import (
@@ -28,6 +29,7 @@ from flagmega.ir.formats.host_fp8 import (
     dequantize_row,
     q8_0_float_rows,
 )
+from flagmega.ir.formats.quantized import decode_native_rows
 from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
 from flagmega.runtime.core.device_backend import (
     device_graph_cls,
@@ -87,12 +89,37 @@ def ngram_rows_batch(tokens, context, *, eos, multipliers, sizes, offsets, heads
     return torch.cat(rows, dim=1)
 
 
+class _HostRowFile:
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
+        self._lock = Lock()
+
+    def read(self, offset, nbytes):
+        try:
+            with self._lock:
+                if self.fd is None:
+                    self.fd = os.open(self.path, os.O_RDONLY)
+                data = os.pread(self.fd, nbytes, offset)
+        except OSError as error:
+            raise RuntimeContractError(f"Cannot read host staging row from {self.path}: {error}.") from error
+        if len(data) != nbytes:
+            raise RuntimeContractError(f"Short host staging row read from {self.path}.")
+        return data
+
+    def close(self):
+        with self._lock:
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+
+
 class ArtifactHostLookupTable:
     """Gather packed rows into a reusable CPU tensor."""
 
     _CACHE_ROWS = 65536
 
-    def __init__(self, sources, descriptor, *, eos, heads_per_ngram):
+    def __init__(self, sources, descriptor, *, eos, heads_per_ngram, external=False):
         torch = _torch()
         self._descriptor = descriptor
         self._eos = eos
@@ -108,13 +135,18 @@ class ArtifactHostLookupTable:
         self._host_bytes = memoryview(self._host.view(torch.uint8).numpy()).cast("B")
         self._files = {}
         self._q8_0 = descriptor.get("encoding") == "q8_0"
+        self._native_encoding = descriptor.get("ggml_type") if descriptor.get("encoding") == "gguf" else None
+        self._row_files = {}
         # The staging ABI can flatten all heads into a single activation row.
         self._out_row_bytes = self._host_bytes.nbytes // len(self._sizes) if self._q8_0 else 0
         self._cache = OrderedDict()
         self._cached_row = lru_cache(maxsize=self._CACHE_ROWS)(self._read_row)
         for path in dict.fromkeys(sources[shard["source"]] for shard in shards):
-            with suppress(OSError, ValueError):
-                self._map_source(path)
+            if external or self._native_encoding is not None:
+                self._row_files[path] = _HostRowFile(path)
+            else:
+                with suppress(OSError, ValueError):
+                    self._map_source(path)
 
     def _map_source(self, path):
         with open(path, "rb") as source:
@@ -158,6 +190,10 @@ class ArtifactHostLookupTable:
 
         indices = rows.flatten().numpy()
         destination = output.view(_torch().uint8).numpy().reshape(indices.size, -1)
+        if self._row_files:
+            for position, row in enumerate(indices.tolist()):
+                destination[position] = np.frombuffer(self._cached_row(row), dtype=np.uint8)
+            return
         start = 0
         for shard in self._shards:
             end = shard["row_end"]
@@ -336,6 +372,10 @@ class ArtifactHostLookupTable:
     def _read_row(self, row):
         shard, local_row = self._row_location(row)
         with self._read(shard, local_row * self._row_bytes, self._row_bytes) as payload:
+            if self._native_encoding is not None:
+                torch = _torch()
+                packed = torch.frombuffer(bytearray(payload), dtype=torch.uint8).reshape(1, -1)
+                return decode_native_rows(packed, self._native_encoding).numpy().tobytes()
             scale = shard.get("weight_scale")
             if scale is None:
                 return bytes(payload)
@@ -344,6 +384,8 @@ class ArtifactHostLookupTable:
 
     def _read(self, span, relative, nbytes):
         path = self._sources[span["source"]]
+        if path in self._row_files:
+            return memoryview(self._row_files[path].read(span["offset"] + relative, nbytes))
         try:
             mapped = self._files.get(path)
             if mapped is None:
@@ -359,6 +401,8 @@ class ArtifactHostLookupTable:
     def close(self):
         self._cache.clear()
         self._cached_row.cache_clear()
+        for source in self._row_files.values():
+            source.close()
         self._host_bytes.release()
         for mapping, view in self._files.values():
             view.release()
@@ -470,6 +514,35 @@ class ArtifactHostTokenEmbedding:
         self._weight = None
 
 
+class ExternalHostTokenEmbedding:
+    """Decode only the requested Q8_0 rows, using bounded reads from SSD."""
+
+    def __init__(self, path, descriptor):
+        self._source = _HostRowFile(path)
+        self._descriptor = descriptor
+        dtype = getattr(_torch(), descriptor.get("host_dtype", "bfloat16"))
+        self._zeros = bytes(descriptor["host_shape"][1] * dtype.itemsize)
+
+    def gather_into(self, token, context, out_bytes):
+        descriptor = self._descriptor
+        if token == descriptor["padding_idx"]:
+            out_bytes[:] = self._zeros
+            return
+        row_bytes = descriptor["row_bytes"]
+        relative = token * row_bytes
+        if relative < 0 or relative + row_bytes > descriptor["nbytes"]:
+            raise RuntimeContractError("Host token embedding index is out of bounds.")
+        payload = self._source.read(descriptor["offset"] + relative, row_bytes)
+        out_bytes[:] = dequantize_q8_0_rows(payload, 1, descriptor.get("host_dtype", "bfloat16"))
+
+    def gather_batch_into(self, tokens, context, output):
+        for token, row in zip(tokens.tolist(), output, strict=True):
+            self.gather_into(token, context, memoryview(row.view(_torch().uint8).numpy()).cast("B"))
+
+    def close(self):
+        self._source.close()
+
+
 @dataclass
 class HostStagedDecodeState:
     gdn: GatedDeltaNetState
@@ -577,8 +650,12 @@ class HostStagedDecodeEntry:
             self._staging_cuda = torch.device(self._device).type == "cuda"
             embedding = descriptor.get("token_embedding")
             if embedding is not None:
-                table = ArtifactHostTokenEmbedding(sources[embedding["source"]], embedding, descriptor["vocab_size"],
-                                                   pin_memory=self._staging_cuda)
+                source = sources[embedding["source"]]
+                if embedding.get("ggml_type") == "Q8_0":
+                    table = ExternalHostTokenEmbedding(source, embedding)
+                else:
+                    table = ArtifactHostTokenEmbedding(source, embedding, descriptor["vocab_size"],
+                                                       pin_memory=self._staging_cuda)
                 self._staged_rows += ((table, {"host_dtype": "bfloat16", **embedding}),)
         except BaseException:
             self._release_resources()

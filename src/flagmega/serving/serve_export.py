@@ -109,6 +109,22 @@ def _resolve_bucket_facts(
 ) -> dict[str, Any]:
     codegen = manifest.get("codegen") or {}
     target = str(manifest.get("target") or "")
+    if str(manifest.get("codegen_backend") or "triton") == "cpp":
+        plan = verify_buffer_plan(ir_module)
+        zeroed_role = WorkspaceLifetime.PERSISTENT_ZEROED.buffer_role
+        zeroed_spaces = {buf.memory_space for buf in plan.buffers if buf.role == zeroed_role}
+        zeroed_views = {
+            str(space): [
+                [int(v.byte_offset), int(v.byte_size)]
+                for v in memory_pool_view_specs(plan, entry=str(ir_module.entry), memory_space=space, role=zeroed_role)
+            ]
+            for space in sorted(zeroed_spaces)
+        }
+        return {
+            "kernels": [],
+            "external_writes": _compute_external_writes(ir_module, codegen.get("runtime_binding") or {}, ()),
+            "zeroed_views": zeroed_views,
+        }
     hal = builtin_device_hal(target)
 
     def hal_method(name: str):

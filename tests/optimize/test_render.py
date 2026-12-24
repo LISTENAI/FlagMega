@@ -422,3 +422,22 @@ def test_an_invalid_swimlane_input_leaves_no_svg(tmp_path) -> None:
     assert result.returncode != 0
     assert "interval times" in result.stderr
     assert not output.exists()
+
+
+def test_grouped_bar_axis_label_clears_legend_without_overlap(tmp_path) -> None:
+    data = example("backends")
+    figures.validate(data, tmp_path / "input.json")
+    tree = ET.fromstring(figures.render(data))
+    legend_bottom = max(
+        float(rect.attrib["y"]) + float(rect.attrib["height"])
+        for rect in tree.iter(f"{SVG}rect")
+        if rect.attrib.get("width") == "12.00" and rect.attrib.get("height") == "12.00"
+    )
+    axis_label = next(
+        node
+        for node in tree.iter(f"{SVG}text")
+        if node.text == f"{data['metric']} ({data['unit']})"
+    )
+    axis_y = float(axis_label.attrib["y"])
+    axis_size = float(axis_label.attrib.get("font-size", "13"))
+    assert axis_y - axis_size >= legend_bottom + 6.0

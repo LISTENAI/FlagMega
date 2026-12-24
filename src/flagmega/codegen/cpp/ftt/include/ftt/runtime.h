@@ -3,7 +3,9 @@
  */
 #pragma once
 #include "compiler_defs.h"
-#if !defined(FTT_ARCH_ESPRESSIF_ESP32P4)
+#if defined(FTT_ARCH_SPACEMIT_K3)
+#include "arch/spacemit/launch.h"
+#elif !defined(FTT_ARCH_ESPRESSIF_ESP32P4)
 #include "program_abi.h"
 #endif
 
@@ -45,7 +47,9 @@
 extern "C" {
 
 // Defined by every generated package.
-#if defined(FTT_ARCH_NVIDIA)
+#if defined(FTT_ARCH_SPACEMIT_K3)
+int flagmega_k3_launch(void **arguments, ftt::k3::LaunchContext *context, int dim_tokens);
+#elif defined(FTT_ARCH_NVIDIA)
 // ABI v2 adds runtime-owned scratch, independently of the buffer argument
 // signature. Each runtime owns its counters across capture and graph replay.
 int flagmega_launch(void **arguments, void *stream, void *scratch);

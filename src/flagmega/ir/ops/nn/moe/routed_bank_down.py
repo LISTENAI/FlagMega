@@ -19,7 +19,15 @@ from flagmega.ir.types.distributed_inference import placement_of, tensor_of
 from flagmega.ir.types.distributed_type import SBPSplit
 from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
+# Defaults for the existing one-token fusion rules.
 ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q5_K": "ggml_q8_1_ds4", "Q4_0": "none"}
+_ALLOWED_ACTIVATION_QUANTIZATIONS = {
+    **dict.fromkeys(("Q6_K", "Q8_0"), frozenset({"ggml_q8_1", "none"})),
+    "Q4_K": frozenset({"ggml_q8_1", "q8_1_rne_hp", "none"}),
+    "Q5_K": frozenset({"ggml_q8_1", "ggml_q8_1_ds4", "none"}),
+    "IQ4_XS": frozenset({"ggml_q8_1_fp32", "none"}),
+    "Q4_0": frozenset({"none"}),
+}
 
 
 @op_definition("nn.routed_bank_down", namespace="nn", functional_name="routed_bank_down")
@@ -38,8 +46,8 @@ class RoutedBankDown(OpDefinition):
     @classmethod
     def normalize_attrs(cls, attributes):
         attrs = super().normalize_attrs(attributes)
-        mode = ACTIVATION_QUANTIZATION.get(attrs["weight_encoding"])
-        if mode is None or mode != attrs["activation_quantization"] or attrs["output_dtype"] != "float32":
+        modes = _ALLOWED_ACTIVATION_QUANTIZATIONS.get(attrs["weight_encoding"], ())
+        if attrs["activation_quantization"] not in modes or attrs["output_dtype"] != "float32":
             raise IRSchemaError(
                 "Routed down requires a supported native encoding, its activation mode and FP32 output."
             )
@@ -49,18 +57,19 @@ class RoutedBankDown(OpDefinition):
     def infer_type(cls, inputs, attrs):
         types = tuple(node.type for node in inputs)
         value, ids, bank, scores = map(tensor_of, types)
-        if not all(
-            dim.is_fixed and dim.fixed_value > 0 for tensor in (value, ids, bank, scores) for dim in tensor.shape
-        ):
-            raise IRSchemaError("Routed down requires positive static extents.")
-        routes, width = (dim.fixed_value for dim in value.shape)
+        tokens, route_dim = ids.shape
+        flattened, width_dim = value.shape
+        if (tokens.minimum is None or tokens.minimum < 1 or tokens.maximum is None
+                or not all(dim.is_fixed and dim.fixed_value > 0 for dim in (route_dim, width_dim, *bank.shape))):
+            raise IRSchemaError("Routed down requires bounded positive tokens and positive static bank extents.")
+        routes, width = route_dim.fixed_value, width_dim.fixed_value
         experts, rows, row_bytes = (dim.fixed_value for dim in bank.shape)
         encoding = attrs["weight_encoding"]
         block = block_elements(encoding)
         if (
             value.dtype != DType.FLOAT32
             or ids.dtype not in {DType.INT32, DType.INT64}
-            or ids.shape != tensor_type(ids.dtype, (1, routes)).shape
+            or flattened != tokens * routes
             or scores.dtype != DType.FLOAT32
             or scores.shape != ids.shape
             or bank.dtype != DType.UINT8
@@ -71,7 +80,7 @@ class RoutedBankDown(OpDefinition):
             raise IRSchemaError(
                 "Routed down requires FP32 activations and scores, integer route IDs, and a matching byte bank."
             )
-        result = tensor_type("float32", (1, rows))
+        result = tensor_type("float32", (tokens, rows))
         placement = placement_of(*types)
         if placement is None:
             return result
@@ -92,15 +101,16 @@ class RoutedBankDown(OpDefinition):
     @classmethod
     def cost_factors(cls, inputs, attrs, return_type):
         value, ids, bank, scores = (_local_cost_type(node.type) for node in inputs)
-        routes, k = (dim.value for dim in value.shape)
+        selected, k = (dim.value for dim in value.shape)
+        tokens, routes = (dim.value for dim in ids.shape)
         features, row_bytes = (dim.value for dim in bank.shape[1:])
         reads = tuple(tensor_nbytes(tensor) for tensor in (value, ids, scores))
         output = tensor_nbytes(_local_cost_type(return_type))
-        if None in (routes, k, features, row_bytes, *reads, output):
+        if None in (selected, tokens, routes, k, features, row_bytes, *reads, output):
             return None
         return OpCostFactors(
-            dp4a_mac_operations=routes * features * k,
-            elementwise_operations=(routes + max(routes - 1, 0)) * features,
-            chip_global_memory_load_bytes=routes * features * row_bytes + sum(reads),
+            dp4a_mac_operations=selected * features * k,
+            elementwise_operations=tokens * (2 * routes - 1) * features,
+            chip_global_memory_load_bytes=selected * features * row_bytes + sum(reads),
             chip_global_memory_store_bytes=output,
         )

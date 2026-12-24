@@ -243,7 +243,7 @@ FTT_DEVICE_INLINE bf16_run_t<Count> load_run(const bfloat16_t *source) {
     bf16_run_t<Count> value;
     FTT_UNROLL
     for (int i = 0; i < Count / 8; ++i) {
-#if defined(FTT_ARCH_ESPRESSIF_ESP32P4)
+#if defined(FTT_ARCH_ESPRESSIF_ESP32P4) || defined(FTT_ARCH_SPACEMIT_K3)
         __builtin_memcpy(&value.word[i * 4], source + i * 8, 16);
 #else
         float4 wide = reinterpret_cast<const float4 *>(source)[i];

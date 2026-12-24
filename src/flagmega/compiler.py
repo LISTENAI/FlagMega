@@ -198,10 +198,13 @@ class Compiler:
     def compile_buckets(
         self, module: IRModule, *, buckets: Sequence[int | str] | None = None,
         stop_after: str | None = None,
+        share_readonly: bool = True,
         on_boundary: Callable[[IRModule], None] | None = None,
     ) -> MultiBucketCompileResult:
-        """Compile interval variants with one anchor's immutable weight layout."""
+        """Compile interval variants, sharing the anchor layout by default."""
 
+        if not share_readonly and stop_after is None:
+            raise StageError("Executable buckets require a shared readonly layout.", stage=module.stage)
         verify_module(module)
         module = _compile_entry(module)
         declaration = shape_bucket_declaration(module)
@@ -243,8 +246,13 @@ class Compiler:
             and module.metadata.get("fp32_residual_fusions") is True
             and any(spec.id == "prefill" and not spec.is_static_point for spec in specs)
         )
-        if split_fusions:
-            return self._compile_prefill_fusion_buckets(module, declaration, specs, anchor, on_boundary)
+        target_specializes_buckets = bool(
+            len(specs) > 1 and stop_after is None
+            and getattr(self.host.create_session(self.options, module=module).target,
+                        "specializes_buckets_before_fusion", False)
+        )
+        if split_fusions or target_specializes_buckets:
+            return self._compile_specialized_buckets(module, declaration, specs, anchor, on_boundary)
         packed = None
         if len(specs) > 1 and stop_after is None:
             symbolic = replace(module, metadata={
@@ -269,29 +277,31 @@ class Compiler:
                 nonlocal constants
                 if observe and on_boundary is not None:
                     on_boundary(boundary)
-                if boundary.stage == "distributed":
+                if share_readonly and boundary.stage == "distributed":
                     constants = extract_constant_chip_sbps(boundary)
 
             result = compiler._compile(
                 refined, stop_after=stop_after, on_boundary=capture_distribution,
                 locked_constant_chip_sbps=locks, pinned_readonly_plan=pinned, preserve_sharded_views=True,
             )
-            readonly = extract_pinned_readonly_plan(result.module) if "buffer_plan" in result.module.metadata else None
-            if spec == anchor:
-                locks, pinned = constants, readonly
-            else:
-                if constants != locks:
-                    raise IRVerificationError(
-                        "Bucket constant chip sharding differs from the anchor.", stage=result.module.stage,
-                    )
-                if pinned is not None:
-                    pinned.verify_matches(readonly, stage=result.module.stage)
+            if share_readonly:
+                readonly = (extract_pinned_readonly_plan(result.module)
+                            if "buffer_plan" in result.module.metadata else None)
+                if spec == anchor:
+                    locks, pinned = constants, readonly
+                else:
+                    if constants != locks:
+                        raise IRVerificationError(
+                            "Bucket constant chip sharding differs from the anchor.", stage=result.module.stage,
+                        )
+                    if pinned is not None:
+                        pinned.verify_matches(readonly, stage=result.module.stage)
             compiled[spec.id] = CompiledBucket(spec, result)
         return MultiBucketCompileResult(
             tuple(compiled[spec.id] for spec in specs), declaration, anchor.id, locks, pinned, module,
         )
 
-    def _compile_prefill_fusion_buckets(self, module, declaration, specs, anchor, on_boundary):
+    def _compile_specialized_buckets(self, module, declaration, specs, anchor, on_boundary):
         # Specialize before graph fusion. Static decode and interval prefill
         # choose different fusions, then share one readonly layout.
         stages = []

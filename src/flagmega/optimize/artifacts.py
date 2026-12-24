@@ -178,13 +178,24 @@ def _verify_superseded_kernels(
         )
 
 
-def _verified_cpp_source(artifact_dir, manifest):
+def _verified_cpp_source(artifact_dir, manifest, anchor_bucket=None):
     try:
         backend = default_codegen_backends().get(manifest["codegen_backend"])
         verified, _ = fm.load_artifact(artifact_dir, backend=backend)
         if verified != manifest or verified["status"] != "executable":
             raise ArtifactError("Expected the verified executable manifest read for publication.")
-        source = next(section for section in verified["sections"] if section["name"] == "codegen.source")
+        sections = verified["sections"]
+        if anchor_bucket is not None:
+            bucket = next(
+                (entry for entry in verified.get("buckets", ()) if entry.get("id") == anchor_bucket.get("id")),
+                None,
+            )
+            if bucket is None:
+                raise ArtifactError(f"Anchor bucket {anchor_bucket.get('id')!r} missing after verification.")
+            sections = bucket.get("sections", ())
+        source = next((section for section in sections if section["name"] == "codegen.source"), None)
+        if source is None:
+            raise ArtifactError("Verified C++ artifact does not declare a codegen.source section.")
         kernels = resolve_artifact_path(artifact_dir, source["path"]).read_bytes()
         if _sha256_bytes(kernels) != source["sha256"]:
             raise ArtifactError("C++ codegen source changed after artifact verification.")
@@ -195,7 +206,7 @@ def _verified_cpp_source(artifact_dir, manifest):
 
 def _publication_source(artifact_dir, manifest, relative_kernels, anchor_bucket=None):
     if manifest.get("codegen_backend") == "cpp":
-        return _verified_cpp_source(artifact_dir, manifest)
+        return _verified_cpp_source(artifact_dir, manifest, anchor_bucket=anchor_bucket)
     return _resolve_kernels_source(artifact_dir, anchor_bucket, relative_kernels).read_bytes()
 
 
