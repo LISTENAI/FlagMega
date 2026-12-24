@@ -269,10 +269,7 @@ def project_function_programs(module, descriptor, programs, launches):
 
 def _bind_function_program_signature(names, descriptor, indices, actuals):
     bindings, parameters, typed, scalars, scoped = [], [], [], [], []
-    listenai_typed_roots = (
-        {str(view["name"]) for view in descriptor.get("listenai_typed_pool_views", ())}
-        if descriptor.get("platform") == "listenai" else set()
-    )
+    source_roots = {str(view["name"]) for view in descriptor.get("source_root_views", ())}
     for name in names:
         if name == "device_dptr":
             context = (
@@ -289,7 +286,7 @@ def _bind_function_program_signature(names, descriptor, indices, actuals):
             continue
         value = dict(actuals[name])
         if value["kind"] != "immediate":
-            typed_root = str(value["source"]) in listenai_typed_roots
+            typed_root = str(value["source"]) in source_roots
             value["source"] = indices[value["source"]]
             if typed_root and value.get("linear_source") in indices:
                 value["linear_source"] = indices[value["linear_source"]]
@@ -313,12 +310,12 @@ def _actual_bindings(module, root, definition, call, signature, callee, physical
     physical = {**physical, "call": physical.get("call", call.get("call"))}
     actuals = typed_call_bindings(module, root, signature, callee, physical,
                                   definition["function_pool_abi"])
-    if definition.get("listenai_typed_pool_views"):
-        from flagmega.abi.platforms.listenai.typed_pool_views import typed_view_call_binding
+    if definition.get("source_root_views"):
+        from flagmega.abi.package.source_roots import source_root_call_binding
 
         actuals.update({
-            str(view["name"]): typed_view_call_binding(root, view, physical)
-            for view in definition["listenai_typed_pool_views"]
+            str(view["name"]): source_root_call_binding(root, view, physical)
+            for view in definition["source_root_views"]
         })
     actuals.update({name: dict(kind="argument", source=name)
                     for name in runtime_dimension_arguments(callee).values() if name in signature})

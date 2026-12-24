@@ -8,6 +8,7 @@ import pytest
 
 from flagmega.errors import RuntimeContractError
 from flagmega.runtime.core.prepared import PreparedKernel, ResourceContract, _validate_resources, prepare_jit_kernel
+from flagmega.runtime.hal import builtin_device_hal
 
 
 def _compiled(*, local_words=10, stack=40, stores=0, loads=0):
@@ -116,6 +117,7 @@ def test_non_gpu_preparation_does_not_enter_a_host_device_context():
         Kernel(), (), (), grid=(1,),
         contract=ResourceContract(1, 1, uses_gpu_occupancy=False, shared_memory_capacity_bytes=2 * 1024 * 1024),
         allocation_device="cpu",
+        device_hal=builtin_device_hal("listenai-nebula"),
     )
 
     assert prepared.compiled_kernel is compiled

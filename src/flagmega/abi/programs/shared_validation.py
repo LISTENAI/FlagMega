@@ -18,10 +18,10 @@ class SharedProgramBindings:
         runtime_binding = codegen.get("runtime_binding", {})
         self.root = {
             **self.root,
-            "listenai_typed_pool_views": runtime_binding.get("listenai_typed_pool_views", ()),
+            "source_root_views": runtime_binding.get("source_root_views", ()),
         }
         self.typed_function_views = {
-            str(function["function"]): tuple(function.get("listenai_typed_pool_views", ()))
+            str(function["function"]): tuple(function.get("source_root_views", ()))
             for function in codegen.get("device_functions", ())
         }
         self.calls = {event["call"]: event for event in self.root["call_abi"]["events"]
@@ -49,10 +49,10 @@ class SharedProgramBindings:
             self.module, self.root, formals, callee, physical, self.plans.get(function),
         )
         if function in self.typed_function_views:
-            from flagmega.abi.platforms.listenai.typed_pool_views import typed_view_call_binding
+            from flagmega.abi.package.source_roots import source_root_call_binding
 
             expected.update({
-                str(view["name"]): typed_view_call_binding(self.root, view, physical)
+                str(view["name"]): source_root_call_binding(self.root, view, physical)
                 for view in self.typed_function_views[function]
             })
         for formal, actual in zip(formals, supplied, strict=True):

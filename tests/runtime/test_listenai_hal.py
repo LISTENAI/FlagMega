@@ -67,6 +67,31 @@ def test_listenai_hal_accepts_flagtree_npu_target_metadata(backend):
     hal.verify_triton_program_resources({}, instance, None)
 
 
+@pytest.mark.parametrize("backend", ["listenai", "npu"])
+@pytest.mark.parametrize("shared_bytes", [2 * 1024 * 1024, 2 * 1024 * 1024 + 1])
+def test_listenai_resource_admission_uses_resolved_hal_for_either_flagtree_label(backend, shared_bytes):
+    hal = builtin_device_hal("listenai-nebula")
+    compiled = SimpleNamespace(
+        metadata=SimpleNamespace(
+            target=SimpleNamespace(backend=backend),
+            launch_cooperative_grid=False,
+            shared=shared_bytes,
+            required_ub_bits=0,
+        ),
+        run=lambda: None,
+    )
+    contract = ResourceContract(
+        1, 1, uses_gpu_occupancy=False, reports_ptxas_resource_fields=False,
+        shared_memory_capacity_bytes=2 * 1024 * 1024,
+    )
+
+    if shared_bytes == 2 * 1024 * 1024:
+        _validate_resources(compiled, contract, device_hal=hal)
+    else:
+        with pytest.raises(RuntimeContractError, match="2097153 SRAM bytes, limit is 2097152"):
+            _validate_resources(compiled, contract, device_hal=hal)
+
+
 def test_listenai_hal_resource_hook_uses_bound_artifact_target():
     hal = builtin_device_hal("listenai-nebula")
     instance = SimpleNamespace(metadata=SimpleNamespace(launch_cooperative_grid=False))
@@ -110,11 +135,11 @@ def test_listenai_sram_capacity_is_checked_without_gpu_occupancy():
     )
 
     with pytest.raises(RuntimeContractError, match="513 SRAM bytes, limit is 512"):
-        _validate_resources(compiled, contract)
+        _validate_resources(compiled, contract, device_hal=builtin_device_hal("listenai-nebula"))
     assert compiled.run_reads == 0
 
     compiled.metadata.shared = 512
-    _validate_resources(compiled, contract)
+    _validate_resources(compiled, contract, device_hal=builtin_device_hal("listenai-nebula"))
     assert compiled.run_reads == 1
 
 
@@ -127,7 +152,7 @@ def test_listenai_resource_admission_rejects_gpu_launch_metadata(metadata_flag):
         1, 1, reports_ptxas_resource_fields=False, uses_gpu_occupancy=False,
     )
     with pytest.raises(RuntimeContractError, match="ListenAI does not support"):
-        _validate_resources(compiled, contract)
+        _validate_resources(compiled, contract, device_hal=builtin_device_hal("listenai-nebula"))
 
 
 def test_listenai_resource_admission_rejects_grid_wide_sync_contract():
@@ -140,4 +165,4 @@ def test_listenai_resource_admission_rejects_grid_wide_sync_contract():
         reports_ptxas_resource_fields=False, uses_gpu_occupancy=False,
     )
     with pytest.raises(RuntimeContractError, match="ListenAI does not support"):
-        _validate_resources(compiled, contract)
+        _validate_resources(compiled, contract, device_hal=builtin_device_hal("listenai-nebula"))

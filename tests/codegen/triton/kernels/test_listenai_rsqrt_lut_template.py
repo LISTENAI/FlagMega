@@ -3,7 +3,7 @@
 from flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 
-def test_listenai_norm_apply_uses_table_free_fp32_inverse_std():
+def _render_listenai_norm_apply(*, use_mean):
     call = {
         "family": "norm_apply",
         "variant": "local",
@@ -14,8 +14,9 @@ def test_listenai_norm_apply_uses_table_free_fp32_inverse_std():
         "local_capacity": 1,
         "tile": 1,
         "active": "True",
-        "use_mean": False,
+        "use_mean": use_mean,
         "stats": "stats",
+        "stats_sum_offset": "0",
         "stats_square_sum_offset": "0",
         "normalization_size": 1024,
         "accurate_math": False,
@@ -50,12 +51,24 @@ def test_listenai_norm_apply_uses_table_free_fp32_inverse_std():
         "mesh_axis_sources": "b",
         "mesh_coordinate_strides": (1,),
     }
-    rendered = TritonTemplateRegistry().render_kernel(
+    return TritonTemplateRegistry().render_kernel(
         KernelTemplateSpec("norm_apply", "local", "listenai", "nebula"), context,
     )
 
+
+def test_listenai_norm_apply_uses_table_free_fp32_inverse_std():
+    rendered = _render_listenai_norm_apply(use_mean=False)
     assert rendered.template.endswith("platforms/listenai/nebula/local.py.jinja")
     assert "1.0 / tl.sqrt(" in rendered.source
     assert "norm_apply_square_sum * 0.0009765625" in rendered.source
     assert "lut_table=" not in rendered.source
     assert "mask=norm_apply_mask" not in rendered.source
+
+
+def test_listenai_norm_apply_mean_uses_rendered_stats_sum_offset():
+    rendered = _render_listenai_norm_apply(use_mean=True)
+
+    assert "norm_apply_mean_sum = tl.load(" in rendered.source
+    assert "stats + (0)" in rendered.source
+    assert "norm_apply_stats_vector_offsets" not in rendered.source
+    compile("import triton\nimport triton.language as tl\n" + rendered.source, rendered.template, "exec")

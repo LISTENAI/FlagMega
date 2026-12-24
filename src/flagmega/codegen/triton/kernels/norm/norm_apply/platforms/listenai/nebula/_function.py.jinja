@@ -21,7 +21,7 @@ def {{ call.symbol }}({{ call.signature }}):
         norm_apply_inner_count = {{ call.normalization_size }} + 0.0
 {% if call.use_mean %}
         norm_apply_mean_sum = tl.load(
-            {{ call.stats }} + (norm_apply_stats_vector_offsets + ({{ call.stats_sum_offset }}) - ({{ call.stats_square_sum_offset }})),
+            {{ call.stats }} + ({{ call.stats_sum_offset }}),
 {% if not call.active_fully_covers_capacity %}
             mask=norm_apply_mask,
             other=0.0,

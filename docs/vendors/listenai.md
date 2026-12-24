@@ -11,7 +11,7 @@ consumes FlagTree's Triton compiler and runtime interfaces.
 | Target, capability, and machine policy | `src/flagmega/targets/listenai/nebula/` |
 | TIR implementation catalog | `src/flagmega/codegen/triton/catalogs/platforms/listenai/nebula.py` |
 | Runtime device contract | `src/flagmega/runtime/hal/listenai/` |
-| Typed pool ABI helpers | `src/flagmega/abi/platforms/listenai/typed_pool_views.py` |
+| Typed source-root adapter and pool views | `src/flagmega/abi/platforms/listenai/` |
 | FP32 NormApply and GEMV templates | `src/flagmega/codegen/triton/kernels/{norm/norm_apply,matmul/dense_matmul}/platforms/listenai/nebula/` |
 | Target tests | `tests/targets/test_listenai_target.py` |
 | Runtime tests | `tests/runtime/test_listenai_hal.py` |
@@ -23,22 +23,25 @@ requirements are not present in the ListenAI capability profile.
 
 ## Revisions and build used for this integration
 
-The FlagMega checkout used for the current artifact is at commit
-`84cd47fd16a9b017019a0d3189815001d587c50c`. The FlagTree environment checkout used for the
-run is at `4887d791d9ac00176f9b035ae58c713ae9539814`.
+The existing Qwen artifact record identifies FlagMega base commit
+`84cd47fd16a9b017019a0d3189815001d587c50c`. It predates the PR integration commit
+`3373568334f272bb15230bdf5a0c69982ba86999`, so the exact ListenAI working-tree source used
+to produce that artifact has no immutable FlagMega revision. The artifact has not been
+regenerated from the PR integration or the source-root refactor described here. The FlagTree
+environment checkout used for the run is pinned to
+`4887d791d9ac00176f9b035ae58c713ae9539814`.
 Its nested `third_party/flagtree` and `third_party/nebula_llvm` repositories are at
 `ff968be2554bd48f6de18011fd4d7fd53b2e0338` and
 `4a483f74dbc92d7e1da889935d9779f6dbd5d242` respectively. The staged FlagTree Python package
-used for the run was
+and simulator runtime came from that checkout's ListenAI build.
 
-```text
-/workspace/dwwang/workspace/git/iflyos/nebula/flagos_nebula/build/flagtree-listenai-flagmega-476d82dc/staged-python
-```
-
-The local environment was prepared with `build/listenai/env.sh`, followed by
+Set up a compatible FlagTree checkout and expose its runtime through the documented variable.
 
 ```sh
-export PYTHONPATH=/workspace/dwwang/workspace/git/github/FlagMega/src:${PYTHONPATH:-}
+export FLAGOS_ROOT=/path/to/flagos_nebula
+source "$FLAGOS_ROOT/tools/flagos_env.sh"
+export LISTENAI_RUNTIME_LIBRARY="$FLAGOS_ROOT/release/listenai_runtime/out/nebula/x86/liblistenai_runtime.so"
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export LISTENAI_USE_FLIR=0
 export LISTENAI_FRONTEND_MODE=dsa
 ```
@@ -50,15 +53,34 @@ CPU runtime path. There is no performance claim for this configuration.
 ## Runtime boundary
 
 The ListenAI FlagTree driver stages PyTorch tensors through host memory for its simulator.
-Use `--device cpu` with `LISTENAI_NPU_RUNTIME_LIBRARY` and `NPU_SIMULATOR` configured. The
+Use `--device cpu` with `LISTENAI_RUNTIME_LIBRARY` and `NPU_SIMULATOR` configured. The
 runtime contract rejects
 CUDA graph capture and cooperative-grid launches. The NPU compiler owns native SRAM planning
 and target lowering.
 
-For a local FlagTree checkout, source its ListenAI environment script after building that
-checkout's backend and runtime. Confirm that `LISTENAI_RUNTIME_LIBRARY`, the simulator
-executable, and the staged FlagTree Python package all come from compatible builds. The
-FlagTree development guide documents its `build.sh` and `test.sh` workflows.
+## Reproducible simulator smoke test
+
+This FP32 vector-add workload uses 16 elements and fits the simulator's small allocation
+window. It compiles an editable high-level IR checkpoint, verifies the emitted artifact, runs
+it through the simulator, and compares the result bit-for-bit with a PyTorch reference.
+Run from the FlagMega repository root with a built FlagTree checkout configured as above.
+
+```sh
+WORK_DIR=$(mktemp -d)
+python examples/listenai/simulator_smoke.py prepare "$WORK_DIR"
+flagmega verify "$WORK_DIR/smoke.py" --expect-stage imported --expect-dialect high_level
+flagmega compile --input "$WORK_DIR/smoke.py" --target listenai-nebula \
+  --emit-executable --output "$WORK_DIR/artifact"
+flagmega artifact verify "$WORK_DIR/artifact"
+flagmega artifact run "$WORK_DIR/artifact" \
+  --input "$WORK_DIR/lhs.pt" --input "$WORK_DIR/rhs.pt" \
+  --device cpu --output "$WORK_DIR/output.pt"
+python examples/listenai/simulator_smoke.py check "$WORK_DIR"
+```
+
+The final command prints `ListenAI simulator FP32 add matches the reference exactly` on
+success. This smoke test checks simulator execution and output transfer. It is not a Qwen model
+numerical gate.
 
 ## Current validation scope
 
@@ -72,7 +94,8 @@ kernel lowering evidence and does not establish full-model execution.
 The full artifact run did not reach simulator execution. It returned
 `[Errno 12] lsrt_malloc: Cannot allocate memory` after 285.24 seconds with a measured peak RSS
 of 5,190,304 KB. The artifact's packed `rdata` image is 2,384,204,288 bytes. The runtime selected
-by `build/listenai/env.sh` is the x86 `liblistenai_runtime.so` under the FlagOS release tree. Its
+through `LISTENAI_RUNTIME_LIBRARY` is the x86 `liblistenai_runtime.so` under the FlagOS release
+tree. Its
 simulator driver defines `SIM_DATA_BASE` as `0x1200100000` and `SIM_MO_BASE` as `0x1200400000`,
 leaving a 3,145,728-byte allocation window. `simulator_malloc` returns `-ENOMEM` when an
 allocation exceeds the remaining range. The rdata image is about 758 times larger than this
@@ -95,12 +118,9 @@ arithmetic and FP16 cache storage change the model execution path. The primitive
 comparison and kernel fixtures do not replace a model-level reference comparison. Standard BF16
 Qwen3-0.6B support is not established.
 
-The current targeted ListenAI selection passed `42 passed` across target, HAL, typed-pool,
-template, and scalar-kernel tests. The 16-rule lint, Ruff, generated op stubs, and documentation
-link checks also passed. The full CPU suite reported `11,377 passed, 62 failed, 118 skipped,
-1 xfailed, 1 error`; the same 62 failed nodeids and one error reproduced at the detached base
-commit `84cd47fd`. The failures therefore match the observed baseline. The complete suite has not
-been rerun after the latest ListenAI-only argmax change.
+The original ListenAI selection recorded 42 targeted tests. Current review-fix tests and
+repository gates are run against the PR worktree and should be read from the corresponding
+validation report. This existing Qwen artifact predates the current source-root refactor.
 
 The typed pool ABI and implementation details are recorded in
 [the typed-pool design](listenai-typed-pool-design.md). A production FP32 profile would still
@@ -109,16 +129,12 @@ explicit reference model.
 
 ## Shared diff review
 
-The shared source changes fall into three groups.
+The source-root integration uses a shared, vendor-neutral descriptor contract. Shared package,
+ABI, program-projection, and runtime paths consume one `source_root_views` descriptor. ListenAI
+keeps dtype mapping, root collection, SRAM admission, and zero-copy materialization under its ABI
+and HAL directories. This is the minimal shared seam needed to make the emitted source ABI and
+its consumers agree.
 
-| Group | Current paths | Decision |
-| --- | --- | --- |
-| Required seam | target and HAL registration, taxonomy, source package, ABI validation, typed-root call projection, artifact ABI checks, and runtime typed-pool binding | Keep for the ListenAI source ABI extension. The vendor-specific dtype and alias logic remains in `abi/platforms/listenai/typed_pool_views.py`. |
-| Capability-scoped seam | singleton distribution, singleton mesh coordinates, and barrier rendering | Keep with defaults matching the base behavior. ListenAI opts in through `singleton_mesh_axis_is_static` and `supports_device_barrier`. Generic mesh/barrier source retains the base hash and regression coverage. |
-| Independent review candidates | linear offset remapping, embedding output dtype forwarding, rotary `log2_theta`, and CPU namespace handling | The current Qwen path consumes these seams. Linear remapping is restricted to declared ListenAI typed roots. The remaining changes preserve their old defaults for other platforms and have focused regression coverage. They can move to separate provider interfaces in a later cleanup once that interface can carry the same Qwen ABI and CPU simulator contract. |
-
-The current tracked diff is 78 files with 3,220 added and 64 deleted lines. The source-path
-breakdown is 27 ListenAI-private and 30 shared/core files, with 18 test files and 3 documentation
-files. `.codebuddy/` remains untracked and is excluded from this count. This is a compile and
-codegen stage PR candidate. It is not a PR-ready full-model runtime result because the simulator
-cannot stage the artifact's 2.38 GB rdata image.
+The PR establishes target integration, code generation, and a small simulator smoke test. It
+does not establish full Qwen model execution because the simulator cannot stage the artifact's
+2.38 GB rdata image.

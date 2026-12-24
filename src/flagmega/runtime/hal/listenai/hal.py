@@ -90,6 +90,14 @@ class ListenAIDeviceHal(BaseDeviceHal):
         if getattr(metadata, "launch_cooperative_grid", False):
             raise RuntimeContractError("ListenAI kernel metadata requests a cooperative grid launch.")
 
+    def validate_compiled_resources(self, compiled, contract):
+        validate_compiled_resources(compiled, contract)
+
+    def materialize_source_roots(self, torch, pool_values, views):
+        from flagmega.abi.platforms.listenai.typed_pool_views import materialize_source_roots
+
+        return materialize_source_roots(torch, pool_values, views)
+
     @contextmanager
     def compilation_knobs(self, target):
         yield

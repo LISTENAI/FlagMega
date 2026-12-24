@@ -6,10 +6,12 @@ The typed pool path is implemented in FlagMega. It keeps runtime pools in the ex
 allocation format and exposes dtype-specific zero-copy tensor views as Triton pointer roots.
 Static and dynamic offsets are expressed in element units after alignment checks.
 
-The ABI helpers live in `src/flagmega/abi/platforms/listenai/typed_pool_views.py`. ListenAI source
-projection adds the typed roots to generated signatures, nested calls forward the matching
-root, and runtime preparation materializes aliases from the original pool tensors. The
-ListenAI-specific catalog, templates, target, and HAL remain under their platform directories.
+ListenAI owns root collection and tensor-view materialization in
+`src/flagmega/abi/platforms/listenai/typed_pool_views.py`. The package-level source-root
+contract in `src/flagmega/abi/package/source_roots.py` carries signature annotation and nested
+call offset conversion. Code generation enters through the ListenAI adapter at
+`src/flagmega/abi/platforms/listenai/source_roots.py`, and runtime materialization is selected
+through the ListenAI HAL. Shared consumers read the single `source_root_views` descriptor.
 
 ## Typed views
 
@@ -56,11 +58,11 @@ for the runtime paths, exact failure, numerical experiment boundary, and current
 ## Shared FlagMega seams
 
 ListenAI typed roots are a source ABI extension layered over the existing byte-pool runtime ABI.
-The shared `source_package.py`, program projection, ABI validation, artifact reader, and call-graph
-runtime code must agree on the extra source roots, nested caller-to-callee root mapping, and
-zero-copy runtime aliases. The dtype mapping, root names, element-unit offsets, and alias
-materialization stay in `abi/platforms/listenai/typed_pool_views.py`. This extension does not
-change the physical pool records or the artifact storage schema.
+Shared source packaging, program projection, ABI validation, artifact reading, and call-graph
+runtime paths consume `source_root_views` for root signatures, nested caller-to-callee mapping,
+and zero-copy aliases. ListenAI owns dtype mapping, root names, and alias materialization in
+`abi/platforms/listenai/typed_pool_views.py`. The extension does not change physical pool records
+or artifact storage schema.
 
 The singleton distribution and entrypoint template changes are capability-scoped. The default
 for `singleton_axes_are_replicated` is false, and the default for static singleton coordinates is

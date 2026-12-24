@@ -46,20 +46,20 @@ class _CapturedCallGraph(NamedTuple):
     post_graph: object = None
 
 
-def _validate_listenai_pool_view_specs(manifest, binding, codegen, pools):
-    views = tuple(codegen.get("listenai_typed_pool_views", ()))
-    binding_views = tuple(binding.get("listenai_typed_pool_views", ()))
+def _validate_source_root_specs(manifest, binding, codegen, pools):
+    views = tuple(codegen.get("source_root_views", ()))
+    binding_views = tuple(binding.get("source_root_views", ()))
     if bool(views) != bool(binding_views):
-        raise ArtifactError("ListenAI typed pool views differ from the runtime binding.")
+        raise ArtifactError("Source root views differ from the runtime binding.")
     if not views:
         return ()
-    if manifest.get("target") != "listenai-nebula" or binding_views != views:
-        raise ArtifactError("ListenAI typed pool views differ from the runtime binding.")
+    if binding_views != views:
+        raise ArtifactError("Source root views differ from the runtime binding.")
     pool_records = {str(pool["storage"]): pool for pool in pools}
     names = set()
     for view in views:
         if not isinstance(view, Mapping):
-            raise ArtifactError("ListenAI typed pool view entries must be mappings.")
+            raise ArtifactError("Source root view entries must be mappings.")
         name, storage, dtype = (str(view.get(key, "")) for key in ("name", "storage", "dtype"))
         itemsize = int(view.get("itemsize", 0))
         nbytes = int(view.get("nbytes", -1))
@@ -75,7 +75,7 @@ def _validate_listenai_pool_view_specs(manifest, binding, codegen, pools):
             or nbytes != int(pool["nbytes"])
             or nbytes % itemsize
         ):
-            raise ArtifactError(f"Invalid ListenAI typed pool view {storage}/{dtype}.")
+            raise ArtifactError(f"Invalid source root view {storage}/{dtype}.")
         names.add(name)
     return views
 
@@ -186,10 +186,10 @@ class BaseCallGraphRuntime(RuntimeModule):
             raise ArtifactError(
                 "TIR runtime binding signature does not match arguments and pools."
             )
-        self._listenai_typed_pool_views = _validate_listenai_pool_view_specs(
+        self._source_root_views = _validate_source_root_specs(
             self.manifest, binding, self.codegen, pools,
         )
-        typed_pool_names = {str(view["pool_name"]) for view in self._listenai_typed_pool_views}
+        typed_pool_names = {str(view["pool_name"]) for view in self._source_root_views}
         source_roots = tuple(name for name in expected if name not in typed_pool_names)
         raw_specs = self.codegen.get("host_tensor_descriptor_specs", ())
         if not isinstance(raw_specs, (tuple, list)):
@@ -229,13 +229,13 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._counter_values = None
         self._function_offset_specs = validate_function_offset_tables(
             self.codegen.get("function_offset_tables", ()),
-            existing_names=(*expected, *(view["name"] for view in self._listenai_typed_pool_views),
+            existing_names=(*expected, *(view["name"] for view in self._source_root_views),
                             "device_dptr", *self._context_argument_names,
                             *self._counter_argument_names, *descriptor_names),
         )
         expected_codegen_signature = (
             *source_roots,
-            *(str(view["name"]) for view in self._listenai_typed_pool_views),
+            *(str(view["name"]) for view in self._source_root_views),
             *self._context_argument_names,
             *self._counter_argument_names,
             *descriptor_names,
@@ -254,7 +254,7 @@ class BaseCallGraphRuntime(RuntimeModule):
             )
         external_names = {str(value["name"]) for value in arguments}
         descriptor_base = (
-            len(source_roots) + len(self._listenai_typed_pool_views)
+            len(source_roots) + len(self._source_root_views)
             + len(self._context_argument_names) + len(self._counter_argument_names)
         )
         self._dynamic_descriptor_indices = tuple(
@@ -1348,22 +1348,20 @@ class BaseCallGraphRuntime(RuntimeModule):
         # been materialized but before kernel preparation consumes its dptr.
         if self._needs_device_dptr and self._device_dptr is None:
             self._initialize_device_context(_torch(), self._device)
-        typed_pool_names = {str(view["pool_name"]) for view in self._listenai_typed_pool_views}
+        typed_pool_names = {str(view["pool_name"]) for view in self._source_root_views}
         pool_arguments = tuple(
             self._pool_values[str(pool["name"])]
             for pool in self.runtime_binding["pools"]
             if str(pool["name"]) not in typed_pool_names
         )
         typed_pool_arguments = ()
-        if self._listenai_typed_pool_views:
-            from flagmega.abi.platforms.listenai.typed_pool_views import materialize_pool_views
-
+        if self._source_root_views:
             try:
-                typed_pool_arguments = materialize_pool_views(
-                    _torch(), self._pool_values, self._listenai_typed_pool_views,
+                typed_pool_arguments = self._device_hal.materialize_source_roots(
+                    _torch(), self._pool_values, self._source_root_views,
                 )
             except (CodegenError, RuntimeError, TypeError, ValueError) as error:
-                raise RuntimeContractError(f"Could not materialize ListenAI typed pool views: {error}") from error
+                raise RuntimeContractError(f"Could not materialize source root views: {error}") from error
         if self.codegen.get("q8_schedule", {}).get("resolved") == "vectorized":
             # Named offsets and lengths are verified from final IR at reload.
             # Confirm the alignment premise at the prepared device bases.

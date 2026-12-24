@@ -710,7 +710,7 @@ def function_call_storage_roots(
             continue
         actual_abi = edge["actual_abi"]
         local_root = str(
-            actual_abi.get("listenai_typed_pool_argument") or edge["actual_runtime_argument"]
+            actual_abi.get("source_root_argument") or edge["actual_runtime_argument"]
         )
         try:
             root_name, root_offset = caller_roots[local_root]
@@ -735,9 +735,9 @@ def function_call_storage_roots(
     }
     caller_typed_views = {
         (str(view["storage"]), str(view["dtype"])): view
-        for view in caller_binding.get("listenai_typed_pool_views", ())
+        for view in caller_binding.get("source_root_views", ())
     }
-    callee_typed_views = tuple(callee_binding.get("listenai_typed_pool_views", ()))
+    callee_typed_views = tuple(callee_binding.get("source_root_views", ()))
     frames = {
         str(frame["memory_space"]): frame
         for frame in event["memory_pools"]
@@ -746,7 +746,7 @@ def function_call_storage_roots(
         storage = str(pool["storage"])
         local_views = tuple(view for view in callee_typed_views if str(view["storage"]) == storage)
         if local_views:
-            from flagmega.abi.platforms.listenai.typed_pool_views import typed_view_call_binding
+            from flagmega.abi.package.source_roots import source_root_call_binding
 
             for local_view in local_views:
                 caller_view = caller_typed_views.get((storage, str(local_view["dtype"])))
@@ -755,7 +755,7 @@ def function_call_storage_roots(
                         f"TIR nested call {event['call']!r} has no caller typed root "
                         f"for {storage}/{local_view['dtype']}."
                     )
-                typed_binding = typed_view_call_binding(caller_binding, local_view, event)
+                typed_binding = source_root_call_binding(caller_binding, local_view, event)
                 root_name, root_offset = caller_roots[str(caller_view["name"])]
                 result[str(local_view["name"])] = (
                     root_name,

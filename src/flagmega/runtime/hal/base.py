@@ -48,6 +48,9 @@ class DeviceHal(Protocol):
     def triton_program_options(self, module: Any, target: str, device: Any, spec: Mapping, grid: tuple,
                                contract: ResourceContract, context: Any) -> tuple[ResourceContract, dict]: ...
     def verify_triton_program_resources(self, spec: Mapping, instance: Any, context: Any) -> None: ...
+    def materialize_source_roots(
+        self, torch: Any, pool_values: Mapping[str, object], views: Any,
+    ) -> tuple[object, ...]: ...
     def compilation_knobs(self, target: str) -> Any: ...
     def verify_joint_dag_device(self, device: Any, target: str) -> DeviceProperties: ...
 
@@ -144,6 +147,11 @@ class BaseDeviceHal:
 
     def verify_triton_program_resources(self, spec, instance, context):
         pass
+
+    def materialize_source_roots(self, torch, pool_values, views):
+        raise RuntimeContractError(
+            f"Target platform {self.platform or 'unknown'} does not support source pointer roots."
+        )
 
     @contextmanager
     def compilation_knobs(self, target: str) -> Iterator[None]:

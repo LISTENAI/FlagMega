@@ -9,11 +9,10 @@ from flagmega.codegen.triton.layout.physical_access import emit_storage_pointer
 from flagmega.compiler import Compiler
 from flagmega.errors import CodegenError
 from flagmega.abi.platforms.listenai.typed_pool_views import (
-    annotate_runtime_binding,
-    collect_typed_pool_views,
-    materialize_pool_views,
-    typed_view_call_expression,
+    collect_source_roots,
+    materialize_source_roots,
 )
+from flagmega.abi.package.source_roots import annotate_source_binding, source_root_call_expression
 from flagmega.evaluator import PagedAttentionStateConfig
 from flagmega.targets.listenai.nebula import ListenAINebulaTarget
 from tests.compiler_host import compiler_for_target
@@ -56,8 +55,8 @@ def _binding():
 
 def test_listenai_typed_pool_views_are_zero_copy_and_dtype_specific():
     binding = _binding()
-    views = collect_typed_pool_views({"main": binding})
-    annotate_runtime_binding(binding, views)
+    views = collect_source_roots({"main": binding})
+    annotate_source_binding(binding, views)
 
     assert [(view["storage"], view["dtype"]) for view in views] == [
         ("rdata", "bfloat16"),
@@ -66,14 +65,14 @@ def test_listenai_typed_pool_views_are_zero_copy_and_dtype_specific():
         ("workspace", "int32"),
     ]
     assert binding["signature"] == ["rdata", "workspace"]
-    assert binding["listenai_source_signature"] == [view["name"] for view in views]
+    assert binding["source_signature"] == [view["name"] for view in views]
     abi = binding["call_abi"]["kernel_calls"][0]["outputs"][0]["buffers"][0]["abi"]
     expression = emit_storage_pointer(abi, "workspace")
     assert expression == "(_flagmega_listenai_workspace_float32 + 4)"
     assert ".to(tl.pointer_type" not in expression
 
     pools = {"rdata": torch.empty(64, dtype=torch.uint8), "workspace": torch.empty(128, dtype=torch.uint8)}
-    aliases = materialize_pool_views(torch, pools, views)
+    aliases = materialize_source_roots(torch, pools, views)
     assert [value.dtype for value in aliases] == [torch.bfloat16, torch.bfloat16, torch.float32, torch.int32]
     assert [value.data_ptr() for value in aliases] == [pools[view["storage"]].data_ptr() for view in views]
     aliases[2][1] = 3.5
@@ -82,8 +81,8 @@ def test_listenai_typed_pool_views_are_zero_copy_and_dtype_specific():
 
 def test_listenai_nested_typed_view_uses_element_offsets():
     binding = _binding()
-    views = collect_typed_pool_views({"main": binding})
-    annotate_runtime_binding(binding, views)
+    views = collect_source_roots({"main": binding})
+    annotate_source_binding(binding, views)
     view = next(value for value in views if value["storage"] == "workspace" and value["dtype"] == "bfloat16")
     event = {
         "memory_pools": [{
@@ -93,19 +92,19 @@ def test_listenai_nested_typed_view_uses_element_offsets():
         }],
     }
 
-    assert typed_view_call_expression(binding, view, event) == (
+    assert source_root_call_expression(binding, view, event) == (
         "(_flagmega_listenai_workspace_bfloat16 + 4 + tl.cast(dim_tokens, tl.int64) * 8)"
     )
 
 
 def test_listenai_typed_pool_rejects_misaligned_nested_frame():
     binding = _binding()
-    views = collect_typed_pool_views({"main": binding})
-    annotate_runtime_binding(binding, views)
+    views = collect_source_roots({"main": binding})
+    annotate_source_binding(binding, views)
     view = next(value for value in views if value["storage"] == "workspace" and value["dtype"] == "float32")
 
     with pytest.raises(CodegenError, match="not element aligned"):
-        typed_view_call_expression(binding, view, {"memory_pools": [{"memory_space": "workspace", "offset": 2}]})
+        source_root_call_expression(binding, view, {"memory_pools": [{"memory_space": "workspace", "offset": 2}]})
 
 
 def test_listenai_nested_function_projects_workspace_through_typed_root(tmp_path):

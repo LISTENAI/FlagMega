@@ -56,7 +56,10 @@ def fixture(tmp_path, monkeypatch):
     signature = {'a': '*u8', 'b': '*u8'}
     ast = ASTSource(kernel, signature=signature, attrs=attrs)
     codegen = dict(kind='tir_call_graph/v1', source='entry.py', symbol='entry', grid=[1, 1, 1], num_warps=4,
-                   dynamic_argument_indices=[0])
+                   dynamic_argument_indices=[0],
+                   runtime_binding=dict(arguments=[dict(name='a')],
+                                        pools=[dict(name='b', storage='workspace')],
+                                        signature=['a', 'b'], source_root_views=[]))
     manifest = dict(status='executable', semantic_hash='a' * 64, target='nvidia-sm90', codegen_backend='triton',
                     codegen=codegen)
     artifact = _write(root / 'artifact.json', manifest)
@@ -233,15 +236,11 @@ def test_projected_live_specialization_mismatch_rejects_before_resource_loading(
 def _public_fixture(fixture, monkeypatch):
     from flagmega.runtime.core import loader, module as runtime
     from flagmega.runtime.core.prepared import ResourceContract
+    from flagmega.runtime.programs import call_graph_runtime
     root, manifest, data, kernel = fixture
-    model = runtime.GeneratedTirCallGraphModule.__new__(runtime.GeneratedTirCallGraphModule)
-    model.artifact, model.manifest, model.codegen = root, manifest, manifest['codegen']
-    model.ir_module = SimpleNamespace(metadata={})
-    model.kernels = (kernel, )
-    model.runtime_binding = dict(pools=[])
-    model._pool_values = {}
-    model._needs_device_dptr = False
-    model._function_offset_values = ()
+    monkeypatch.setattr(call_graph_runtime, 'verify_buffer_plan', lambda ir: SimpleNamespace())
+    model = runtime.GeneratedTirCallGraphModule(root, manifest, SimpleNamespace(metadata={}), kernel)
+    model._pool_values = {'b': Pointer()}
     model._device, model._prepared, model.prepare_count = 'CPU-carrier', None, 0
     model._require_loaded = lambda: None
     model._validate_external_arguments = lambda args: None
@@ -267,7 +266,7 @@ def test_public_runtime_load_and_program_projection_use_frozen_route(fixture, mo
     monkeypatch.setattr(runtime, 'prepare_jit_kernel', lambda *args, **kwargs: pytest.fail('selected path called JIT'))
     loaded = loader.load(root, frozen_native=_bundle(data))
     _resource_carrier(loaded._frozen_native)
-    loaded._prepare_external((Pointer(), Pointer()))
+    loaded._prepare_external((Pointer(),))
     assert loaded._prepared[0].compiled_kernel.hash == data['entries'][0]['native_key']
     assert loaded.prepare_count == 1
 
@@ -279,7 +278,7 @@ def test_default_public_route_retains_normal_jit_preparation(fixture, monkeypatc
     calls = []
     monkeypatch.setattr(kernel, 'run', lambda *args, **kwargs: (calls.append(kwargs), compiled)[1])
     loaded = loader.load(root)
-    loaded._prepare_external((Pointer(), Pointer()))
+    loaded._prepare_external((Pointer(),))
     assert calls and calls[0]['warmup'] is True
     assert not hasattr(loaded, '_frozen_native')
     assert loaded._prepared[0].compiled_kernel is compiled

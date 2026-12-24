@@ -414,14 +414,19 @@ def prepare_kernel_calls(
                 else f"({participation}) & ({norm_owner})"
             )
         _bind_rendered_operands(call, raw, family)
-        if platform == "listenai":
+        if any(
+            binding.get("abi", {}).get("source_root_argument")
+            for group in ("inputs", "outputs", "workspaces")
+            for formal in encoder_raw.get(group, ())
+            for binding in formal.get("buffers", ())
+        ):
             typed_roots = []
             typed_pool_arguments = set()
             for group in ("inputs", "outputs", "workspaces"):
                 for formal in encoder_raw.get(group, ()):
                     for binding in formal.get("buffers", ()):
                         abi = binding.get("abi", {})
-                        root = abi.get("listenai_typed_pool_argument")
+                        root = abi.get("source_root_argument")
                         if isinstance(root, str) and root not in typed_roots:
                             typed_roots.append(root)
                         if isinstance(root, str) and abi.get("pooled") is True:

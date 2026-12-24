@@ -38,17 +38,18 @@ COUNTER_SLOT_ARGUMENT = "_flagmega_counters"
 
 
 def _source_binding_signature(binding):
-    return tuple(str(value) for value in binding.get("listenai_source_signature", binding["signature"]))
+    return tuple(str(value) for value in binding.get("source_signature", binding["signature"]))
 
 
-def _annotate_listenai_source_bindings(platform, bindings):
+def _annotate_platform_source_bindings(platform, bindings):
     if platform != "listenai":
         return ()
-    from flagmega.abi.platforms.listenai.typed_pool_views import annotate_runtime_binding, collect_typed_pool_views
+    from flagmega.abi.package.source_roots import annotate_source_binding
+    from flagmega.abi.platforms.listenai.source_roots import collect_source_roots
 
-    views = collect_typed_pool_views(bindings)
+    views = tuple(collect_source_roots(bindings))
     for binding in bindings.values():
-        annotate_runtime_binding(binding, views)
+        annotate_source_binding(binding, views)
     return views
 
 
@@ -97,7 +98,7 @@ def project_source_package(
     function_names = [abi["entry"], *abi["reachable_functions"]]
     bindings = abi["runtime_bindings"]
     runtime_root_binding = deepcopy(bindings[module.entry])
-    listenai_typed_pool_views = _annotate_listenai_source_bindings(platform, bindings)
+    source_root_views = _annotate_platform_source_bindings(platform, bindings)
     encoded_calls, nvidia_readonly_plan = _project_kernel_calls(
         module, abi, services, bindings, function_names, platform, readonly_layout_policy
     )
@@ -243,11 +244,10 @@ def project_source_package(
                     name for name in runtime_root_binding["signature"]
                     if name not in {"device_dptr", COUNTER_SLOT_ARGUMENT}
                 ],
-                **({"listenai_typed_pool_views": list(listenai_typed_pool_views)}
-                   if platform == "listenai" else {}),
+                **({"source_root_views": list(source_root_views)} if source_root_views else {}),
             }
         ),
-        **({"listenai_typed_pool_views": list(listenai_typed_pool_views)} if platform == "listenai" else {}),
+        **({"source_root_views": list(source_root_views)} if source_root_views else {}),
         "replicated_block_runtime_pool": replicated_block_runtime_pool,
         "render_calls": wrappers,
         "mtp_state_snapshots": bool(module.metadata.get("mtp_state_snapshots", False)),
