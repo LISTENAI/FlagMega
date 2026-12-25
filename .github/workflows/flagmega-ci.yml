@@ -64,5 +64,6 @@ jobs:
       cpu-only: true
       # Match the hosted runner so CPU-heavy tests do not starve the hook subprocess.
       cpu-workers: 4
+      cpu-marker-expr: 'not gpu and not multi_gpu and not full_model'
       python-version: '3.12'
       flagtree-ref: ${{ inputs.flagtree-ref }}

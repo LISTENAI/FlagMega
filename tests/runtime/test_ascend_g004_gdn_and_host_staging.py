@@ -85,6 +85,7 @@ def test_ascend_gdn_split_geometry():
     assert ascend_gdn_v_split_geometry(48, 128, 48) is None
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize(("tokens", "candidate", "grids"), [
     (1, None, [32]),
     (1, "tir.gdn_recurrent.ascend_split_v_prepare", [32, 48, 32]),

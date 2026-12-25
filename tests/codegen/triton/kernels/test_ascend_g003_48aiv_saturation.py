@@ -29,6 +29,7 @@ def composite(tmp_path_factory):
     return bench, workload, artifact
 
 
+@pytest.mark.full_model
 def test_ascend_routed_down_and_wide_projection_launches(composite):
     _, _, artifact = composite
     manifest = json.loads((artifact / "artifact.json").read_text())

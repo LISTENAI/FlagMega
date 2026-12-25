@@ -90,6 +90,7 @@ def test_enflame_m_gt_1_matmul_selects_gcu_gemm():
 
 # The short prompt checks basic lowering. A ragged prompt on both targets
 # gives the fused epilogue multiple rows per owner.
+@pytest.mark.full_model
 @pytest.mark.parametrize("target_name,num_tokens", [("amd-gfx1100", 3), ("amd-gfx1100", 33), ("amd-gfx1201", 33)])
 def test_prefill_full_lowering_completes(target_name, num_tokens):
     # A multi-token prefill lowers through code generation end to end, including
@@ -105,6 +106,7 @@ def test_prefill_full_lowering_completes(target_name, num_tokens):
     assert describe_tir_package(compiled.module)
 
 
+@pytest.mark.full_model
 def test_prefill_token_sharded_materialized_norm_stats():
     # A longer prompt token-shards the after-attention statistics so the whole
     # normalized feature axis stays owner-local: NormStats materializes the
@@ -119,6 +121,7 @@ def test_prefill_token_sharded_materialized_norm_stats():
     assert describe_tir_package(compiled.module)
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize("num_tokens", [3, 17, 33])
 def test_prefill_full_lowering_completes_on_enflame(num_tokens):
     # N=3 is below the packing selector's 16-row logical-matmul threshold, so

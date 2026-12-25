@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
-import subprocess
-import sys
+import io
+from contextlib import redirect_stderr, redirect_stdout
 
 import pytest
 
+from flagmega import cli as flagmega_cli
 from flagmega import ir
 
 HIDDEN = 128
@@ -29,9 +30,11 @@ class DynamicModel(ir.Module):
 
 
 def cli(*args):
-    command = [sys.executable, "-m", "flagmega", *map(str, args), "--json"]
-    result = subprocess.run(command, capture_output=True, text=True)
-    assert result.returncode == 0, (command, result.stdout, result.stderr)
+    argv = [*map(str, args), "--json"]
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = flagmega_cli.main(argv)
+    assert rc == 0, (argv, out.getvalue(), err.getvalue())
 
 
 @pytest.fixture(scope="module")

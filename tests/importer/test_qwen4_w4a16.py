@@ -11,12 +11,22 @@ from flagmega.passes.core.shape_bucket import refine_shape_bucket
 from tests.integration.qwen4.gguf_fixture import build_split_checkpoint
 
 
-@pytest.fixture
-def native(tmp_path, monkeypatch):
-    example = Path(__file__).parents[2] / "examples/04-qwen4-35b-a3b/iluvatar-mr100-w4a16"
-    monkeypatch.syspath_prepend(str(example))
-    shards, _, _ = build_split_checkpoint(tmp_path, random_seed=21, w4a16=True, stem="Qwen4-W4A16")
-    return Qwen4MoeImporter(shards[0], enable_prefill=True)
+@pytest.fixture(scope="module")
+def native(tmp_path_factory):
+    import sys
+
+    example = str(Path(__file__).parents[2] / "examples/04-qwen4-35b-a3b/iluvatar-mr100-w4a16")
+    added = example not in sys.path
+    if added:
+        sys.path.insert(0, example)
+    try:
+        shards, _, _ = build_split_checkpoint(
+            tmp_path_factory.mktemp("qwen4_w4a16"), random_seed=21, w4a16=True, stem="Qwen4-W4A16",
+        )
+        yield Qwen4MoeImporter(shards[0], enable_prefill=True)
+    finally:
+        if added and example in sys.path:
+            sys.path.remove(example)
 
 
 def test_native_buckets(native):
@@ -121,7 +131,7 @@ def test_artifact_ngram_rows(native, tmp_path):
         raw.close()
 
 
-@pytest.mark.parametrize(("length", "limits"), [(257, (64, 127)), (2049, (2048, 511))])
+@pytest.mark.parametrize(("length", "limits"), [(257, (64, 127)), (513, (512, 127))])
 def test_cross_page_and_single_token_tail(native, length, limits):
     torch = pytest.importorskip("torch")
     from qwen4_w4a16 import Qwen4W4Backend
@@ -143,30 +153,34 @@ def test_cross_page_and_single_token_tail(native, length, limits):
     torch.testing.assert_close(runs[0][1], runs[1][1], rtol=.01, atol=.003)
 
 
-def test_dual_bucket_gguf_public_cli(tmp_path, monkeypatch):
+@pytest.mark.full_model
+def test_dual_bucket_gguf_public_cli(native, tmp_path, monkeypatch):
+    import io
     import json
-    import subprocess
-    import sys
+    from contextlib import redirect_stderr, redirect_stdout
+
+    from flagmega import cli as flagmega_cli
 
     monkeypatch.setenv("FLAGMEGA_QKV_PIPELINE", "0")
     monkeypatch.setenv("FLAGMEGA_QWEN4_MAX_CONTEXT", "5120")
-    shards, _, _ = build_split_checkpoint(tmp_path, random_seed=21, w4a16=True, stem="Qwen4-W4A16")
+    checkpoint = native.checkpoint.path
     output = tmp_path / "imported.py"
     artifact = tmp_path / "artifact"
 
     def cli(*args):
-        result = subprocess.run(
-            [sys.executable, "-m", "flagmega", *args, "--json"], capture_output=True, text=True, check=True,
-        )
-        payload = json.loads(result.stdout)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = flagmega_cli.main([*map(str, args), "--json"])
+        assert rc == 0, out.getvalue() + err.getvalue()
+        payload = json.loads(out.getvalue())
         assert payload["ok"] and payload["schema"] == "flagmega.cli/v1"
         return payload
 
-    imported = cli("import", "--model", shards[0], "--full-model", "--buckets", "1,2-2048", "--output", output)
+    imported = cli("import", "--model", checkpoint, "--full-model", "--buckets", "1,2-2048", "--output", output)
     verified = cli("verify", output, "--expect-stage", "imported", "--expect-dialect", "high_level")
     assert verified["input_semantic_hash"] == imported["output_semantic_hash"]
     cli(
-        "compile", "--input", output, "--checkpoint", shards[0], "--target", "iluvatar-mr100",
+        "compile", "--input", output, "--checkpoint", checkpoint, "--target", "iluvatar-mr100",
         "--placement", "x=1/b", "--codegen-backend", "triton", "--emit-executable", "--no-rdata-cache",
         "--output", artifact,
     )

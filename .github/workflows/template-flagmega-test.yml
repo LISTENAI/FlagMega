@@ -61,6 +61,11 @@ on:
         required: false
         type: number
         default: 32
+      cpu-marker-expr:
+        description: 'Pytest -m marker expression used for CPU-only runs'
+        required: false
+        type: string
+        default: 'not gpu and not multi_gpu'
       gpu-workers-per-device:
         description: >-
           pytest-xdist workers per visible device for the shared GPU suite.
@@ -304,6 +309,7 @@ jobs:
       FLAGTREE_WHEEL_BACKEND: ${{ inputs.backend }}
       GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
       CPU_WORKERS: ${{ inputs.cpu-workers }}
+      CPU_MARKER_EXPR: ${{ inputs.cpu-marker-expr }}
       GPU_WORKERS_PER_DEVICE: ${{ inputs.gpu-workers-per-device }}
       CPU_ONLY: ${{ inputs.cpu-only }}
       TORCH_INSTALL_COMMAND: ${{ inputs.torch-install-command }}
@@ -468,7 +474,7 @@ jobs:
             echo "CPU-only run: skipping the GPU phases"
             cpu_status=0
             env "$GPU_ENV_VAR=" python -m pytest tests \
-              -n "$CPU_WORKERS" --dist worksteal -m 'not gpu and not multi_gpu' \
+              -n "$CPU_WORKERS" --dist loadfile -m "$CPU_MARKER_EXPR" \
               --junitxml="$REPORTS_DIR/cpu.xml" --durations=20 || cpu_status=$?
             # pytest exits 5 when a marker expression selects no test at all.
             if (( cpu_status == 5 )); then

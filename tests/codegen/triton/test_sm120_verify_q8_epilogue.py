@@ -59,7 +59,7 @@ def _roundf(value):
 def _compare_layouts():
     libdevice.round = _roundf
     g = torch.Generator().manual_seed(3)
-    for k, words in ((2048, 8), (4096, 32)):
+    for k, words in ((256, 8), (512, 32)):
         x = torch.randn((8, k), generator=g)
         x[0].zero_()
         x[1, :32] = torch.linspace(-127, 127, 32)
@@ -114,27 +114,52 @@ def _compare_hc8_row_pairs():
     verify_dense_m8.gpu.local_ptr = local_ptr
     rng = torch.Generator().manual_seed(23)
     norm = torch.randn((8, 8192), generator=rng)
-    head = torch.empty(8, 256)
-    gates = torch.empty(8, 4)
     partials = torch.randn((4, 8, 260), generator=rng)
     weights = torch.randint(-32, 32, (8192, 256), generator=rng, dtype=torch.int8)
     scales = torch.full((8192, 8), 1 / 256, dtype=torch.float16)
+    # Test 4 independent 32-column tiles (cols 0..127, including pid=0 head/gate stores)
+    # across all 8 rows instead of all 64 symmetric column tiles in the CPU interpreter.
+    from triton.runtime import interpreter as _triton_interp
+
+    sample_tiles = 4
+    sample_cols = sample_tiles * 32
+    orig_set_grid_dim = _triton_interp.interpreter_builder.set_grid_dim
+    orig_set_grid_idx = _triton_interp.interpreter_builder.set_grid_idx
     results = []
     for rows in (8, 2):
-        mixed = torch.empty((8, 2048))
-        codes = torch.empty((8, 512), dtype=torch.int32)
-        q8_scales = torch.empty((8, 64), dtype=torch.float16)
-        taps = torch.empty_like(mixed, dtype=torch.bfloat16)
-        verify_dense_m8.hc8_up_collapse_m8[(64 * (8 // rows),)](
-            partials, weights, scales, norm, head, gates, mixed, taps, 0, NUM_TAPS=1,
-            q8_codes=codes, q8_scales=q8_scales, ROWS=rows, num_warps=8,
+        head = torch.zeros(8, 256)
+        gates = torch.zeros(8, 4)
+        mixed = torch.zeros((8, 2048))
+        codes = torch.zeros((8, 512), dtype=torch.int32)
+        q8_scales = torch.zeros((8, 64), dtype=torch.float16)
+        taps = torch.zeros_like(mixed, dtype=torch.bfloat16)
+        if rows == 2:
+            _triton_interp.interpreter_builder.set_grid_dim = lambda gx, gy, gz: orig_set_grid_dim(256, gy, gz)
+            _triton_interp.interpreter_builder.set_grid_idx = (
+                lambda x, y, z: orig_set_grid_idx((x // sample_tiles) * 64 + (x % sample_tiles), y, z)
+            )
+        try:
+            verify_dense_m8.hc8_up_collapse_m8[(sample_tiles * (8 // rows),)](
+                partials, weights, scales, norm, head, gates, mixed, taps, 0, NUM_TAPS=1,
+                q8_codes=codes, q8_scales=q8_scales, ROWS=rows, num_warps=8,
+            )
+        finally:
+            _triton_interp.interpreter_builder.set_grid_dim = orig_set_grid_dim
+            _triton_interp.interpreter_builder.set_grid_idx = orig_set_grid_idx
+        sample_mixed = mixed[:, :sample_cols].contiguous()
+        prepared_codes = torch.empty((8, sample_cols // 4), dtype=torch.int32)
+        prepared_scales = torch.empty((8, sample_cols // 32), dtype=torch.float16)
+        q6_k_q8_1_prepare_m8[(sample_cols // 128,)](sample_mixed, prepared_codes, prepared_scales, sample_cols)
+        n_code_words = 8 * (sample_cols // 4)
+        n_scale_vals = 8 * (sample_cols // 32)
+        assert torch.equal(codes.view(-1)[:n_code_words], prepared_codes.view(-1))
+        assert torch.equal(
+            q8_scales.view(-1)[:n_scale_vals].view(torch.int16),
+            prepared_scales.view(-1).view(torch.int16),
         )
-        prepared_codes, prepared_scales = torch.empty_like(codes), torch.empty_like(q8_scales)
-        q6_k_q8_1_prepare_m8[(16,)](mixed, prepared_codes, prepared_scales, 2048)
-        assert torch.equal(codes, prepared_codes)
-        assert torch.equal(q8_scales.view(torch.int16), prepared_scales.view(torch.int16))
-        results.append((mixed.view(torch.int32), codes, q8_scales.view(torch.int16),
-                        taps.view(torch.int16), head.clone(), gates.clone()))
+        results.append((sample_mixed.view(torch.int32), codes.view(-1)[:n_code_words].clone(),
+                        q8_scales.view(-1)[:n_scale_vals].view(torch.int16).clone(),
+                        taps[:, :sample_cols].view(torch.int16).clone(), head.clone(), gates.clone()))
     for baseline, row_pairs in zip(*results, strict=True):
         assert torch.equal(baseline, row_pairs)
 

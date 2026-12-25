@@ -3,13 +3,14 @@
 """SM120 Q6_K launches share one compiled kernel across prefill lengths."""
 
 import ast
+import io
 import json
-import subprocess
-import sys
+from contextlib import redirect_stderr, redirect_stdout
 
 import pytest
 import torch
 
+from flagmega import cli as flagmega_cli
 from flagmega import ir
 from flagmega.ir.formats.quantized import decode_native_rows
 from flagmega.runtime import load
@@ -18,9 +19,12 @@ CANDIDATE = "tir.block_fp8.sm120_q6_k_mma"
 
 
 def _cli(*args):
-    result = subprocess.run([sys.executable, "-m", "flagmega", *map(str, args), "--json"],
-                            capture_output=True, text=True)
-    assert result.returncode == 0, result.stdout + result.stderr
+    argv = [*map(str, args), "--json"]
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = flagmega_cli.main(argv)
+    assert rc == 0, out.getvalue() + err.getvalue()
+    return out.getvalue()
 
 
 def _compile(tmp_path, paired, rows=None, dtype="float32", width=None, k=512, split_at=None, value_dtype="float32"):
@@ -287,11 +291,7 @@ def test_prefill_qkvz_split_store_exact_and_spill_free(tmp_path):
 def test_affine_q6k_activation_scratch_scales_with_live_rows(tmp_path):
     artifact = _compile(tmp_path, False, width=2048, k=4096)
     checkpoint = artifact / "ir/final.py"
-    receipt = subprocess.run(
-        [sys.executable, "-m", "flagmega", "inspect", str(checkpoint), "--json"],
-        capture_output=True, text=True, check=True,
-    )
-    plan = json.loads(receipt.stdout)["metadata"]["buffer_plan"]
+    plan = json.loads(_cli("inspect", checkpoint))["metadata"]["buffer_plan"]
     scratch, = [buffer for buffer in plan["buffers"] if buffer["id"].endswith(".workspace.dense_value")]
     assert scratch["shape"] == [2048, 4100]
     assert scratch["logical_shape"][0]["name"] == "tokens"

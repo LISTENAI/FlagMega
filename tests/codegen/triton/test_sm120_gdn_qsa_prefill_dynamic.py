@@ -2,15 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+import io
 import json
 import runpy
-import subprocess
-import sys
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import pytest
 
+from flagmega import cli as flagmega_cli
 from flagmega import ir
 
 KERNELS = (Path(__file__).resolve().parents[3] / "examples/04-qwen4-35b-a3b"
@@ -19,9 +19,11 @@ GRAPHS = runpy.run_path(str(KERNELS / "_prefill_graphs.py"))
 
 
 def cli(*args):
-    command = [sys.executable, "-m", "flagmega", *map(str, args), "--json"]
-    result = subprocess.run(command, capture_output=True, text=True)
-    assert result.returncode == 0, (command, result.stdout, result.stderr)
+    argv = [*map(str, args), "--json"]
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = flagmega_cli.main(argv)
+    assert rc == 0, (argv, out.getvalue(), err.getvalue())
 
 
 def compile_graph(path, graph, *, decode=False, weights=None):

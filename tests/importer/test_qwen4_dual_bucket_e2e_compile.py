@@ -113,6 +113,7 @@ def _check_decode_parity(output, manifest, standalone):
     assert sum(name.endswith("_hyper_connection_hc_norm_weight") for name in weights) == 4
 
 
+@pytest.mark.full_model
 def test_qwen4_dual_bucket_e2e_compile(hybrid_checkpoint, tmp_path, monkeypatch):
     for feature in (
         "ENABLE_PREFILL", "PACK_DENSE_INT8", "HYBRID_Q6K_Q8", "INT8_FP32_STREAMS", "FUSE_INT8_PROJECTIONS",
@@ -267,6 +268,7 @@ def test_qwen4_dual_bucket_e2e_compile(hybrid_checkpoint, tmp_path, monkeypatch)
             assert (output / section["path"]).samefile(reused / section["path"])
 
 
+@pytest.mark.full_model
 def test_qwen4_longctx_int8_pooled_union_e2e(hybrid_checkpoint, tmp_path, monkeypatch):
     for feature in (
         "ENABLE_PREFILL", "PACK_DENSE_INT8", "HYBRID_Q6K_Q8", "INT8_FP32_STREAMS", "FUSE_INT8_PROJECTIONS",

@@ -195,6 +195,7 @@ def test_qwen4_imports_and_evaluates_mixed_q4_0_q8_0_gguf(tmp_path, capsys, ple_
     torch.testing.assert_close(logits, hidden @ torch.from_numpy(head).T, rtol=0, atol=0)
 
 
+@pytest.mark.full_model
 def test_qwen4_packed_experts_reach_verified_artifact(split_checkpoint, tmp_path, capsys, monkeypatch):
     shards, _, _ = split_checkpoint
     checkpoint = GGUFCheckpoint(shards[0])
@@ -283,6 +284,7 @@ def test_imported_host_staging_matches_gguf_lookup(split_checkpoint):
     assert table["row_bytes"] == 72
 
 
+@pytest.mark.full_model
 def test_qwen4_cli_stops_and_resumes_with_host_staging(split_checkpoint, tmp_path, capsys):
     shards, _, _ = split_checkpoint
     target = "nvidia-sm90"

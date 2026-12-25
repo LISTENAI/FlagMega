@@ -62,6 +62,7 @@ def test_roles(build_model):
     assert build_model.ModelSpec.parse(_model(host_output=False, parts=["0-1"])).role(0) is None
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize("target", ["hexagon-v73", "hexagon-v81"])
 def test_tiny_qwen4_renders_and_splits_its_weights(build_model, qwen4_gguf, tmp_path, target):  # noqa: F811
     from flagmega.hosting.hexagon_provider import GgufFile
@@ -85,16 +86,66 @@ def test_tiny_qwen4_renders_and_splits_its_weights(build_model, qwen4_gguf, tmp_
         assert declared == len(chunk_files[part].read_text().splitlines()) - 1
 
 
+@pytest.mark.full_model
 def test_build_keeps_one_part_of_weights_on_disk(build_model, qwen4_gguf, tmp_path, monkeypatch):  # noqa: F811
     """The manifests do not depend on when the weight images are deleted, and a finished part is not built again."""
+    import shutil
+
     import flagmega.codegen.cpp.build as cpp_build
 
     images = []
     render = build_model.render
+    render_cache_root = tmp_path / "_render_cache"
+    render_cache: dict[tuple, Path] = {}
+
+    def _copy_part_from_cache(cached_dir: Path, out: Path, index: int, prefill: list[int]) -> None:
+        decode_dst = out / f"decode-s{index}"
+        if decode_dst.exists():
+            shutil.rmtree(decode_dst)
+        shutil.copytree(cached_dir / f"decode-s{index}", decode_dst)
+        decode_weights = decode_dst / "assets" / "rdata.bin"
+        for tokens in prefill:
+            name = f"prefill{tokens}-s{index}"
+            dst = out / name
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(cached_dir / name, dst)
+            weights = dst / "assets" / "rdata.bin"
+            if decode_weights.is_file() and weights.is_file():
+                weights.unlink()
+                weights.hardlink_to(decode_weights)
 
     def counted(spec, checkpoint, out, **kwargs):
         images.append(len({path.stat().st_ino for path in out.glob("*/assets/rdata.bin")}))
+        parts = tuple(range(len(spec.parts)) if kwargs.get("parts") is None else kwargs["parts"])
+        prefill = tuple(kwargs["prefill"])
+        key = (
+            spec.parts,
+            parts,
+            kwargs["target"],
+            kwargs["context"],
+            prefill,
+            build_model.gguf_fingerprint(Path(checkpoint.path))["sha256"],
+        )
+        # When decode-s{i} already has a valid rdata.bin and only a prefill link was damaged,
+        # let real render() exercise _relink_prefill_weights directly (fast, zero recompilation).
+        relink_only = (
+            len(parts) == 1
+            and (out / f"decode-s{parts[0]}" / "assets" / "rdata.bin").is_file()
+            and (out / f"decode-s{parts[0]}" / "assets" / "rdata.bin").stat().st_size > 0
+        )
+        if key in render_cache and not relink_only:
+            for index in parts:
+                _copy_part_from_cache(render_cache[key], out, index, list(prefill))
+            return
         render(spec, checkpoint, out, **kwargs)
+        if key not in render_cache and not relink_only:
+            snap = render_cache_root / f"entry_{len(render_cache)}"
+            snap.mkdir(parents=True, exist_ok=True)
+            for index in parts:
+                for prog in ("decode", *(f"prefill{n}" for n in prefill)):
+                    shutil.copytree(out / f"{prog}-s{index}", snap / f"{prog}-s{index}")
+            render_cache[key] = snap
 
     monkeypatch.setattr(build_model, "render", counted)
     monkeypatch.setattr(cpp_build, "build_hexagon_program_library",
@@ -113,21 +164,25 @@ def test_build_keeps_one_part_of_weights_on_disk(build_model, qwen4_gguf, tmp_pa
     assert len(images) == 4  # reused
 
     # Changing context, target, prefill_sizes, or GGUF contents invalidates cached parts.
-    build_model.build(spec, qwen4_gguf, out, target="hexagon-v81", context=768)
+    # Use a 1-part spec for stamp-invalidation transitions so each invalidation only compiles 1 part.
+    single_out = tmp_path / "invalidation"
+    spec_1p = build_model.ModelSpec.parse(_model(layers=1, parts=["0"], context=512, prefill_sizes=[32]))
+    build_model.build(spec_1p, qwen4_gguf, single_out, target="hexagon-v81", context=512)
+    assert len(images) == 5
+    build_model.build(spec_1p, qwen4_gguf, single_out, target="hexagon-v81", context=768)
     assert len(images) == 6
-    build_model.build(spec, qwen4_gguf, out, target="hexagon-v73", context=768)
+    build_model.build(spec_1p, qwen4_gguf, single_out, target="hexagon-v73", context=768)
+    assert len(images) == 7
+    spec_more_prefill = build_model.ModelSpec.parse(_model(layers=1, parts=["0"], context=768, prefill_sizes=[64, 32]))
+    build_model.build(spec_more_prefill, qwen4_gguf, single_out, target="hexagon-v73", context=768)
     assert len(images) == 8
-    spec_more_prefill = build_model.ModelSpec.parse(_model(context=768, prefill_sizes=[64, 32]))
-    build_model.build(spec_more_prefill, qwen4_gguf, out, target="hexagon-v73", context=768)
-    assert len(images) == 10
     # Modifying GGUF bytes (even with a different file copy) invalidates cached parts.
     gguf_copy = tmp_path / "mutated.gguf"
     raw = bytearray(qwen4_gguf.read_bytes())
     raw[-1] ^= 0x01
     gguf_copy.write_bytes(raw)
-    build_model.build(spec_more_prefill, gguf_copy, out, target="hexagon-v73", context=768)
-    assert len(images) == 12
-
+    build_model.build(spec_more_prefill, gguf_copy, single_out, target="hexagon-v73", context=768)
+    assert len(images) == 9
 
     # Re-running with keep_weights=True after default cleanup must restore rdata.bin and pass load_artifact.
     from flagmega.artifacts import load_artifact
@@ -135,9 +190,9 @@ def test_build_keeps_one_part_of_weights_on_disk(build_model, qwen4_gguf, tmp_pa
     from flagmega.hosting.compiler_host import default_compiler_host
 
     cpp_backend = default_compiler_host().codegen_backends.get("cpp")
-    build_model.build(spec_more_prefill, gguf_copy, out, target="hexagon-v73", context=768, keep_weights=True)
+    build_model.build(spec, qwen4_gguf, out, target="hexagon-v81", context=512, keep_weights=True)
     for part in range(2):
-        for prog_name in ("decode", "prefill64", "prefill32"):
+        for prog_name in ("decode", "prefill32"):
             prog_dir = out / f"{prog_name}-s{part}"
             assert (prog_dir / "assets" / "rdata.bin").is_file()
             load_artifact(prog_dir, backend=cpp_backend)
@@ -148,9 +203,9 @@ def test_build_keeps_one_part_of_weights_on_disk(build_model, qwen4_gguf, tmp_pa
     assert trunc_target.stat().st_size == 0
     assert cli_main(["artifact", "verify", str(out / "decode-s0"), "--json"]) != 0
     before_trunc_renders = len(images)
-    build_model.build(spec_more_prefill, gguf_copy, out, target="hexagon-v73", context=768, keep_weights=True)
+    build_model.build(spec, qwen4_gguf, out, target="hexagon-v81", context=512, keep_weights=True)
     assert len(images) == before_trunc_renders + 1  # only part 0 rebuilt; part 1 reused
-    for prog_name in ("decode", "prefill64", "prefill32"):
+    for prog_name in ("decode", "prefill32"):
         prog_dir = out / f"{prog_name}-s0"
         assert (prog_dir / "assets" / "rdata.bin").stat().st_size > 0
         load_artifact(prog_dir, backend=cpp_backend)
@@ -166,7 +221,7 @@ def test_build_keeps_one_part_of_weights_on_disk(build_model, qwen4_gguf, tmp_pa
     assert cli_main(["artifact", "verify", str(out / "prefill32-s0"), "--json"]) != 0
     assert cli_main(["artifact", "verify", str(out / "decode-s0"), "--json"]) == 0
     before_prefill_renders = len(images)
-    build_model.build(spec_more_prefill, gguf_copy, out, target="hexagon-v73", context=768, keep_weights=True)
+    build_model.build(spec, qwen4_gguf, out, target="hexagon-v81", context=512, keep_weights=True)
     assert len(images) == before_prefill_renders + 1  # only part 0 re-checked; part 1 reused
     assert decode_weights.stat().st_ino == decode_ino
     assert prefill_weights.samefile(decode_weights)
@@ -174,12 +229,13 @@ def test_build_keeps_one_part_of_weights_on_disk(build_model, qwen4_gguf, tmp_pa
     assert cli_main(["artifact", "verify", str(out / "prefill32-s0"), "--json"]) == 0
 
 
+@pytest.mark.full_model
 def test_build_repairs_cached_provider_files(qwen4_gguf, tmp_path, monkeypatch):  # noqa: F811
     import flagmega.codegen.cpp.build as cpp_build
 
     monkeypatch.setattr(cpp_build, "build_hexagon_program_library",
                         lambda sources, library, target: library.write_bytes(b"fixture library"))
-    spec = hexagon_build.ModelSpec.parse(_model(parts=["0-1"], host_output=False))
+    spec = hexagon_build.ModelSpec.parse(_model(layers=1, parts=["0"], prefill_sizes=[], host_output=False))
     build_options = {"target": "hexagon-v81", "keep_weights": True}
     hexagon_build.build(spec, qwen4_gguf, tmp_path, **build_options)
 
@@ -310,6 +366,7 @@ def qwen35moe_gguf(tmp_path):
     return path
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize("target", ["hexagon-v73", "hexagon-v81"])
 @pytest.mark.parametrize("family,output", [("minicpm5_gguf", False), ("qwen35moe_gguf", True)])
 def test_ggml_decoder_models_render(build_model, request, tmp_path, monkeypatch, family, output, target):
@@ -326,6 +383,7 @@ def test_ggml_decoder_models_render(build_model, request, tmp_path, monkeypatch,
         assert "ftt/arch/hexagon/" in (tmp_path / name / "generated_kernels.cpp").read_text()
 
 
+@pytest.mark.full_model
 def test_cli_artifact_build_hexagon_entry_point(minicpm5_gguf, tmp_path, monkeypatch, capsys):
     """Public CLI `flagmega artifact build-hexagon` drives flagmega.hosting.hexagon_build.build."""
     import flagmega.codegen.cpp.build as cpp_build

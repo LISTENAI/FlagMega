@@ -145,6 +145,7 @@ def test_glm_importer_rejects_native_fp8_weight_without_scale_contract():
         Glm5MoeImporter(checkpoint).import_module()
 
 
+@pytest.mark.full_model
 def test_full_importer_compiles_native_fp8_block_scaled_separate_experts():
     scale = dict(REDUCED, quantized=True, fp8_block_size=(4, 4))
     checkpoint = glm_helpers.checkpoint(scale, with_values=False, full_model=True, expert_layout="separate")

@@ -1,14 +1,15 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
-import subprocess
-import sys
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
+from flagmega import cli as flagmega_cli
 from flagmega import ir
 from flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
@@ -19,10 +20,12 @@ from tests.importer.llama3.test_llama3_importer import _checkpoint, _config
 
 
 def _cli(*args):
-    command = [sys.executable, "-m", "flagmega", *map(str, args), "--json"]
-    result = subprocess.run(command, capture_output=True, text=True)
-    assert result.returncode == 0, (command, result.stdout, result.stderr)
-    output = json.loads(result.stdout)
+    argv = [*map(str, args), "--json"]
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = flagmega_cli.main(argv)
+    assert rc == 0, (argv, out.getvalue(), err.getvalue())
+    output = json.loads(out.getvalue())
     assert output["ok"], output
     return output
 

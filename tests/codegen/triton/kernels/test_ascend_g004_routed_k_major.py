@@ -41,6 +41,7 @@ def routed_cases(tmp_path_factory):
         return dict(zip(CASES, workers.map(compile_case, CASES), strict=True))
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize("part, rows", CASES)
 def test_routed_bank_recipe(routed_cases, part, rows):
     banks, _, _, module = routed_cases[part, rows]
@@ -72,6 +73,7 @@ def test_routed_bank_recipe(routed_cases, part, rows):
         assert torch.equal(actual, expected)
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize("part,rows", CASES[:2])
 def test_routed_bank_uses_full_vector_grid(routed_cases, part, rows):
     _, _, artifact, _ = routed_cases[part, rows]

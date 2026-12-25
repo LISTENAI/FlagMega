@@ -27,6 +27,7 @@ def test_import_cli_rejects_legacy_mode(command, capsys, tmp_path):
     assert "unrecognized arguments: --mode decode-1" in capsys.readouterr().err
 
 
+@pytest.mark.full_model
 def test_llama_dynamic_import_and_multi_bucket_executable(tmp_path, capsys):
     import json
 
@@ -63,6 +64,7 @@ def test_llama_dynamic_import_and_multi_bucket_executable(tmp_path, capsys):
     assert [bucket["ranges"]["tokens"] for bucket in manifest["buckets"]] == [[1, 1], [2, 16]]
 
 
+@pytest.mark.full_model
 def test_qwen35_moe_multibucket_shares_verified_readonly_image(tmp_path, capsys):
     import json
 

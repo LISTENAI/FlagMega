@@ -65,6 +65,7 @@ markers = [
     "amd: requires the AMD FlagTree backend",
     "requires_reflink: needs a filesystem that supports reflinks",
     "requires_flagcx: needs the FlagCX distributed runtime",
+    "full_model: full-model or example-scale compilation tests covered by FlagTree flow / nightly runs",
 ]
 
 [tool.ruff]
