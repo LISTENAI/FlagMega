@@ -28,3 +28,15 @@ def portable_router_elementwise_implementations() -> tuple[TritonImplementation,
             ("scale", "scalar"),
         )
     )
+
+
+def portable_ple_gate_arm_implementations() -> tuple[TritonImplementation, ...]:
+    """ARM PLE elementwise gate; the typed lane is derived in core."""
+    return (
+        TritonImplementation(
+            "tir.elementwise.ple_gate_arm.scalar", "elementwise", "ple_gate_arm",
+            {"elements_per_program": 256},
+            {"semantic_op": "nn.ple_gate_arm", "vectorization_kind": "scalar"},
+            facts={"portable_triton": True},
+        ),
+    )

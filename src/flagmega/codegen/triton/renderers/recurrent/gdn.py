@@ -13,7 +13,6 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_logical_coordinate,
 )
 from flagmega.codegen.triton.renderers.common import (
-    _MAX_OWNER_LOCAL_ROWS,
     _buffer,
     _buffers,
     _checked_native_views,
@@ -299,11 +298,8 @@ def _gdn_recurrent_decode_call(raw) -> dict[str, object]:
             f"TIR GDN recurrent {raw.get('variant')!r} variant requires exactly "
             f"one owner-local row; got {local_m}."
         )
-    if local_m > _MAX_OWNER_LOCAL_ROWS and raw.get("platform") != "hexagon":
-        raise CodegenError(
-            "TIR GDN recurrent supports at most "
-            f"{_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}."
-        )
+    # The Triton row bound (_MAX_OWNER_LOCAL_ROWS) is checked where the Triton
+    # source is rendered: a cpu_worker prefill chunk carries one row per token.
     row_coordinate = "recurrent_token" if local_m != 1 else None
     rows = (
         tuple("0" for _ in local_shape[:-1]) if row_coordinate is None
@@ -324,7 +320,7 @@ def _gdn_recurrent_decode_call(raw) -> dict[str, object]:
     preprojected_gates = attrs.get("preprojected_gates", False)
     for encoding in (b_encoding, a_encoding):
         if encoding is not None and encoding not in (
-                BLOCK_BYTES if raw.get("platform") == "hexagon" else {"IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}):
+                BLOCK_BYTES if raw.get("platform") in {"cpu", "hexagon"} else {"IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}):
             raise CodegenError(f"Unsupported native GGUF recurrent encoding {encoding!r}.")
     distributed_data = result_abi.get("distributed_type")
     uniform_projection_rows = distributed_data is not None and tiles_stay_within_groups(
@@ -386,6 +382,15 @@ def _gdn_recurrent_decode_call(raw) -> dict[str, object]:
         "local_m": local_m,
         "z_offset": emit_local_scalar_offset(z["abi"], (*rows, local_value)),
         "result_offset": emit_local_scalar_offset(result_abi, (*rows, local_value)),
+        # cpu_worker token rows: the template walks a prefill chunk token after token (gdn_token) from the
+        # unoffset buffers, so the state carries from one token to the next.
+        "rows": local_shape[0],
+        "qkv_buffer": _pointer(qkv),
+        "projection_buffer": _pointer(projection_input),
+        "qkv_row": emit_local_scalar_offset(qkv["abi"], ("gdn_token", "0")),
+        "projection_row": emit_local_scalar_offset(projection_input["abi"], ("gdn_token", "0")),
+        "token_z_offset": emit_local_scalar_offset(z["abi"], ("gdn_token", local_value)),
+        "token_result_offset": emit_local_scalar_offset(result_abi, ("gdn_token", local_value)),
         "local_capacity": local_shape[-1],
         "active_values": emit_active_extent(result_abi, 1),
         "global_value": global_value,

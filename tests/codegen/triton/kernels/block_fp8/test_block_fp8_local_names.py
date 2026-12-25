@@ -14,7 +14,7 @@ from flagmega.options import CompileOptions
 
 N, K = 256, 1024
 # Editable IR value names become the call's parameter names; each of these is
-# also a local of kernels/block_fp8/_function.py.jinja.
+# also a local of kernels/quantized/block_fp8/_function.py.jinja.
 ACTIVATION_NAMES = ("value", "n_mask", "weight_rows", "local_n_offsets", "destination_offsets")
 
 

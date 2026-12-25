@@ -98,6 +98,9 @@ class TargetBuildContext:
     codegen_backend: str | None = None
     module_profile: ModuleProfile | None = None
     catalog_provider: Callable[[str, str], ImplementationCatalog | None] | None = None
+    execution_policy: str | None = None
+    worker_count: int | None = None
+    weight_quantization: str | None = None
 
 
 class Target(Protocol):

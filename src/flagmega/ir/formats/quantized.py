@@ -6,14 +6,19 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir.core.model import tensor_type
 from flagmega.ir.types import DType, VectorType
 
+# Encoding -> (bytes, logical elements) of one GGML quantization block.
 BLOCK_BYTES = {
-    "IQ4_NL": 18, "IQ4_XS": 136, "Q4_0": 18, "Q4_0X8": 144, "Q4_K": 144,
+    "IQ4_NL": 18, "IQ4_XS": 136, "Q4_0": 18, "Q4_0X8": 144, "Q4_1": 20, "Q4_K": 144,
     "Q5_0": 22, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34,
+}
+BLOCK_ELEMENTS = {
+    "IQ4_NL": 32, "IQ4_XS": 256, "Q4_0": 32, "Q4_0X8": 256, "Q4_1": 32, "Q4_K": 256,
+    "Q5_0": 32, "Q5_K": 256, "Q6_K": 256, "Q8_0": 32,
 }
 
 
 def block_elements(encoding):
-    return 32 if encoding in {"IQ4_NL", "Q4_0", "Q5_0", "Q8_0"} else 256
+    return BLOCK_ELEMENTS[encoding]
 
 
 def matrix_width(weight, encoding):
@@ -124,6 +129,18 @@ def decode_native_rows(weight, encoding, *, logical_k=None, return_group_minima=
         codes = torch.cat((packed & 15, packed >> 4), dim=-1)
         decoded = codes.float() - 8 if encoding == "Q4_0" else values[codes]
         return (d * decoded).reshape(weight.shape[0], k)
+    if encoding == "Q4_1":
+        minimum = blocks[..., 2:4].contiguous().view(torch.float16).float()
+        packed = blocks[..., 4:].long()
+        codes = torch.cat((packed & 15, packed >> 4), dim=-1)
+        return (d * codes.float() + minimum).reshape(weight.shape[0], k)
+    if encoding == "Q5_0":
+        # d (2) | qh[4] (top bit of every 32-wide group) | qs[16] nibbles.
+        packed = blocks[..., 6:].long()
+        codes = torch.cat((packed & 15, packed >> 4), dim=-1)
+        feature = torch.arange(32, device=weight.device)
+        high = (blocks[..., 2 + feature // 8].long() >> feature % 8) & 1
+        return (d * ((codes | (high << 4)).float() - 16)).reshape(weight.shape[0], k)
     group = torch.arange(8, device=weight.device)
     if encoding == "IQ4_XS":
         low = (blocks[..., 4:8].long()[..., group // 2] >> (4 * (group % 2))) & 15

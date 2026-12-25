@@ -1,0 +1,6 @@
+// flagmega-kernel: dense_matmul/gemv platform=cpu_worker
+{% set dense_matmul_variant = "gemv" %}
+{% set dense_worker = true %}
+{% if render_calls is defined %}
+{% include "kernels/matmul/dense_matmul/_function.cpp.jinja" %}
+{% endif %}

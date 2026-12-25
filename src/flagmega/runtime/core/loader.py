@@ -167,16 +167,17 @@ def _compile_cached_source(source: Path, raw: bytes):
 
 
 def load(path: str | Path, *, device: str | None = None, shared_rdata=None, diagnostic_resources=None,
-         frozen_native=None, expert_bank_pins=None, trust_verified: bool = False):
+         frozen_native=None, expert_bank_pins=None, trust_verified: bool = False, worker_count=None):
     return load_runtime_host().load(
         path, device=device, shared_rdata=shared_rdata, diagnostic_resources=diagnostic_resources,
         frozen_native=frozen_native, expert_bank_pins=expert_bank_pins, trust_verified=trust_verified,
+        worker_count=worker_count,
     )
 
 
 def load_with_registry(path, packages, resolve_hal, *, device=None, shared_rdata=None,
                        diagnostic_resources=None, frozen_native=None, expert_bank_pins=None,
-                       trust_verified: bool = False):
+                       trust_verified: bool = False, worker_count=None):
     artifact = Path(path).resolve()
     if frozen_native is not None:
         from flagmega.runtime.backends.triton.frozen_native import FrozenNativeSpecializations
@@ -256,6 +257,24 @@ def load_with_registry(path, packages, resolve_hal, *, device=None, shared_rdata
         diagnostic_resources=diagnostic_resources, frozen_native=frozen_native,
         trust_verified=trust_verified,
     )
+    if worker_count is not None:
+        codegen = manifest.get("codegen")
+        target = str(manifest.get("target", ""))
+        contract = codegen.get("cpu_execution") if isinstance(codegen, Mapping) else None
+        maximum = contract.get("worker_count") if isinstance(contract, Mapping) else None
+        if (
+            device is None or target != "cpu-aarch64"
+            or not isinstance(contract, Mapping)
+            or contract.get("execution_policy") != "cpu-worker/v1"
+        ):
+            raise ArtifactError("Runtime worker_count requires a loaded cpu-worker/v1 Artifact.")
+        if type(worker_count) is not int or type(maximum) is not int or not 1 <= worker_count <= maximum:
+            raise ArtifactError(
+                f"Runtime worker_count must be between 1 and the Artifact maximum {maximum}."
+            )
+        if shared_rdata is not None:
+            return result.load(device, shared_rdata=shared_rdata, worker_count=worker_count)
+        return result.load(device, worker_count=worker_count)
     if shared_rdata is not None:
         if device is None:
             raise ArtifactError("Shared readonly loading requires a device and a TIR call graph.")

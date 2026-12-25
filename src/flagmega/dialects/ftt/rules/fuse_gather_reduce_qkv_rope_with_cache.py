@@ -92,13 +92,19 @@ def _rewrite(match, module):
     if len({value.inputs[0] for value in projections}) != 1:
         return consumer
     combine = module.node_map[projections[0].inputs[0]]
-    if combine.op not in {"ftt.packed_qkv_parallel_linear_combine", "distributed.boxing"}:
+    if combine.op == "ftt.packed_qkv_parallel_linear":
+        # fold-materialized-packed-qkv-combine folds an identity combine away, so
+        # the projections hang directly on the packed linear. It is itself the
+        # materialized source and stays live; only the views/statistics are removed.
+        source = combine
+    elif combine.op in {"ftt.packed_qkv_parallel_linear_combine", "distributed.boxing"}:
+        removed.add(combine.id)
+        source = module.node_map[combine.inputs[0]]
+    else:
         return consumer
-    removed.add(combine.id)
     users = _users(module)
     if any(set(users[value]) - removed - {consumer.id} for value in removed):
         return consumer
-    source = module.node_map[combine.inputs[0]]
     inputs = (source, *(module.node_map[value] for value in consumer.inputs[1:10]))
     attrs = {**dict(consumer.attrs), "materialized_qkv_type": combine.type, "logical_qkv_type": qkv.type}
     try:

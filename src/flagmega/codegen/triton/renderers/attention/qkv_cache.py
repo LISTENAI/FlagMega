@@ -63,7 +63,17 @@ def _gather_reduce_qkv_statistics_call(raw):
         raise CodegenError("Fused QKV statistics require three typed logical views.")
     views = tuple({**dict(source), "abi": _logical_view_abi(source["abi"], field)}
                   for source, field in zip(partials, logical.fields, strict=True))
-    return _encode_qkv_rope_with_cache(raw, *views, partial_sources=partials)
+    partial = tuple(
+        isinstance(source["abi"].get("distributed_type"), Mapping)
+        and source["abi"]["distributed_type"].get("partial") is not None
+        for source in partials
+    )
+    if any(partial) and not all(partial):
+        raise CodegenError("Fused QKV inputs must agree on partial-owner storage.")
+    return _encode_qkv_rope_with_cache(
+        raw, *views, partial_sources=partials if all(partial) else None,
+        inline_stats=True,
+    )
 
 
 def _qkv_rope_with_cache_call(raw) -> dict[str, object]:
@@ -88,6 +98,7 @@ def _encode_qkv_rope_with_cache(
     v,
     *,
     partial_sources=None,
+    inline_stats=False,
 ) -> dict[str, object]:
     """Build the apply-only context for materialized QKV and statistics."""
 
@@ -115,7 +126,7 @@ def _encode_qkv_rope_with_cache(
     k_axis = _normalized_axis(attrs, "k_axis", len(qkv_layout))
     q_context = _qkv_norm_rope_context(
         q,
-        _buffer(raw, "inputs", "q_stats") if partial_sources is None else None,
+        _buffer(raw, "inputs", "q_stats") if not inline_stats else None,
         q_scale,
         q_bias,
         cosine,
@@ -133,7 +144,7 @@ def _encode_qkv_rope_with_cache(
     )
     k_context = _qkv_norm_rope_context(
         k,
-        _buffer(raw, "inputs", "k_stats") if partial_sources is None else None,
+        _buffer(raw, "inputs", "k_stats") if not inline_stats else None,
         k_scale,
         k_bias,
         cosine,

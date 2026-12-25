@@ -10,6 +10,9 @@
 // pointers; ESP32-P4 and Hexagon use the single-entry ABI below.
 #include "program_abi.h"
 #endif
+#if !defined(FTT_DEVICE_PASS) && defined(FTT_ARCH_CPU)
+#include "arch/cpu/primitive_ops.h"
+#endif
 
 // FlagMega runtime ABI for generated C++ packages.
 //
@@ -88,8 +91,10 @@ FTT_DEVICE_INLINE unsigned char *block_scope_base(unsigned char *pool,
 #if defined(FTT_DEVICE_PASS)
     return pool + static_cast<dim_t>(blockIdx.x) * scope_nbytes;
 #else
-    (void)scope_nbytes;
-    return pool;
+    // Host emulation has no blockIdx; the emulated block identity installed
+    // by set_cpu_thread is authoritative there. Outside a kernel it is 0,
+    // preserving the raw pool base for host-side callers.
+    return pool + static_cast<dim_t>(ftt::arch::block_id()) * scope_nbytes;
 #endif
 }
 

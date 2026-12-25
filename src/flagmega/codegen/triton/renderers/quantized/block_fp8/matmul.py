@@ -275,6 +275,14 @@ def _block_fp8_call(raw) -> dict[str, object]:
     local_names = _scoped_local_names(raw, _BLOCK_FP8_LOCALS)
     local_n = local_names["local_n_offsets"]
     local_m = prod(result_local[:-1], start=1)
+    # A native-GGUF multi-row call (a CPU prefill chunk) may carry any number of
+    # token rows; the cpu_worker template quantizes each row once and applies
+    # every weight row it reads to all of them, naming its row loop bfp_local_m.
+    # Only the C++ CPU path uses that name; the Triton SIMT replay (nvidia/amd/
+    # ascend) owns a row loop spelled linear_row, so leave those calls untouched.
+    native_rows = local_m != 1 and encoding is not None and raw.get("platform") == "cpu"
+    if native_rows:
+        local_names = {**local_names, "linear_row": "bfp_local_m"}
     # The decode GEMV replays one owner-local row at a time: row r reads its own
     # activation row and walks K in the same order a single-row decode call
     # does. The SIMT template owns that row loop, so only it may accept M>1;
@@ -282,7 +290,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
     multirow_capable = raw.get("family") == "block_fp8" and raw.get("variant") in ("simt", "q4_wmma")
     active_rows = emit_active_extent(result_abi, 0)
     dynamic_rows = result_abi.get("active_shape_data") and active_rows != str(local_m)
-    if local_m != 1 and not multirow_capable:
+    if local_m != 1 and not multirow_capable and not native_rows:
         raise CodegenError(
             f"TIR block-FP8 {raw.get('variant')!r} variant requires exactly one owner-local row; got {local_m}."
         )
@@ -292,6 +300,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         local_m > _MAX_OWNER_LOCAL_ROWS
         and encoding != "IQ4_XS"
         and not dynamic_rows
+        and not native_rows
         and raw.get("platform") != "hexagon"
         and raw.get("variant") != "q4_wmma"
     ):
@@ -337,6 +346,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         "local_m": local_m,
         **({"active_rows": active_rows} if dynamic_rows else {}),
         "local_names": local_names,
+        "local_m_capacity": local_m,
         "weight": _pointer(weight),
         "scale": _pointer(scale),
         "result": _pointer(result),
@@ -895,7 +905,7 @@ def _validate_block_fp8_operands(
         global_k=global_k_size,
         owner="TIR block-FP8",
     )
-    if (encoding not in (None, "NVFP4", "IQ4_XS", "Q4_0", "Q4_0X8", "Q4_K", "Q5_K", "Q8_0", "Q6_K")
+    if (encoding not in (None, "NVFP4", "IQ4_XS", "Q4_0", "Q4_0X8", "Q4_1", "Q4_K", "Q5_0", "Q5_K", "Q8_0", "Q6_K")
             and not (raw.get("platform") == "ascend" and encoding == "IQ4_NL")):
         raise CodegenError(f"Unsupported native GGUF weight encoding {encoding!r}.")
     try:
@@ -1248,7 +1258,7 @@ def _matmul_glu_call(raw) -> dict[str, object]:
     up_encoding = raw.get("semantic_attrs", {}).get("up_weight_encoding")
     if gate_encoding != up_encoding:
         raise CodegenError("Native GGUF MatMulGlu requires matching gate/up encodings.")
-    supported = (None, *BLOCK_BYTES) if raw.get("platform") == "hexagon" else (None, "IQ4_XS", "Q4_K")
+    supported = (None, *BLOCK_BYTES) if raw.get("platform") in {"cpu", "hexagon"} else (None, "IQ4_XS", "Q4_K")
     if gate_encoding not in supported:
         raise CodegenError(f"Unsupported native GGUF MatMulGlu encoding {gate_encoding!r}.")
     try:

@@ -15,7 +15,7 @@ from dataclasses import replace
 from flagmega.errors import IRVerificationError, StageError
 from flagmega.ir import DistributedType, IRModule, Node, PointerType, TensorType, TupleType, verify_module
 from flagmega.ir.ops.core import get_definition
-from flagmega.passes.core.constants import CONSTANT_FOLDING, ConstnessAnalysis, require_constants_open
+from flagmega.passes.core.constants import CONSTANT_FOLDING, ConstnessAnalysis, is_runtime_only, require_constants_open
 from flagmega.passes.functions.analysis.graph import callee_first_functions, function_nodes
 
 
@@ -32,6 +32,7 @@ def _evaluable(node: Node) -> bool:
     definition = get_definition(node.op)
     return (node.effect.is_pure and definition.const_evaluable and definition.deterministic
             and node.metadata.get(CONSTANT_FOLDING) != "never"
+            and not is_runtime_only(node)
             and _storage_value(node.type))
 
 

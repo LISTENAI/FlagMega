@@ -1359,17 +1359,21 @@ def _norm_apply_parameter_offset(
 ) -> str:
     result_shape = _static_shape(result_abi, "logical_shape")
     parameter_shape = _static_shape(parameter_abi, "logical_shape")
-    suffix_shape = result_shape[axis:]
-    if len(parameter_shape) != len(suffix_shape) or any(
+    # Parameters are end-aligned on the result shape. Rank-equal parameters cover the
+    # normalized suffix exactly (start == axis, coordinates identical to the suffix form);
+    # opt-in wider_parameters nodes may cover axes before the suffix, broadcasting
+    # through unit dimensions.
+    start = len(result_shape) - len(parameter_shape)
+    if start < 0 or start > axis or any(
         actual not in {1, expected}
-        for actual, expected in zip(parameter_shape, suffix_shape, strict=True)
+        for actual, expected in zip(parameter_shape, result_shape[start:], strict=True)
     ):
         raise CodegenError(
             f"TIR NormApply {name} is not broadcastable to normalized suffix "
-            f"{suffix_shape}: got {parameter_shape}."
+            f"{result_shape[axis:]}: got {parameter_shape}."
         )
     global_parameter_coordinates = tuple(
-        "0" if extent == 1 else logical_coordinates[axis + index]
+        "0" if extent == 1 else logical_coordinates[start + index]
         for index, extent in enumerate(parameter_shape)
     )
     if str(parameter_abi["coordinate_space"]) == "canonical_global":
@@ -1381,7 +1385,7 @@ def _norm_apply_parameter_offset(
     parameter_local = _static_shape(parameter_abi, "local_capacity_shape")
     result_local = _static_shape(result_abi, "local_capacity_shape")
     local_parameter_coordinates = tuple(
-        "0" if extent == 1 else local_coordinates[axis + index]
+        "0" if extent == 1 else local_coordinates[start + index]
         for index, extent in enumerate(parameter_shape)
     )
     for index, extent in enumerate(parameter_shape):
@@ -1392,7 +1396,7 @@ def _norm_apply_parameter_offset(
                     "non-unit local extent."
                 )
             continue
-        result_axis = axis + index
+        result_axis = start + index
         if (
             parameter_local[index] != result_local[result_axis]
             or not _same_axis_mapping(

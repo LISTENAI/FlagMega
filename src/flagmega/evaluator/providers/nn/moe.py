@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from flagmega.errors import EvaluationError
 from flagmega.evaluator.providers.tensor_helpers import scaled_projection
 from flagmega.ir.core.model import Node
 from flagmega.ir.formats.block_scaled import (
@@ -18,6 +19,7 @@ from flagmega.ir.formats.block_scaled import (
 from flagmega.ir.formats.quantized import block_elements, native_linear
 from flagmega.ir.ops.math.matmul import MatMul
 from flagmega.ir.ops.nn.moe.group_routes import group_layout, ungroup
+from flagmega.ir.ops.nn.moe.quantized_moe_decode import packed_expert_layout
 from flagmega.ir.ops.nn.moe.sparse_experts_combine import evaluate_combine
 from flagmega.ir.ops.nn.moe.sparse_experts_common import element_type, pack_result, unpack_value, validate_expert_ids
 from flagmega.ir.ops.nn.moe.sparse_experts_down import evaluate_down
@@ -230,6 +232,128 @@ def evaluate_routed_experts(cls, node, arguments, context):
     return evaluate(node, arguments, context)
 
 
+def _decode_bank(weight, encoding, torch):
+    from flagmega.ir.formats.quantized import decode_native_rows
+    experts, rows, row_bytes = (int(size) for size in weight.shape)
+    flat = weight.reshape(experts * rows, row_bytes)
+    decoded = decode_native_rows(flat, encoding)
+    return decoded.reshape(experts, rows, decoded.shape[1])
+
+
+def quantized_moe_decode(*, value, router_weight, gate_weight, up_weight, down_weight, attrs, torch=None):
+    torch = torch or _torch()
+    top_k = int(attrs["top_k"])
+    wide = value.float()
+    logits = torch.matmul(wide, router_weight.float().transpose(0, 1))
+    probabilities = torch.softmax(logits, dim=-1)
+    scores, ids = torch.topk(probabilities, top_k, dim=-1)
+    scores = scores / scores.sum(dim=-1, keepdim=True)
+    gate_bank = _decode_bank(gate_weight, attrs["gate_weight_encoding"], torch)
+    up_bank = _decode_bank(up_weight, attrs["up_weight_encoding"], torch)
+    down_bank = _decode_bank(down_weight, attrs["down_weight_encoding"], torch)
+    # each token row routes independently (decode: one row, prefill: N rows)
+    output = torch.zeros((wide.shape[0], down_bank.shape[1]), dtype=torch.float32)
+    for row in range(wide.shape[0]):
+        token = wide[row:row + 1]
+        for slot in range(top_k):
+            expert = int(ids[row, slot])
+            gate = torch.matmul(token, gate_bank[expert].transpose(0, 1))
+            up = torch.matmul(token, up_bank[expert].transpose(0, 1))
+            activated = torch.nn.functional.silu(gate) * up
+            projection = torch.matmul(activated, down_bank[expert].transpose(0, 1))
+            output[row:row + 1] = output[row:row + 1] + float(scores[row, slot]) * projection
+    return output.to(value.dtype)
+
+
+def quantized_moe_shared_decode(*, value, router_weight, gate_weight, up_weight, down_weight, shared_gate_weight,
+                                shared_up_weight, shared_down_weight, shared_gate_row, attrs, context=None):
+    """Reference: the unfused graph's op chain, boundary for boundary."""
+    from flagmega.ir.formats.quantized import native_linear
+    from flagmega.ir.ops.math.matmul import matmul_value
+    torch = context.torch if context is not None else _torch()
+    routed = quantized_moe_decode(value=value, router_weight=router_weight, gate_weight=gate_weight,
+                                  up_weight=up_weight, down_weight=down_weight, attrs=attrs, torch=torch)
+    # nn.matmul_glu (native): FP32 projections, one BF16 boundary after SiLU*up.
+    gate = native_linear(value, shared_gate_weight, attrs["shared_gate_weight_encoding"], output_dtype=torch.float32)
+    up = native_linear(value, shared_up_weight, attrs["shared_up_weight_encoding"], output_dtype=torch.float32)
+    activated = (torch.nn.functional.silu(gate) * up).to(value.dtype)
+    # math.matmul (BF16 out) -> math.sigmoid -> broadcast -> math.mul.
+    if context is not None:
+        signal = matmul_value(value, shared_gate_row.transpose(-2, -1), None, context)
+    else:
+        signal = (value @ shared_gate_row.transpose(-2, -1)).to(value.dtype)
+    sigmoid = signal.float().sigmoid().to(value.dtype)
+    gated = activated * sigmoid
+    shared = native_linear(gated, shared_down_weight, attrs["shared_down_weight_encoding"])
+    return routed + shared
+
+
+def unpack_expert_bank(bank, hidden, intermediate, gate_encoding, down_encoding):
+    """Inverse of the packed layout: the three GGUF banks as [E, rows, row_bytes] views."""
+    gate_row, down_row, down_offset, expert_bytes = packed_expert_layout(hidden, intermediate, gate_encoding,
+                                                                         down_encoding)
+    experts = int(bank.shape[0])
+    gate_up = bank[:, :down_offset].reshape(experts, intermediate, 2, gate_row)
+    down = bank[:, down_offset:expert_bytes].reshape(experts, hidden, down_row)
+    return gate_up[:, :, 0, :], gate_up[:, :, 1, :], down
+
+
+def _torch():
+    try:
+        import torch
+    except ImportError as error:
+        raise EvaluationError("QuantizedMoeDecode evaluation requires PyTorch.") from error
+    return torch
+
+
+def evaluate_quantized_moe_decode(cls, node, arguments, context):
+    return quantized_moe_decode(
+        value=cls.value.read(arguments),
+        router_weight=cls.router_weight.read(arguments),
+        gate_weight=cls.gate_weight.read(arguments),
+        up_weight=cls.up_weight.read(arguments),
+        down_weight=cls.down_weight.read(arguments),
+        attrs=node.attrs,
+        torch=context.torch,
+    )
+
+
+def evaluate_quantized_moe_shared_decode(cls, node, arguments, context):
+    return quantized_moe_shared_decode(
+        value=cls.value.read(arguments),
+        router_weight=cls.router_weight.read(arguments),
+        gate_weight=cls.gate_weight.read(arguments),
+        up_weight=cls.up_weight.read(arguments),
+        down_weight=cls.down_weight.read(arguments),
+        shared_gate_weight=cls.shared_gate_weight.read(arguments),
+        shared_up_weight=cls.shared_up_weight.read(arguments),
+        shared_down_weight=cls.shared_down_weight.read(arguments),
+        shared_gate_row=cls.shared_gate_row.read(arguments),
+        attrs=node.attrs,
+        context=context,
+    )
+
+
+def evaluate_quantized_moe_packed_shared_decode(cls, node, arguments, context):
+    value = cls.value.read(arguments)
+    gate, up, down = unpack_expert_bank(cls.expert_bank.read(arguments), int(value.shape[1]),
+                                        int(node.attrs["intermediate_size"]),
+                                        node.attrs["gate_weight_encoding"], node.attrs["down_weight_encoding"])
+    return quantized_moe_shared_decode(
+        value=value,
+        router_weight=cls.router_weight.read(arguments),
+        gate_weight=gate,
+        up_weight=up,
+        down_weight=down,
+        shared_gate_weight=cls.shared_gate_weight.read(arguments),
+        shared_up_weight=cls.shared_up_weight.read(arguments),
+        shared_down_weight=cls.shared_down_weight.read(arguments),
+        shared_gate_row=cls.shared_gate_row.read(arguments),
+        attrs=node.attrs,
+        context=context,
+    )
+
+
 def evaluate_native_routed_experts(cls, node, arguments, context):
     from flagmega.ir.formats.block_scaled import block_scaled_linear
 
@@ -288,6 +412,9 @@ def evaluate_native_routed_experts(cls, node, arguments, context):
 HANDLERS = {
     "nn.group_routes": evaluate_group_routes,
     "nn.partitioned_sparse_experts_down": evaluate_partitioned_sparse_experts_down,
+    "nn.quantized_moe_decode": evaluate_quantized_moe_decode,
+    "nn.quantized_moe_packed_shared_decode": evaluate_quantized_moe_packed_shared_decode,
+    "nn.quantized_moe_shared_decode": evaluate_quantized_moe_shared_decode,
     "nn.routed_experts": evaluate_native_routed_experts,
     "nn.routed_bank_down": evaluate_routed_bank_down,
     "nn.routed_bank_gate_up": evaluate_routed_bank_gate_up,

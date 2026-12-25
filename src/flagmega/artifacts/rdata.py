@@ -65,6 +65,13 @@ from flagmega.ir.schemas.pinned_readonly import is_readonly_view as _aliases_rda
 from flagmega.ir.types import data_type_to_data
 from flagmega.ir.types.distributed_type import block_owner_axes, chip_owner_axes, launch_chip_count
 from flagmega.ir.types.local_shard import local_shard_descriptor, unravel_placement_index
+from flagmega.weight_quantization import (
+    INT8_WEIGHT_QUANTIZATION,
+    encode_packed_weight_int8,
+    int8_weight_buffers,
+    packed_k_major_tiles,
+    uses_int8_weights,
+)
 
 RDATA_INDEX_SCHEMA = "flagmega.rdata-index/v4"
 RDATA_INDEX_SCHEMA_V3 = "flagmega.rdata-index/v3"
@@ -261,6 +268,14 @@ def _pack_rdata_uncached(
     recipe_outputs = frozenset(recipe_output_order)
     requested_outputs = recipe_outputs & set(by_key)
     direct_ranges = _direct_buffer_ranges(checkpoint, readonly_source, recipe_output_order, requested_outputs, module)
+    # A quantized weight is re-encoded from its materialized BF16 packing, so
+    # it never streams checkpoint bytes directly. A source-layout program (an
+    # address-only copy) cannot express that re-encoded packing either.
+    int8_keys = frozenset(buffer.weight_key for buffer in int8_weight_buffers(module, buffers))
+    direct_ranges = {
+        output: byte_range for output, byte_range in direct_ranges.items()
+        if output not in int8_keys
+    }
     evaluated_outputs = requested_outputs - set(direct_ranges)
     ordered_buffers = sorted(
         buffers,
@@ -274,6 +289,10 @@ def _pack_rdata_uncached(
             source_snapshot_dir=source_snapshot_dir,
         )
     buffer_by_id = {buffer.id: buffer for buffer in ordered_buffers}
+    if any(buffer_by_id[program["buffer"]].weight_key in int8_keys for program in programs):
+        raise ArtifactError(
+            "int8 packed weights cannot be written through a source-layout program."
+        )
     virtual_outputs = {buffer_by_id[program["buffer"]].weight_key for program in programs}
     for program in programs:
         program["ranges"] = [list(pair) for pair in program_ranges(buffer_by_id[program["buffer"]])]
@@ -313,16 +332,17 @@ def _pack_rdata_uncached(
                     virtual_outputs=virtual_outputs,
                     require_reflink=require_reflink or readonly_source is not None,
                     virtual_ranges=[tuple(pair) for program in programs for pair in program["ranges"]],
+                    int8_keys=int8_keys,
                 )
             elif can_hash_while_writing:
                 entries, payload_hash = _pack_in_offset_order(
                     stream, module, checkpoint, ordered_buffers, direct_ranges,
-                    evaluated_outputs, recipe_outputs, image_nbytes,
+                    evaluated_outputs, recipe_outputs, image_nbytes, int8_keys,
                 )
             else:
                 entries = _pack_with_post_hash(
                     stream, module, checkpoint, by_key, direct_ranges,
-                    evaluated_outputs, recipe_outputs,
+                    evaluated_outputs, recipe_outputs, int8_keys,
                 )
             stream.flush()
             os.fsync(stream.fileno())
@@ -418,6 +438,7 @@ def _pack_chip_segments(
     virtual_outputs=frozenset(),
     virtual_ranges=None,
     require_reflink=False,
+    int8_keys=frozenset(),
 ):
     """Write one chip-local image segment per launch chip.
 
@@ -453,8 +474,9 @@ def _pack_chip_segments(
             if sharded:
                 _write_chip_sharded_buffer(writer, buffer, array, chip, base)
             else:
-                writer.seek(base + buffer.offset)
-                _write_all(writer, array)
+                for relative, piece in _buffer_pieces(buffer, array, buffer.weight_key in int8_keys):
+                    writer.seek(base + buffer.offset + relative)
+                    _write_all(writer, piece)
             with result_lock:
                 segment_chunks[chip].extend(writer.chunks)
 
@@ -462,7 +484,9 @@ def _pack_chip_segments(
         # writes cannot occupy the workers needed to finish those writes.
         list(writer_pool.map(write_chip, range(chip_count)))
         with result_lock:
-            entries_by_key[buffer.weight_key] = _rdata_entry(buffer)
+            entries_by_key[buffer.weight_key] = _rdata_entry(
+                buffer, int8=buffer.weight_key in int8_keys
+            )
 
     _write_chip_segment_buffers(
         module,
@@ -814,6 +838,9 @@ def _rdata_cache_key_data(module: IRModule, checkpoint: CheckpointStorage, *, so
         **({"source_layout": SOURCE_LAYOUT_DIGEST}
            if source_layout and getattr(checkpoint, "supports_source_layout", True)
            and callable(getattr(checkpoint, "source_file_digest", None)) else {}),
+        # BF16 keys stay byte-identical; only int8 packing extends the key.
+        **({"weight_quantization": INT8_WEIGHT_QUANTIZATION}
+           if uses_int8_weights(module) else {}),
         "alignment": plan.alignment,
         "nbytes": plan.rdata_bytes,
         "chip_count": launch_chip_count(module),
@@ -992,6 +1019,7 @@ def _pack_in_offset_order(
     evaluated_outputs,
     recipe_outputs,
     image_nbytes,
+    int8_keys=frozenset(),
 ):
     materialized = iter_numpy_materialized_constant_assets(
         module,
@@ -1023,14 +1051,14 @@ def _pack_in_offset_order(
                     f"got {materialized_key!r}."
                 )
             entry = _write_rdata_entry(
-                stream, buffer, tensor, image_hasher=image_hasher
+                stream, buffer, tensor, image_hasher=image_hasher, int8=key in int8_keys
             )
         elif key in recipe_outputs:
             raise ArtifactError(f"Constant recipe output {key!r} was not materialized.")
         else:
             tensor = _source_tensor(checkpoint, buffer, module)
             entry = _write_rdata_entry(
-                stream, buffer, tensor, image_hasher=image_hasher
+                stream, buffer, tensor, image_hasher=image_hasher, int8=key in int8_keys
             )
         entries.append(entry)
         cursor = buffer.offset + buffer.nbytes
@@ -1052,6 +1080,7 @@ def _pack_with_post_hash(
     direct_ranges,
     evaluated_outputs,
     recipe_outputs,
+    int8_keys=frozenset(),
 ):
     entries = []
     written: set[str] = set()
@@ -1060,7 +1089,7 @@ def _pack_with_post_hash(
         checkpoint,
         outputs=evaluated_outputs,
     ):
-        entries.append(_write_rdata_entry(stream, by_key[key], tensor))
+        entries.append(_write_rdata_entry(stream, by_key[key], tensor, int8=key in int8_keys))
         written.add(key)
     for key, byte_range in direct_ranges.items():
         entries.append(_write_rdata_range(stream, by_key[key], byte_range))
@@ -1071,23 +1100,49 @@ def _pack_with_post_hash(
         if key in recipe_outputs:
             raise ArtifactError(f"Constant recipe output {key!r} was not materialized.")
         entries.append(
-            _write_rdata_entry(stream, buffer, _source_tensor(checkpoint, buffer, module))
+            _write_rdata_entry(
+                stream, buffer, _source_tensor(checkpoint, buffer, module),
+                int8=key in int8_keys,
+            )
         )
     return entries
 
 
-def _write_rdata_entry(stream, buffer, tensor, *, image_hasher=None) -> dict[str, object]:
+def _buffer_pieces(buffer, raw: memoryview, int8: bool) -> tuple[tuple[int, memoryview], ...]:
+    """Return (buffer-relative offset, bytes) runs covering one readonly buffer."""
+
+    if not int8:
+        return ((0, raw),)
+    k_groups, n_groups = packed_k_major_tiles(buffer)
+    data, scales = encode_packed_weight_int8(raw, k_groups, n_groups)
+    # The scales start at the first byte the BF16 image would have held beyond
+    # the int8 tiles; the rest of the buffer stays untouched (sparse).
+    scale_offset = len(data)
+    if scale_offset + len(scales) > buffer.nbytes:
+        raise ArtifactError(f"int8 scales do not fit in rdata buffer {buffer.id!r}.")
+    return ((0, memoryview(data)), (scale_offset, memoryview(scales)))
+
+
+def _write_rdata_entry(
+    stream, buffer, tensor, *, image_hasher=None, int8=False
+) -> dict[str, object]:
     raw = _tensor_buffer(tensor)
     if raw.nbytes != buffer.nbytes:
         raise ArtifactError(
             f"Checkpoint tensor {buffer.weight_key!r} has {raw.nbytes} bytes; "
             f"IR requires {buffer.nbytes}."
         )
-    stream.seek(buffer.offset)
-    _write_all(stream, raw)
+    cursor = buffer.offset
+    for relative, piece in _buffer_pieces(buffer, raw, int8):
+        cursor = buffer.offset + relative
+        stream.seek(cursor)
+        _write_all(stream, piece)
+        if image_hasher is not None:
+            image_hasher.update(piece)
+        cursor += piece.nbytes
     if image_hasher is not None:
-        image_hasher.update(raw)
-    return _rdata_entry(buffer)
+        _hash_zeros(image_hasher, buffer.offset + buffer.nbytes - cursor)
+    return _rdata_entry(buffer, int8=int8)
 
 
 def _write_rdata_range(
@@ -1254,7 +1309,7 @@ def _zero_chunks(offset, nbytes):
                "sha256": hashlib.sha256(memoryview(_ZERO_HASH_CHUNK)[:count]).hexdigest()}
 
 
-def _rdata_entry(buffer) -> dict[str, object]:
+def _rdata_entry(buffer, *, int8=False) -> dict[str, object]:
     return {
         "buffer": buffer.id,
         "key": buffer.weight_key,
@@ -1262,6 +1317,8 @@ def _rdata_entry(buffer) -> dict[str, object]:
         "shape": list(buffer.shape),
         "offset": buffer.offset,
         "nbytes": buffer.nbytes,
+        # The IR dtype stays BF16 (the address layout); only the bytes differ.
+        **({"weight_quantization": INT8_WEIGHT_QUANTIZATION} if int8 else {}),
     }
 
 
@@ -1696,8 +1753,16 @@ def _verify_module_contract(
     }
     if set(actual) != set(expected):
         raise ArtifactError("Rdata entries do not exactly cover the module readonly-data buffers.")
+    quantized_keys = {
+        buffer.weight_key for buffer in int8_weight_buffers(module, plan.buffers)
+    }
     for buffer_id, buffer in expected.items():
         entry = actual[buffer_id]
+        declared = entry.get("weight_quantization")
+        if (declared == INT8_WEIGHT_QUANTIZATION) != (buffer.weight_key in quantized_keys):
+            raise ArtifactError(
+                f"Rdata entry {buffer_id!r} does not match the module weight quantization."
+            )
         contract = {
             "key": buffer.weight_key,
             "dtype": data_type_to_data(buffer.dtype),
@@ -1709,7 +1774,6 @@ def _verify_module_contract(
             if entry.get(field) != value:
                 raise ArtifactError(
                     f"Rdata entry {buffer_id!r} field {field!r} does not match the module buffer plan.")
-
 
 def _tensor_buffer(tensor) -> memoryview:
     try:

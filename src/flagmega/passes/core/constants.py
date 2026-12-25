@@ -30,6 +30,16 @@ from flagmega.ir.schemas.constant_recipe import (
 )
 
 
+def is_runtime_only(node: Node) -> bool:
+    """A node marked ``runtime_only`` must stay a runtime op and never be constant-folded.
+
+    Used for weight broadcasts whose materialized form would be token-replicated (e.g. hc_norm's
+    per-stream gamma): keeping the broadcast runtime leaves the weight frozen once at its un-broadcast
+    shape, so decode and prefill share one rdata image.
+    """
+    return node.metadata.get("runtime_only") is True
+
+
 @dataclass(frozen=True)
 class ConstnessResult:
     constants: frozenset[str]
@@ -66,6 +76,7 @@ class ConstnessAnalysis:
                 and node.metadata.get(CONSTANT_FOLDING) != "never"
                 and definition.deterministic
                 and node.effect.is_pure
+                and not is_runtime_only(node)
                 and node.inputs
                 and all(value in constants for value in node.inputs)
             ):

@@ -163,6 +163,8 @@ _ALLOWED_VENDORS: Mapping[str, frozenset[str]] = {
     "hexagon": frozenset({"v73", "v81", "common"}),
     "spacemit": frozenset({"k3", "common"}),
     "riscv64": frozenset({"rvv"}),
+    "cpu": frozenset({"aarch64", "common"}),
+    "cpu_worker": frozenset({"aarch64", "common"}),
 }
 _DEPRECATED_PLATFORM_TOKENS = frozenset({"corex", "ascend_910"})
 _PLATFORM_TOKENS = frozenset({

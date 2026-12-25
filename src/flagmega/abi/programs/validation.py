@@ -736,6 +736,7 @@ def _verify_cpp_root_threads(codegen, abi):
     warp_size = abi.capability_snapshot.get("warp_size", codegen.get("warp_size"))
     expected = config.block_threads if config and config.block_threads is not None else (
         1024 if abi.target_platform == "iluvatar"
+        else warp_size if abi.target_platform == "cpu"
         else 1 if abi.target_platform == "hexagon"
         else max(planned * warp_size, 256) if abi.target_platform == "amd"
         else planned * warp_size

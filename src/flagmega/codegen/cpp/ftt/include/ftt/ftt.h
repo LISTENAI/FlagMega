@@ -33,6 +33,9 @@
 #elif defined(FTT_ARCH_ESPRESSIF_ESP32P4)
 #include "arch/espressif/arch_types.h"
 #include "arch/espressif/primitive_ops.h"
+#elif defined(FTT_ARCH_CPU)
+#include "arch/cpu/arch_types.h"
+#include "arch/cpu/primitive_ops.h"
 #elif defined(FTT_ARCH_HEXAGON)
 #include "arch/hexagon/arch_types.h"
 #include "arch/hexagon/primitive_ops.h"
@@ -43,4 +46,9 @@
 
 #if defined(FTT_ARCH_ILUVATAR) || defined(FTT_ARCH_NVIDIA) || defined(FTT_ARCH_ESPRESSIF_ESP32P4) || defined(FTT_ARCH_HEXAGON) || defined(FTT_ARCH_SPACEMIT_K3) || defined(FTT_ARCH_AMD)
 #include "primitive_ops.h"
+#endif
+#if defined(FTT_ARCH_CPU)
+#include "primitive_ops.h"
+#include "arch/cpu/packed_dot.h"
+#include "arch/cpu/packed_int8_dot.h"
 #endif

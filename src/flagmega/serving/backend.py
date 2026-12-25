@@ -1,10 +1,17 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Single-sequence artifact serving with legacy and Ragged entry bindings."""
+"""Single-sequence artifact serving with legacy, Ragged and host-staged entry bindings.
+
+A second Artifact compiled for a fixed token chunk can be attached: it then
+consumes the whole chunks of an uncached prompt through ``backend.prefill`` and
+the one-token scan covers only the tail. CPU worker-team artifacts load through
+the legacy binding with an explicit ``worker_count``.
+"""
 
 import ctypes
 import hashlib
 import inspect
+import json
 import os
 import time
 from contextlib import nullcontext
@@ -144,7 +151,8 @@ _DEFAULT_SAMPLING = SamplingConfig()
 
 
 class ArtifactBackend:
-    def __init__(self, model, *, sampling=_DEFAULT_SAMPLING, cuda_graph=True, warmups=3):
+    def __init__(self, model, *, sampling=_DEFAULT_SAMPLING, cuda_graph=True, warmups=3,
+                 prefill_model=None):
         import torch
         self.model = model
         self.device = torch.device(model.device)
@@ -172,6 +180,9 @@ class ArtifactBackend:
             self._initialize_host_staged(cuda_graph, warmups)
         else:
             self._initialize_legacy(cuda_graph, warmups)
+        self.prefill_model = None
+        if prefill_model is not None:
+            self._attach_prefill(prefill_model)
 
     def _initialize_legacy(self, cuda_graph, warmups):
         import torch
@@ -196,8 +207,13 @@ class ArtifactBackend:
         self._initialize_sampling()
         started = time.perf_counter()
         self._prepare()
+        self.prepare_ms = (time.perf_counter() - started) * 1000
+        # The first step pays the cold costs a prepare-time figure used to hide
+        # (first touch of the rdata pages, lazy binding), so it is its own number.
+        started = time.perf_counter()
         self._launch()
         self.synchronize()
+        self.first_step_ms = (time.perf_counter() - started) * 1000
         if self.state.sequence_length != 1:
             raise ValueError("Artifact must advance the paged-attention state once per input token")
         self.reset()
@@ -207,12 +223,58 @@ class ArtifactBackend:
             self.graph = torch.cuda.CUDAGraph()
             with self._device_context(), torch.cuda.graph(self.graph):
                 self._launch()
+        started = time.perf_counter()
         for _ in range(warmups):
             self.state.seq_lens.zero_()
             self._replay()
         self.reset()
         self.synchronize()
-        self.prepare_ms = (time.perf_counter() - started) * 1000
+        self.warmup_ms = (time.perf_counter() - started) * 1000
+
+    def _attach_prefill(self, prefill_model):
+        import torch
+        if getattr(prefill_model, "result_kind", None) != "logits_state":
+            raise ValueError("Batched prefill requires a logits-output paged-attention prefill artifact")
+        if getattr(prefill_model, "state_config", None) != self.model.state_config:
+            raise ValueError("Prefill and decode artifacts must share one paged-attention cache ABI")
+        if tuple(prefill_model.create_outputs().shape) != tuple(self.logits.shape):
+            raise ValueError("Prefill and decode artifacts must return the same vocabulary logits")
+        self.prefill_model = prefill_model
+        self.prefill_chunk = prefill_model.num_tokens
+        self.prefill_logits = prefill_model.create_outputs()
+        self.prefill_ids = torch.zeros((self.prefill_chunk,), dtype=torch.int32, device=self.device)
+        prefill_model.prepare(self.prefill_ids, self.state, logits=self.prefill_logits)
+        prefill_model.run_into(self.prefill_logits, self.prefill_ids, self.state)
+        self.synchronize()
+        if self.state.sequence_length != self.prefill_chunk:
+            raise ValueError("Prefill artifact must advance the paged-attention state by its chunk size")
+        self.reset()
+
+    def _prefill_chunks(self, prompt_tokens):
+        """Append an uncached prompt: whole chunks, then one-token steps for the tail."""
+        import torch
+        self._require_open()
+        prompt = tuple(prompt_tokens)
+        if any(isinstance(t, bool) or not isinstance(t, int) or not 0 <= t < self.vocab_size
+               for t in prompt):
+            raise ValueError("Token ID is outside the artifact vocabulary")
+        if self.length != 0:
+            raise ValueError("Batched prefill requires an empty cache; reset the conversation")
+        step = self.prefill_chunk
+        if len(prompt) > self.capacity:
+            raise ValueError("Context capacity exhausted; reset the conversation")
+        chunks = len(prompt) // step
+        for start in range(0, chunks * step, step):
+            self.prefill_ids.copy_(torch.tensor(prompt[start:start + step], dtype=torch.int32,
+                                                device=self.device))
+            self.prefill_model.run_into(self.prefill_logits, self.prefill_ids, self.state)
+            self.length += step
+        if chunks:
+            self.logits.copy_(self.prefill_logits)
+            self._greedy_token()
+            self._has_logits = True
+        for token in prompt[chunks * step:]:
+            self.append(token)
 
     def _initialize_sampling(self):
         import torch
@@ -347,7 +409,8 @@ class ArtifactBackend:
         return {} if self._ragged is None else self._ragged.buckets_used
 
     @classmethod
-    def load(cls, artifact, *, device="cuda:0", frozen_native=None, trust_verified=False, **kwargs):
+    def load(cls, artifact, *, device="cuda:0", frozen_native=None, trust_verified=False,
+             worker_count=None, prefill_artifact=None, **kwargs):
         from flagmega.runtime import load
 
         if torch is not None:
@@ -363,15 +426,35 @@ class ArtifactBackend:
             load_kwargs["frozen_native"] = frozen_native
         if trust_verified:
             load_kwargs["trust_verified"] = True
+        if worker_count is not None and _worker_team_artifact(artifact):
+            load_kwargs["worker_count"] = worker_count
         model = load(artifact, **load_kwargs)
         elapsed = (time.perf_counter() - started) * 1000
+        prefill_model = None
+        if prefill_artifact is not None:
+            prefill_options = ({"worker_count": worker_count}
+                               if worker_count is not None and _worker_team_artifact(prefill_artifact) else {})
+            try:
+                prefill_model = load(prefill_artifact, device=device, **prefill_options)
+            except BaseException:
+                model.close()
+                raise
         try:
-            result = cls(model, **kwargs)
+            if prefill_model is not None:
+                result = cls(model, prefill_model=prefill_model, **kwargs)
+            else:
+                result = cls(model, **kwargs)
         except BaseException:
+            if prefill_model is not None:
+                prefill_model.close()
             model.close()
             raise
         result.load_ms = elapsed
         return result
+
+    def _greedy_token(self):
+        if self.sampling.temperature == 0:
+            self.token.copy_(self.logits.argmax(dim=-1))
 
     def _prepare(self):
         with self._device_context():
@@ -396,8 +479,8 @@ class ArtifactBackend:
             self.model.run_into(self.logits, self.token, self.input_ids, self.state)
         else:
             self.model.run_into(self.logits, self.input_ids, self.state)
-            if self.sampling.temperature == 0:
-                self.token.copy_(self.logits.argmax(dim=-1))
+        if not self._builtin_token:
+            self._greedy_token()
 
     def _replay(self):
         with self._device_context():
@@ -456,6 +539,9 @@ class ArtifactBackend:
 
     def prefill(self, prompt_tokens):
         """Consume a suffix using the artifact's available token intervals."""
+        if self.prefill_model is not None:
+            self._prefill_chunks(prompt_tokens)
+            return
         self._require_open()
         if self._host_staged:
             tokens = tuple(prompt_tokens)
@@ -590,11 +676,19 @@ class ArtifactBackend:
             graph_active = any(self.model.bucket_runtime(bucket).captured_graph_count
                                for bucket in self.model.bucket_ids)
             manifest = self._ragged.binding.manifest
-        prefill_kind = "chunked_prefill" if self.supports_incremental_prefill else "compiled_token_scan"
+        if self.prefill_model is not None:
+            prefill_kind = "compiled_chunk_scan"
+        else:
+            prefill_kind = "chunked_prefill" if self.supports_incremental_prefill else "compiled_token_scan"
+        library = getattr(self.model, "_library_handle", None)
         return {
             "backend": "flagmega",
             "prefill": prefill_kind,
+            "prefill_chunk_tokens": getattr(self, "prefill_chunk", None),
             "vllm": False,
+            "execution_policy": getattr(library, "execution_policy", None),
+            "artifact_worker_count": getattr(library, "worker_count", None),
+            "runtime_worker_count": getattr(library, "selected_worker_count", None),
             "device": str(self.device),
             "gpu": torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else None,
             "cuda_graph": graph_active,
@@ -603,6 +697,8 @@ class ArtifactBackend:
             "vocab_size": self.vocab_size,
             "load_ms": self.load_ms,
             "prepare_ms": self.prepare_ms,
+            "first_step_ms": getattr(self, "first_step_ms", None),
+            "warmup_ms": getattr(self, "warmup_ms", None),
             "allocated_bytes": torch.cuda.memory_allocated(self.device) if self.device.type == "cuda" else None,
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device)
             if self.device.type == "cuda"
@@ -637,8 +733,16 @@ class ArtifactBackend:
         if not self.closed:
             self.synchronize()
             self.graph = None
+            if self.prefill_model is not None:
+                self.prefill_model.close()
+            self.prefill_model = None
             self.model.close()
             self.state = self.input_ids = self.logits = self.token = self._cpu_token = None
             self._ragged = self._sampled_token = None
             self.generator = None
             self.closed = True
+
+
+def _worker_team_artifact(artifact):
+    manifest = json.loads((Path(artifact) / "artifact.json").read_text("utf-8"))
+    return manifest.get("codegen", {}).get("cpu_execution", {}).get("execution_policy") == "cpu-worker/v1"

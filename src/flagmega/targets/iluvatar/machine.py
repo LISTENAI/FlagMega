@@ -9,9 +9,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from flagmega.ir import Placement
+from flagmega.targets.core.geometry import FttGeometryMachine
 from flagmega.targets.ftt.options import FttTargetOptions
 from flagmega.targets.iluvatar.capability import IluvatarBiV150Capability
-from flagmega.targets.nvidia.machine import NvidiaSm90Machine
 
 
 @dataclass(frozen=True)
@@ -43,7 +43,35 @@ class IluvatarTargetConfig:
         )
 
 
-class IluvatarBiV150Machine(NvidiaSm90Machine):
+def bi_v150_cost_model():
+    """BI-V150 distributed operation cost shared by the Iluvatar and CPU machines.
+
+    The identity ``iluvatar.bi-v150-target-op-cost/v1`` is pinned into proposal
+    metadata by tests/passes/auto_distributed/test_pass_materialization.py, so
+    the numbers and identity stay verbatim until a versioned migration.
+    """
+    from flagmega.passes.distributed.cost.operation_cost import DistributedOperationCostModel
+    return DistributedOperationCostModel(
+        block_local_read_bytes_per_cycle=512,
+        block_local_write_bytes_per_cycle=512,
+        block_local_latency_cycles=20,
+        elementwise_elements_per_cycle=64,
+        simt_fma_per_cycle=64,
+        tensor_core_mac_per_cycle=512,
+        dp4a_mac_per_cycle=256,
+        inter_chip_read_bytes_per_cycle=64,
+        inter_chip_write_bytes_per_cycle=64,
+        inter_chip_collective_latency_cycles=12000,
+        chip_global_read_bytes_per_cycle=512,
+        chip_global_write_bytes_per_cycle=512,
+        chip_global_latency_cycles=300,
+        block_synchronization_cycles=25,
+        grid_synchronization_cycles=2200,
+        identity="iluvatar.bi-v150-target-op-cost/v1",
+    )
+
+
+class IluvatarBiV150Machine(FttGeometryMachine):
     """Physical services shared with Triton templates, tuned for one BI-V150."""
 
     name = "iluvatar-bi-v150"
@@ -82,22 +110,10 @@ class IluvatarBiV150Machine(NvidiaSm90Machine):
         )
 
     def distributed_operation_cost_model(self):
-        from flagmega.passes.distributed.cost.operation_cost import DistributedOperationCostModel
-        return DistributedOperationCostModel(
-            block_local_read_bytes_per_cycle=512,
-            block_local_write_bytes_per_cycle=512,
-            block_local_latency_cycles=20,
-            elementwise_elements_per_cycle=64,
-            simt_fma_per_cycle=64,
-            tensor_core_mac_per_cycle=512,
-            dp4a_mac_per_cycle=256,
-            inter_chip_read_bytes_per_cycle=64,
-            inter_chip_write_bytes_per_cycle=64,
-            inter_chip_collective_latency_cycles=12000,
-            chip_global_read_bytes_per_cycle=512,
-            chip_global_write_bytes_per_cycle=512,
-            chip_global_latency_cycles=300,
-            block_synchronization_cycles=25,
-            grid_synchronization_cycles=2200,
-            identity="iluvatar.bi-v150-target-op-cost/v1",
-        )
+        return bi_v150_cost_model()
+
+    def memory_synchronization_protocol(self, module):
+        # BI-V150 owns no cooperative-grid protocol. The SM90 guard used to
+        # return None for every non-nvidia platform; declared here so the foreign
+        # machine keeps that no-protocol contract without inheriting NVIDIA.
+        return None

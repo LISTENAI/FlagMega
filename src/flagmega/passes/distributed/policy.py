@@ -154,6 +154,9 @@ class FttDistributionPolicy:
                     "nn.elu",
                     "math.reduce_sum",
                     "math.vectorized_unary",
+                    "nn.ple_gate_arm",
+                    "nn.ple_convolution",
+                    "nn.ple_state_slice",
                     "nn.softmax",
                     "nn.kda_convolution",
                     "nn.kda_input_projection",
@@ -188,6 +191,9 @@ class FttDistributionPolicy:
                     "nn.rms_norm_rope",
                     "nn.mla_projection",
                     "nn.staged_routing",
+                    "nn.quantized_moe_decode",
+                    "nn.quantized_moe_shared_decode",
+                    "nn.quantized_moe_packed_shared_decode",
                     "nn.routed_experts",
                     "nn.delta_rule_coefficients",
                     "nn.delta_rule_log_prefix",
@@ -228,6 +234,9 @@ class FttDistributionPolicy:
             # inference, so replication is the only legal layout today.
             "nn.mhc_post",
             "nn.gated_residual_inject",
+            # The qwen4 hyper-connection gate scale broadcasts both operands and
+            # writes a replicated output; splits are rejected in its own inference.
+            "nn.hc_gate_scale",
             "nn.mhc_pre",
             "nn.rotary_embedding",
         })))
@@ -593,6 +602,8 @@ def _find_native_vector_dependencies(module, native_vector_ops, node_map, native
         "builtin.get_item",
         "builtin.identity",
         "builtin.tuple",
+        # Propagation may emit a physical broadcast without the compiler-internal flag.
+        "tensors.broadcast_to",
         *_DISTRIBUTION_ADAPTER_OPS,
     })
     # Native consumers own their physical operand graph even when they were

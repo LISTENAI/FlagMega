@@ -1387,6 +1387,16 @@ class _nn:
         condition: Condition = ...,
     ) -> CallPattern: ...
     @staticmethod
+    def is_hc_gate_scale(
+        inject: PatternInput = ...,
+        value: PatternInput = ...,
+        *,
+        gate_multiplier: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
     def is_hc_pre_collapse(
         norm_x: PatternInput = ...,
         up: PatternInput = ...,
@@ -1730,6 +1740,7 @@ class _nn:
         epsilon: Any = ...,
         use_mean: Any = ...,
         round_before_scale: Any = ...,
+        wider_parameters: Any = ...,
         output_dtype: Any = ...,
         input_dtype: Any = ...,
         math_mode: Any = ...,
@@ -1978,9 +1989,30 @@ class _nn:
         condition: Condition = ...,
     ) -> CallPattern: ...
     @staticmethod
+    def is_ple_convolution(
+        normalized: PatternInput = ...,
+        state: PatternInput = ...,
+        conv_weight: PatternInput = ...,
+        *,
+        conv_kernel_size: Any = ...,
+        dilation: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
     def is_ple_gate(
         value: PatternInput = ...,
         *,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_ple_gate_arm(
+        value: PatternInput = ...,
+        *,
+        floor_epsilon: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2017,6 +2049,15 @@ class _nn:
         weight: PatternInput = ...,
         *residuals: PatternInput,
         dilation: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_ple_state_slice(
+        state: PatternInput = ...,
+        layer_id: PatternInput = ...,
+        *,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2122,6 +2163,70 @@ class _nn:
         epsilon: Any = ...,
         selection_order: Any = ...,
         query_block: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_quantized_moe_decode(
+        value: PatternInput = ...,
+        router_weight: PatternInput = ...,
+        gate_weight: PatternInput = ...,
+        up_weight: PatternInput = ...,
+        down_weight: PatternInput = ...,
+        *,
+        top_k: Any = ...,
+        activation: Any = ...,
+        gate_weight_encoding: Any = ...,
+        up_weight_encoding: Any = ...,
+        down_weight_encoding: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_quantized_moe_packed_shared_decode(
+        value: PatternInput = ...,
+        router_weight: PatternInput = ...,
+        expert_bank: PatternInput = ...,
+        shared_gate_weight: PatternInput = ...,
+        shared_up_weight: PatternInput = ...,
+        shared_down_weight: PatternInput = ...,
+        shared_gate_row: PatternInput = ...,
+        *,
+        top_k: Any = ...,
+        intermediate_size: Any = ...,
+        activation: Any = ...,
+        gate_weight_encoding: Any = ...,
+        up_weight_encoding: Any = ...,
+        down_weight_encoding: Any = ...,
+        shared_gate_weight_encoding: Any = ...,
+        shared_up_weight_encoding: Any = ...,
+        shared_down_weight_encoding: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_quantized_moe_shared_decode(
+        value: PatternInput = ...,
+        router_weight: PatternInput = ...,
+        gate_weight: PatternInput = ...,
+        up_weight: PatternInput = ...,
+        down_weight: PatternInput = ...,
+        shared_gate_weight: PatternInput = ...,
+        shared_up_weight: PatternInput = ...,
+        shared_down_weight: PatternInput = ...,
+        shared_gate_row: PatternInput = ...,
+        *,
+        top_k: Any = ...,
+        activation: Any = ...,
+        gate_weight_encoding: Any = ...,
+        up_weight_encoding: Any = ...,
+        down_weight_encoding: Any = ...,
+        shared_gate_weight_encoding: Any = ...,
+        shared_up_weight_encoding: Any = ...,
+        shared_down_weight_encoding: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,

@@ -87,9 +87,17 @@ Codegen options:
 
 | Option | Meaning |
 | --- | --- |
-| `--codegen-backend {triton,cpp}` | Selects the backend for backend-specific passes and proposals, and for executable source when emitted. On `compile`, `resume`, and `replay`, ESP32-P4 and Hexagon (`hexagon-v73`, `hexagon-v81`) default to `cpp` and other built-in targets default to `triton`. On `stage`, omitting the flag leaves `codegen_backend` unset (`None`) and preserves target-defined stage defaults. |
+| `--codegen-backend {triton,cpp}` | Selects the backend for backend-specific passes and proposals, and for executable source when emitted. On `compile`, `resume`, and `replay`, ESP32-P4, `cpu-aarch64`, and Hexagon (`hexagon-v73`, `hexagon-v81`) default to `cpp` and other built-in targets default to `triton`. On `stage`, omitting the flag leaves `codegen_backend` unset (`None`) and preserves target-defined stage defaults. |
 | `--cpp-operator-profile {...}` | Separate eager diagnostic timestamps that are ineligible for ordinary timing. Available on `compile`, `resume`, and `replay` for supported GPU C++ targets. The ESP32-P4 example captures operator times through its board runner. |
 | `--cpp-max-registers N` | Optional NVIDIA C++ register limit per thread (1–255) when emitting an executable on `compile`, `resume`, or `replay`. |
+
+CPU execution options (`compile` only, `cpu-aarch64` target):
+
+| Option | Meaning |
+| --- | --- |
+| `--execution-policy {emulated-grid/v1,cpu-worker/v1}` | CPU execution policy. `cpu-worker/v1` (the default) runs an OpenMP worker team; `emulated-grid/v1` keeps the emulated CTA as the test oracle. |
+| `--worker-count N` | `cpu-worker/v1` team size (1–1024). Omitted defaults to one worker per host core. Requires `--execution-policy cpu-worker/v1`. |
+| `--weight-quantization {bf16,int8}` | Weight storage. `bf16` is the default; `int8` is weight-only symmetric per-row int8 and requires `cpu-worker/v1` and the C++ backend. |
 
 ## verify
 
@@ -190,6 +198,7 @@ flagmega compile (--model PATH | --input FILE.py) --output DIR \
   [--checkpoint PATH] [--stop-after BOUNDARY] [--emit-executable]
   [--dump-stages all|none|STAGE,...]
   [--checkpoint-integrity-report FILE] [--rdata-cache-dir DIR | --no-rdata-cache]
+  [--execution-policy POLICY] [--worker-count N] [--weight-quantization MODE]
   [codegen options] [compiler options]
 ```
 
@@ -206,6 +215,9 @@ flagmega compile (--model PATH | --input FILE.py) --output DIR \
 | `--numerical-profile` | With `--input`, must match the saved IR. |
 | `--bucket ID` | Refine one bucket by id or index. Also available on `stage`, `resume`, and `replay`. |
 | `--entry NAME` | Select a named entry when compiling a model or imported IR. |
+| `--execution-policy POLICY` | `cpu-aarch64` execution policy (`emulated-grid/v1` or `cpu-worker/v1`); see [CPU execution options](#shared-compiler-options). |
+| `--worker-count N` | `cpu-worker/v1` team size (1–1024); defaults to one worker per host core. |
+| `--weight-quantization MODE` | `cpu-aarch64` weight storage (`bf16` or `int8`); `int8` requires `cpu-worker/v1` and the C++ backend. |
 
 An executable compile with multiple enabled buckets emits `flagmega.artifact/v3`. Select one
 bucket or disable bucketing to emit a single package.

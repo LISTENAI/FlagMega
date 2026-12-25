@@ -16,7 +16,8 @@ class _CppPackageLibrary:
 
     def __init__(self, path: Path, *, expected_arguments: int, abi_version: int = 1,
                  resource_admission: bool = False, operator_profile: Mapping | None = None,
-                 runtime_dim_count: int = 0) -> None:
+                 runtime_dim_count: int = 0, execution_contract: Mapping | None = None,
+                 worker_count: int | None = None) -> None:
         self.path = path
         try:
             self._library = ctypes.CDLL(str(path))
@@ -64,6 +65,12 @@ class _CppPackageLibrary:
         self._runtime_dim_count = runtime_dim_count
         self.argument_count = count
         self.abi_version = abi
+        self._bind_execution_contract(execution_contract, worker_count)
+        self.weight_quantization = None
+        if execution_contract is not None:
+            self.weight_quantization = self._read_weight_quantization(
+                execution_contract.get("weight_quantization")
+            )
         self._resource_info = None
         if resource_admission:
             try:
@@ -112,6 +119,93 @@ class _CppPackageLibrary:
                     raise ArtifactError('Missing normal diagnostic export '+name) from error
                 entry.argtypes=types
                 entry.restype=ctypes.c_int
+
+    def _bind_execution_contract(self, execution_contract, worker_count):
+        self.execution_policy = None
+        self.worker_count = None
+        self.selected_worker_count = None
+        if execution_contract is None:
+            if worker_count is not None:
+                raise ArtifactError("worker_count requires a CPU Artifact execution contract.")
+            return
+        expected_policy = str(execution_contract.get("execution_policy"))
+        expected_workers = int(execution_contract.get("worker_count", 0))
+        try:
+            policy_symbol = self._library.flagmega_execution_policy
+            worker_symbol = self._library.flagmega_worker_count
+        except AttributeError as error:
+            if expected_policy == "cpu-worker/v1":
+                raise ArtifactError(
+                    f"CPU worker package {self.path} has no execution-policy exports; "
+                    "recompile the artifact."
+                ) from error
+        else:
+            policy_symbol.restype = ctypes.c_char_p
+            policy_symbol.argtypes = []
+            worker_symbol.restype = ctypes.c_int
+            worker_symbol.argtypes = []
+            actual_policy = policy_symbol().decode("utf-8")
+            actual_workers = int(worker_symbol())
+            if actual_policy != expected_policy or actual_workers != expected_workers:
+                raise ArtifactError(
+                    f"Generated C++ package {self.path} declares execution policy "
+                    f"{actual_policy!r} with {actual_workers} worker(s), but the "
+                    f"artifact requires {expected_policy!r} with {expected_workers}."
+                )
+            self.execution_policy = actual_policy
+            self.worker_count = actual_workers
+            self.selected_worker_count = actual_workers
+            if worker_count is not None:
+                if actual_policy != "cpu-worker/v1":
+                    raise ArtifactError("worker_count requires a cpu-worker/v1 Artifact.")
+                if type(worker_count) is not int or not 1 <= worker_count <= actual_workers:
+                    raise ArtifactError(
+                        f"Runtime worker_count must be between 1 and the Artifact maximum "
+                        f"{actual_workers}."
+                    )
+                try:
+                    setter = self._library.flagmega_set_worker_count
+                    selected = self._library.flagmega_selected_worker_count
+                except AttributeError as error:
+                    raise ArtifactError(
+                        "This CPU worker Artifact has no runtime worker configuration; "
+                        "recompile it with the current backend."
+                    ) from error
+                setter.restype = selected.restype = ctypes.c_int
+                setter.argtypes = [ctypes.c_int]
+                selected.argtypes = []
+                if int(setter(worker_count)) != 0:
+                    raise ArtifactError("The generated library rejected runtime worker_count.")
+                self.selected_worker_count = int(selected())
+                if self.selected_worker_count != worker_count:
+                    raise ArtifactError("The generated library selected a different worker_count.")
+
+    def _read_weight_quantization(self, expected) -> str | None:
+        """Confirm the DSO itself decodes the weights the contract declares.
+
+        Nothing is asked of a BF16 package, so an artifact built before this
+        export existed still loads. An int8 artifact must say so: its packed
+        bytes are not BF16, and a BF16 kernel reading them would produce
+        plausible garbage rather than an error.
+        """
+        if expected is None:
+            return None
+        try:
+            symbol = self._library.flagmega_weight_quantization
+        except AttributeError as error:
+            raise ArtifactError(
+                f"Generated C++ package {self.path} does not declare its weight "
+                "quantization; recompile the artifact."
+            ) from error
+        symbol.restype = ctypes.c_char_p
+        symbol.argtypes = []
+        actual = symbol().decode("utf-8")
+        if actual != expected:
+            raise ArtifactError(
+                f"Generated C++ package {self.path} stores weights as {actual!r}, "
+                f"but the artifact requires {expected!r}."
+            )
+        return actual
 
     def profile_device_identity(self):
         uuid=(ctypes.c_ubyte*16)()

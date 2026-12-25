@@ -133,6 +133,14 @@ class GGUFCheckpoint(GgufStorage, _TypedCheckpoint):
         "nextn.shared_head_norm.weight": "nextn.shared_head_norm.weight",
         "nextn.embed_tokens.weight": "nextn.embed_tokens.weight",
         "nextn.shared_head_head.weight": "nextn.shared_head_head.weight",
+        "ffn_gate_inp.weight": "mlp.gate.weight",
+        "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
+        "ffn_gate_exps.weight": "mlp.experts.gate_proj.weight",
+        "ffn_up_exps.weight": "mlp.experts.up_proj.weight",
+        "ffn_down_exps.weight": "mlp.experts.down_proj.weight",
+        "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
+        "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
+        "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
     }
 
     def _configure_tensors(self, architecture: str) -> None:
@@ -199,13 +207,15 @@ class GGUFCheckpoint(GgufStorage, _TypedCheckpoint):
             return self._build_qwen3_config()
         if arch == "dflash":
             return self._build_dflash_config()
+        if arch == "qwen35moe":
+            return self._build_qwen35moe_config()
         if arch == "qwen4exp":
             from flagmega.importer.models.qwen4_moe.gguf import config_from_gguf
             return config_from_gguf(self)
         if arch not in self._HYBRID_ARCHITECTURES:
             raise ImporterError(
-                f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen3next, qwen4exp or "
-                f"dflash."
+                f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen35moe, qwen3next, "
+                f"qwen4exp or dflash."
             )
         hidden = _gguf_positive_int(self._metadata(f"{arch}.embedding_length"), "embedding_length")
         intermediate = _gguf_positive_int(
@@ -363,6 +373,85 @@ class GGUFCheckpoint(GgufStorage, _TypedCheckpoint):
                 "text_config": {**text, "rms_norm_eps": epsilon},
                 "dflash": {**options, "target_layers": tuple(targets),
                            "hidden_act": self._metadata("dflash.hidden_act", "silu")}}
+
+    def _build_qwen35moe_config(self) -> dict[str, Any]:
+        arch = str(self._metadata("general.architecture", ""))
+        hidden = _gguf_positive_int(self._metadata(f"{arch}.embedding_length"), "embedding_length")
+        experts = _gguf_positive_int(self._metadata(f"{arch}.expert_count"), "expert_count")
+        used = _gguf_positive_int(self._metadata(f"{arch}.expert_used_count"), "expert_used_count")
+        moe_intermediate = _gguf_positive_int(self._metadata(f"{arch}.expert_feed_forward_length"),
+                                              "expert_feed_forward_length")
+        shared_intermediate = _gguf_positive_int(
+            self._metadata(f"{arch}.expert_shared_feed_forward_length", moe_intermediate),
+            "expert_shared_feed_forward_length")
+        layers = _gguf_positive_int(self._metadata(f"{arch}.block_count"), "block_count")
+        inner = _gguf_positive_int(self._metadata(f"{arch}.ssm.inner_size"), "ssm.inner_size")
+        key_heads = _gguf_positive_int(self._metadata(f"{arch}.ssm.group_count"), "ssm.group_count")
+        value_dim = inner
+        # Same QKV geometry contract as the dense hybrid archs: layer 0 is a
+        # GDN layer and carries [2 * key_dim + value_dim, hidden].
+        qkv = self._raw.get("blk.0.attn_qkv.weight")
+        if qkv is None:
+            raise ImporterError("GGUF checkpoint is missing blk.0.attn_qkv.weight.")
+        qkv_out = int(qkv.shape[1])
+        if (qkv_out - value_dim) % 2:
+            raise ImporterError("GGUF QKV output must contain equally sized query and key projections.")
+        key_dim = (qkv_out - value_dim) // 2
+        if key_dim <= 0 or key_dim % key_heads:
+            raise ImporterError("GGUF Qwen3.5 MoE QKV shape is incompatible with ssm.group_count.")
+        key_head_dim = key_dim // key_heads
+        value_heads = _gguf_positive_int(
+            self._metadata(f"{arch}.ssm.time_step_rank", value_dim // key_head_dim),
+            "ssm.time_step_rank",
+        )
+        if value_dim % value_heads:
+            raise ImporterError("GGUF SSM inner size must divide into complete value heads.")
+        layers -= int(self._metadata(f"{arch}.nextn_predict_layers", 0))
+        if layers <= 0:
+            raise ImporterError("GGUF checkpoint must contain at least one decoder layer beyond MTP.")
+        interval = _gguf_positive_int(self._metadata(f"{arch}.full_attention_interval", 4), "full_attention_interval")
+        vocab = self._metadata("tokenizer.ggml.tokens")
+        vocab_size = len(vocab) if isinstance(vocab, list) else int(self._raw["token_embd.weight"].shape[1])
+        text = {
+            "layer_types": ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(layers)],
+            "vocab_size": vocab_size,
+            "num_hidden_layers": layers,
+            "hidden_size": hidden,
+            "intermediate_size": moe_intermediate,
+            "moe_intermediate_size": moe_intermediate,
+            "shared_expert_intermediate_size": shared_intermediate,
+            "num_experts": experts,
+            "num_experts_per_tok": used,
+            "linear_num_key_heads": key_heads,
+            "linear_num_value_heads": value_heads,
+            "linear_key_head_dim": key_head_dim,
+            "linear_value_head_dim": value_dim // value_heads,
+            "linear_conv_kernel_dim":
+            _gguf_positive_int(self._metadata(f"{arch}.ssm.conv_kernel"), "ssm.conv_kernel"),
+            "rms_norm_eps":
+            float(self._metadata(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)),
+            "pad_token_id": self._metadata("tokenizer.ggml.padding_token_id"),
+            "num_attention_heads": self._metadata(f"{arch}.attention.head_count"),
+            "num_key_value_heads": self._metadata(f"{arch}.attention.head_count_kv"),
+            "head_dim": self._metadata(f"{arch}.attention.key_length"),
+            "rope_theta": self._metadata(f"{arch}.rope.freq_base", 10000000.0),
+            "partial_rotary_factor":
+            float(self._metadata(f"{arch}.rope.dimension_count", 64)) /
+            int(self._metadata(f"{arch}.attention.key_length", 256)),
+            "tie_word_embeddings": "output.weight" not in self._raw,
+        }
+        return {
+            "model_type": "qwen3_5_moe",
+            "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+            "text_config": text,
+            "quantization_config": {
+                "quant_method": "gguf",
+                "activation_scheme": "native",
+                "fmt": "/".join(sorted({str(t.tensor_type.name) for t in self._raw.values()
+                                        if str(t.tensor_type.name) in self._QUANTIZED})),
+            },
+            "gguf": {"path": self.path.name, "architecture": arch, "value_head_order": "tiled"},
+        }
 
     def _build_aliases(self) -> dict[str, str]:
         aliases: dict[str, str] = {}

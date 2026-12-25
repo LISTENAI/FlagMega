@@ -166,6 +166,7 @@ from flagmega.codegen.triton.renderers.moe import (
 )
 from flagmega.codegen.triton.renderers.moe.group_routes import group_routes_call
 from flagmega.codegen.triton.renderers.moe.native_routed_experts import routed_experts_call
+from flagmega.codegen.triton.renderers.moe.quantized_decode import _quantized_moe_decode_call
 from flagmega.codegen.triton.renderers.norm.l2_normalization import l2_normalization_call
 from flagmega.codegen.triton.renderers.norm.norm import (
     _add_norm_stats_call,
@@ -224,6 +225,8 @@ from flagmega.codegen.triton.renderers.recurrent import (
     kda_input_projection_call,
     kda_recurrent_call,
 )
+from flagmega.codegen.triton.renderers.recurrent.hc_gate_scale import _hc_gate_scale_call
+from flagmega.codegen.triton.renderers.recurrent.ple_convolution import _ple_convolution_call
 from flagmega.codegen.triton.renderers.recurrent.ragged import ragged_gdn_convolution_call, ragged_gdn_recurrent_call
 from flagmega.codegen.triton.renderers.residual import (
     TOKEN_ROWS_VARIANTS,
@@ -314,6 +317,8 @@ _FAMILY_ENCODERS.update({
     "ragged_gdn_recurrent": ragged_gdn_recurrent_call,
     "gather_rows": gather_rows_call,
     "gdn_convolution": _gdn_convolution_call,
+    "ple_convolution": _ple_convolution_call,
+    "hc_gate_scale": _hc_gate_scale_call,
     "gdn_recurrent": _gdn_recurrent_call,
     "add_norm_stats": _add_norm_stats_call,
     "add_rms_norm_q8": _sm120_norm_q8_call,
@@ -326,6 +331,7 @@ _FAMILY_ENCODERS.update({
     "norm_apply": _norm_apply_call,
     "gated_norm_apply": _gated_norm_apply_call,
     "matmul_glu": _matmul_glu_call,
+    "quantized_moe_decode": _quantized_moe_decode_call,
     "elementwise": _elementwise_call,
     "norm_stats": _norm_stats_call,
     "dense_matmul": _dense_matmul_call,

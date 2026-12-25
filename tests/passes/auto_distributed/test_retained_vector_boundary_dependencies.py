@@ -158,3 +158,32 @@ def test_unannotated_native_consumer_keeps_concat_reshape_across_boxing():
     assert result.node_map["pair.physical"].type == original.node_map["pair.physical"].type
     assert result.node_map["heads.physical"].type == original.node_map["heads.physical"].type
     assert not any(node.op == "tensors.pack" for node in result.nodes)
+
+
+def test_native_consumer_retains_vector_reshape_through_propagated_broadcast():
+    class Graph(fm.Module):
+
+        def forward(self):
+            value = self.input("value", fm.tensor_type(fm.vector_type("bfloat16", (8,)), (1, 16)), id="value")
+            view = fm.F.tensors.reshape(
+                value, (1, 1, 16), name="reshape.physical", metadata={
+                    "vectorization_internal": True,
+                    "vectorized_from": "tensors.reshape",
+                    "vectorization_semantic_id": "reshape",
+                    "vectorization_candidate": "vectorization.propagated",
+                    "vector_axes": (2,),
+                    "vector_lanes": (8,),
+                    "vectorization_attrs": {"shape": (1, 1, 128)},
+                },
+            )
+            broadcast = fm.F.tensors.broadcast_to(
+                view, shape=(1, 2, 16), output_lanes=(8,), name="broadcast",
+                metadata={"vectorization_propagated": "VectorizeBroadcastPropagation"},
+            )
+            stats = fm.F.nn.norm_stats(broadcast, axis=-1, use_mean=False, name="stats")
+            self.function("main", (value,), (stats,))
+
+    source = Graph(dialect="ftt", stage="distributed", entry="main").build()
+    lowered = fm.verify_module(lower_vectorization_contracts(source))
+    assert lowered.node_map["reshape.physical"] == source.node_map["reshape.physical"]
+    assert lowered.node_map["broadcast"].inputs == ("reshape.physical",)

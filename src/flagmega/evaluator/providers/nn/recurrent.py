@@ -11,6 +11,7 @@ from math import prod
 from types import SimpleNamespace
 
 from flagmega.abi.states.gdn import GatedDeltaNetState, GatedDeltaNetUpdates, advance_recurrent_state
+from flagmega.abi.states.ple import PleState
 from flagmega.errors import EvaluationError
 from flagmega.evaluator.providers.tensor_helpers import reference_torch
 from flagmega.ir.core.model import tensor_type
@@ -543,6 +544,59 @@ def gated_delta_net_recurrent_core(
     return torch.cat(outputs, dim=0), state_out
 
 
+def evaluate_ple_convolution(cls, node, arguments, context):
+    return ple_convolution(
+        normalized=cls.normalized.read(arguments),
+        state=cls.state.read(arguments),
+        conv_weight=cls.conv_weight.read(arguments),
+        conv_kernel_size=int(node.attrs["conv_kernel_size"]),
+        dilation=int(node.attrs.get("dilation", 1)),
+        torch=context.torch,
+    )
+
+
+def ple_convolution(
+    *,
+    normalized,
+    state,
+    conv_weight,
+    conv_kernel_size: int,
+    dilation: int = 1,
+    torch=None,
+):
+    torch = torch or reference_torch("PLE convolution evaluation requires PyTorch.")
+    if not isinstance(state, PleState):
+        raise EvaluationError(f"PLE state must be PleState, got {type(state).__name__}.")
+    channels = int(normalized.shape[-1])
+    if state.config.channels != channels or state.config.history != (conv_kernel_size - 1) * dilation:
+        raise EvaluationError("PLE convolution state configuration does not match the operation.")
+    history_state = state.history_layer(0)
+    weight = conv_weight.reshape(channels, conv_kernel_size).float()
+    outputs = []
+    for token in range(normalized.shape[0]):
+        current = normalized[token].float()
+        window = torch.cat((history_state, current[None, :]), dim=0)
+        history_state = window[1:]
+        value = torch.zeros(channels, device=normalized.device, dtype=torch.float32)
+        for k in range(conv_kernel_size):
+            row = window[-1 - (conv_kernel_size - 1 - k) * dilation]
+            value = torch.addcmul(value, row, weight[:, k])
+        activated = torch.nn.functional.silu(value)
+        outputs.append(activated.to(dtype=normalized.dtype))
+    state.update_history_layer(history_state, 0)
+    return torch.stack(outputs), state
+
+
+def evaluate_ple_state_slice(cls, node, arguments, context):
+    state = cls.state.read(arguments)
+    if not isinstance(state, PleState):
+        raise EvaluationError("PleStateSlice requires PleState backing.")
+    layer_id = int(cls.layer_id.read(arguments).item())
+    state._validate_layer(layer_id)
+    return PleState(state.history[layer_id:layer_id + 1],
+                    replace(state.config, num_layers=1))
+
+
 HANDLERS = {
     "nn.delta_rule_block_update": evaluate_delta_rule_block_update,
     "nn.delta_rule_chunk_transfer": evaluate_delta_rule_chunk_transfer,
@@ -559,6 +613,8 @@ HANDLERS = {
     "nn.ple_short_conv": evaluate_ple_short_conv,
     "nn.ple_grouped_gate": evaluate_ple_grouped_gate,
     "nn.ple_gated_norm": evaluate_ple_gated_norm,
+    "nn.ple_convolution": evaluate_ple_convolution,
+    "nn.ple_state_slice": evaluate_ple_state_slice,
     "nn.delta_rule_gates": evaluate_delta_rule_gates,
     "nn.delta_rule_log_prefix": evaluate_delta_rule_log_prefix,
     "nn.gdn_convolution": evaluate_gdn_convolution,

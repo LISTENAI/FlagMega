@@ -13,6 +13,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from flagmega.abi.native.cpu_policy import CPU_EXECUTION_POLICY, CPU_WORKER_EXECUTION_POLICY
 from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
 from flagmega.abi.programs.schedule import describe_function_schedule
 from flagmega.artifacts import load_artifact, write_artifact, write_multi_bucket_artifact
@@ -49,6 +50,7 @@ from flagmega.runtime import load as load_runtime
 from flagmega.selection import emit_plan, load_plan, override_plan
 from flagmega.stages import stage_names
 from flagmega.targets import get_target, target_names
+from flagmega.weight_quantization import WEIGHT_QUANTIZATIONS
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -132,6 +134,18 @@ def _parser() -> argparse.ArgumentParser:
     compile_command.add_argument("--stop-after")
     compile_command.add_argument("--emit-executable", action="store_true")
     _codegen_option(compile_command, default_backend=None)
+    compile_command.add_argument(
+        "--execution-policy", choices=(CPU_EXECUTION_POLICY, CPU_WORKER_EXECUTION_POLICY),
+        help="cpu-aarch64 execution policy: emulated-grid/v1 (test oracle) or cpu-worker/v1 (OpenMP team)",
+    )
+    compile_command.add_argument(
+        "--worker-count", type=int,
+        help="cpu-worker/v1 team size (1..1024); omitted defaults to one worker per host core",
+    )
+    compile_command.add_argument(
+        "--weight-quantization", choices=WEIGHT_QUANTIZATIONS,
+        help="cpu-aarch64 weight storage: bf16 (default) or int8 (requires cpu-worker/v1 and the C++ backend)",
+    )
     compile_command.add_argument(
         "--checkpoint-integrity-report",
         help="Completed local checkpoint SHA-256 audit to reuse for unchanged source files",
@@ -470,6 +484,9 @@ def _options(args: argparse.Namespace, module: IRModule | None = None) -> Compil
             getattr(args, "shape_bucket_segment", None) if module is None else _bucket_index(args, module)
         ),
         require_adapter_free=args.require_adapter_free,
+        execution_policy=getattr(args, "execution_policy", None),
+        worker_count=getattr(args, "worker_count", None),
+        weight_quantization=getattr(args, "weight_quantization", None),
     )
 
 

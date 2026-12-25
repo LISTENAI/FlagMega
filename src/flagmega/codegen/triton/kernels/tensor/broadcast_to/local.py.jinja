@@ -25,11 +25,12 @@ def {{ call.symbol }}({{ call.signature }}):
         _fm_source_ptrs = tl.broadcast_to({{ call.source }} + ({{ call.source_offset }}), ({{ call.tile }},))
         _fm_value = tl.load(_fm_source_ptrs, mask=_fm_mask, other=0.0)
 {% endif %}
-{% for line in call.fusion_lines | default(()) %}
+{% if call.fusion_lines | default(()) %}
+        lhs_value = _fm_value
+{% for line in call.fusion_lines %}
         {{ line }}
 {% endfor %}
-{% if call.fusion_result is defined %}
-        _fm_value = {{ call.fusion_result }}
+        _fm_value = {{ call.fusion_value }}
 {% endif %}
         tl.store({{ call.result }} + ({{ entry.vector_offset(call.result_offset, "_fm_offsets") }}), _fm_value, mask=_fm_mask{{ entry.and_mask(call.writer_active) }})
 

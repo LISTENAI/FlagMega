@@ -30,6 +30,22 @@ def portable_sparse_experts_implementations() -> tuple[TritonImplementation, ...
     )
 
 
+def portable_quantized_moe_decode_implementations() -> tuple[TritonImplementation, ...]:
+    """ARM int8 quantized MoE decode gemv over compact decode buffers.
+
+    Catalog admission only: the C++ backend owns the implementation and the
+    provider gates on it, so the Triton route never selects or renders this
+    candidate (its template is a guard stub). Hence portable_triton=False.
+    """
+    return (
+        TritonImplementation(
+            "tir.quantized_moe_decode.gemv", "quantized_moe_decode", "gemv",
+            {"elements_per_program": 256}, {"mode": "decode"},
+            facts={"portable_triton": False},
+        ),
+    )
+
+
 def portable_staged_routing_implementations() -> tuple[TritonImplementation, ...]:
     """Single-tile staged routing; the tile must cover the whole router extent."""
     return tuple(

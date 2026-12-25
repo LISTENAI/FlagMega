@@ -58,6 +58,7 @@ from flagmega.ir import (
 from flagmega.ir.core.model import _to_data
 from flagmega.ir.schemas.pinned_readonly import extract_pinned_readonly_plan
 from flagmega.ir.schemas.shape_bucket import DECLARATION_SCHEMA_V2
+from flagmega.weight_quantization import uses_int8_weights
 
 if TYPE_CHECKING:
     from flagmega.diagnostics import Dumper
@@ -154,6 +155,11 @@ def write_artifact(
         emit_executable or checkpoint is not None or backend.name != "triton" or module.stage != "bufferized_tir"
     ):
         raise ArtifactError("Source-only emission requires bufferized Triton IR and no executable or checkpoint.")
+    if uses_int8_weights(module) and codegen_backend != "cpp":
+        raise ArtifactError(
+            "int8 weights are only implemented by the C++ backend; "
+            f"codegen_backend is {codegen_backend!r}."
+        )
     if checkpoint is not None and plan is None:
         raise ArtifactError("Readonly data can only be packed from bufferized_tir.")
     if emit_executable and plan is not None and plan.rdata_bytes and checkpoint is None:

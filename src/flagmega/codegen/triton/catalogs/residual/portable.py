@@ -25,3 +25,13 @@ def portable_mhc_implementations() -> tuple[TritonImplementation, ...]:
                              {"elements_per_program": 256}, {"indexing": "local"},
                              facts={"portable_triton": True}),
     )
+
+
+def portable_hc_gate_scale_implementations() -> tuple[TritonImplementation, ...]:
+    """ARM hyper-connection gate scale over local decode buffers."""
+    return (
+        TritonImplementation(
+            "tir.hc_gate_scale.local", "hc_gate_scale", "local",
+            {"block_size": 1024},
+        ),
+    )

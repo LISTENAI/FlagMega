@@ -11,6 +11,7 @@ from pathlib import Path
 
 from flagmega.abi.formats.q8_0.schedule import verify_q8_schedule
 from flagmega.abi.memory.readonly_layout import validate_layout_section
+from flagmega.abi.native.cpu_policy import verify_cpp_codegen_content
 from flagmega.abi.native.program_validation import verify_native_programs
 from flagmega.abi.package.launch_attestation import (
     DIGEST_FIELD,
@@ -186,6 +187,8 @@ def _verify_executable_abi(artifact, manifest, module, backend_name, sections, r
             _verify_launch_section(artifact, manifest, module, sections, records, required=False)
         return None
     try:
+        if backend_name == "cpp":
+            verify_cpp_codegen_content(codegen, target=str(manifest.get("target", "")))
         if section.kind != "abi.package/v1":
             raise ArtifactError("Invalid execution package ABI section kind.")
         raw_data = strict_json_loads(resolve_artifact_path(artifact, section.path).read_bytes())
@@ -654,5 +657,27 @@ def _verify_manifest_module_contract(
     target = manifest.get("target")
     if not isinstance(target, str) or not target:
         raise ArtifactError("Artifact target must be a non-empty string.")
+    if target == "cpu-aarch64":
+        metadata = manifest.get("metadata")
+        if not isinstance(metadata, Mapping):
+            raise ArtifactError("CPU Artifact requires final IR metadata.")
+        for key in ("execution_policy", "worker_count"):
+            if key in module.metadata and metadata.get(key) != module.metadata.get(key):
+                raise ArtifactError(f"CPU Artifact metadata {key} does not match final IR.")
+        codegen = manifest.get("codegen")
+        contract = codegen.get("cpu_execution") if isinstance(codegen, Mapping) else None
+        if isinstance(contract, Mapping):
+            policy = contract.get("execution_policy")
+            # Legacy modules predate the worker default.
+            expected_policy = module.metadata.get("execution_policy", "emulated-grid/v1")
+            if policy != expected_policy:
+                raise ArtifactError("CPU Artifact execution policy does not match final IR.")
+            worker_count = contract.get("worker_count", 0)
+            if worker_count != module.metadata.get("worker_count", 0):
+                raise ArtifactError("CPU Artifact worker_count does not match final IR.")
+            if contract.get("weight_quantization") != module.metadata.get("weight_quantization"):
+                raise ArtifactError(
+                    "CPU Artifact weight quantization does not match final IR."
+                )
     if not trust_verified and manifest.get("abi") != module_abi(module):
         raise ArtifactError("Artifact runtime ABI does not match final IR functions and types.")

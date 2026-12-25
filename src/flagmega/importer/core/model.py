@@ -128,16 +128,10 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
             "qwen3.5_moe",
             frozenset({"Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"}),
             frozenset({"qwen3_5_moe", "qwen3_5_moe_text"}),
-            lambda source, layer, revision, **options: (
-                _import_ggml_decoder_layer(source, layer, revision)
-                if _is_in_place_gguf(source)
-                else Qwen35MoeImporter(source, layer=layer, revision=revision, **options).import_module()
-            ),
-            lambda source, revision, **options: (
-                _import_ggml_decoder_model(source, revision)
-                if _is_in_place_gguf(source)
-                else Qwen35MoeImporter(source, revision=revision, **options).import_module()
-            ),
+            lambda source, layer, revision, *, batch, **options: _import_qwen35_moe(
+                source, layer, revision, batch=batch, **options),
+            lambda source, revision, *, batch, **options: _import_qwen35_moe(
+                source, None, revision, batch=batch, **options),
             numerical_profiles={VLLM_AE10_INDUCTOR_LEVEL3: apply_qwen35_moe_vllm_profile},
         ))
     registry.register(ModelImporterSpec(
@@ -175,11 +169,46 @@ def register_builtin_importers(registry: ModelImporterRegistry) -> None:
         ),
     ))
 
+    registry.register(
+        ModelImporterSpec(
+            "qwen4",
+            frozenset({"Qwen4ForConditionalGeneration"}),
+            frozenset({"qwen4"}),
+            lambda source, layer, revision, *, batch, **options: _import_qwen4(
+                source, layer, revision, **options),
+            lambda source, revision, *, batch, **options: _import_qwen4(
+                source, None, revision, **options),
+        ))
+
 
 def _import_qwen35_layer(source: Checkpoint, layer: int, revision: str | None, *, batch: RaggedBatch) -> IRModule:
     if layer != 0:
         raise ImporterError("Qwen3.5/Qwen3.8 single-layer import currently supports only layer 0.")
     return Qwen35Layer0Importer(source, revision=revision, batch=batch).import_module()
+
+
+def _import_qwen35_moe(source: Checkpoint, layer: int | None, revision: str | None, *,
+                       batch: RaggedBatch, **options) -> IRModule:
+    if _is_in_place_gguf(source):
+        return (_import_ggml_decoder_model(source, revision) if layer is None
+                else _import_ggml_decoder_layer(source, layer, revision))
+    if source.config.get("quantization_config", {}).get("quant_method") == "gguf":
+        from flagmega.importer.models.qwen3_5.gguf import Qwen35MoeGgufImporter
+
+        if options.get("execution_phase", "decode") != "decode":
+            raise ImporterError("GGUF Qwen3.5 MoE decode currently supports only the decode-1 execution phase.")
+        return Qwen35MoeGgufImporter(source, layer=layer, revision=revision, **options).import_module()
+    return Qwen35MoeImporter(source, layer=layer, revision=revision, batch=batch, **options).import_module()
+
+
+def _import_qwen4(source: Checkpoint, layer: int | None, revision: str | None, **options) -> IRModule:
+    if layer is not None:
+        raise ImporterError("Qwen4 imports the full model only; HC/PLE depend on the complete stream.")
+    if source.config.get("quantization_config", {}).get("quant_method") != "gguf":
+        raise ImporterError("Qwen4 currently requires a native GGUF checkpoint.")
+    from flagmega.importer.models.qwen4.gguf import Qwen4GgufImporter
+
+    return Qwen4GgufImporter(source, layer=None, revision=revision, **options).import_module()
 
 
 register_builtin_importers(importer_registry)

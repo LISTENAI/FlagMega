@@ -42,7 +42,7 @@ def _embedding_call(raw) -> dict[str, object]:
         declared = tuple(raw.get("semantic_attrs", {}).get("output_lanes", ()))
         supported = (
             BLOCK_BYTES if raw.get("platform") == "hexagon"
-            else {"IQ4_NL", "IQ4_XS", "Q4_0", "Q4_K", "Q5_0", "Q8_0"}
+            else {"IQ4_NL", "IQ4_XS", "Q4_0", "Q4_1", "Q4_K", "Q5_0", "Q6_K", "Q8_0"}
         )
         if (
             encoding not in supported
@@ -119,23 +119,40 @@ def _embedding_call(raw) -> dict[str, object]:
     if encoding == "Q8_0" and local_shape[0] == 1 and not post.get("fusion_post_lines"):
         # Decode the selected row in one pass for the usual decode widths.
         tile = max(tile, min(2048, 1 << (local_capacity - 1).bit_length()))
+    indices_offset_expr = _owner_local_operand_offset(indices["abi"], (global_token,))
+    row_active_expr = f"(embedding_row < ({emit_active_extent(result_abi, 0)}))"
+    native_row_offset_expr = (
+        emit_global_scalar_offset(weight_abi, ("token_id", "0")) if encoding is not None else None
+    )
+    prefetch_distance = 0
+    prefetch_indices_offset = prefetch_row_active = prefetch_row_offset = None
+    if (encoding is not None and local_shape[0] > 1 and native_row_offset_expr is not None
+            and "embedding_row" in indices_offset_expr and "embedding_row" in row_active_expr
+            and "token_id" in native_row_offset_expr):
+        # Software-prefetch a future gather row so the random PLE table lookup
+        # pipelines TLB/fault latency instead of stalling on each row in turn.
+        prefetch_distance = 8
+        prefetch_indices_offset = indices_offset_expr.replace("embedding_row", "(embedding_row + 8)")
+        prefetch_row_active = row_active_expr.replace("embedding_row", "pf_row")
+        prefetch_row_offset = native_row_offset_expr.replace("token_id", "pf_token_id")
     return {
         **post,
         "indices": _pointer(indices),
-        "indices_offset": _owner_local_operand_offset(indices["abi"], (global_token,)),
+        "indices_offset": indices_offset_expr,
         "rows": local_shape[0],
         "local_m": local_shape[0],
         **({"active_rows": _active_prefix_size(result_abi, 1)} if result_abi.get("active_shape_data") else {}),
-        "row_active": f"(embedding_row < ({emit_active_extent(result_abi, 0)}))",
+        "row_active": row_active_expr,
         "weight": _pointer(weight),
         "result": _pointer(result),
         "local_capacity": local_capacity,
         "active": f"({emit_active_extent(result_abi, 1)}) * {lanes}",
         "weight_offset": weight_offset,
-        "native_weight_row_offset": (
-            emit_global_scalar_offset(weight_abi, ("token_id", "0"))
-            if encoding is not None else None
-        ),
+        "native_weight_row_offset": native_row_offset_expr,
+        "prefetch_distance": prefetch_distance,
+        "prefetch_indices_offset": prefetch_indices_offset,
+        "prefetch_row_active": prefetch_row_active,
+        "prefetch_row_offset": prefetch_row_offset,
         "global_feature": global_feature,
         "contiguous_native_features": global_feature.strip("()") == "local_offsets",
         "weight_hidden": hidden,

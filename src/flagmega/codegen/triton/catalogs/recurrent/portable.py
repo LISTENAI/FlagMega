@@ -20,3 +20,13 @@ def portable_kda_implementations() -> tuple[TritonImplementation, ...]:
                              "local", {"elements_per_program": 128}, {"indexing": "local"},
                              facts={"portable_triton": True}),
     )
+
+
+def portable_ple_convolution_implementations() -> tuple[TritonImplementation, ...]:
+    """ARM PLE short convolution over a cooperative grid."""
+    return (
+        TritonImplementation(
+            "tir.ple_convolution.persistent", "ple_convolution", "persistent",
+            {"tile_channels": 128}, requires=("cooperative_grid",),
+        ),
+    )

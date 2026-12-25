@@ -53,6 +53,7 @@ from .matmul.rms_packed_dense_matmul_glu import RmsPackedDenseMatmulGluCandidate
 from .matmul.split_k_dense_glu import SplitKDenseGluCandidateProvider
 from .moe.fp32_router_logits import Fp32RouterLogitsCandidateProvider
 from .moe.group_routes import GroupRoutesCandidateProvider
+from .moe.quantized_decode import QuantizedMoeDecodeCandidateProvider
 from .moe.routed_bank_down import RoutedBankDownCandidateProvider
 from .moe.routed_bank_gate_up import RoutedBankGateUpCandidateProvider
 from .moe.routed_experts import RoutedExpertsCandidateProvider
@@ -71,7 +72,9 @@ from .norm.normalization import (
 )
 from .norm.vectorized_add_norm_stats import VectorizedAddNormStatsCandidateProvider
 from .recurrent.delta_rule import DeltaRuleCandidateProvider
+from .recurrent.hc_gate_scale import HcGateScaleCandidateProvider
 from .recurrent.ple import PlePrefillCandidateProvider
+from .recurrent.ple_convolution import PleCandidateProvider
 from .residual.token_rows import TokenRowsCandidateProvider
 from .tensor.static_tensor import StaticTensorCandidateProvider
 from .tensor.tensor_transform import TensorTransformCandidateProvider
@@ -139,6 +142,9 @@ def default_triton_candidate_registry(
             add_norm_stats_provider or AddNormStatsCandidateProvider(),
             VectorizedAddNormStatsCandidateProvider(),
             GdnCandidateProvider(),
+            HcGateScaleCandidateProvider(),
+            PleCandidateProvider(),
+            QuantizedMoeDecodeCandidateProvider(),
             DistributedBoxingCandidateProvider(),
     ):
         registry.add(provider)
@@ -169,6 +175,9 @@ __all__ = [
     "RoutedExpertsCandidateProvider",
     "MatmulGluCandidateProvider",
     "MhcCandidateProvider",
+    "HcGateScaleCandidateProvider",
+    "PleCandidateProvider",
+    "QuantizedMoeDecodeCandidateProvider",
     "GatedNormApplyCandidateProvider",
     "NormApplyCandidateProvider",
     "NormStatsCandidateProvider",

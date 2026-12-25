@@ -16,7 +16,16 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from flagmega.codegen.cpp.build import build_cpp_package, validate_cpp_max_registers
+from flagmega.abi.native.cpu_policy import (
+    codegen_content_sha256,
+    verify_cpp_codegen_content,
+)
+from flagmega.codegen.cpp.build import (
+    build_cpp_package,
+    cpu_execution_contract,
+    resolve_toolchain,
+    validate_cpp_max_registers,
+)
 from flagmega.codegen.cpp.platforms.espressif.esp32p4.package import RUNNER_NAME, TARGET
 from flagmega.codegen.cpp.platforms.spacemit.k3.package import TARGET as K3_TARGET
 from flagmega.codegen.cpp.renderer import render_cpp_source_package
@@ -81,13 +90,24 @@ def render_cpp_package_artifact(
         max_registers_per_thread=cpp_max_registers,
         build_provenance=provenance,
     )
-    return {
+    descriptor = {
         **cpp_runtime_metadata(package),
         "library": library.name,
         "library_sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
         "build_options": {"max_registers_per_thread": cpp_max_registers},
         "build_provenance": provenance,
     }
+    if target == "cpu-aarch64":
+        descriptor["cpu_execution"] = cpu_execution_contract(resolve_toolchain(target), module)
+    return {
+        **descriptor,
+        "codegen_content_sha256": codegen_content_sha256(descriptor),
+    }
 
 
-__all__ = ["LIBRARY_NAME", "cpp_runtime_metadata", "render_cpp_package_artifact"]
+__all__ = [
+    "LIBRARY_NAME",
+    "cpp_runtime_metadata",
+    "render_cpp_package_artifact",
+    "verify_cpp_codegen_content",
+]

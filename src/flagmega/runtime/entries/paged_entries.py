@@ -9,12 +9,13 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
-from flagmega.errors import RuntimeContractError
-from flagmega.ir import DType, RefType
+from flagmega.errors import EvaluationError, RuntimeContractError
+from flagmega.ir import DType, RefType, logical_type
 from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
 from flagmega.runtime.entries.tensor_abi import (
     _allocate_tensor,
     _bind_ref_buffers,
+    _fixed_shape,
     _named_tensor_outputs,
     _output_by_dtype,
     _single_tensor_output,
@@ -72,14 +73,16 @@ class PagedAttentionEntry:
         state: PagedAttentionState,
         *,
         dynamic_values: bool = True,
+        additional_tokens: int = 0,
+        expected_tokens: int = 1,
     ) -> None:
         torch = _torch()
         if (
             not isinstance(input_ids, torch.Tensor)
-            or tuple(input_ids.shape) != (1,)
+            or tuple(input_ids.shape) != (expected_tokens,)
             or input_ids.dtype != torch.int32
         ):
-            raise RuntimeContractError("input_ids must be int32[1].")
+            raise RuntimeContractError(f"input_ids must be int32[{expected_tokens}].")
         if not isinstance(state, PagedAttentionState):
             raise RuntimeContractError("state must be PagedAttentionState.")
         if state.config != self._state_config:
@@ -94,7 +97,13 @@ class PagedAttentionEntry:
                     raise RuntimeContractError("Ragged single-token entry has exhausted its page table.")
                 state._validate_page_table(position + 1)
         else:
-            state.validate(dynamic_values=dynamic_values)
+            try:
+                state.validate(
+                    dynamic_values=dynamic_values,
+                    additional_tokens=additional_tokens,
+                )
+            except EvaluationError as error:
+                raise RuntimeContractError(str(error)) from error
 
     @staticmethod
     def _advance_ragged(state, stream):
@@ -183,7 +192,9 @@ class PagedAttentionLayerEntry(PagedAttentionEntry):
     def prepare(self, input_ids, state: PagedAttentionState, *, output=None):
         torch = _torch()
         self._require_loaded()
-        self._validate_inputs(input_ids, state, dynamic_values=True)
+        self._validate_inputs(
+            input_ids, state, dynamic_values=True, additional_tokens=1
+        )
         output_name, output_type = _single_tensor_output(self.ir_module)
         if output is None:
             output = _allocate_tensor(torch, output_type, self._device)
@@ -197,12 +208,16 @@ class PagedAttentionLayerEntry(PagedAttentionEntry):
         self._run_into(output, input_ids, state, stream=stream, capture_graph=True)
 
     def _run_into(self, output, input_ids, state, *, stream, capture_graph):
-        # prepare() proves content-dependent invariants such as cache capacity
-        # and the physical page table.  A prepared launch may update cache
-        # contents but not its structural ABI; re-running CUDA reductions to
-        # prove the same invariant on every token would put validation kernels
-        # on the decode critical path.
-        self._validate_inputs(input_ids, state, dynamic_values=False)
+        # CPU eager launches revalidate the pending cache write so a repeated
+        # run cannot advance beyond capacity or activate an aliased page.
+        # CUDA graphs retain their prepared structural ABI validation path.
+        is_cpu = _torch().device(self._device).type == "cpu"
+        self._validate_inputs(
+            input_ids,
+            state,
+            dynamic_values=is_cpu,
+            additional_tokens=1 if is_cpu else 0,
+        )
         output_name, output_type = _single_tensor_output(self.ir_module)
         _validate_ir_tensor("output", output, output_type, self._device)
         self._advance_ragged(state, stream)
@@ -278,7 +293,9 @@ class PagedAttentionModelEntry(PagedAttentionEntry):
     ):
         torch = _torch()
         self._require_loaded()
-        self._validate_inputs(input_ids, state, dynamic_values=True)
+        self._validate_inputs(
+            input_ids, state, dynamic_values=True, additional_tokens=1
+        )
         outputs = _named_tensor_outputs(self.ir_module)
         logits_name, logits_type = _output_by_dtype(outputs, DType.FLOAT32)
         token_name, token_type = _output_by_dtype(outputs, DType.INT32)
@@ -314,7 +331,13 @@ class PagedAttentionModelEntry(PagedAttentionEntry):
         self._run_into(logits, next_token, input_ids, state, hidden=hidden, stream=stream, capture_graph=True)
 
     def _run_into(self, logits, next_token, input_ids, state, *, hidden, stream, capture_graph):
-        self._validate_inputs(input_ids, state, dynamic_values=False)
+        is_cpu = _torch().device(self._device).type == "cpu"
+        self._validate_inputs(
+            input_ids,
+            state,
+            dynamic_values=is_cpu,
+            additional_tokens=1 if is_cpu else 0,
+        )
         outputs = _named_tensor_outputs(self.ir_module)
         logits_name, logits_type = _output_by_dtype(outputs, DType.FLOAT32)
         token_name, token_type = _output_by_dtype(outputs, DType.INT32)
@@ -347,3 +370,58 @@ class PagedAttentionModelEntry(PagedAttentionEntry):
         next_token = _allocate_tensor(torch, token_type, self._device)
         self._run_into(logits, next_token, input_ids, state, hidden=hidden, stream=stream, capture_graph=False)
         return (logits, next_token, hidden, state) if hidden is not None else (logits, next_token, state)
+
+
+class PagedAttentionPrefillEntry(PagedAttentionEntry):
+    """Friendly adapter for a fixed-size token chunk returning last-token logits.
+
+    One ``run_into`` appends the whole chunk to the cache and advances the
+    sequence by ``num_tokens``; the logits describe the chunk's final token.
+    """
+
+    result_kind = "logits_state"
+
+    @property
+    def num_tokens(self) -> int:
+        function = self.ir_module.function_map[self.ir_module.entry]
+        parameter = next(
+            self.ir_module.node_map[value].type for value in function.parameters
+            if not isinstance(self.ir_module.node_map[value].type, RefType))
+        return _fixed_shape(logical_type(parameter), "Prefill input_ids")[0]
+
+    def create_outputs(self):
+        torch = _torch()
+        self._require_loaded()
+        return _allocate_tensor(torch, _single_tensor_output(self.ir_module)[1], self._device)
+
+    def _check(self, input_ids, state, logits, *, dynamic_values: bool):
+        self._validate_inputs(
+            input_ids, state, dynamic_values=dynamic_values,
+            additional_tokens=self.num_tokens, expected_tokens=self.num_tokens,
+        )
+        _validate_ir_tensor("logits", logits, _single_tensor_output(self.ir_module)[1], self._device)
+
+    def prepare(self, input_ids, state: PagedAttentionState, *, logits=None):
+        torch = _torch()
+        self._require_loaded()
+        logits_name, logits_type = _single_tensor_output(self.ir_module)
+        if logits is None:
+            logits = _allocate_tensor(torch, logits_type, self._device)
+        self._check(input_ids, state, logits, dynamic_values=True)
+        self._prepare_bound(self._entry_buffer_values(
+            input_ids, state, {logits_name: logits}
+        ))
+        return self
+
+    def run_into(self, logits, input_ids, state: PagedAttentionState, *, stream=None):
+        self._check(input_ids, state, logits, dynamic_values=_torch().device(self._device).type == "cpu")
+        logits_name, _ = _single_tensor_output(self.ir_module)
+        self._launch_bound(
+            self._entry_buffer_values(input_ids, state, {logits_name: logits}),
+            stream=stream,
+        )
+
+    def run(self, input_ids, state: PagedAttentionState, *, stream=None):
+        logits = self.create_outputs()
+        self.run_into(logits, input_ids, state, stream=stream)
+        return logits, state

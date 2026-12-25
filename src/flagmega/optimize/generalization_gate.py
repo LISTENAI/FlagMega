@@ -18,6 +18,7 @@ from flagmega.abi.formats.iq4_xs_q8_1.launch_recipes import (
 )
 from flagmega.artifacts.source_layout import EXPERT_PACK_SCHEMA, RANKED_EXPERT_PACK_SCHEMA, ROUTE_PROFILE_SCHEMA
 from flagmega.ir.schemas.states.gdn import GDN_STATE_REF_KIND
+from flagmega.ir.schemas.states.ple import PLE_STATE_REF_KIND
 
 GENERALIZATION_GATE_SCHEMA = "flagmega.optimize.generalization-gate/v1"
 
@@ -60,6 +61,7 @@ FROZEN_WIRE_SCHEMA_LITERALS: Mapping[str, tuple[str, ...]] = {
     "src/flagmega/artifacts/source_layout.py": (EXPERT_PACK_SCHEMA, RANKED_EXPERT_PACK_SCHEMA, ROUTE_PROFILE_SCHEMA),
     "src/flagmega/targets/nvidia/sm90/passes/split_k_dense_glu.py": ("qwen3.layer.mlp.paired_gu.weight",),
     "src/flagmega/ir/schemas/states/gdn.py": (GDN_STATE_REF_KIND,),
+    "src/flagmega/ir/schemas/states/ple.py": (PLE_STATE_REF_KIND,),
     "src/flagmega/runtime/hal/nvidia/residency.py": (PERSISTENT_ROW_SCHEMA, TRANSPORT_ROW_SCHEMA, OCCUPANCY_ROW_SCHEMA),
     "src/flagmega/dialects/quantized/iq4_xs_q8_1/ops/__init__.py": (_REJECTED_METADATA_KEY,),
     "src/flagmega/optimize/generalization_gate.py": (
