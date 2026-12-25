@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.memory_effect import MemoryEffect
-from flagmega.ir.core.model import SBP, DistributedType, Effect, IRType, Node, TupleType, effect, tensor_type
+from flagmega.ir.core.model import SBP, DistributedType, Effect, IRType, Node, RefType, TupleType, effect, tensor_type
 from flagmega.ir.formats.quantized import matrix_width
 from flagmega.ir.ops.core import (
     OpCost,
@@ -21,7 +21,7 @@ from flagmega.ir.ops.core import (
     variadic_input_parameter,
 )
 from flagmega.ir.ops.nn.recurrent.gdn_convolution import _has_replicated_physical_blocks, gdn_partial_work
-from flagmega.ir.schemas.states.gdn import gdn_state_config_from_type, is_ragged_gdn_type
+from flagmega.ir.schemas.states.gdn import GDN_UPDATES_REF, gdn_state_config_from_type, is_ragged_gdn_type
 from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, tensor_of
 from flagmega.ir.types.distributed_type import SBPBroadCast, SBPSplit
 from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
@@ -64,10 +64,14 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
     output_gate = attribute_parameter(default="silu")
     b_weight_encoding = attribute_parameter(default=None)
     a_weight_encoding = attribute_parameter(default=None)
+    projection_activation_quantization = attribute_parameter(default=None)
     value_head_order = attribute_parameter(default="grouped")
     packed_projection_q8_1 = attribute_parameter(default=False)
     preprojected_gates = attribute_parameter(default=False)
     phase_plan = attribute_parameter(default=None)
+    # Verify steps: state_out is a GatedDeltaNetUpdates ref. The state first takes the updates kept
+    # there, and this step's own updates are left there instead of being applied to the state.
+    deferred_updates = attribute_parameter(default=False)
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
@@ -108,6 +112,7 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
         if attrs["output_gate"] != "silu":
             values["output_gate"] = attrs["output_gate"]
         _verify_gdn_gate_weight_encodings(attrs, values)
+        _normalize_native_gdn_projection(attrs, values)
         head_order = attrs.get("value_head_order", "grouped")
         if head_order not in ("grouped", "tiled"):
             raise IRSchemaError("GatedDeltaNetRecurrentCore value_head_order must be grouped or tiled.")
@@ -118,6 +123,10 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
         if attrs["packed_projection_q8_1"]:
             values["packed_projection_q8_1"] = True
         _normalize_gdn_projection(attrs, values)
+        if not isinstance(attrs.get("deferred_updates", False), bool):
+            raise IRSchemaError("GatedDeltaNetRecurrentCore deferred_updates must be boolean.")
+        if attrs.get("deferred_updates"):
+            values["deferred_updates"] = True
         return values
 
     @classmethod
@@ -126,7 +135,19 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
         z_type = cls.z.type_of(inputs)
         state_type = cls.state.type_of(inputs)
         output_types = cls.state_out.type_of(inputs)
-        if output_types not in ((), (state_type,)):
+        rows = tensor_of(qkv_type).shape[0]
+        if attrs.get("deferred_updates"):
+            if is_ragged_gdn_type(state_type):
+                raise IRSchemaError("GatedDeltaNetRecurrentCore deferred_updates is unsupported on ragged GDN state.")
+            record = int(attrs["key_head_dim"]) + int(attrs["value_head_dim"]) + 4
+            field = dict(output_types[0].fields).get("recurrent") if len(output_types) == 1 else None
+            if (field is None or output_types[0].name != GDN_UPDATES_REF or not rows.is_fixed or field.rank != 4
+                    or not field.shape[0].is_fixed or not field.shape[1].is_fixed
+                    or field.shape[0].fixed_value != 1 or field.shape[1].fixed_value < rows.fixed_value
+                    or field != tensor_type("float32", (*field.shape[:2], int(attrs["num_value_heads"]), record))):
+                raise IRSchemaError("GatedDeltaNetRecurrentCore deferred_updates needs one layer of updates "
+                                    "with room for every token.")
+        elif output_types not in ((), (state_type,)):
             raise IRSchemaError("GDN accepts at most one state_out with the same type as state.")
         z_tensor = tensor_of(z_type)
         projection = tensor_of(cls.projection_input.type_of(inputs))
@@ -183,6 +204,8 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
             return MemoryEffect.for_fields(
                 recurrent=MemoryEffect.READ_WRITE, query_start_loc=MemoryEffect.READ, state_slots=MemoryEffect.READ,
             )
+        if parameter is cls.state_out and isinstance(value_type, RefType) and value_type.name == GDN_UPDATES_REF:
+            return MemoryEffect.for_fields(recurrent=MemoryEffect.READ_WRITE)
         return super().input_memory_effect(parameter, value_type)
 
     @classmethod
@@ -261,6 +284,19 @@ def _verify_ragged_recurrence(cls, inputs, attrs, state_type, qkv_type, z_tensor
                 if weight.shape != tensor_type(config.activation_dtype,
                                                (config.num_value_heads, config.hidden_size)).shape:
                     raise IRSchemaError("Ragged GDN gate weights must match the projection and value heads.")
+
+
+def _normalize_native_gdn_projection(attrs, values):
+    quantization = attrs.get("projection_activation_quantization")
+    if quantization is not None:
+        from flagmega.ir.formats.block_scaled import NATIVE_ACTIVATION_QUANTIZATIONS
+        if (quantization not in NATIVE_ACTIVATION_QUANTIZATIONS
+                or values.get("b_weight_encoding") is None or values.get("a_weight_encoding") is None):
+            raise IRSchemaError(
+                "GatedDeltaNetRecurrentCore projection_activation_quantization requires "
+                "native a/b weights and a native activation quantization."
+            )
+        values["projection_activation_quantization"] = quantization
 
 
 def _normalize_gdn_projection(attrs, values):

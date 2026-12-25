@@ -13,7 +13,10 @@ so the card stays held for as long as the workload runs.
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import os
 import re
@@ -193,15 +196,16 @@ class Lease:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         while True:
             handle = self.path.open("a+", encoding="utf-8")
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                handle.close()
-                remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is None or remaining <= 0:
-                    return False
-                time.sleep(min(POLL_SECONDS, remaining))
-                continue
+            if fcntl is not None:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    handle.close()
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is None or remaining <= 0:
+                        return False
+                    time.sleep(min(POLL_SECONDS, remaining))
+                    continue
             handle.seek(0)
             handle.truncate()
             handle.write(
@@ -222,7 +226,8 @@ class Lease:
             self._handle.seek(0)
             self._handle.truncate()
             self._handle.flush()
-            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
         finally:
             self._handle.close()
             self._handle = None
@@ -266,6 +271,8 @@ def is_free(device: Any) -> bool:
     if not path.is_file():
         return True
     with path.open("a+", encoding="utf-8") as handle:
+        if fcntl is None:
+            return True
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:

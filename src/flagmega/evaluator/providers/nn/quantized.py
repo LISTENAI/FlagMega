@@ -10,6 +10,7 @@ from math import prod
 from flagmega.errors import EvaluationError
 from flagmega.ir.formats.block_scaled import block_scaled_linear
 from flagmega.ir.formats.nvfp4 import quantize_activation
+from flagmega.ir.formats.quantized import BLOCK_BYTES
 from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
 from flagmega.ir.ops.nn.quantized.pack_nvfp4_weight import NVFP4_BLOCK_K, NVFP4_GLOBAL_SCALE
 from flagmega.ir.ops.nn.quantized.pack_q6_k_weight import Q6_K_BYTES, Q6_K_ELEMENTS
@@ -181,6 +182,22 @@ def _least_squares_group_scales(values, torch):
 
 
 
+def evaluate_pack_q4_0x8_weight(cls, node, arguments, context):
+    torch = context.torch
+    weight = cls.weight.read(arguments)
+    packed = torch.empty_like(weight)
+    rows, output = weight.reshape(-1, weight.shape[-1]), packed.reshape(-1, weight.shape[-1])
+    step = max(1, (1 << 26) // weight.shape[-1])
+    for first in range(0, rows.shape[0], step):
+        blocks = rows[first:first + step].reshape(-1, 8, BLOCK_BYTES["Q4_0"])
+        # Q4_0 bytes pair value j with j + 16; regroup them as 32 codes per group.
+        codes = torch.cat((blocks[..., 2:] & 15, blocks[..., 2:] >> 4), dim=-1)
+        merged = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        output[first:first + step] = torch.cat(
+            (blocks[..., :2].reshape(-1, 16), merged.reshape(-1, 128)), dim=-1).reshape(-1, weight.shape[-1])
+    return packed
+
+
 def evaluate_pack_q6_k_weight(cls, node, arguments, context):
     torch = context.torch
     weight = cls.weight.read(arguments)
@@ -337,6 +354,7 @@ def evaluate_swiglu_block_scaled_mat_mul(cls, node, arguments, context):
 HANDLERS = {
     "nn.pack_int8_weight": evaluate_pack_int8_weight,
     "nn.pack_nvfp4_weight": evaluate_pack_nvfp4_weight,
+    "nn.pack_q4_0x8_weight": evaluate_pack_q4_0x8_weight,
     "nn.pack_q6_k_weight": evaluate_pack_q6_k_weight,
 
     "nn.gated_block_scaled_matmul": evaluate_gated_block_scaled_mat_mul,

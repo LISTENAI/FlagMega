@@ -21,7 +21,7 @@ def host_staging_table_indices(index: int) -> dict[str, int]:
 
 def packed_ngram_row_bytes(info, row_width: int) -> int:
     encoding = info.quant_type
-    if encoding not in {"IQ4_NL", "Q4_0", "Q8_0"}:
+    if encoding not in {"IQ4_NL", "Q4_0", "Q5_0", "Q8_0"}:
         raise ImporterError(f"Unsupported packed n-gram table storage {encoding!r} for {info.key!r}.")
     block = block_elements(encoding)
     row_bytes = row_width // block * BLOCK_BYTES[encoding]
@@ -50,7 +50,13 @@ def read_ngram_table(
         gguf = storage.config["gguf"]
         multipliers, sizes, offsets = (tuple(gguf[f"ple_{name}"]) for name in ("multipliers", "sizes", "offsets"))
         info = storage.raw_tensor_meta(packed_key)
-        row_bytes = packed_ngram_row_bytes(info, row_width)
+        raw_width = {"bfloat16": 2, "float8_e4m3fn": 1}.get(info.dtype_name)
+        if info.quant_type is None and raw_width is not None:
+            if info.shape[1:] != (row_width,):
+                raise ImporterError(f"Malformed {info.dtype_name} n-gram table {packed_key!r}.")
+            row_bytes = row_width * raw_width
+        else:
+            row_bytes = packed_ngram_row_bytes(info, row_width)
         span = storage.tensor_byte_range(packed_key)
         if span is None or span.nbytes != info.shape[0] * row_bytes:
             raise ImporterError(f"Malformed n-gram byte range for {packed_key!r}.")

@@ -6,10 +6,20 @@ from math import prod
 
 from flagmega.codegen.triton.candidates.core import TritonCandidateProposal, propose_ragged
 from flagmega.codegen.triton.families.fixed_tensor_tiles import uses_fixed_tensor_tiles
-from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
+from flagmega.codegen.triton.layout.single_owner import (
+    corex_complete_view,
+    corex_g32_diagnostic,
+    corex_slice_recipe,
+    corex_token_rows,
+)
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, ExecutionMeshKind, effective_execution_mesh
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.types.axis import normalize_axis
 from flagmega.ir.types.distributed_inference import tensor_of
+
+# Transform families whose C++ body is one strided loop over result elements (tensor_transform).
+TASK_LOOP_FAMILIES = frozenset({"slice", "pad", "concat", "broadcast_to"})
+TASK_TILE = 4096
 
 
 class TensorTransformCandidateProvider:
@@ -43,18 +53,51 @@ class TensorTransformCandidateProvider:
                     key=lambda implementation: int(implementation.parameters["elements_per_program"])), )
         fixed = {"fixed_tensor_tile": 1024} if family == "slice" and uses_fixed_tensor_tiles(node, context) else {}
         result = tensor_of(node.type)
+        mesh = effective_execution_mesh(context.module, node)
         dynamic = (family in {"slice", "concat", "broadcast_to"} and result.rank
                    and not result.shape[0].is_fixed and all(dim.is_fixed for dim in result.shape[1:])
-                   and effective_execution_mesh(context.module, node) == ExecutionMesh.dynamic())
+                   and mesh == ExecutionMesh.dynamic())
+        if (getattr(context.target, "codegen_platform", None) == "amd"
+                and not dynamic and mesh is not None and mesh.kind is ExecutionMeshKind.DYNAMIC
+                and family in TASK_LOOP_FAMILIES and all(dim.is_fixed for dim in result.shape)):
+            # A dynamic call walks its result's elements as independent linear tiles (one CTA each).
+            # The template walks scalars: a packed vector element holds lane_count of them.
+            elements = prod(dim.fixed_value for dim in result.shape) * getattr(result.dtype, "lane_count", 1)
+            fixed = {**fixed, "task_mapping": TaskLaunchRecipe(elements, TASK_TILE, "ordinary").to_data()}
         scalar_elements = (result.shape[0] * prod(dim.fixed_value for dim in result.shape[1:])
                            * getattr(result.dtype, "lane_count", 1)) if dynamic else None
-        candidates = tuple(context.configure_implementation(
-            implementation, semantic_parameters=(
-                {"task_mapping": TaskLaunchRecipe(
-                    scalar_elements, int(implementation.parameters["elements_per_program"]), "ordinary"
-                ).to_data()} if dynamic else fixed
-            ),
-        ) for implementation in implementations)
+        corex_work = _corex_tensor_work(family, node, context)
+        corex_slice = (
+            family == "slice"
+            and not dynamic
+            and not fixed
+            and corex_g32_diagnostic(context)
+            and node.metadata.get("kernel_program_kind") in (None, "ordinary")
+            and mesh in (None, ExecutionMesh.fixed((1,)))
+        )
+        source_type = context.module.node_map[node.inputs[0]].type if corex_slice and node.inputs else None
+        work = scalar_elements if corex_work is None else corex_work
+        corex = {} if corex_work is None else {"corex_tensor_tiles": True}
+        candidates = []
+        for implementation in implementations:
+            tile = int(implementation.parameters["elements_per_program"])
+            if corex_slice:
+                recipe = corex_slice_recipe(node.op, source_type, node.type, tile)
+                semantic_parameters = (
+                    {"corex_tensor_tiles": True, "task_mapping": recipe.to_data()}
+                    if recipe is not None
+                    else fixed
+                )
+            elif work is not None:
+                semantic_parameters = {
+                    **corex,
+                    "task_mapping": TaskLaunchRecipe(work, tile, "ordinary").to_data(),
+                }
+            else:
+                semantic_parameters = fixed
+            candidates.append(
+                context.configure_implementation(implementation, semantic_parameters=semantic_parameters)
+            )
         if not candidates:
             return None
         candidates = tuple(sorted(candidates, key=lambda candidate: int(candidate.parameters["elements_per_program"])))
@@ -62,3 +105,28 @@ class TensorTransformCandidateProvider:
             candidates, context.choose_default(family, candidates, node=node,
                                                  portable_fallback=candidates[0].id
                                                  if family == "concat" else f"tir.{family}.local"))
+
+
+def _corex_tensor_work(family, node, context):
+    if (family not in {"broadcast_to", "concat"} or not corex_g32_diagnostic(context)
+            or not corex_complete_view(node.type)):
+        return None
+    result = tensor_of(node.type)
+    if (not result.rank or not corex_token_rows(result.shape[0])
+            or not all(dim.is_fixed for dim in result.shape[1:])):
+        return None
+    rows = result.shape[0]
+    lanes = getattr(result.dtype, "lane_count", 1)
+    width = prod(dim.fixed_value for dim in result.shape[1:]) * lanes
+    if family == "broadcast_to":
+        if width == 8192 or (not rows.is_fixed and width in {4, 256, 2048}):
+            return rows * width
+        return None
+    if (result.rank != 2 or width != 8192 or len(node.inputs) != 4
+            or normalize_axis(node.attrs["axis"], result.rank) != 1):
+        return None
+    inputs = tuple(context.module.node_map[value].type for value in node.inputs)
+    if all(corex_complete_view(value) and value == inputs[0] for value in inputs):
+        # Each program copies the same tile from all four equal-width segments.
+        return rows * (width // len(inputs))
+    return None

@@ -77,6 +77,35 @@ def render_triton_package(
             raise CodegenError(
                 f"Selected implementation {call.get('implementation')!r} requires codegen backend {required!r}."
             )
+        if call.get("family") == "gdn_recurrent" and not isinstance(call.get("active_rows"), str):
+            from flagmega.codegen.triton.kernel_call_renderers import _MAX_OWNER_LOCAL_ROWS
+            if int(call.get("local_m", 1)) > _MAX_OWNER_LOCAL_ROWS:
+                raise CodegenError("TIR GDN recurrent supports at most "
+                                   f"{_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {call['local_m']}.")
+        if (
+            call.get("family") == "ple_short_conv"
+            and call.get("variant") == "decode"
+            and int(call.get("tokens", 1)) != 1
+        ):
+            raise CodegenError("Triton PLE decode convolution lowers single-token queries only.")
+        if (
+            call.get("family") == "qsa_indexer"
+            and (
+                int(call.get("query_block", 1)) != 1
+                or (call.get("variant") not in {"sm120_prefill", "bi_v150_prefill"}
+                    and int(call.get("tokens", 1)) != 1)
+            )
+        ):
+            raise CodegenError(
+                "Triton QSA indexer requires query_block=1 and a prefill variant for multi-token queries."
+            )
+        native = {"int16_block32", "int8_block32", "fp16_hmx"}
+        if (call.get("activation_quantization") in native
+                or call.get("projection_activation_quantization") in native):
+            raise CodegenError(
+                f"Triton kernels do not implement native activation quantization "
+                f"(call {call.get('call')!r}); use the C++ backend."
+            )
     prepared = spec.prepare(descriptor, RENDERER_VERSION) if spec.prepare is not None else descriptor
     source = spec.render(prepared, RENDERER_VERSION)
     source_path = destination / "generated_kernels.py"

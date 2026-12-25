@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "synthetic": false,
+  "title": "Qwen4-35B-A3B W4A16 on Iluvatar MR100 — Decode Throughput (4096+1024)",
+  "kind": "bar",
+  "group_by": "scenario",
+  "metric": "Decode throughput",
+  "unit": "tokens/s",
+  "cohort": "Iluvatar MR-V100 32 GiB (CoreX 5.0.0, PyTorch 2.10.0+corex.5.0.0, FlagTree 0.7.1a2+iluvatar3.6); runner 96e89f5, pure-Jinja 14-library MMA bundle, warm median over 3 repeats (1023 decode steps/seq, greedy, finite logits)",
+  "x_axis": "scenario",
+  "uncertainty_method": "Warm median over runs 1-3. B=2 reports aggregate throughput.",
+  "provenance": [
+    {
+      "path": "../../benchmark/mr100-qwen4-w4a16-bench.json",
+      "sha256": "14b246b712a2b54956a9687873cfc6de56bceda4bc0d4c00a25287318c3ab913"
+    }
+  ],
+  "template_binding": {
+    "source": "package",
+    "template_id": "backends",
+    "sha256": "e402651ccb10a784c9c636ac5655def7661114c82e98485bc3121182ca4e3ecf",
+    "renderer_sha256": "f1de90a788607eb08988c2a8057d29238cb46e23ce794c4a38f7f7ab75e8bf6b"
+  },
+  "scenarios": [
+    "B=1 4096-1 (4096+1024)",
+    "B=1 reading32 (4096+1024)",
+    "True B=2 pair (2x(4096+1024))"
+  ],
+  "frameworks": [
+    "FlagMega pure-Jinja MMA"
+  ],
+  "rows": [
+    {
+      "scenario": "B=1 4096-1 (4096+1024)",
+      "label": "FlagMega pure-Jinja MMA",
+      "value": 74.33,
+      "status": "measured",
+      "measurement_ids": [
+        "b1_4096.run1",
+        "b1_4096.run2",
+        "b1_4096.run3"
+      ]
+    },
+    {
+      "scenario": "B=1 reading32 (4096+1024)",
+      "label": "FlagMega pure-Jinja MMA",
+      "value": 73.9,
+      "status": "measured",
+      "measurement_ids": [
+        "b1_reading32.run1",
+        "b1_reading32.run2",
+        "b1_reading32.run3"
+      ]
+    },
+    {
+      "scenario": "True B=2 pair (2x(4096+1024))",
+      "label": "FlagMega pure-Jinja MMA",
+      "value": 118.93,
+      "status": "measured",
+      "measurement_ids": [
+        "b2_pair.run1",
+        "b2_pair.run2",
+        "b2_pair.run3"
+      ]
+    }
+  ]
+}

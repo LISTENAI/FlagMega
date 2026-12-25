@@ -12,10 +12,19 @@
    Products are formed in FP32, matching the Triton form -- bf16 operands
    multiplied in bf16 would lose the product's low bits before accumulation. #}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{% if dense_worker | default(false) %}
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+{# Each worker owns complete output elements. The scalar contraction
+   has no team-wide lane reduction and uses the renderer's physical offsets. #}
+{% set streams = 1 %}
+{% set lane = 0 %}
+{% else %}
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
 {% set streams = call.k_streams | default(1) %}
 {% set lane = call.weight_k_lane | default(0) %}
+{% endif %}
 {% set chunk = 8 %}
 {# Tile only where the scalar walk was underfilling the block. Above that it
    already saturates residency and the wider load just adds address
@@ -108,14 +117,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     ftt::load_run<{{ chunk }}>(
                         &ftt_source[{{ call.source_offset | cppexpr }}]);
                 float dense_step = 0.0f;
-{# Two elements per instruction; see `dot2_step` in ftt/primitive_ops.h. #}
-                FTT_UNROLL
-                for (int dense_pair = 0; dense_pair < {{ chunk // 2 }};
-                     ++dense_pair) {
-                    dense_step = ftt::dot2_step(
-                        dense_weight_run, dense_source_run,
-                        dense_pair, dense_step);
-                }
+{# One whole-run dot; see `dot_run` in ftt/primitive_ops.h. #}
+                dense_step = ftt::dot_run(
+                    dense_weight_run, dense_source_run, dense_step);
                 dense_partial[(int)dense_stream] += dense_step;
             }
         }

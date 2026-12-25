@@ -59,7 +59,80 @@ def iluvatar_triton_implementation_model(capability, config):
         TIRTransferPipelineContract((TIRTransferPipelineChannel("weight", (1,), (0,), 16),),
                                      capacity=qkv_pipeline_stages))
     implementations = []
-    for implementation in model.implementations:
+    from flagmega.codegen.triton.candidates.recurrent.ple import ple_prefill_implementations
+
+    prefill = tuple(
+        TritonImplementation(
+            f"tir.{family}.corex_prefill", family, "bi_v150_prefill", {"num_warps": warps, **params},
+            {"mode": "prefill", "prefill_op": f"nn.{family}"},
+            facts={"required_codegen_backend": "triton", "internal_grid_barriers": 0, "independent_prefill": True},
+        )
+        for family, warps, params in (
+            ("qsa_indexer", 4, {"groups_per_tile": 2}),
+            ("dsa_paged_attention", 4, {"decode_schedule": "simt"}),
+            ("rotary_embedding", 4, {"elements_per_program": 128}),
+            ("rms_norm_rope", 4, {}),
+        )
+    )
+    gdn_tiles = tuple(
+        replace(impl, id=f"tir.{family}.corex_tiles", requires=(),
+                parameters={**impl.parameters, "corex_gdn_tiles": True},
+                facts={**impl.facts, "internal_grid_barriers": 0, "required_codegen_backend": "triton"})
+        for family in ("gdn_convolution", "gdn_recurrent")
+        for impl in (model.implementation(f"tir.{family}.persistent"),)
+    )
+    qsa_decode_phased = TritonImplementation(
+        "tir.qsa_indexer.decode_phased",
+        "qsa_indexer",
+        "decode_phased",
+        {"groups_per_tile": 2, "score_tasks": 64, "compute_num_warps": 4},
+        {"mode": "decode", "single_owner_ordinary": True},
+        requires=(),
+        facts={
+            "internal_grid_barriers": 0,
+            "phased_qsa": True,
+            "required_codegen_backend": "triton",
+        },
+    )
+    dsa_decode_phased = TritonImplementation(
+        "tir.dsa_paged_attention.corex_decode_phased",
+        "dsa_paged_attention",
+        "bi_v150_decode_phased",
+        {
+            "token_tile": 64,
+            "d_chunk": 128,
+            "compute_num_warps": 4,
+            "decode_schedule": "corex_decode_phased",
+        },
+        {"mode": "decode", "corex_g32_decode": True},
+        requires=(),
+        facts={
+            "internal_grid_barriers": 0,
+            "phased_dsa_corex": True,
+            "required_codegen_backend": "triton",
+        },
+    )
+    packed_gemv_tn64 = model.implementation("tir.dense_matmul.packed_k_major_gemv_tn64_bk256")
+    packed_gemv_tn8_bk256 = (
+        (
+            replace(
+                packed_gemv_tn64,
+                id="tir.dense_matmul.packed_k_major_gemv_tn8_bk256",
+                parameters={**packed_gemv_tn64.parameters, "block_k": 256, "tile_n": 8},
+            ),
+        )
+        if packed_gemv_tn64 is not None
+        else ()
+    )
+    for implementation in (
+        *model.implementations,
+        *ple_prefill_implementations("bi_v150"),
+        *prefill,
+        *gdn_tiles,
+        qsa_decode_phased,
+        dsa_decode_phased,
+        *packed_gemv_tn8_bk256,
+    ):
         # A generic template can resolve even when its declared instructions
         # are unavailable on this device. Keep registry admission consistent
         # with normal capability-based implementation selection.
@@ -87,6 +160,17 @@ def iluvatar_triton_implementation_model(capability, config):
         family: tuple(candidate for candidate in candidates if candidate in supported)
         for family, candidates in model.preferences.items()
     }
+    if qsa_decode_phased.id in supported:
+        qsa_pref = preferences.get("qsa_indexer", ())
+        preferences["qsa_indexer"] = (
+            (qsa_decode_phased.id,) + tuple(c for c in qsa_pref if c != qsa_decode_phased.id)
+        )
+    if packed_gemv_tn8_bk256 and packed_gemv_tn8_bk256[0].id in supported:
+        tn8_id = packed_gemv_tn8_bk256[0].id
+        dense_pref = preferences.get("dense_matmul", ())
+        preferences["dense_matmul"] = (
+            tuple(c for c in dense_pref if c != tn8_id) + (tn8_id,)
+        )
     # Keep the async pointer pipeline available for explicit experiments, but
     # do not select it by default until its full 28-layer resource contract is
     # feasible on ivcore11.  The primitive copy path is validated; the current

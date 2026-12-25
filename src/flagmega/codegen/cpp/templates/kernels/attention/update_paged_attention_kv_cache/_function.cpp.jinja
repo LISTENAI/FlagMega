@@ -9,8 +9,18 @@ static FTT_DEVICE void {{ call.symbol }}__write({{ entry.device_signature(call) 
     auto *const cache_slots = {{ call.slots | cppexpr }};
     auto *const cache_kv = {{ call.kv_cache | cppexpr }};
     const ftt::dim_t cache_position = static_cast<ftt::dim_t>(cache_sequence_lengths[0]);
+{# A prefill chunk whose single writer reads shared storage: every CTA can write a part instead. #}
+{% set split_writer = platform | default("") == "amd" and call.num_tokens | int >= 16 and grid_total_blocks | default(1) | int > 1
+    and "workspace" in call.slots and "block_local_data" not in call.slots
+    and call.writer_active | replace("(", "") | replace(")", "") | replace(" ", "") in ("shard_y==0&shard_x==0", "shard_index==0") %}
+{% if split_writer %}
+    for (ftt::dim_t cache_offsets = ftt::arch::block_id() * ftt_threads + ftt_thread; cache_offsets < {{ call.local_capacity }}LL;
+         cache_offsets += ftt_threads * {{ grid_total_blocks }}LL) {
+        if (!({{ call.active | cppexpr }})) continue;
+{% else %}
 {{ entry.strided_loop("cache_offsets", call.local_capacity) }} {
         if (!(({{ call.active | cppexpr }}) && ({{ call.writer_active | cppexpr }}))) continue;
+{% endif %}
         const ftt::dim_t cache_token_position = cache_position + ({{ call.logical_token | cppexpr }});
         const ftt::dim_t cache_logical_block = cache_token_position / {{ call.block_size }}LL;
         const ftt::dim_t cache_block_offset = cache_token_position % {{ call.block_size }}LL;
@@ -49,17 +59,17 @@ static FTT_DEVICE void {{ call.symbol }}__advance({{ entry.device_signature(call
 }
 
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
-{% if distributed_entry and platform | default("") != "nvidia" %}
+{% if distributed_entry and platform | default("") not in ("nvidia", "amd") %}
     unsigned int *const ftt_grid_barrier = _ftt_grid_barrier_counters;
 {% endif %}
 {{ entry.mesh_coordinates() }}
 {{ entry.barrier_group_slots() }}
-    {{ call.symbol }}__write({{ call.arguments | join(", ") }}{% if platform | default("") == "nvidia" and distributed_entry %}{{ ", " if call.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}, ftt_program_trace{% endif %});
+    {{ call.symbol }}__write({{ call.arguments | join(", ") }}{% if platform | default("") in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}{{ ", " if call.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}, ftt_program_trace{% endif %});
     if ({{ call.advance_sequence | cppexpr }}) {
         // Every owner reads the old sequence position before its sole writer
         // advances it. The rendezvous includes all entry CTAs.
 {{ entry.stage_barrier() | indent(8, true) }}
-        {{ call.symbol }}__advance({{ call.arguments | join(", ") }}{% if platform | default("") == "nvidia" and distributed_entry %}{{ ", " if call.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}, ftt_program_trace{% endif %});
+        {{ call.symbol }}__advance({{ call.arguments | join(", ") }}{% if platform | default("") in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}{{ ", " if call.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}, ftt_program_trace{% endif %});
     }
 }
 {% endif %}

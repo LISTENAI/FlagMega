@@ -1,5 +1,5 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
-# flagmega-kernel: ple_short_conv/prefill platform=nvidia architecture=sm120
+# flagmega-kernel: ple_short_conv/prefill
 {% for call in render_calls if call.family == "ple_short_conv" and call.variant == "prefill" %}
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):
@@ -39,6 +39,6 @@ def {{ call.symbol }}({{ call.signature }}):
                         active & (row < {{ call.rows }}), 0.)
         current = tl.load({{ call.value }} + (row - {{ call.rows }}) * {{ call.width }} + channel,
                           active & (row >= {{ call.rows }}), 0.)
-        sample = tl.where(row < {{ call.rows }}, prior, current)
-        tl.store({{ call.updated }} + (row - {{ call.tokens }}) * {{ call.width }} + channel, sample, active)
+        history_sample = tl.where(row < {{ call.rows }}, prior, current)
+        tl.store({{ call.updated }} + (row - {{ call.tokens }}) * {{ call.width }} + channel, history_sample, active)
 {% endfor %}

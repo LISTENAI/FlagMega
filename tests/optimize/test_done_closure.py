@@ -429,3 +429,49 @@ def test_publish_and_verify_multi_bucket_v3_artifact(tmp_path):
     assert "ir/buckets/prefill/bufferized_tir/final.script" in result["files"]
     assert artifacts_mod.verify_published(bundle, expected_best_sha256=digest) == []
 
+
+def test_publish_multi_bucket_v3_cpp_artifact(tmp_path, monkeypatch):
+    artifact = tmp_path / "v3-cpp-art"
+    (artifact / "programs").mkdir(parents=True)
+    (artifact / "buckets" / "decode" / "ir").mkdir(parents=True)
+    (artifact / "buckets" / "prefill" / "ir").mkdir(parents=True)
+    cpp_bytes = b"// verified prefill C++ source\n"
+    (artifact / "programs" / "prefill_main.cpp").write_bytes(cpp_bytes)
+    (artifact / "buckets" / "decode" / "ir" / "final.script").write_text("// decode tir\n", encoding="utf-8")
+    (artifact / "buckets" / "prefill" / "ir" / "final.script").write_text("// prefill tir\n", encoding="utf-8")
+    cpp_sha = hashlib.sha256(cpp_bytes).hexdigest()
+    manifest = {
+        "schema": "flagmega.artifact/v3",
+        "status": "executable",
+        "codegen_backend": "cpp",
+        "target": "spacemit-k3",
+        "anchor_bucket_id": "prefill",
+        "sections": [],
+        "buckets": [
+            {
+                "id": "decode",
+                "final_text": "buckets/decode/ir/final.script",
+                "sections": [],
+            },
+            {
+                "id": "prefill",
+                "final_text": "buckets/prefill/ir/final.script",
+                "sections": [
+                    {"name": "codegen.source", "path": "programs/prefill_main.cpp", "sha256": cpp_sha},
+                ],
+            },
+        ],
+    }
+    manifest_bytes = json.dumps(manifest).encode("utf-8")
+    (artifact / "artifact.json").write_bytes(manifest_bytes)
+    digest = hashlib.sha256(manifest_bytes).hexdigest()
+
+    monkeypatch.setattr(artifacts_mod.fm, "load_artifact", lambda path, backend=None: (manifest, None))
+    bundle = tmp_path / "published"
+    result = artifacts_mod.publish(tmp_path, artifact=artifact, output=bundle)
+
+    assert result["artifact_sha256"] == digest
+    assert "generated/generated_kernels.cpp" in result["files"]
+    assert (bundle / "generated" / "generated_kernels.cpp").read_bytes() == cpp_bytes
+    assert artifacts_mod.verify_published(bundle, expected_best_sha256=digest) == []
+

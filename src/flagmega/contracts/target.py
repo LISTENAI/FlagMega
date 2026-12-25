@@ -98,6 +98,9 @@ class TargetBuildContext:
     codegen_backend: str | None = None
     module_profile: ModuleProfile | None = None
     catalog_provider: Callable[[str, str], ImplementationCatalog | None] | None = None
+    execution_policy: str | None = None
+    worker_count: int | None = None
+    weight_quantization: str | None = None
 
 
 class Target(Protocol):
@@ -113,6 +116,9 @@ class Target(Protocol):
 
     @property
     def supports_symbolic_checkpoints(self) -> bool: ...
+
+    @property
+    def specializes_buckets_before_fusion(self) -> bool: ...
 
     @property
     def execution_domain_policy(self) -> TargetExecutionDomainPolicy | None: ...

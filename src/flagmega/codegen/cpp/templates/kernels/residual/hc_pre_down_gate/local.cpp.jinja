@@ -1,0 +1,48 @@
+// flagmega-kernel: hc_pre_down_gate/local platform=generic
+{% if platform | default("") == "amd" %}
+#include <ftt/kernels/q4_0x8.h>
+{% endif %}
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "hc_pre_down_gate" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% if call.cpp_task_mapping is not defined %}
+    if (shard_index != 0) return;
+{% endif %}
+    auto *const ftt_down = {{ call.down | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.inject is defined and call.inject %}
+    auto *const ftt_inject = {{ call.inject | cppexpr }};
+{% endif %}
+{% if call.cpp_task_mapping is defined %}
+    // Dynamic task: one CTA per token.
+    for (ftt::dim_t token = ftt::arch::block_id(); token < {{ call.tokens }}LL; token = {{ call.tokens }}LL) {
+{% else %}
+    for (ftt::dim_t token = 0; token < {{ call.tokens }}LL; ++token) {
+{% endif %}
+{{ entry.strided_loop("column", call.rank) }} {
+            const float value = ftt::to_float(ftt_down[token * {{ call.rank }}LL + column]);
+            if (column < {{ call.up_rank }}LL) {
+                const float scaled = value * {{ call.down_scale | cppfloat }};
+                ftt_result[token * {{ call.up_rank }}LL + column] = ftt::store_as(ftt_result, scaled * ftt::sigmoid(scaled));
+{% if call.inject is defined and call.inject %}
+            } else {
+                ftt_inject[token * {{ call.rank - call.up_rank }}LL + column - {{ call.up_rank }}LL] = ftt::store_as(ftt_inject,
+                    ftt::sigmoid(value * {{ call.inject_in_scale | cppfloat }}) * {{ call.inject_out_scale | cppfloat }});
+{% endif %}
+            }
+        }
+    }
+{% if call.cpp_q8_target is defined %}
+    ftt::arch::cta_sync();
+    for (ftt::dim_t task = ftt_thread / 32; task < {{ call.tokens * call.up_rank // 32 }}LL; task += {{ warps }}) {
+        const ftt::dim_t token = task / {{ call.up_rank // 32 }}LL, group = task % {{ call.up_rank // 32 }}LL;
+        ftt::q4_0x8::publish_group<{{ call.up_rank }}>(ftt::to_float(ftt_result[token * {{ call.up_rank }}LL + group * 32 + ftt_thread % 32]),
+            reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ call.cpp_q8_target }}LL + token * {{ call.up_rank * 5 // 4 }}LL, group);
+    }
+{% endif %}
+}
+{% endif %}
+{% endfor %}

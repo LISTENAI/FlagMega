@@ -30,6 +30,7 @@ class FttTarget(ABC):
     policy_version: str
     codegen_platform: str
     codegen_architecture: str
+    specializes_buckets_before_fusion: bool = False
 
     def pre_post_ops_rules(self) -> tuple:
         """Backend overrides register only implemented kernel boundaries."""
@@ -152,7 +153,11 @@ class FttTarget(ABC):
             "form-dsa-attention": self.form_dsa_attention,
             "form-interleaved-projection": lambda value: form_interleaved_projection(value, allow_q8_fp32=True),
             "form-dense-linear": form_dense_linear,
-            "form-hc-pre": lambda value: form_hc_pre(value, cofusion=self._supports_hc_pre_cofusion(value)),
+            "form-hc-pre": lambda value: form_hc_pre(
+                value,
+                cofusion=self._supports_hc_pre_cofusion(value),
+                amd_prefill_fusions=(getattr(self, "codegen_architecture", None) == "gfx1151"),
+            ),
             "fuse-routed-expert-banks": lambda value: fuse_routed_expert_banks(value, self),
             "fuse-shared-expert-and-inject": self.fuse_shared_expert_and_inject,
             "insert-iq4-q8-preparation": self.iq4_q8_preparation_policy,

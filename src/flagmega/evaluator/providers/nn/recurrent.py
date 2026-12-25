@@ -10,7 +10,8 @@ from dataclasses import replace
 from math import prod
 from types import SimpleNamespace
 
-from flagmega.abi.states.gdn import GatedDeltaNetState
+from flagmega.abi.states.gdn import GatedDeltaNetState, GatedDeltaNetUpdates, advance_recurrent_state
+from flagmega.abi.states.ple import PleState
 from flagmega.errors import EvaluationError
 from flagmega.evaluator.providers.tensor_helpers import reference_torch
 from flagmega.ir.core.model import tensor_type
@@ -297,7 +298,8 @@ def evaluate_gdn_convolution(cls, node, arguments, context):
         round_before_activation=bool(node.attrs.get("round_before_activation", True)),
         accumulation_order=str(node.attrs.get("accumulation_order", "current_first")),
         torch=context.torch,
-        state_out=outputs[0] if outputs else None,
+        state_out=None if node.attrs.get("token_states") else (outputs[0] if outputs else None),
+        token_states=outputs if node.attrs.get("token_states") else (),
     )
 
 
@@ -312,6 +314,7 @@ def gated_delta_net_convolution(
     accumulation_order: str = "current_first",
     torch=None,
     state_out=None,
+    token_states=(),
 ):
     torch = torch or reference_torch("Gated delta net evaluation requires PyTorch.")
     if not isinstance(state, GatedDeltaNetState):
@@ -359,6 +362,8 @@ def gated_delta_net_convolution(
         else:
             activated = torch.nn.functional.silu(value)
         outputs.append(activated.to(dtype=qkv.dtype))
+        if token < len(token_states):
+            token_states[token].update_convolution_layer(conv_state, 0)
     state_out = state if state_out is None else state_out
     state_out.update_convolution_layer(conv_state, 0)
     return torch.stack(outputs), state_out
@@ -378,14 +383,15 @@ def evaluate_gdn_recurrent_core(cls, node, arguments, context):
         norm_weight=cls.norm_weight.read(arguments),
         attrs=node.attrs,
         torch=context.torch,
-        state_out=outputs[0] if outputs else None,
+        state_out=None if node.attrs.get("deferred_updates") else (outputs[0] if outputs else None),
+        updates=outputs[0] if node.attrs.get("deferred_updates") else None,
     )
 
 
 def evaluate_gdn_state_slice(cls, node, arguments, context):
     state = cls.state.read(arguments)
-    if not isinstance(state, GatedDeltaNetState):
-        raise EvaluationError("GatedDeltaNetStateSlice requires GatedDeltaNetState backing.")
+    if not isinstance(state, (GatedDeltaNetState, GatedDeltaNetUpdates)):
+        raise EvaluationError("GatedDeltaNetStateSlice requires GatedDeltaNetState or GatedDeltaNetUpdates backing.")
     layer_id = int(cls.layer_id.read(arguments).item())
     return state.__flagmega_ref_slice__(layer_id)
 
@@ -436,6 +442,7 @@ def gated_delta_net_recurrent_core(
     attrs,
     torch=None,
     state_out=None,
+    updates=None,
 ):
     torch = torch or reference_torch("Gated delta net evaluation requires PyTorch.")
     if not isinstance(state, GatedDeltaNetState):
@@ -466,14 +473,20 @@ def gated_delta_net_recurrent_core(
     if int(qkv.shape[-1]) != conv_dim or int(z.shape[-1]) != value_dim:
         raise EvaluationError("GatedDeltaNet recurrent QKV/Z dimensions do not match attributes.")
     recurrent_state = state.recurrent_layer(0).float()
-    from flagmega.ir.formats.block_scaled import ggml_q8_1_dequantize
+    stored = []
+    if updates is not None:
+        for update in updates.pending(0, key_head_dim):
+            recurrent_state = advance_recurrent_state(recurrent_state, *update)
+        state.update_recurrent_layer(recurrent_state, 0)
+    from flagmega.ir.formats.block_scaled import ggml_q8_1_dequantize, quantize_native_activation
     from flagmega.ir.formats.quantized import native_linear
     def project(weight, encoding):
         if encoding is not None:
             if attrs.get("packed_projection_q8_1", False):
                 return native_linear(ggml_q8_1_dequantize(projection_input), weight, encoding,
                                      output_dtype=torch.float32)
-            return native_linear(projection_input, weight, encoding, output_dtype=projection_input.dtype)
+            operand = quantize_native_activation(projection_input, attrs.get("projection_activation_quantization"))
+            return native_linear(operand, weight, encoding, output_dtype=projection_input.dtype)
         return torch.matmul(projection_input, weight.to(projection_input.dtype).transpose(0, 1))
     if attrs.get("preprojected_gates"):
         b_projection, a_projection = b_weight, a_weight
@@ -510,10 +523,9 @@ def gated_delta_net_recurrent_core(
         else:
             softplus = torch.nn.functional.softplus(gate_input)
         decay_log = -torch.exp(a_log.float()) * softplus
-        decayed_state = recurrent_state * torch.exp(decay_log).reshape(num_value_heads, 1, 1)
-        recalled = (decayed_state * key.unsqueeze(-1)).sum(dim=1)
-        delta = (value.float() - recalled) * beta.unsqueeze(-1)
-        recurrent_state = decayed_state + key.unsqueeze(-1) * delta.unsqueeze(1)
+        update = (key, value.float(), beta, torch.exp(decay_log).reshape(num_value_heads))
+        recurrent_state = advance_recurrent_state(recurrent_state, *update)
+        stored.append(update)
         scaled_query = query * (1.0 / math.sqrt(key_head_dim))
         core = (recurrent_state * scaled_query.unsqueeze(-1)).sum(dim=1)
         if attrs.get("round_core", False):
@@ -524,9 +536,65 @@ def gated_delta_net_recurrent_core(
         gate = (torch.sigmoid(gate_input) if attrs.get("output_gate", "silu") == "sigmoid"
                 else torch.nn.functional.silu(gate_input))
         outputs.append((normalized * gate).reshape(1, value_dim).to(dtype=z.dtype))
+    if updates is not None:
+        updates.store(0, stored)
+        return torch.cat(outputs, dim=0), state
     state_out = state if state_out is None else state_out
     state_out.update_recurrent_layer(recurrent_state, 0)
     return torch.cat(outputs, dim=0), state_out
+
+
+def evaluate_ple_convolution(cls, node, arguments, context):
+    return ple_convolution(
+        normalized=cls.normalized.read(arguments),
+        state=cls.state.read(arguments),
+        conv_weight=cls.conv_weight.read(arguments),
+        conv_kernel_size=int(node.attrs["conv_kernel_size"]),
+        dilation=int(node.attrs.get("dilation", 1)),
+        torch=context.torch,
+    )
+
+
+def ple_convolution(
+    *,
+    normalized,
+    state,
+    conv_weight,
+    conv_kernel_size: int,
+    dilation: int = 1,
+    torch=None,
+):
+    torch = torch or reference_torch("PLE convolution evaluation requires PyTorch.")
+    if not isinstance(state, PleState):
+        raise EvaluationError(f"PLE state must be PleState, got {type(state).__name__}.")
+    channels = int(normalized.shape[-1])
+    if state.config.channels != channels or state.config.history != (conv_kernel_size - 1) * dilation:
+        raise EvaluationError("PLE convolution state configuration does not match the operation.")
+    history_state = state.history_layer(0)
+    weight = conv_weight.reshape(channels, conv_kernel_size).float()
+    outputs = []
+    for token in range(normalized.shape[0]):
+        current = normalized[token].float()
+        window = torch.cat((history_state, current[None, :]), dim=0)
+        history_state = window[1:]
+        value = torch.zeros(channels, device=normalized.device, dtype=torch.float32)
+        for k in range(conv_kernel_size):
+            row = window[-1 - (conv_kernel_size - 1 - k) * dilation]
+            value = torch.addcmul(value, row, weight[:, k])
+        activated = torch.nn.functional.silu(value)
+        outputs.append(activated.to(dtype=normalized.dtype))
+    state.update_history_layer(history_state, 0)
+    return torch.stack(outputs), state
+
+
+def evaluate_ple_state_slice(cls, node, arguments, context):
+    state = cls.state.read(arguments)
+    if not isinstance(state, PleState):
+        raise EvaluationError("PleStateSlice requires PleState backing.")
+    layer_id = int(cls.layer_id.read(arguments).item())
+    state._validate_layer(layer_id)
+    return PleState(state.history[layer_id:layer_id + 1],
+                    replace(state.config, num_layers=1))
 
 
 HANDLERS = {
@@ -545,6 +613,8 @@ HANDLERS = {
     "nn.ple_short_conv": evaluate_ple_short_conv,
     "nn.ple_grouped_gate": evaluate_ple_grouped_gate,
     "nn.ple_gated_norm": evaluate_ple_gated_norm,
+    "nn.ple_convolution": evaluate_ple_convolution,
+    "nn.ple_state_slice": evaluate_ple_state_slice,
     "nn.delta_rule_gates": evaluate_delta_rule_gates,
     "nn.delta_rule_log_prefix": evaluate_delta_rule_log_prefix,
     "nn.gdn_convolution": evaluate_gdn_convolution,

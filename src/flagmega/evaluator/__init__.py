@@ -5,6 +5,7 @@
 from flagmega.abi.states.gdn import GatedDeltaNetState, create_gdn_state
 from flagmega.abi.states.kda import KdaState, create_kda_state
 from flagmega.abi.states.paged_attention import PagedAttentionState, create_paged_attention_state
+from flagmega.abi.states.ple import PleState, create_ple_state
 from flagmega.evaluator.backends.numpy_backend import (
     NumpyMaterializationContext,
     iter_numpy_materialized_constant_assets,
@@ -38,6 +39,7 @@ from flagmega.ir.schemas.states.gdn import (
 )
 from flagmega.ir.schemas.states.kda import KdaStateConfig
 from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
+from flagmega.ir.schemas.states.ple import PleStateConfig
 
 set_evaluate_dispatcher(default_evaluate_registry)
 
@@ -59,12 +61,15 @@ __all__ = [
     "KdaStateConfig",
     "PagedAttentionState",
     "PagedAttentionStateConfig",
+    "PleState",
+    "PleStateConfig",
     "TorchEvaluator",
     "NumpyMaterializationContext",
     "block_scaled_linear",
     "create_gdn_state",
     "create_kda_state",
     "create_paged_attention_state",
+    "create_ple_state",
     "dynamic_block_quant_dequant",
     "embedding",
     "gated_delta_net",

@@ -33,6 +33,19 @@ from flagmega.abi.programs.contracts import KERNEL_PROGRAM_DAG_SCHEMA as KERNEL_
 from flagmega.abi.programs.launch import _valid_symbol
 from flagmega.abi.programs.launch import target_kernel_programs as target_kernel_programs
 from flagmega.codegen.triton.implementation import ascend_wide_proj_geometry
+from flagmega.codegen.triton.programs.owner_task_partition import (
+    verify_owner_local_task_writes as _verify_owner_local_task_writes,
+)
+from flagmega.codegen.triton.programs.owner_task_partition import (
+    verify_whole_head_partition as _verify_whole_head_partition,
+)
+from flagmega.codegen.triton.programs.synchronization import (
+    corex_single_owner,
+    verify_corex_local_barriers,
+)
+from flagmega.codegen.triton.programs.synchronization import (
+    single_cta_barriers as _single_cta_barriers,
+)
 from flagmega.errors import ArtifactError, CodegenError, IRVerificationError
 from flagmega.ir.formats.block_formats import (
     Q5_V4_SPLIT_GEOMETRIES,
@@ -87,27 +100,23 @@ def _incoming_completion(events):
     return events
 
 
-def _single_cta_barriers(events):
-    """Render chip-local hazards as CTA barriers when the launch has one CTA."""
-    result = []
-    for original in events:
-        event = dict(original)
-        if event["kind"] == "loop":
-            event["events"] = _single_cta_barriers(event["events"])
-        elif event["kind"] == "barrier" and event["scope"] == "grid":
-            event["scope"] = "block"
-            event.pop("axis_group_key", None)
-        elif event.get("barrier_before") and event.get("barrier_scope", "grid") == "grid":
-            event["barrier_scope"] = "block"
-            event.pop("barrier_axis_group_key", None)
-        result.append(event)
-    return result
-
-
 def _entry_item_id(event, function):
     # Match the structured identity used by describe_function_schedule.
     # A loop is one indivisible region; its body is never unrolled for cuts.
     return f"{function}.{event['loop_var']}" if event["kind"] == "loop" else str(event["call"])
+
+
+def _amd_native_gemv_geometry(encoding, rows, width, amd_tile):
+    if (
+        encoding in ("Q4_K", "Q4_0X8", "Q6_K")
+        and rows == 1
+        and amd_tile >= 4
+        and amd_tile % 4 == 0
+        and width > amd_tile
+        and width % amd_tile == 0
+    ):
+        return width // amd_tile, 4
+    return None
 
 
 def native_gemv_task_geometry(
@@ -124,8 +133,11 @@ def native_gemv_task_geometry(
     iq4_warps=None,
     iq4_gated=False,
     iq4_scheduled=False,
+    amd_tile=None,
 ):
     """Return the CTA count and warps for a complete native GEMV partition."""
+    if amd_tile is not None:
+        return _amd_native_gemv_geometry(encoding, rows, width, amd_tile)
     if prepared_warps is not None:
         if (
             encoding == "Q6_K"
@@ -238,10 +250,10 @@ def _task_owner_partition(request, descriptor, selected, *, events=(), target_ca
         ):
             raise CodegenError("Routed experts require an independent four-warp launch on the native grid.")
         return None
-    if "launch_recipe" in request:
+    if "launch_recipe" in request or any(call.get("requires_task_launch") for call in selected):
         from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 
-        recipe = TaskLaunchRecipe.from_data(request["launch_recipe"])
+        recipe = TaskLaunchRecipe.from_data(request.get("launch_recipe"))
         if (
             tasks != 1
             or tuple(grid) != recipe.grid_upper_bound
@@ -324,153 +336,17 @@ def _task_owner_partition(request, descriptor, selected, *, events=(), target_ca
 
     if plain_package_value(request.get("execution_mesh")) == ATTENTION_MESH.to_data():
         return verify_attention_head_mesh(request, descriptor, selected, events)
-    _verify_owner_local_task_writes(request, logical, selected, tasks, vectorized)
+    _verify_owner_local_task_writes(
+        request,
+        logical,
+        selected,
+        tasks,
+        vectorized,
+        greedy_sample_chunk=greedy_sample_chunk,
+        native_gemv_task_geometry=native_gemv_task_geometry,
+    )
 
     return {"tasks_per_owner": tasks, "owner_count": logical[0], "order": "owner-then-task"}
-
-
-def _verify_whole_head_partition(request, selected, tasks, grid):
-    head_ctas = [call for call in selected if call.get("whole_head_cta")]
-    if head_ctas:
-        expected_tasks = head_ctas[0]["task_partition"]["tasks_per_owner"]
-        mesh = request.get("execution_mesh", {})
-        placement = request.get("data_placement", {})
-        if (
-            len(selected) != 1
-            or tasks != expected_tasks
-            or grid != [expected_tasks, 1, 1]
-            or request["num_warps"] != head_ctas[0]["parameters"]["num_warps"]
-            or request.get("program_kind") != "ordinary"
-            or request.get("requires_grid_wide_sync") is not False
-            or mesh.get("kind") != "fixed"
-            or mesh.get("mapping") != "row_major"
-            or tuple(mesh.get("shape", ())) != (1,)
-            or tuple(placement.get("hierarchy", ())) != (1,)
-            or placement.get("hierarchy_levels") != "b"
-            or "launch_recipe" in request
-        ):
-            raise CodegenError(
-                "Whole-head execution requires an independent ordinary launch with the selected one-owner task "
-                "geometry."
-            )
-
-
-def _verify_owner_local_task_writes(request, logical, selected, tasks, vectorized):
-    routers = [call for call in selected if call["family"] == "fp32_router_logits" and call["variant"] == "row_k256_v1"]
-    if routers and (
-        len(selected) != 1
-        or logical != [1, 1, 1]
-        or request.get("program_kind") != "ordinary"
-        or request["num_warps"] != routers[0]["parameters"]["num_warps"]
-        or request.get("requires_grid_wide_sync") is not False
-    ):
-        raise CodegenError("FP32 router logits require an independent four-warp launch for one owner.")
-    if (len(selected) == 1 and selected[0]["family"] == "q6_k_q8_1_prepare") and (
-        logical != [1, 1, 1]
-        or request["num_warps"] != 4
-        or request.get("program_kind", "ordinary") != "ordinary"
-        or (request.get("requires_grid_wide_sync") is not False)
-    ):
-        raise CodegenError("Q6_K activation preparation requires independent four-warp tasks for one owner.")
-    if any(call["family"] == "greedy_sample" for call in selected):
-        call = selected[0]
-        if (
-            len(selected) != 1
-            or call["variant"] != "distributed_argmax"
-            or call.get("single_owner") is not True
-            or logical != [1, 1, 1]
-            or request.get("program_kind") != "ordinary"
-            or request["num_warps"] != 4
-            or request.get("requires_grid_wide_sync") is not False
-            or not 1 < tasks <= call.get("partial_workspace_slots", 0)
-        ):
-            raise CodegenError("Greedy argmax tasks require one ordinary owner and disjoint partial workspace slots.")
-        capacity = call["local_capacity"]
-        chunk = greedy_sample_chunk(capacity, call["tile"], tasks)
-        if -(-capacity // chunk) != tasks:
-            raise CodegenError("Greedy argmax tasks must partition the complete owner-local vocabulary.")
-        selected = [
-            {
-                **call,
-                "task_partition": {
-                    "tasks_per_owner": tasks,
-                    "disjoint_writes": True,
-                    "owner_extent": tasks * chunk,
-                    "task_extent": chunk,
-                },
-            }
-        ]
-    if len(selected) == 1 and selected[0]["variant"] == "warp_gemv":
-        call = selected[0]
-        width, tile = call["local_n_capacity"], call["tile_n"]
-        if (
-            logical != [1, 1, 1]
-            or width != tasks * tile
-            or request.get("program_kind") != "ordinary"
-            or request["num_warps"] != 4
-        ):
-            raise CodegenError("Warp GEMV tasks require one ordinary CTA per complete output tile.")
-        selected = [
-            {
-                **call,
-                "task_partition": {
-                    "tasks_per_owner": tasks,
-                    "disjoint_writes": True,
-                    "owner_extent": width,
-                    "task_extent": tile,
-                },
-            }
-        ]
-    if len(selected) == 1 and selected[0]["family"] in ("block_fp8", "gated_block_fp8", "interleaved_projection"):
-        call = selected[0]
-        width = call["local_n_capacity"]
-        int8 = call.get("int8_chunk_k")
-        geometry = int8_gemv_task_geometry(
-            call["local_m"], width, call["k"], logical[0], shape_tuning=call.get("int8_shape_tuning", False),
-            legacy_hc=request["num_warps"] == 1,
-            reuse_rows=call["parameters"].get("int8_reuse_rows", False),
-            block_k=call.get("block_k", 128),
-        ) if int8 else None
-        nvfp4 = call.get("nvfp4_weight_only", False)
-        if nvfp4:
-            geometry = nvfp4_gemv_task_geometry(call["local_m"], width, call["k"])
-        elif not int8:
-            geometry = native_gemv_task_geometry(call["weight_encoding"], call["local_m"], width, call["tile_n"],
-                                                 q8_k=call["k"] if vectorized else None,
-                                                 q5_tile=call.get("dp4a_tile_n"),
-                                                 q5_warps=call.get("dp4a_warps"),
-                                                 iq4_tile=call.get("dp4a_tile_n") if call.get("iq4_xs_dp4a") else None,
-                                                 iq4_warps=call.get("dp4a_warps") if call.get("iq4_xs_dp4a") else None,
-                                                 iq4_gated=call["family"] == "gated_block_fp8",
-                                                 iq4_scheduled=bool(call.get('iq4_schedule')),
-                                                 prepared_warps=request["num_warps"]
-                                                 if call.get("q6_k_dp4a_prequantized") else None)
-        mesh = request.get('execution_mesh', {})
-        if (call["variant"] != "simt" or not (int8 or nvfp4) and logical != [1, 1, 1]
-                or geometry != (tasks, request["num_warps"])
-                or request.get('program_kind', 'ordinary') != 'ordinary'
-                or mesh.get('kind', 'fixed') != 'fixed'
-                or mesh.get('mapping') not in (None, 'row_major')):
-            raise CodegenError("Native GEMV tasks must partition each supported owner into complete N tiles.")
-        call = {**call, "task_partition": {"tasks_per_owner": tasks, "disjoint_writes": True,
-                                          "owner_extent": width, "task_extent": width // tasks}}
-        selected = [call]
-    if not selected or any(
-        c.get("task_partition", {}).get("tasks_per_owner") != tasks
-        or c["task_partition"].get("disjoint_writes") is not True
-        or c["task_partition"].get("owner_extent") != tasks * c["task_partition"].get("task_extent", 0)
-        or c.get("internal_grid_barriers", 0)
-        for c in selected
-    ):
-        raise CodegenError("Every task-to-owner callee must prove complete disjoint output writes.")
-    if any(
-        int(buffer.get("abi", {}).get("pool_scope_stride_bytes", 0))
-        for call in selected
-        for side in ("inputs", "outputs")
-        for binding in call[side]
-        for buffer in binding.get("buffers", ())
-    ):
-        raise CodegenError("Task-to-owner callees cannot address writable CTA-private pool slices.")
 
 
 def _ascend_task_owner_partition(request, descriptor, selected, logical, tasks, target_capability):
@@ -1340,6 +1216,11 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
             raise CodegenError("Kernel program symbols/num_warps are invalid.")
         symbols.add(symbol)
         grid = list(request.get("grid", descriptor["grid"]))
+        corex_local = (
+            request.get("program_kind") == "ordinary" and request.get("tasks_per_owner", 1) == 1
+            and corex_single_owner(request.get("data_placement", {}), descriptor.get("platform"))
+        )
+        corex_single_cta = corex_local and grid == [1, 1, 1] and request["execution_mesh"]["kind"] == "fixed"
         segment, cursor, completion_elisions = _slice_program_events(
             request,
             events,
@@ -1366,7 +1247,7 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
             complete_entry,
         )
         mesh_context, task_owner, contiguous_gdn, attention_head_mesh = _resolve_task_owner_geometry(
-            request, descriptor, pipeline, visited_events, module, selected, segment, function_name
+            request, descriptor, pipeline, visited_events, module, selected, segment, function_name, corex_local
         )
         launch = _build_program_launch(
             streams,
@@ -1384,6 +1265,8 @@ def _describe_program_partition(module, raw, descriptor, *, function_name=None, 
             external_writes,
             module,
             contiguous_gdn,
+            corex_local,
+            corex_single_cta,
         )
         launches.append(launch)
         _emit_program_definition(
@@ -1513,7 +1396,6 @@ def _slice_program_events(
     return segment, cursor, completion_elisions
 
 
-
 def _project_program_calls(
     calls, definitions, segment, vectorized_set, descriptor, buffer_plan, seen_vectorized, module, complete_entry
 ):
@@ -1549,12 +1431,11 @@ def _project_program_calls(
     return selected, used_functions, visited_events, pipeline
 
 
-
 def _resolve_task_owner_geometry(
-    request, descriptor, pipeline, visited_events, module, selected, segment, function_name
+    request, descriptor, pipeline, visited_events, module, selected, segment, function_name, corex_local
 ):
     mesh_context = {}
-    if "execution_mesh" in request and descriptor.get("platform") == "ascend":
+    if corex_local or ("execution_mesh" in request and descriptor.get("platform") == "ascend"):
         from flagmega.codegen.triton.tir_package import _local_mesh
 
         mesh_context = _local_mesh(request["data_placement"])
@@ -1563,7 +1444,9 @@ def _resolve_task_owner_geometry(
             or request.get("requires_grid_wide_sync")
             or pipeline is not None
         ):
-            raise CodegenError("Ascend Triton programs require a single data owner and ordinary launches.")
+            raise CodegenError(
+                "Local Triton programs require a single data owner and no transfer pipeline or grid wait."
+            )
         mesh_context.update(
             distributed_entry=False,
             use_tle=False,
@@ -1617,7 +1500,6 @@ def _resolve_task_owner_geometry(
     return mesh_context, task_owner, contiguous_gdn, attention_head_mesh
 
 
-
 def _build_program_launch(
     streams,
     device_completion,
@@ -1634,6 +1516,8 @@ def _build_program_launch(
     external_writes,
     module,
     contiguous_gdn,
+    corex_local,
+    corex_single_cta,
 ):
     completes_device = streams is not None and device_completion[symbol]
     if completes_device:
@@ -1652,13 +1536,19 @@ def _build_program_launch(
         or (e.get("barrier_before") and e.get("barrier_scope") in {"grid", "device"})
         for e in visited_events
     )
-    synchronized |= any(
-        int(c.get("facts", {}).get("internal_grid_barriers", 0)) > 0
+    internal_grid_sync = [
+        c for c in selected.values()
+        if int(c.get("facts", {}).get("internal_grid_barriers", 0)) > 0
         # Boxing orders peer reads through the emitted barriers and program dependencies.
         or (c.get("family") != "distributed_boxing" and "grid_sync" in c.get("facts", {}).get("requires", ()))
-        for c in selected.values()
-    )
+    ]
+    if corex_single_cta:
+        verify_corex_local_barriers(internal_grid_sync)
+    else:
+        synchronized |= bool(internal_grid_sync)
     synchronized |= completes_device
+    if corex_local and synchronized:
+        raise CodegenError("CoreX ordinary launches cannot contain grid or device waits.")
     if (
         "launch_recipe" in request or task_owner and any(c["family"] == "block_fp8" for c in selected.values())
     ) and synchronized:
@@ -1820,14 +1710,10 @@ def _expand_phased_programs(programs, streams, module, launches, architecture):
     full_k_down = module.metadata.get("nvfp4_routed_full_k") is True
     overlap_hits = module.metadata.get("sm120_nvfp4_overlap_hits") is True
     if any(_is_phased_greedy_sample(program) or any(
-            call.get("phased_whole_head") or call.get("phased_qsa") or call.get("int8_plane_screen")
-            or call.get("pooled_prefill") or call.get("pooled_decode")
-            or call.get("ascend_split_k_vocab")
-            or call.get("routed_partials")
-            or call.get("grouped_phases")
-            or call.get("swiglu_split_k")
-            or call.get("gdn_split_v")
-             or call.get("family") == "sm90_pdl_gemv"
+            call.get("phased_whole_head") or call.get("phased_qsa") or call.get("corex_dsa_phased")
+            or call.get("int8_plane_screen") or call.get("pooled_prefill") or call.get("pooled_decode")
+            or call.get("ascend_split_k_vocab") or call.get("routed_partials") or call.get("grouped_phases")
+            or call.get("swiglu_split_k") or call.get("gdn_split_v") or call.get("family") == "sm90_pdl_gemv"
             for call in program["render_calls"])
            or cache_layout is not None and any(
                "nvfp4_cache_top_k" in call for call in program["render_calls"])
@@ -1838,6 +1724,7 @@ def _expand_phased_programs(programs, streams, module, launches, architecture):
            for program in programs):
         if streams is not None or "kernel_program_execution" not in module.metadata:
             raise CodegenError("Phased kernels require serial structured program execution.")
+        from flagmega.codegen.triton.renderers.attention.dsa import expand_corex_dsa_phases
         from flagmega.codegen.triton.renderers.moe.routed import expert_cache_phases
         from flagmega.codegen.triton.renderers.moe.routed_grouped import expand_grouped
 
@@ -1846,7 +1733,8 @@ def _expand_phased_programs(programs, streams, module, launches, architecture):
             for program, launch in zip(programs, launches, strict=True)
             for head_program, head_launch in _expand_whole_head_phases(program, launch)
             for qsa_program, qsa_launch in _expand_qsa_phases(head_program, head_launch)
-            for greedy_program, greedy_launch in _expand_greedy_sample_phases(qsa_program, qsa_launch)
+            for dsa_program, dsa_launch in expand_corex_dsa_phases(qsa_program, qsa_launch)
+            for greedy_program, greedy_launch in _expand_greedy_sample_phases(dsa_program, dsa_launch)
             for vocab_program, vocab_launch in _expand_ascend_vocab_phases(greedy_program, greedy_launch)
             for routed_program, routed_launch in _expand_routed_bank_phases(vocab_program, vocab_launch)
             for swiglu_program, swiglu_launch in _expand_swiglu_phases(routed_program, routed_launch)

@@ -17,7 +17,19 @@ def evaluate_elu(cls, node, arguments, context):
     return reference_torch().nn.functional.elu(value.float()).to(value.dtype)
 
 
+def _torch_sign(x):
+    return (x > 0).to(x.dtype) - (x < 0).to(x.dtype)
+
+
+def evaluate_ple_gate_arm(cls, node, arguments, context):
+    value = cls.value.read(arguments)
+    epsilon = float(node.attrs.get("floor_epsilon", 1e-6))
+    magnitude = value.float().abs().clamp(min=epsilon)
+    return (_torch_sign(value.float()) * magnitude.sqrt()).sigmoid().to(value.dtype)
+
+
 HANDLERS = {
     "nn.elu": evaluate_elu,
+    "nn.ple_gate_arm": evaluate_ple_gate_arm,
     "nn.softmax": evaluate_softmax,
 }

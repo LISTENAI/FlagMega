@@ -28,11 +28,13 @@ from flagmega.serving.hardware import (
     normalize_token,
     select_matching_variant,
 )
+from flagmega.serving.hexagon_ggml import is_hexagon_ggml_manifest, verify_hexagon_ggml_artifact
 
 HUB_INDEX_SCHEMA = "flagmega.hub-index/v1"
 HUB_INDEX_FILENAME = "flagmega-hub.json"
 _TOKENIZER_FILENAMES = frozenset({
     "config.json",
+    "genai_config.json",
     "generation_config.json",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -732,8 +734,17 @@ def verify_artifact_directory(
                 f"Downloaded artifact was built for hardware card {declared_hw!r}, which does not match "
                 f"requested/detected card model {expected_profile.hardware!r}."
             )
+    if is_hexagon_ggml_manifest(manifest):
+        return verify_hexagon_ggml_artifact(artifact_dir, verify_payloads=strict_full_verify)
     if strict_full_verify:
         verified_manifest, _ = load_artifact(artifact_dir)
+        return dict(verified_manifest)
+    from flagmega.artifacts.serve_package import SERVE_ARTIFACT_SCHEMA, verify_serve_artifact
+
+    if manifest.get("schema") == SERVE_ARTIFACT_SCHEMA:
+        verified_manifest, _, _ = verify_serve_artifact(
+            artifact_dir, verify_payloads=True, trust_verified=False,
+        )
         return dict(verified_manifest)
     sections = parse_sections(
         manifest.get("sections", []),

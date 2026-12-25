@@ -9,7 +9,7 @@ extern "C" int flagmega_resource_info(int *values) {
     status = cudaGetDeviceProperties(&properties, device);
     if (status != cudaSuccess) return (int)status;
     cudaFuncAttributes attributes{};
-    status = cudaFuncGetAttributes(&attributes, {{ symbol }});
+    status = cudaFuncGetAttributes(&attributes, (const void *){{ symbol }});
     if (status != cudaSuccess) return (int)status;
     if (properties.major != {{ launch_resource_limits.compute_capability[0] }} ||
         properties.minor != {{ launch_resource_limits.compute_capability[1] }} ||
@@ -22,11 +22,13 @@ extern "C" int flagmega_resource_info(int *values) {
     }
     int resident_blocks = 0;
     status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &resident_blocks, {{ symbol }}, {{ block_threads }}, 0);
+        &resident_blocks, (const void *){{ symbol }}, {{ block_threads }}, 0);
     if (status != cudaSuccess) return (int)status;
     if (resident_blocks <= 0) return (int)cudaErrorLaunchOutOfResources;
 {% if distributed_entry %}
+{% if platform == "nvidia" %}
     if (!properties.cooperativeLaunch) return (int)cudaErrorNotSupported;
+{% endif %}
     if ({{ grid[0] }}LL * {{ grid[1] }}LL * {{ grid[2] }}LL >
         resident_blocks * (long long)properties.multiProcessorCount) {
         return (int)cudaErrorCooperativeLaunchTooLarge;

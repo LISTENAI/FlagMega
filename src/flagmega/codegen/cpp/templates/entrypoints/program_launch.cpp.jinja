@@ -14,10 +14,10 @@ extern "C" int flagmega_program_resource_info_v3(uint32_t entry_id, FlagmegaReso
     switch (entry_id) {
 {% for p in native_program_contexts %}
     case {{ p.entry_id }}:
-        status = cudaFuncGetAttributes(&attr, flagmega_entry_{{ p.entry_id }}::{{ p.symbol }});
+        status = cudaFuncGetAttributes(&attr, (const void *)flagmega_entry_{{ p.entry_id }}::{{ p.symbol }});
         if (status != cudaSuccess) return (int)status;
         status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,
-            flagmega_entry_{{ p.entry_id }}::{{ p.symbol }}, {{ p.block_threads }}, {{ p.dynamic_shared_bytes }});
+            (const void *)flagmega_entry_{{ p.entry_id }}::{{ p.symbol }}, {{ p.block_threads }}, {{ p.dynamic_shared_bytes }});
         if (status != cudaSuccess) return (int)status;
         *out = {3, sizeof(*out), entry_id, (uint32_t)device, (uint32_t)prop.major, (uint32_t)prop.minor,
             (uint32_t)prop.multiProcessorCount, (uint32_t)prop.warpSize, (uint32_t)attr.numRegs,
@@ -93,10 +93,16 @@ static int _flagmega_launch_program_impl(uint32_t entry_id, const FlagmegaArgSlo
 {% if p.program_trace | default(false) %}            &trace_value,{% endif %}
         };
 {% if p.launch_kind == 'cooperative' %}
+{% if platform == 'amd' %}
+        // Every launch leaves each counter at a multiple of its group size, and the
+        // runtime allocates them zeroed, so a replay needs no reset.
+        (void)clear_scratch;
+{% else %}
         if (clear_scratch) {
-            cudaError_t status = cudaMemsetAsync(scratch, 0, {{ p.launch_scratch.nbytes }}, (cudaStream_t)stream);
+            cudaError_t status = cudaMemsetAsync(scratch, 0, {{ p.launch_scratch.counter_nbytes | default(p.launch_scratch.nbytes) }}, (cudaStream_t)stream);
             if (status != cudaSuccess) return (int)status;
         }
+{% endif %}
         return (int)cudaLaunchCooperativeKernel((const void *)flagmega_entry_{{ p.entry_id }}::{{ p.symbol }},
 {% else %}
         return (int)cudaLaunchKernel((const void *)flagmega_entry_{{ p.entry_id }}::{{ p.symbol }},

@@ -1,0 +1,34 @@
+// flagmega-kernel: hyper_inject/local platform=generic
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "hyper_inject" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_streams = {{ call.streams | cppexpr }};
+    auto *const ftt_delta = {{ call.value | cppexpr }};
+    auto *const ftt_gate = {{ call.injection | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    if (!({{ call.writer_active | cppexpr }})) return;
+{% if call.cpp_task_mapping is defined %}
+    // Dynamic task: one CTA per token.
+    for (ftt::dim_t token = ftt::arch::block_id(); token < {{ call.tokens }}LL; token = {{ call.tokens }}LL) {
+{% else %}
+    for (ftt::dim_t token = 0; token < {{ call.tokens }}LL; ++token) {
+{% endif %}
+{{ entry.strided_loop("lane", call.local_width) }} {
+            if (!({{ call.active | cppexpr }})) continue;
+            const ftt::dim_t global_lane = {{ call.global_lane | cppexpr }};
+            float ftt_value = ftt::to_float(ftt_streams[{{ call.stream_offset | cppexpr }}])
+                + ftt::to_float(ftt_delta[{{ call.value_offset | cppexpr }}])
+                * ftt::to_float(ftt_gate[token * {{ call.gates }}LL + global_lane / {{ call.width }}LL]);
+{% if call.round_output_bf16 | default(false) %}
+            ftt_value = ftt::to_float(ftt::to_bfloat16(ftt_value));
+{% endif %}
+            ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+        }
+    }
+}
+{% endif %}
+{% endfor %}

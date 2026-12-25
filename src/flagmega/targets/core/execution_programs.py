@@ -245,9 +245,12 @@ def _execution_policy(module, node, default):
     from flagmega.ir.tir.kernels.kernel_dispatch import kernel_dispatch_for_call
     dispatch = kernel_dispatch_for_call(module, node)
     parameters = dispatch.parameters if dispatch is not None else node.attrs.get('parameters', {})
-    standalone_geometry = parameters.get('family') in (
-        'routed_bank_gate_up', 'swiglu_block_scaled_matmul', 'gated_residual_inject',
-    ) or parameters.get('persistent_grid', False)
+    standalone_geometry = (
+        parameters.get('family') in ('swiglu_block_scaled_matmul', 'gated_residual_inject')
+        or (parameters.get('family') == 'routed_bank_gate_up' and mesh.kind is ExecutionMeshKind.DYNAMIC)
+        or parameters.get('variant') == 'prefill_rows'
+        or parameters.get('persistent_grid', False)
+    )
     phased_qsa = dispatch is not None and dispatch.facts.get('phased_qsa') is True
     default_warps = parameters.get('compute_num_warps') if standalone_geometry or phased_qsa else None
     if parameters.get("variant") in (
@@ -304,9 +307,14 @@ def _isolated_native(node):
 
     parameters = node.attrs.get("parameters", {})
     return (parameters.get("family") == "block_fp8" and parameters.get("variant") in ("prefill_mma", "hc8_mma")
-             or parameters.get("variant") in (*VARIANTS, "sm120_two_pass", "sm120_prefill",
-                                          "sm120_chunked_wy", "sm120_token_scan", "sm120_paged_flash",
-                                          "sm120_hc8_up_collapse")
+             or parameters.get("variant") in (
+                 *VARIANTS, "sm120_two_pass", "sm120_prefill",
+                 "sm120_chunked_wy", "sm120_token_scan", "sm120_paged_flash",
+                 "sm120_hc8_up_collapse",
+                 "q4_wmma", "sequence", "prefill_rows", "prefill_tiles", "split_wmma",
+                 "inject_norm_rows", "routed_rows", "query_norm_rope", "gated_attention",
+                 "gate_dot", "group_routes",
+             )
              or parameters.get("family") in {
                  "gqa_decode_attn", "gdn_fused_q8", "paged_attention_split",
                  "rms_qkv_proj", "rope_kv_cache_gqa_decode", "sm90_pdl_gemv",
@@ -440,7 +448,8 @@ def plan_execution_programs(module, target, kernels):
     ordinary_decode = getattr(target, "ordinary_decode", False)
     sm90_pdl = bool(module.metadata.get("sm90_pdl_ordinary_decode")
                     or getattr(target, "sm90_pdl_ordinary_decode", False))
-    ordinary = ordinary_decode or sm90_pdl
+    single_cta_diagnostic = getattr(target, "single_cta_diagnostic", False)
+    ordinary = ordinary_decode or sm90_pdl or single_cta_diagnostic
     isolated = {node.id for node in kernels if _isolated_native(node)}
     if (
         not ordinary
@@ -498,7 +507,8 @@ def plan_execution_programs(module, target, kernels):
                 plan_function(unit.callee)
                 continue
             group = _extend_program_group(
-                unit, ordinary, isolated, target, name, module, ordinary_decode, group, steps, emit_group
+                unit, ordinary, isolated, target, name, module,
+                ordinary_decode or single_cta_diagnostic, group, steps, emit_group
             )
         if group is not None:
             steps.append(emit_group(name, group))
@@ -606,20 +616,20 @@ def _group_program_emitter(placement, isolated, target, module, programs, sm90_p
     return emit_group
 
 
-def _extend_program_group(unit, ordinary, isolated, target, name, module, ordinary_decode, group, steps, emit_group):
+def _extend_program_group(unit, ordinary, isolated, target, name, module, isolate_calls, group, steps, emit_group):
     identity, (mesh, kind, requested_warps, maxnreg, geometry, static_shared), members = unit
     if ordinary or identity in isolated:
         kind = KernelProgramKind.ORDINARY
     # Native phase entries and independent tiles own their launches.
     # Compatible fixed single-CTA calls can share the entry launch.
-    single_cta_entry = (ordinary and target.codegen_platform != "ascend"
+    single_cta_entry = (ordinary and target.codegen_platform not in {"ascend", "iluvatar"}
                         and name == module.entry and identity not in isolated
                         and mesh.fixed_size == 1 and geometry in (None, (1, 1, 1)))
     if single_cta_entry:
         geometry = (1, 1, 1)
         requested_warps = requested_warps or target.plan_launch(module, members)['num_warps']
     key = (mesh.fusion_key, kind, requested_warps, maxnreg, geometry, static_shared,
-           identity if (ordinary_decode and not single_cta_entry) or identity in isolated else None)
+           identity if (isolate_calls and not single_cta_entry) or identity in isolated else None)
     if group is None or mesh.fusion_key is None or group['key'] != key:
         if group is not None:
             steps.append(emit_group(name, group))

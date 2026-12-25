@@ -71,11 +71,11 @@ def _render_call(family, rows):
 
 
 @pytest.mark.parametrize("family", ["block_fp8", "matmul_glu", "interleaved_projection"])
-def test_simt_accepts_six_owner_local_rows(family):
-    assert _render_call(family, 6)["local_m"] == 6
+def test_simt_accepts_eight_owner_local_rows(family):
+    assert _render_call(family, 8)["local_m"] == 8
 
 
 @pytest.mark.parametrize("family", ["block_fp8", "matmul_glu", "interleaved_projection"])
-def test_simt_rejects_seven_owner_local_rows(family):
-    with pytest.raises(CodegenError, match="owner-local rows; got 7"):
-        _render_call(family, 7)
+def test_simt_rejects_nine_owner_local_rows(family):
+    with pytest.raises(CodegenError, match="owner-local rows; got 9"):
+        _render_call(family, 9)

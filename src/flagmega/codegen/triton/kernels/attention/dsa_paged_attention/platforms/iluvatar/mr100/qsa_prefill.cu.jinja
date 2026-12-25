@@ -1,0 +1,638 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+// Matches qsa_ref.py::flagmega_main_program_131 (and ref.ttgir / ref.llir) memory layout, offsets,
+// QK^T reduction order, online tile-of-64 softmax order, BF16 RNE rounding, and PV accumulation order.
+
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+
+namespace qsa {
+
+// Exact constants from qsa_ref.py::flagmega_main_program_131
+constexpr int kNumQHeads = 16;
+constexpr int kNumKVHeads = 2;
+constexpr int kGqaGroup = kNumQHeads / kNumKVHeads; // 8
+constexpr int kHeadDim = 256;
+constexpr int kNumSlots = 2051;
+constexpr int kSlotStride = 2052; // 16-byte aligned row stride for cached scores/indices
+constexpr int kTileK = {{ tile_k }};
+static_assert(kTileK == 64, "MR100 online softmax reduction");
+constexpr int kNumTiles = (kNumSlots + kTileK - 1) / kTileK; // 33 (32*64 + 3)
+constexpr int kNumLayers = 10;
+constexpr int kBlockSize = 256;
+constexpr float kScale = 0.0625f; // 1 / sqrt(256)
+
+// Workspace byte/element offsets from flagmega_main_program_131
+constexpr int64_t kCallPoolWorkspaceOffsetBytes = 49408LL;
+constexpr int64_t kTopkOffsetI32 = 32768LL;   // +131072 bytes from workspace
+constexpr int64_t kQOBaseOffsetBF16 = 65536LL; // +131072 bytes from workspace
+constexpr int64_t kOCommitStridePerTokenBF16 = 12288LL;
+constexpr int64_t kQCommitStridePerTokenBF16 = 16384LL;
+constexpr int64_t kRowStrideBF16 = 4096LL; // 16 * 256
+
+// Paged KV cache element (bf16) strides
+constexpr int64_t kKvBlockStride = 2621440LL; // 10 * 2 * 256 * 2 * 256
+constexpr int64_t kKvLayerStride = 262144LL;  // 2 * 256 * 2 * 256
+constexpr int64_t kKvValueOffset = 131072LL;  // 256 * 2 * 256
+constexpr int64_t kKvTokenStride = 512LL;     // 2 * 256
+constexpr int64_t kKvHeadStride = 256LL;
+
+// Launch configuration: 8 wave64 warps = 512 threads = 16 subwarps of 32 lanes
+constexpr int kThreads = 512;
+constexpr int kWarps = 8;
+constexpr int kSubwarps = 16;
+// CoreX ivcore11 shfl mask is 32-bit 0xffffffffu while hardware warpSize is 64 (wave64)
+constexpr unsigned int kShflMask = 0xffffffffu;
+
+__device__ __forceinline__ float neg_inf() {
+    return __uint_as_float(0xff800000U);
+}
+
+__device__ __forceinline__ float qsa_expf(float x) {
+    return __expf(x);
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t h) {
+    return __uint_as_float(static_cast<uint32_t>(h) << 16);
+}
+
+// IEEE-754 round-to-nearest-even FP32 -> BF16 (no external cuda_bf16.h dependency)
+__device__ __forceinline__ uint16_t f32_to_bf16_rne(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffU) > 0x7f800000U) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040U);
+    }
+    uint32_t lsb = (u >> 16) & 1U;
+    u += 0x7fffU + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ void unpack_bf16x8(uint4 v, float out[8]) {
+    out[0] = __uint_as_float(v.x << 16);
+    out[1] = __uint_as_float(v.x & 0xffff0000U);
+    out[2] = __uint_as_float(v.y << 16);
+    out[3] = __uint_as_float(v.y & 0xffff0000U);
+    out[4] = __uint_as_float(v.z << 16);
+    out[5] = __uint_as_float(v.z & 0xffff0000U);
+    out[6] = __uint_as_float(v.w << 16);
+    out[7] = __uint_as_float(v.w & 0xffff0000U);
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2_rne(float lo, float hi) {
+    uint32_t a = static_cast<uint32_t>(f32_to_bf16_rne(lo));
+    uint32_t b = static_cast<uint32_t>(f32_to_bf16_rne(hi));
+    return a | (b << 16);
+}
+
+__device__ __forceinline__ uint4 pack_bf16x8_rne(const float in[8]) {
+    uint4 out;
+    out.x = pack_bf16x2_rne(in[0], in[1]);
+    out.y = pack_bf16x2_rne(in[2], in[3]);
+    out.z = pack_bf16x2_rne(in[4], in[5]);
+    out.w = pack_bf16x2_rne(in[6], in[7]);
+    return out;
+}
+
+// Intra-32-lane sum reduction (lanes 0..31 and lanes 32..63 reduce independently; all 64 lanes active)
+__device__ __forceinline__ float subwarp32_reduce_sum(float v) {
+    v += __shfl_xor_sync(kShflMask, v, 1);
+    v += __shfl_xor_sync(kShflMask, v, 2);
+    v += __shfl_xor_sync(kShflMask, v, 4);
+    v += __shfl_xor_sync(kShflMask, v, 8);
+    v += __shfl_xor_sync(kShflMask, v, 16);
+    return v;
+}
+
+// Full wave64 reductions (default width = warpSize == 64 on ivcore11)
+__device__ __forceinline__ float wave64_reduce_sum(float v) {
+    v += __shfl_xor_sync(kShflMask, v, 1);
+    v += __shfl_xor_sync(kShflMask, v, 2);
+    v += __shfl_xor_sync(kShflMask, v, 4);
+    v += __shfl_xor_sync(kShflMask, v, 8);
+    v += __shfl_xor_sync(kShflMask, v, 16);
+    v += __shfl_xor_sync(kShflMask, v, 32);
+    return v;
+}
+
+__device__ __forceinline__ float wave64_reduce_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 32));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 16));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 8));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 4));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 1));
+    return v;
+}
+
+// Exact bit-for-bit 256-dim dot product matching Triton ref.llir:
+//   half 0 (lanes 0..31):  a_lo = p[2r]+p[2r+1],         a_hi = p[64+2r]+p[64+2r+1]
+//   half 1 (lanes 32..63): a_lo = p[128+2r]+p[128+2r+1], a_hi = p[192+2r]+p[192+2r+1]
+//   v = a_lo + a_hi (matches Triton sizePerThread=2 + XOR-32 step)
+//   XOR 16 -> 8 -> 4 -> 2 -> 1 reduces each 128-dim half independently
+//   XOR 32 combines half0 + half1 (matches Triton inter-warp smem fadd)
+__device__ __forceinline__ float wave64_dot_triton_order(
+    float q0, float q1, float q2, float q3,
+    float k0, float k1, float k2, float k3
+) {
+    const float a_lo = (q0 * k0) + (q1 * k1);
+    const float a_hi = (q2 * k2) + (q3 * k3);
+    float v = a_lo + a_hi;
+    v = v + __shfl_xor_sync(kShflMask, v, 16);
+    v = v + __shfl_xor_sync(kShflMask, v, 8);
+    v = v + __shfl_xor_sync(kShflMask, v, 4);
+    v = v + __shfl_xor_sync(kShflMask, v, 2);
+    v = v + __shfl_xor_sync(kShflMask, v, 1);
+    v = v + __shfl_xor_sync(kShflMask, v, 32);
+    return v;
+}
+
+__device__ __forceinline__ float dot8_tree(const float a[8], const float b[8]) {
+    float p0 = a[0] * b[0];
+    float p1 = a[1] * b[1];
+    float p2 = a[2] * b[2];
+    float p3 = a[3] * b[3];
+    float p4 = a[4] * b[4];
+    float p5 = a[5] * b[5];
+    float p6 = a[6] * b[6];
+    float p7 = a[7] * b[7];
+    return ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+}
+
+// Exact bit-for-bit 33-tile-of-64 global softmax stats + in-place BF16 RNE probability rounding
+// matching Triton ref.llir (even indices 0,2,...,62 summed sequentially, odd 1,3,...,63 sequentially,
+// then even + odd). Must be called by all warps in the CTA together (uses __syncthreads).
+__device__ __forceinline__ void wave64_softmax_and_round_bf16_exact(
+    float* __restrict__ head_scores,
+    const int32_t* __restrict__ phys_tok,
+    float smem_prob[kTileK],
+    float smem_partial[2],
+    int lane64
+) {
+    const float kNegInf = neg_inf();
+    float running_max = kNegInf;
+    float running_sum = 0.0f;
+
+    for (int tile = 0; tile < kNumTiles; ++tile) {
+        const int slot = tile * kTileK + lane64;
+        const bool valid = (slot < kNumSlots) && (phys_tok[slot] >= 0);
+        const float sc = valid ? head_scores[slot] : kNegInf;
+
+        const float tile_max = wave64_reduce_max(sc);
+        const float updated_max = fmaxf(running_max, tile_max);
+        const float origin = (updated_max == kNegInf) ? 0.0f : updated_max;
+        const float previous_scale =
+            (running_sum > 0.0f) ? qsa_expf(running_max - origin) : 0.0f;
+        const float prob = valid ? qsa_expf(sc - origin) : 0.0f;
+
+        smem_prob[lane64] = prob;
+        __syncthreads();
+
+        // Exact Triton ref.llir summation order:
+        // lane 0 accumulates even indices 0, 2, ..., 62; lane 1 accumulates odd 1, 3, ..., 63
+        if (lane64 < 2) {
+            float acc = smem_prob[lane64];
+            #pragma unroll
+            for (int i = 2; i < kTileK; i += 2) {
+                acc = smem_prob[i + lane64] + acc;
+            }
+            smem_partial[lane64] = acc;
+        }
+        __syncthreads();
+
+        const float tile_sum = smem_partial[0] + smem_partial[1];
+        running_sum = (running_sum * previous_scale) + tile_sum;
+        running_max = updated_max;
+    }
+
+    const float denom = fmaxf(running_sum, 1e-20f);
+    for (int tile = 0; tile < kNumTiles; ++tile) {
+        const int slot = tile * kTileK + lane64;
+        if (slot < kNumSlots) {
+            const bool valid = (phys_tok[slot] >= 0);
+            float rp = 0.0f;
+            if (valid) {
+                const float sc = head_scores[slot];
+                const float p = qsa_expf(sc - running_max) / denom;
+                rp = bf16_to_f32(f32_to_bf16_rne(p));
+            }
+            head_scores[slot] = rp;
+        }
+    }
+}
+
+// Exact 33-tile-of-64 global softmax stats + in-place BF16 RNE probability rounding
+__device__ __forceinline__ void wave64_softmax_and_round_bf16(
+    float* __restrict__ head_scores,
+    const int32_t* __restrict__ phys_tok,
+    int lane64
+) {
+    const float kNegInf = neg_inf();
+    float running_max = kNegInf;
+    float running_sum = 0.0f;
+
+    for (int tile = 0; tile < kNumTiles; ++tile) {
+        const int slot = tile * kTileK + lane64;
+        const bool valid = (slot < kNumSlots) && (phys_tok[slot] >= 0);
+        const float sc = valid ? head_scores[slot] : kNegInf;
+
+        const float tile_max = wave64_reduce_max(sc);
+        const float updated_max = fmaxf(running_max, tile_max);
+        const float origin = (updated_max == kNegInf) ? 0.0f : updated_max;
+        const float previous_scale = (running_sum > 0.0f) ? qsa_expf(running_max - origin) : 0.0f;
+        const float prob = valid ? qsa_expf(sc - origin) : 0.0f;
+        const float tile_sum = wave64_reduce_sum(prob);
+
+        running_sum = running_sum * previous_scale + tile_sum;
+        running_max = updated_max;
+    }
+
+    const float denom = fmaxf(running_sum, 1e-20f);
+    for (int tile = 0; tile < kNumTiles; ++tile) {
+        const int slot = tile * kTileK + lane64;
+        if (slot < kNumSlots) {
+            const bool valid = (phys_tok[slot] >= 0);
+            float rp = 0.0f;
+            if (valid) {
+                const float sc = head_scores[slot];
+                const float p = qsa_expf(sc - running_max) / denom;
+                rp = bf16_to_f32(f32_to_bf16_rne(p));
+            }
+            head_scores[slot] = rp;
+        }
+    }
+}
+
+__device__ __forceinline__ void reduce_16_subwarps_and_store_bf16(
+    float reduce_buf[16][8][32],
+    const float acc[8],
+    uint16_t* __restrict__ out_head_ptr,
+    int subwarp_id,
+    int lane32,
+    bool sync_after
+) {
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        reduce_buf[subwarp_id][k][lane32] = acc[k];
+    }
+    __syncthreads();
+
+    if (subwarp_id == 0) {
+        float res[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float s0 = reduce_buf[0][k][lane32] + reduce_buf[1][k][lane32];
+            float s1 = reduce_buf[2][k][lane32] + reduce_buf[3][k][lane32];
+            float s2 = reduce_buf[4][k][lane32] + reduce_buf[5][k][lane32];
+            float s3 = reduce_buf[6][k][lane32] + reduce_buf[7][k][lane32];
+            float s4 = reduce_buf[8][k][lane32] + reduce_buf[9][k][lane32];
+            float s5 = reduce_buf[10][k][lane32] + reduce_buf[11][k][lane32];
+            float s6 = reduce_buf[12][k][lane32] + reduce_buf[13][k][lane32];
+            float s7 = reduce_buf[14][k][lane32] + reduce_buf[15][k][lane32];
+            res[k] = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+        }
+        reinterpret_cast<uint4*>(out_head_ptr)[lane32] = pack_bf16x8_rne(res);
+    }
+
+    if (sync_after) {
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// Mode 1: scratch_8h (Default, Bitwise Exact to Triton ref.llir)
+//   - Grid: (min(dim_tokens * 2, max_ctas), 1, 1), Block: (512, 1, 1)
+//   - All 8 query heads sharing a kv_head in ONE CTA (8x K reuse, 8x V reuse)
+//   - Persistent CTAs reuse per-CTA scratch slice (8 * 2052 * 4 = 65,664 bytes/CTA)
+//   - Static SMEM: 10,320 bytes (separate phys_tok + softmax tmp buffers, < 16 KB)
+// ============================================================================
+struct Smem8h {
+    int32_t phys_tok[kSlotStride];  //  8,208 bytes
+    float prob[kWarps][kTileK];     //  2,048 bytes (Phase 2 exact even/odd tile_sum)
+    float partial[kWarps][2];       //     64 bytes (Phase 2 even_sum, odd_sum)
+};                                  // Total: 10,320 bytes
+
+__global__ __launch_bounds__(kThreads) void qsa_kernel_scratch_8h(
+    const uint16_t* __restrict__ kv_cache,
+    const int64_t* __restrict__ seq_lens,
+    const int32_t* __restrict__ block_table,
+    int32_t layer_id,
+    int32_t dim_tokens,
+    uint8_t* __restrict__ call_pool_workspace,
+    float* __restrict__ scratch_scores
+) {
+    __shared__ Smem8h smem;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 6; // 0..7
+    const int lane64 = tid & 63;  // 0..63
+    const int half = lane64 >> 5; // 0..1
+    const int r = lane64 & 31;    // 0..31
+
+    // uint32_t indices (2 bf16 elements each) matching Triton ref.llir QK reduction tree
+    const int idx0 = (half << 6) + r;
+    const int idx1 = idx0 + 32;
+
+    uint8_t* workspace = call_pool_workspace + kCallPoolWorkspaceOffsetBytes;
+    const int32_t* topk_base = reinterpret_cast<const int32_t*>(workspace) + kTopkOffsetI32;
+    const uint16_t* q_base =
+        reinterpret_cast<const uint16_t*>(workspace) + kQOBaseOffsetBF16 +
+        static_cast<int64_t>(dim_tokens) * kQCommitStridePerTokenBF16;
+    uint16_t* o_base =
+        reinterpret_cast<uint16_t*>(workspace) + kQOBaseOffsetBF16 +
+        static_cast<int64_t>(dim_tokens) * kOCommitStridePerTokenBF16;
+
+    const int32_t base_pos = static_cast<int32_t>(seq_lens[0]);
+    float* cta_scores =
+        scratch_scores + static_cast<int64_t>(blockIdx.x) * (kGqaGroup * kSlotStride);
+    const int total_work = dim_tokens * kNumKVHeads;
+    const float kNegInf = neg_inf();
+
+    for (int work_id = static_cast<int>(blockIdx.x); work_id < total_work; work_id += static_cast<int>(gridDim.x)) {
+        const int query_row = work_id >> 1;
+        const int kv_head = work_id & 1;
+        const int head_base = kv_head * kGqaGroup;
+        const int32_t query_position = base_pos + query_row;
+        const int64_t layer_kv_base =
+            static_cast<int64_t>(layer_id) * kKvLayerStride +
+            static_cast<int64_t>(kv_head) * kKvHeadStride;
+
+        const int32_t* topk_row = topk_base + static_cast<int64_t>(query_row) * kNumSlots;
+        const uint16_t* q_row_ptr =
+            q_base + static_cast<int64_t>(query_row) * kRowStrideBF16 +
+            static_cast<int64_t>(head_base) * kHeadDim;
+        uint16_t* o_row_ptr =
+            o_base + static_cast<int64_t>(query_row) * kRowStrideBF16 +
+            static_cast<int64_t>(head_base) * kHeadDim;
+
+        // Phase 0a: Load all 8 query heads into registers in exact Triton dim layout (32 FP32 regs)
+        const uint32_t* q_u32 = reinterpret_cast<const uint32_t*>(q_row_ptr);
+        float q0[kGqaGroup], q1[kGqaGroup], q2[kGqaGroup], q3[kGqaGroup];
+        #pragma unroll
+        for (int h = 0; h < kGqaGroup; ++h) {
+            const uint32_t u0 = q_u32[h * (kHeadDim / 2) + idx0];
+            const uint32_t u1 = q_u32[h * (kHeadDim / 2) + idx1];
+            q0[h] = __uint_as_float(u0 << 16);
+            q1[h] = __uint_as_float(u0 & 0xffff0000u);
+            q2[h] = __uint_as_float(u1 << 16);
+            q3[h] = __uint_as_float(u1 & 0xffff0000u);
+        }
+
+        // Phase 0b: Resolve all 2051 slots into SMEM once
+        for (int slot = tid; slot < kNumSlots; slot += kThreads) {
+            const int32_t lt = topk_row[slot];
+            int32_t encoded = -1;
+            if (lt >= 0 && lt <= query_position) {
+                const int32_t lb = lt >> 8;
+                const int32_t bo = lt & 255;
+                const int32_t pb = block_table[lb];
+                if (pb >= 0) {
+                    encoded = (pb << 8) | bo;
+                }
+            }
+            smem.phys_tok[slot] = encoded;
+        }
+        __syncthreads();
+
+        // Phase 1: Compute bit-exact FP32 QK^T once per valid key across all 8 query heads
+        // (1 wave64 per key token, 2-way K load prefetch per warp, wave64-uniform control flow)
+        for (int slot_base = 0; slot_base < kNumSlots; slot_base += (kWarps * 2)) {
+            const int slot0 = slot_base + warp_id;
+            const int slot1 = slot_base + kWarps + warp_id;
+            const int32_t pt0 = (slot0 < kNumSlots) ? smem.phys_tok[slot0] : -1;
+            const int32_t pt1 = (slot1 < kNumSlots) ? smem.phys_tok[slot1] : -1;
+
+            uint32_t ku0_a = 0u, ku1_a = 0u;
+            uint32_t ku0_b = 0u, ku1_b = 0u;
+            if (pt0 >= 0) {
+                const int64_t k_off0 =
+                    static_cast<int64_t>(pt0 >> 8) * kKvBlockStride +
+                    layer_kv_base +
+                    static_cast<int64_t>(pt0 & 255) * kKvTokenStride;
+                const uint32_t* k_ptr0 = reinterpret_cast<const uint32_t*>(kv_cache + k_off0);
+                ku0_a = k_ptr0[idx0];
+                ku1_a = k_ptr0[idx1];
+            }
+            if (pt1 >= 0) {
+                const int64_t k_off1 =
+                    static_cast<int64_t>(pt1 >> 8) * kKvBlockStride +
+                    layer_kv_base +
+                    static_cast<int64_t>(pt1 & 255) * kKvTokenStride;
+                const uint32_t* k_ptr1 = reinterpret_cast<const uint32_t*>(kv_cache + k_off1);
+                ku0_b = k_ptr1[idx0];
+                ku1_b = k_ptr1[idx1];
+            }
+
+            if (slot0 < kNumSlots) {
+                if (pt0 >= 0) {
+                    const float k0 = __uint_as_float(ku0_a << 16);
+                    const float k1 = __uint_as_float(ku0_a & 0xffff0000u);
+                    const float k2 = __uint_as_float(ku1_a << 16);
+                    const float k3 = __uint_as_float(ku1_a & 0xffff0000u);
+                    #pragma unroll
+                    for (int h = 0; h < kGqaGroup; ++h) {
+                        const float dot = wave64_dot_triton_order(
+                            q0[h], q1[h], q2[h], q3[h], k0, k1, k2, k3
+                        );
+                        if (lane64 == 0) {
+                            cta_scores[h * kSlotStride + slot0] = dot * kScale;
+                        }
+                    }
+                } else if (lane64 == 0) {
+                    #pragma unroll
+                    for (int h = 0; h < kGqaGroup; ++h) {
+                        cta_scores[h * kSlotStride + slot0] = kNegInf;
+                    }
+                }
+            }
+
+            if (slot1 < kNumSlots) {
+                if (pt1 >= 0) {
+                    const float k0 = __uint_as_float(ku0_b << 16);
+                    const float k1 = __uint_as_float(ku0_b & 0xffff0000u);
+                    const float k2 = __uint_as_float(ku1_b << 16);
+                    const float k3 = __uint_as_float(ku1_b & 0xffff0000u);
+                    #pragma unroll
+                    for (int h = 0; h < kGqaGroup; ++h) {
+                        const float dot = wave64_dot_triton_order(
+                            q0[h], q1[h], q2[h], q3[h], k0, k1, k2, k3
+                        );
+                        if (lane64 == 0) {
+                            cta_scores[h * kSlotStride + slot1] = dot * kScale;
+                        }
+                    }
+                } else if (lane64 == 0) {
+                    #pragma unroll
+                    for (int h = 0; h < kGqaGroup; ++h) {
+                        cta_scores[h * kSlotStride + slot1] = kNegInf;
+                    }
+                }
+            }
+        }
+        __threadfence_block();
+        __syncthreads();
+
+        // Phase 2: All 8 warps compute bit-exact global softmax + BF16 RNE rounding (1 warp per head)
+        wave64_softmax_and_round_bf16_exact(
+            cta_scores + warp_id * kSlotStride,
+            smem.phys_tok,
+            smem.prob[warp_id],
+            smem.partial[warp_id],
+            lane64
+        );
+        __threadfence_block();
+        __syncthreads();
+
+        // Phase 3: Exact Triton ref.llir tile-of-64 even/odd PV accumulation (zero SMEM, zero syncs)
+        //   - Each warp owns 32 contiguous head dims: d = warp_id * 32 + r.
+        //   - Lanes 0..31 (parity 0) sequentially accumulate even slots 0, 2, ..., 62.
+        //   - Lanes 32..63 (parity 1) sequentially accumulate odd slots 1, 3, ..., 63.
+        //   - XOR-32 shuffle combines even_sum + odd_sum -> tile_pv, then acc += tile_pv.
+        const int parity = half;
+        const int d = (warp_id << 5) + r;
+
+        float acc[kGqaGroup];
+        #pragma unroll
+        for (int h = 0; h < kGqaGroup; ++h) {
+            acc[h] = 0.0f;
+        }
+
+        for (int tile = 0; tile < kNumTiles; ++tile) {
+            const int tile_start = tile * kTileK;
+            float half_sum[kGqaGroup];
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                half_sum[h] = 0.0f;
+            }
+
+            for (int j = 0; j < 32; j += 2) {
+                if (tile_start + (j << 1) >= kNumSlots) {
+                    break;
+                }
+                const int slot0 = tile_start + (j << 1) + parity;
+                const int slot1 = slot0 + 2;
+                const int32_t pt0 = (slot0 < kNumSlots) ? smem.phys_tok[slot0] : -1;
+                const int32_t pt1 = (slot1 < kNumSlots) ? smem.phys_tok[slot1] : -1;
+
+                const bool load0 = (pt0 >= 0);
+                const bool load1 = (pt1 >= 0);
+                uint16_t v0_raw = 0u;
+                uint16_t v1_raw = 0u;
+                if (load0) {
+                    const int64_t v_off0 =
+                        static_cast<int64_t>(pt0 >> 8) * kKvBlockStride +
+                        layer_kv_base +
+                        static_cast<int64_t>(pt0 & 255) * kKvTokenStride +
+                        kKvValueOffset;
+                    v0_raw = kv_cache[v_off0 + d];
+                }
+                if (load1) {
+                    const int64_t v_off1 =
+                        static_cast<int64_t>(pt1 >> 8) * kKvBlockStride +
+                        layer_kv_base +
+                        static_cast<int64_t>(pt1 & 255) * kKvTokenStride +
+                        kKvValueOffset;
+                    v1_raw = kv_cache[v_off1 + d];
+                }
+
+                if (load0) {
+                    const float v0 = bf16_to_f32(v0_raw);
+                    #pragma unroll
+                    for (int h = 0; h < kGqaGroup; ++h) {
+                        half_sum[h] = half_sum[h] + (cta_scores[h * kSlotStride + slot0] * v0);
+                    }
+                }
+                if (load1) {
+                    const float v1 = bf16_to_f32(v1_raw);
+                    #pragma unroll
+                    for (int h = 0; h < kGqaGroup; ++h) {
+                        half_sum[h] = half_sum[h] + (cta_scores[h * kSlotStride + slot1] * v1);
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                const float other = __shfl_xor_sync(kShflMask, half_sum[h], 32);
+                if (parity == 0) {
+                    acc[h] = acc[h] + (half_sum[h] + other);
+                }
+            }
+        }
+
+        // Phase 4: Store BF16 RNE outputs directly (no cross-warp reduction needed)
+        if (parity == 0) {
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                o_row_ptr[h * kHeadDim + d] = f32_to_bf16_rne(acc[h]);
+            }
+        }
+        __syncthreads();
+    }
+}
+} // namespace qsa
+
+extern "C" {
+size_t q4_qsa_required_scratch_bytes(int max_ctas) {
+    if (max_ctas <= 0) return 0;
+    return static_cast<size_t>(max_ctas) *
+           static_cast<size_t>(qsa::kGqaGroup) *
+           static_cast<size_t>(qsa::kSlotStride) *
+           sizeof(float);
+}
+
+int q4_qsa_launch_scratch_8h(
+    const void* kv_cache,
+    const int64_t* seq_lens,
+    const int32_t* block_table,
+    int32_t layer_id,
+    int32_t dim_tokens,
+    void* call_pool_workspace,
+    void* scratch_scores,
+    size_t scratch_bytes,
+    int32_t max_ctas,
+    void* stream
+) {
+    if (dim_tokens <= 0) return static_cast<int>(cudaSuccess);
+    if (!kv_cache || !seq_lens || !block_table || !call_pool_workspace || !scratch_scores) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (layer_id < 0 || layer_id >= qsa::kNumLayers) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    const size_t bytes_per_cta =
+        static_cast<size_t>(qsa::kGqaGroup) *
+        static_cast<size_t>(qsa::kSlotStride) *
+        sizeof(float);
+    const size_t avail_ctas = scratch_bytes / bytes_per_cta;
+    if (avail_ctas == 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    int32_t grid_x = dim_tokens * qsa::kNumKVHeads;
+    if (max_ctas > 0 && grid_x > max_ctas) {
+        grid_x = max_ctas;
+    }
+    if (static_cast<size_t>(grid_x) > avail_ctas) {
+        grid_x = static_cast<int32_t>(avail_ctas);
+    }
+
+    dim3 grid(static_cast<unsigned int>(grid_x), 1, 1);
+    dim3 block(static_cast<unsigned int>(qsa::kThreads), 1, 1);
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+
+    qsa::qsa_kernel_scratch_8h<<<grid, block, 0, cu_stream>>>(
+        static_cast<const uint16_t*>(kv_cache),
+        seq_lens,
+        block_table,
+        layer_id,
+        dim_tokens,
+        static_cast<uint8_t*>(call_pool_workspace),
+        static_cast<float*>(scratch_scores)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+} // extern "C"

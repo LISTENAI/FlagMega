@@ -1,0 +1,261 @@
+// Generated from verified FlagMega TIR.
+#include <ftt/ftt.h>
+#include <ftt/arch/spacemit/kernels.h>
+#include <ftt/arch/spacemit/recurrent.h>
+#include <ftt/arch/spacemit/attention.h>
+#include <ftt/runtime.h>
+#include <array>
+#include <deque>
+#include <unordered_map>
+
+using namespace ftt::k3;
+
+namespace {
+struct BoundSlot {
+    Byte *data = nullptr;
+    const Byte *panel = nullptr;
+    Type type = Type::u8;
+    dense::BF16Ime2Panel ime2_desc{};
+
+    Tensor tensor(std::initializer_list<Index> shape, std::initializer_list<Index> stride) const {
+        return Tensor(data, type, shape, stride, panel);
+    }
+};
+
+class BindingCache {
+    struct Sample {
+        std::uint64_t key = shared_pool_request;
+        Byte *value = nullptr;
+    };
+
+    LaunchContext source_{};
+    void *first_arg_ = nullptr;
+    int tokens_ = 0;
+    bool ready_ = false;
+    std::vector<std::uint64_t> arguments_;
+    Sample sample_{};
+    std::unordered_map<std::uint64_t, Byte *> pending_;
+    std::deque<Q8CompactTailRegistration> q8_tails_;
+
+    Byte *resolve(std::uint64_t key) {
+        if (auto it = pending_.find(key); it != pending_.end()) return it->second;
+        auto *value = source_.readonly_at(key);
+        pending_.emplace(key, value);
+        if (sample_.key == shared_pool_request) sample_ = {key, value};
+        return value;
+    }
+
+    void register_q8_tail(const void *ptr, int rows, int blocks) {
+        const auto tail = q8_hc_down_tail_bytes(rows, blocks);
+        if (tail) q8_tails_.emplace_back().attach(ptr, q8_hc_down_panel_bytes + tail, rows, blocks);
+    }
+
+public:
+    bool validate_or_reset(const LaunchContext &source, void *first_arg, int tokens,
+                           std::span<const std::uint64_t> arguments = {}) {
+        // Launch has joined all readers before the caller can reuse the cache.
+        const bool same_source = ready_ && source.user == source_.user && source.resolve == source_.resolve
+            && first_arg == first_arg_ && tokens == tokens_
+            && std::ranges::equal(arguments, arguments_);
+        if (same_source) {
+            if (sample_.key == shared_pool_request || source.readonly_at(sample_.key) == sample_.value)
+                return true;
+            sample_.value = source.readonly_at(sample_.key);
+            pending_.emplace(sample_.key, sample_.value);
+        } else {
+            pending_.clear();
+            sample_ = {};
+        }
+        q8_tails_.clear();
+        ready_ = false;
+        source_ = {source.user, source.resolve, nullptr};
+        first_arg_ = first_arg;
+        tokens_ = tokens;
+        arguments_.assign(arguments.begin(), arguments.end());
+        return false;
+    }
+
+    void finish() {
+        pending_.clear();
+        ready_ = true;
+    }
+
+    void bind_readonly(BoundSlot &slot, std::uint64_t offset, Type type = Type::u8) {
+        slot.data = resolve(offset);
+        slot.panel = nullptr;
+        slot.type = type;
+    }
+
+    void bind_packed(BoundSlot &slot, Byte *ptr, Type type, PackedPanelKind kind, int rows, int cols) {
+        slot.type = type;
+        switch (kind) {
+        case PackedPanelKind::Direct:
+            slot.data = ptr;
+            slot.panel = ptr;
+            return;
+        case PackedPanelKind::Q8Tail:
+            register_q8_tail(ptr, rows, cols / q8_block_bytes);
+            slot.data = ptr;
+            slot.panel = ptr;
+            return;
+        case PackedPanelKind::Bf16Outer:
+            slot.data = ptr;
+            slot.panel = reinterpret_cast<const Byte *>(
+                dense::tag_bf16_outer(reinterpret_cast<const std::uint16_t *>(ptr)));
+            return;
+        case PackedPanelKind::Bf16Ime2: {
+            const auto *hdr = reinterpret_cast<const BF16Ime2BundleHeader *>(ptr);
+            if (hdr->magic != k3_bf16_ime2_bundle_magic)
+                throw std::runtime_error("corrupt BF16Ime2BundleHeader in rdata.bin");
+            auto *canonical = ptr + hdr->canonical_off;
+            const auto *ime2 = reinterpret_cast<const _Float16 *>(ptr + hdr->ime2_off);
+            const auto *q8 = (hdr->flags & 1u) && hdr->q8_off
+                ? reinterpret_cast<const Q8PanelV2 *>(ptr + hdr->q8_off) : nullptr;
+            if (q8 && (hdr->flags & 2u)) register_q8_tail(q8, hdr->n, hdr->k / 32);
+            slot.ime2_desc = {ime2, reinterpret_cast<const std::uint16_t *>(canonical), hdr->output_scale, q8};
+            slot.data = canonical;
+            slot.panel = reinterpret_cast<const Byte *>(dense::tag_bf16_ime2(&slot.ime2_desc));
+            slot.type = Type::bf16;
+            return;
+        }
+        case PackedPanelKind::DenseQ8:
+            slot.data = ptr;
+            slot.panel = reinterpret_cast<const Byte *>(
+                tag_dense_q8_panel(reinterpret_cast<const Q8PanelV2 *>(ptr)));
+            return;
+        case PackedPanelKind::DenseQ8Tail:
+            register_q8_tail(ptr, rows, cols / 32);
+            slot.data = ptr;
+            slot.panel = reinterpret_cast<const Byte *>(
+                tag_dense_q8_panel(reinterpret_cast<const Q8PanelV2 *>(ptr)));
+            return;
+        }
+    }
+
+    void bind_packed_readonly(BoundSlot &slot, std::uint64_t offset, Type type,
+                              PackedPanelKind kind, int rows, int cols) {
+        bind_packed(slot, resolve(offset), type, kind, rows, cols);
+    }
+};
+
+template<class T>
+std::uint64_t argument_bits(T value) {
+    static_assert(sizeof(T) <= sizeof(std::uint64_t));
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(value));
+    return bits;
+}
+
+bool records_operators() {
+    auto *worker = ftt::arch::a100_team();
+    return !worker || worker->id == 0;
+}
+}
+
+{% macro formals(function) -%}
+{% for name in function.arguments %}, [[maybe_unused]] {% if name in function.scalar %}{{ function.scalar[name] | cpptype }}{% else %}Byte *{% endif %} {{ name }}{% endfor %}{% for dimension in function.dimensions.values() %}, [[maybe_unused]] int {{ dimension }}{% endfor %}
+{%- endmacro %}
+{% macro aliases(function) %}
+{% for alias, dimension in function.dimensions.items() %}
+    [[maybe_unused]] const auto {{ alias }} = {{ dimension }};
+{% endfor %}
+{% endmacro %}
+{% macro launch_arguments() -%}
+{% for argument in native_runner.arguments %}{% if argument.runtime_value_kind | default("") == "scalar" %}, *static_cast<{{ argument.dtype | cpptype }} *>(arguments[{{ loop.index0 }}]){% else %}, static_cast<Byte *>(arguments[{{ loop.index0 }}]){% endif %}{% endfor %}{% if native_runtime_dimensions %}, dim_tokens{% endif %}
+{%- endmacro %}
+{% for function in device_functions %}
+{% set local_count = function.binding_slots | default([]) | length %}
+{% set children = function.statements | selectattr("nested") | list %}
+[[maybe_unused]] static constexpr std::size_t binding_count_{{ function.name }} =
+    {{ local_count }}{% for child in children %} + binding_count_{{ child.callee }}{% endfor %};
+[[maybe_unused]] static constexpr bool a100_safe_{{ function.name }} = {{ function.team_safe | default("false") }};
+
+static void bind_{{ function.name }}([[maybe_unused]] LaunchContext &context,
+                                     [[maybe_unused]] BindingCache &cache, [[maybe_unused]] BoundSlot *slots{{ formals(function) }}) {
+{{ aliases(function) }}
+{% for statement in function.binding_slots | default([]) %}
+    {{ statement | replace("SLOT_REF", "slots[" ~ loop.index0 ~ "]") }};
+{% endfor %}
+{% set frame = namespace(offset=local_count | string) %}
+{% for child in children %}
+    if constexpr (binding_count_{{ child.callee }} != 0)
+        bind_{{ child.callee }}(context, cache, slots + ({{ frame.offset }}){% for value in child["values"] %}, {{ value }}{% endfor %}{% for dimension in function.dimensions.values() %}, {{ dimension }}{% endfor %});
+{% set frame.offset = frame.offset ~ " + binding_count_" ~ child.callee %}
+{% endfor %}
+}
+
+[[gnu::noinline]] static void run_{{ function.name }}(LaunchContext &context, [[maybe_unused]] const BoundSlot *slots{{ formals(function) }}) {
+{{ aliases(function) }}
+{% set frame = namespace(offset=local_count | string) %}
+{% for statement in function.statements %}
+{% if statement.nested %}
+    run_{{ statement.callee }}(context, slots + ({{ frame.offset }}){% for value in statement["values"] %}, {{ value }}{% endfor %}{% for dimension in function.dimensions.values() %}, {{ dimension }}{% endfor %});
+{% set frame.offset = frame.offset ~ " + binding_count_" ~ statement.callee %}
+{% elif statement.empty_count | default(0) %}
+    if (records_operators()) {
+        if (context.spans) {
+            for (int i = 0; i < {{ statement.empty_count }}; ++i) {
+                OperatorTimer timer(context);
+            }
+        } else {
+            context.ordinal += {{ statement.empty_count }};
+        }
+    }
+{% else %}
+    {
+        const auto invoke = [&] { {{ statement.kernel }}({{ statement["values"] | join(", ") }}); };
+        if (records_operators()) {
+            OperatorTimer timer(context);
+            invoke();
+        } else {
+            invoke();
+        }
+    }
+{% endif %}
+{% endfor %}
+}
+
+{% endfor %}
+extern "C" int flagmega_k3_launch(void **arguments, LaunchContext *context, int dim_tokens) {
+    try {
+        context->ordinal = 0;
+        auto *pool = context->resolve ? context->readonly_at(shared_pool_request) : nullptr;
+        ftt::arch::ThreadPoolScope dispatch(reinterpret_cast<ftt::arch::ThreadPool *>(pool));
+        constexpr auto slot_count = binding_count_{{ entry_function }};
+        thread_local std::array<BoundSlot, slot_count ? slot_count : 1> slots;
+        if constexpr (slot_count != 0) {
+            thread_local BindingCache cache;
+{% set dynamic_bindings = device_functions | selectattr("dynamic_bindings", "defined") | selectattr("dynamic_bindings") | list %}
+            const std::array<std::uint64_t, {{ native_runner.arguments | length }}> keys{
+{% for argument in native_runner.arguments %}
+{% if argument.runtime_value_kind | default("") == "scalar" %}
+                {{ "argument_bits(*static_cast<" ~ (argument.dtype | cpptype) ~ " *>(arguments[" ~ loop.index0 ~ "]))" if dynamic_bindings else "0" }},
+{% else %}
+                reinterpret_cast<std::uintptr_t>(arguments[{{ loop.index0 }}]),
+{% endif %}
+{% endfor %}
+            };
+            if (!cache.validate_or_reset(*context, {{ "arguments[0]" if native_runner.arguments else "nullptr" }}, dim_tokens, keys)) {
+                bind_{{ entry_function }}(*context, cache, slots.data(){{ launch_arguments() }});
+                cache.finish();
+            }
+        }
+        const auto run = [&] { run_{{ entry_function }}(*context, slots.data(){{ launch_arguments() }}); };
+#if defined(FTT_SPACEMIT_SPERT)
+        if constexpr (a100_safe_{{ entry_function }}) {
+            if (dim_tokens == 1 && ftt::arch::a100_team_enabled()
+                && ftt::arch::run_in_a100_team(ftt::arch::a100_stream(), run)) return 0;
+        }
+#endif
+        run();
+        return 0;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "SpacemiT K3 operator %zu: %s\n", context->ordinal, error.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "SpacemiT K3 operator %zu: unknown exception\n", context->ordinal);
+        return 1;
+    }
+}
+extern "C" int flagmega_argument_count() { return {{ native_runner.arguments | length }}; }
+extern "C" int flagmega_abi_version() { return 1; }

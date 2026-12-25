@@ -1,0 +1,81 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen4-35b-a3b-spacemit-k3-q4_k_m",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "family": "qwen4",
+    "task": "llm-prefill-decode",
+    "checkpoint": "Qwen4-35B-A3B-Q4_K_M"
+  },
+  "hardware": {
+    "vendor": "SpacemiT",
+    "device": "SpacemiT K3 (8x X100 + 8x A100 IME2/TCM, 31.3 GiB LPDDR5 + NVMe SSD)",
+    "target": "spacemit-k3",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "Q4_K_M",
+    "format": "GGUF"
+  },
+  "backend": "cpp-ftt",
+  "performance": {
+    "metric": "Median tg128 decode throughput (co-measured with pp512 prefill, no MTP)",
+    "value": "8.5094",
+    "unit": "tokens/s",
+    "boundary": "Warm batch-1 greedy `pp512 / tg128` (no MTP) on idle `baai-k3` with NVMe SSD staging enabled, excluding model load, compilation, and 1 warmup run (`>= 3` measured runs).",
+    "flagtree_ref": null,
+    "workload": "pp512 / tg128 (3 warm runs, no MTP)",
+    "baseline": {
+      "name": "llama.cpp + ggml-flagos@fb09cbc (sota_e2e-8fed19)",
+      "value": "6.9037",
+      "speedup": "+23.26%"
+    },
+    "additional_baselines": [
+      {
+        "name": "FlagMega Previous Published S2 Winner (g003-candidate; pp512: 80.53 -> 80.01 tok/s)",
+        "value": "6.9804",
+        "speedup": "+21.90%"
+      },
+      {
+        "name": "llama.cpp + ggml-flagos-qwen4 (pp512: 71.13 -> 80.01 tok/s, +12.5%)",
+        "value": "6.7351",
+        "speedup": "+26.34%"
+      },
+      {
+        "name": "spacemit-com/llama.cpp@a6d4a24 SPACEMIT0 (pp512: 33.39 -> 80.01 tok/s, 2.40x)",
+        "value": "6.4664",
+        "speedup": "+31.59%"
+      },
+      {
+        "name": "FlagMega S0 Native Baseline (baseline-156681; pp512: 1.006 -> 80.01 tok/s, 79.5x)",
+        "value": "0.898",
+        "speedup": "9.47x"
+      }
+    ]
+  },
+  "commands": {
+    "setup": "export PATH=\"$PWD/.venv/bin:$PATH\"\nWORK_DIR=\"examples/04-qwen4-35b-a3b/spacemit-k3-q4_k_m\"\nOUT_DIR=\"$WORK_DIR/.local/repro-artifact\"",
+    "compile": "python \"$WORK_DIR/compile.py\" --checkpoint \"/mnt/nvme/models/ggml-org-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf\" --output \"$OUT_DIR\"",
+    "run": "python \"$WORK_DIR/benchmark/benchmark.py\" \\\n  --artifact \"$OUT_DIR\" \\\n  --runs 3 --warmup 1 \\\n  --output \"$WORK_DIR/.local/repro-bench\""
+  },
+  "figures": [
+    "figures/comparison-prefill.svg",
+    "figures/comparison-decode.svg",
+    "figures/history.svg",
+    "figures/operator-latency.svg",
+    "figures/graph-trace.svg",
+    "figures/kernel-k3_q8_0_linear.svg",
+    "figures/kernel-swimlane-k3_q8_0_linear.svg",
+    "figures/kernel-k3_q4k_moe.svg",
+    "figures/kernel-swimlane-k3_q4k_moe.svg",
+    "figures/kernel-swimlane-k3_gdn_qsa_seq.svg"
+  ],
+  "published_artifact": "artifacts/published.json",
+  "flagrelease": {
+    "release_id": "qwen4-35b-a3b-spacemit-k3-q4_k_m",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

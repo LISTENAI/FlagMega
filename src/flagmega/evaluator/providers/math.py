@@ -253,6 +253,18 @@ def evaluate_q6_k_q8_1_prepare(cls, node, arguments, context):
     return torch.cat((codes, scales), dim=-1)
 
 
+def evaluate_scale(cls, node, arguments, context):
+    value = cls.value.read(arguments)
+    return (value.float() * float(node.attrs["scale"])).to(value.dtype)
+
+
+def evaluate_signed_root_sigmoid(cls, node, arguments, context):
+    value = cls.value.read(arguments)
+    wide = value.float()
+    signed_root = wide.sign() * wide.abs().clamp_min(1e-6).sqrt()
+    return signed_root.sigmoid().to(value.dtype)
+
+
 HANDLERS = {
     "math.add": evaluate_add,
     "math.block_scaled_matmul": evaluate_block_scaled_mat_mul,
@@ -263,7 +275,9 @@ HANDLERS = {
     "math.packed_block_scaled_matmul": evaluate_packed_block_scaled_mat_mul,
     "math.packed_dense_matmul": evaluate_packed_dense_mat_mul,
     "math.reduce_sum": evaluate_reduce_sum,
+    "math.scale": evaluate_scale,
     "math.sigmoid": evaluate_sigmoid,
+    "math.signed_root_sigmoid": evaluate_signed_root_sigmoid,
     "math.vectorized_binary": evaluate_vectorized_binary,
     "math.vectorized_matmul": evaluate_vectorized_mat_mul,
     "math.vectorized_unary": evaluate_vectorized_unary,

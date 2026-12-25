@@ -1,0 +1,38 @@
+// flagmega-kernel: ple_gated_norm/decode platform=generic
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "ple_gated_norm" and call.variant == "decode" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    __shared__ float ftt_ple_partial[{{ warps }}];
+    const ftt::dim_t group = ftt::arch::block_id();
+    if (group >= {{ call.tasks }}LL) return;
+    auto *const ftt_gate = {{ call.gate | cppexpr }};
+    auto *const ftt_value = {{ call.value | cppexpr }};
+    auto *const ftt_scale = {{ call.conv_scale | cppexpr }};
+    auto *const ftt_gated = {{ call.result_0 | cppexpr }};
+    auto *const ftt_normed = {{ call.result_1 | cppexpr }};
+    const ftt::dim_t batch = group / {{ call.groups }}LL;
+    const ftt::dim_t scale_group = group{{ " % " ~ call.groups ~ "LL" if call.conv_scale_broadcast }};
+    const float gate = ftt::to_float(ftt_gate[group]);
+    float sum = 0.0f;
+{{ entry.strided_loop("d", call.width) }} {
+        const float gated = gate * ftt::to_float(ftt_value[batch * {{ call.width }}LL + d]);
+        sum += gated * gated;
+    }
+    sum = ftt::arch::warp_reduce_sum(sum);
+    if (ftt_thread % {{ warp_size }}LL == 0) ftt_ple_partial[ftt_thread / {{ warp_size }}LL] = sum;
+    ftt::arch::cta_sync();
+    sum = 0.0f;
+    for (int warp = 0; warp < {{ warps }}; ++warp) sum += ftt_ple_partial[warp];
+    const float inverse = ftt::rsqrt(sum / {{ call.width }}.0f + {{ call.epsilon | cppfloat }});
+{{ entry.strided_loop("d", call.width) }} {
+        const float gated = gate * ftt::to_float(ftt_value[batch * {{ call.width }}LL + d]);
+        ftt_gated[group * {{ call.width }}LL + d] = ftt::store_as(ftt_gated, gated);
+        ftt_normed[group * {{ call.width }}LL + d] = ftt::store_as(ftt_normed,
+            (gated * inverse) * ftt::to_float(ftt_scale[scale_group * {{ call.width }}LL + d]));
+    }
+}
+{% endif %}
+{% endfor %}

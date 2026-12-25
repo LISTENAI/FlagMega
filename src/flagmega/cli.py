@@ -13,6 +13,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from flagmega.abi.native.cpu_policy import CPU_EXECUTION_POLICY, CPU_WORKER_EXECUTION_POLICY
 from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
 from flagmega.abi.programs.schedule import describe_function_schedule
 from flagmega.artifacts import load_artifact, write_artifact, write_multi_bucket_artifact
@@ -49,6 +50,7 @@ from flagmega.runtime import load as load_runtime
 from flagmega.selection import emit_plan, load_plan, override_plan
 from flagmega.stages import stage_names
 from flagmega.targets import get_target, target_names
+from flagmega.weight_quantization import WEIGHT_QUANTIZATIONS
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -133,6 +135,18 @@ def _parser() -> argparse.ArgumentParser:
     compile_command.add_argument("--emit-executable", action="store_true")
     _codegen_option(compile_command, default_backend=None)
     compile_command.add_argument(
+        "--execution-policy", choices=(CPU_EXECUTION_POLICY, CPU_WORKER_EXECUTION_POLICY),
+        help="cpu-aarch64 execution policy: emulated-grid/v1 (test oracle) or cpu-worker/v1 (OpenMP team)",
+    )
+    compile_command.add_argument(
+        "--worker-count", type=int,
+        help="cpu-worker/v1 team size (1..1024); omitted defaults to one worker per host core",
+    )
+    compile_command.add_argument(
+        "--weight-quantization", choices=WEIGHT_QUANTIZATIONS,
+        help="cpu-aarch64 weight storage: bf16 (default) or int8 (requires cpu-worker/v1 and the C++ backend)",
+    )
+    compile_command.add_argument(
         "--checkpoint-integrity-report",
         help="Completed local checkpoint SHA-256 audit to reuse for unchanged source files",
     )
@@ -148,6 +162,11 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--output", required=True)
         command.add_argument("--stop-after")
         command.add_argument("--checkpoint", help="Checkpoint root used to materialize executable rdata")
+        command.add_argument(
+            "--in-place-gguf",
+            action="store_true",
+            help="Open GGUF checkpoints with the in-place source-referenced loader used by ggml/Hexagon builds",
+        )
         emission = command.add_mutually_exclusive_group()
         emission.add_argument("--emit-executable", action="store_true")
         emission.add_argument(
@@ -231,11 +250,17 @@ def _parser() -> argparse.ArgumentParser:
 
     artifact_export_serve = artifact_subparsers.add_parser(
         "export-serve",
-        help="Export a minimal serve-only binary artifact (flagmega.serve-artifact/v1) with dense rdata and cubins",
+        help="Export a minimal serve-only binary artifact (dense cubins or unpacked Hexagon ggml runtime bundle)",
     )
-    artifact_export_serve.add_argument("path", help="Source executable artifact directory")
+    artifact_export_serve.add_argument(
+        "path", help="Source executable artifact directory or unpacked Hexagon runtime directory (with release.json)",
+    )
     artifact_export_serve.add_argument("--output", required=True, help="Output directory for minimal serve artifact")
     artifact_export_serve.add_argument("--device", default="cuda:0", help="Target accelerator device (default: cuda:0)")
+    artifact_export_serve.add_argument(
+        "--prefill-artifact", action="append", default=[],
+        help="Optional fixed-token C++ prefill chunk artifact directory with shared leading weights (repeatable)",
+    )
     artifact_export_serve.add_argument(
         "--precompile-cubins", action="store_true",
         help="Capture direct-launch cubins on --device before exporting if not already present",
@@ -244,7 +269,40 @@ def _parser() -> argparse.ArgumentParser:
         "--fast-load", action="store_true",
         help="Skip redundant integrity re-hashing on an already-verified local source artifact",
     )
+    artifact_export_serve.add_argument(
+        "--hardware", default=None,
+        help="Hexagon bundle hardware SKU (default for unpacked Hexagon bundles: qualcomm-x2-elite-extreme)",
+    )
+    artifact_export_serve.add_argument(
+        "--quantization", default=None,
+        help="Hexagon bundle quantization label (default: release.json quantization, else q4_k_m)",
+    )
+    artifact_export_serve.add_argument(
+        "--gguf", default=None, help="Hexagon bundle GGUF model file under assets/model/",
+    )
+    artifact_export_serve.add_argument(
+        "--gguf-sha256", default=None, help="Expected SHA-256 of --gguf verified against the bundled file",
+    )
+    artifact_export_serve.add_argument("--model-family", default=None, help="Hexagon bundle model family label")
+    artifact_export_serve.add_argument("--parameter-size", default=None, help="Hexagon bundle parameter size label")
+    artifact_export_serve.add_argument(
+        "--hardlink-gguf", action=argparse.BooleanOptionalAction, default=True,
+        help="Hardlink --gguf instead of copying when on the same filesystem (default: true)",
+    )
     _json_option(artifact_export_serve)
+
+    artifact_build_hex = artifact_subparsers.add_parser(
+        "build-hexagon",
+        help="Compile a GGUF model recipe into one Hexagon program library and ggml-flagos part manifests",
+    )
+    artifact_build_hex.add_argument("--model", required=True, help="Path to a Hexagon model recipe JSON file")
+    artifact_build_hex.add_argument("--target", required=True, help="Hexagon target (hexagon-v73 or hexagon-v81)")
+    artifact_build_hex.add_argument("--gguf", required=True, help="Source GGUF model file")
+    artifact_build_hex.add_argument("--out", required=True, help="Output directory for library and part manifests")
+    artifact_build_hex.add_argument("--context", type=int, help="KV capacity in tokens (multiple of 256)")
+    artifact_build_hex.add_argument("--force", action="store_true", help="Re-render every program")
+    artifact_build_hex.add_argument("--keep-weights", action="store_true", help="Keep per-part rdata.bin files")
+    _json_option(artifact_build_hex)
 
     artifact_publish = artifact_subparsers.add_parser(
         "publish",
@@ -277,6 +335,10 @@ def _parser() -> argparse.ArgumentParser:
     artifact_publish.add_argument("--workers", type=int, default=8, help="Concurrent upload workers (default: 8)")
     artifact_publish.add_argument(
         "--device", default="cuda:0", help="Accelerator device for precompiling cubins if needed (default: cuda:0)",
+    )
+    artifact_publish.add_argument(
+        "--prefill-artifact", action="append", default=[],
+        help="Optional fixed-token C++ prefill chunk artifact directory with shared leading weights (repeatable)",
     )
     artifact_publish.add_argument(
         "--dry-run", action="store_true", help="Export and verify locally without uploading to the Hub",
@@ -345,7 +407,16 @@ def _import_options(parser: argparse.ArgumentParser) -> None:
     buckets.add_argument("--no-shape-bucket", action="store_true", help="Compile the full bounded dynamic interval")
     parser.add_argument("--max-num-seqs", type=int, help="Maximum active sequences and selected logits rows")
     parser.add_argument("--max-batched-tokens", type=int, help="Upper bound on the total input tokens in one call")
+    parser.add_argument("--fixed-tokens", type=int, help="Fixed tokens per call for static decode/verify/prefill")
+    parser.add_argument("--context-tokens", type=int, help="KV cache capacity in tokens for model import")
+    parser.add_argument("--qsa-query-block", type=int,
+                        help="Opt-in QSA query block size for shared sparse-attention selection")
     parser.add_argument("--entry", help="Select a named function from the imported module")
+    parser.add_argument(
+        "--in-place-gguf",
+        action="store_true",
+        help="Open GGUF checkpoints with the in-place source-referenced loader used by ggml/Hexagon builds",
+    )
 
 
 def _bucket_options(parser: argparse.ArgumentParser) -> None:
@@ -413,6 +484,9 @@ def _options(args: argparse.Namespace, module: IRModule | None = None) -> Compil
             getattr(args, "shape_bucket_segment", None) if module is None else _bucket_index(args, module)
         ),
         require_adapter_free=args.require_adapter_free,
+        execution_policy=getattr(args, "execution_policy", None),
+        worker_count=getattr(args, "worker_count", None),
+        weight_quantization=getattr(args, "weight_quantization", None),
     )
 
 
@@ -577,7 +651,20 @@ def _import_from_args(args: argparse.Namespace) -> IRModule:
                    max_num_seqs=args.max_num_seqs, max_batched_tokens=args.max_batched_tokens,
                    enable_shape_bucket=not args.no_shape_bucket, entry=args.entry,
                    **_read_import_buckets(args.buckets))
+    if args.fixed_tokens is not None:
+        options["num_tokens"] = args.fixed_tokens
+    if args.context_tokens is not None:
+        options["context_tokens"] = args.context_tokens
+    if args.qsa_query_block is not None:
+        options["qsa_query_block"] = args.qsa_query_block
+    if getattr(args, "in_place_gguf", False):
+        options["in_place_gguf"] = True
     if args.full_model:
+        target = getattr(args, "target", None)
+        if target is not None and getattr(get_target(target), "codegen_platform", "nvidia") not in {
+            "nvidia", "amd", "iluvatar",
+        }:
+            options["cuda_graph_decode"] = False
         return import_model(args.model, **options)
     return import_model_layer(args.model, layer=args.layer, **options)
 
@@ -636,8 +723,12 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
     source = _import_from_args(args) if from_model else load_module(args.input)
     if args.command == "compile" and not from_model:
         source = select_entry(source, args.entry)
-        if args.max_batched_tokens is not None or args.max_num_seqs is not None or args.buckets is not None:
-            raise IRSchemaError("Set token bounds and bucket ranges when importing the checkpoint.")
+        if any(value is not None for value in (
+            args.max_batched_tokens, args.max_num_seqs, args.buckets,
+            args.fixed_tokens, args.context_tokens, args.qsa_query_block,
+        )):
+            raise IRSchemaError("Set token bounds, bucket ranges, KV context, and QSA query blocks "
+                                "when importing the checkpoint.")
         if args.no_shape_bucket:
             declaration = shape_bucket_declaration(source)
             if BINDING_KEY in source.metadata:
@@ -651,6 +742,7 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
             and args.numerical_profile != source.metadata.get("numerical_contract", "nncase")):
         raise IRSchemaError("--numerical-profile does not match the saved IR; select the contract at import.")
     declaration = shape_bucket_declaration(source)
+    checkpoint_path = args.model if from_model else getattr(args, "checkpoint", None)
     fan_out = (args.emit_executable and args.stop_after is None and declaration is not None
                and declaration["enable"] and declaration["schema"] == DECLARATION_SCHEMA_V2
                and len(declaration["buckets"]) > 1 and "bucket" not in declaration
@@ -660,15 +752,22 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
         observer = capture.record if capture is not None else None
         multi = None
         if fan_out:
-            multi = compiler.compile_buckets(source, on_boundary=observer)
+            multi = compiler.compile_buckets(source, stop_after=args.stop_after, on_boundary=observer)
             result = multi.anchor.result
         else:
             result = compiler.compile(source, stop_after=args.stop_after, on_boundary=observer)
         if capture is not None:
             capture.check_requested()
-        checkpoint_path = (args.model if args.command == "compile" and args.model is not None else getattr(
-            args, "checkpoint", None))
-        checkpoint = None if checkpoint_path is None else checkpoint_from_path(checkpoint_path)
+        in_place_gguf = bool(getattr(args, "in_place_gguf", False))
+        checkpoint = (
+            None
+            if checkpoint_path is None
+            else (
+                checkpoint_from_path(checkpoint_path, in_place_gguf=True)
+                if in_place_gguf
+                else checkpoint_from_path(checkpoint_path)
+            )
+        )
         integrity_report = getattr(args, "checkpoint_integrity_report", None)
         if integrity_report is not None:
             attach_report = getattr(checkpoint, "attach_integrity_report", None)
@@ -677,7 +776,8 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
             attach_report(integrity_report)
         # An early stop writes an editable IR artifact. Keep the original
         # checkpoint available to resume, when readonly buffers exist.
-        if args.stop_after is not None and not args.emit_executable and result.module.stage != "bufferized_tir":
+        if (args.stop_after is not None and not args.emit_executable
+                and getattr(result.module, "stage", None) != "bufferized_tir"):
             checkpoint = None
         rdata_cache_dir = _rdata_cache_dir(args, checkpoint)
         if multi is not None:
@@ -723,8 +823,17 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
 def _handle_artifact_verify(args: argparse.Namespace) -> dict[str, Any]:
     from flagmega.artifacts.reader import read_artifact_manifest
     from flagmega.hosting.compiler_host import default_compiler_host
+    from flagmega.serving.hexagon_ggml import is_hexagon_ggml_manifest, verify_hexagon_ggml_artifact
 
     descriptor = read_artifact_manifest(Path(args.path).resolve())
+    if is_hexagon_ggml_manifest(descriptor):
+        manifest = verify_hexagon_ggml_artifact(args.path, verify_payloads=True)
+        return _ok(
+            "artifact.verify",
+            input_semantic_hash=manifest.get("artifact_semantic_hash"),
+            artifact=manifest,
+            module=None,
+        )
     backend = None
     if descriptor.get("flagmega_artifact_version") in (2, 3) and descriptor.get("status") == "executable":
         registry = default_compiler_host().codegen_backends
@@ -844,17 +953,78 @@ def _handle_artifact_precompile_cubins(args: argparse.Namespace) -> dict[str, An
 
 
 def _handle_artifact_export_serve(args: argparse.Namespace) -> dict[str, Any]:
+    from flagmega.artifacts.reader import read_artifact_manifest
     from flagmega.serving.publish import precompile_artifact_cubins
-    from flagmega.serving.serve_export import export_serve_artifact
+    from flagmega.serving.serve_export import export_serve_artifact, is_unpacked_hexagon_runtime_bundle
 
     src = Path(args.path).expanduser().resolve()
     cubin_manifest = src / "assets" / "cubins" / "manifest.json"
-    if args.precompile_cubins and not cubin_manifest.is_file():
-        precompile_artifact_cubins(src, device=args.device, trust_verified=bool(args.fast_load))
+    if args.precompile_cubins and not is_unpacked_hexagon_runtime_bundle(src) and not cubin_manifest.is_file():
+        src_manifest = read_artifact_manifest(src)
+        if str(src_manifest.get("codegen_backend") or "triton") != "cpp":
+            precompile_artifact_cubins(src, device=args.device, trust_verified=bool(args.fast_load))
+    export_kwargs: dict[str, Any] = {}
+    if args.prefill_artifact:
+        export_kwargs["prefill_artifacts"] = tuple(args.prefill_artifact)
+    for attr, key in (
+        ("hardware", "hardware"),
+        ("quantization", "quantization"),
+        ("gguf", "gguf_path"),
+        ("gguf_sha256", "gguf_sha256"),
+        ("model_family", "model_family"),
+        ("parameter_size", "parameter_size"),
+    ):
+        value = getattr(args, attr, None)
+        if value is not None:
+            export_kwargs[key] = value
+    if not bool(getattr(args, "hardlink_gguf", True)):
+        export_kwargs["hardlink_gguf"] = False
     result = export_serve_artifact(
-        src, args.output, device=args.device, verify=True, trust_verified=bool(args.fast_load),
+        src, args.output, device=args.device, verify=True, trust_verified=bool(args.fast_load), **export_kwargs,
     )
     return _ok("artifact.export-serve", **result.to_dict())
+
+
+def _handle_artifact_build_hexagon(args: argparse.Namespace) -> dict[str, Any]:
+    import contextlib
+    import os
+
+    from flagmega.hosting.hexagon_build import ModelSpec, build
+
+    gguf_path = Path(args.gguf).expanduser().resolve()
+    if not gguf_path.is_file():
+        raise ArtifactError(f"GGUF model file not found: {gguf_path}")
+    model_path = Path(args.model).expanduser().resolve()
+    if not model_path.is_file():
+        raise ArtifactError(f"Hexagon model recipe file not found: {model_path}")
+    prev_require = os.environ.get("FLAGMEGA_HEXAGON_REQUIRE_KERNELS")
+    if prev_require is None:
+        os.environ["FLAGMEGA_HEXAGON_REQUIRE_KERNELS"] = "1"
+    try:
+        spec = ModelSpec.load(model_path)
+        out_dir = Path(args.out).expanduser().resolve()
+        with contextlib.redirect_stdout(sys.stderr):
+            library = build(
+                spec,
+                gguf_path,
+                out_dir,
+                target=args.target,
+                context=args.context,
+                force=bool(args.force),
+                keep_weights=bool(args.keep_weights),
+            )
+    finally:
+        if prev_require is None:
+            os.environ.pop("FLAGMEGA_HEXAGON_REQUIRE_KERNELS", None)
+    return _ok(
+        "artifact.build-hexagon",
+        model=spec.name,
+        target=args.target,
+        context=int(args.context or spec.context),
+        library=str(library),
+        parts_file=str(out_dir / "parts.txt"),
+        subparts=len(spec.parts),
+    )
 
 
 def _handle_artifact_publish(args: argparse.Namespace) -> dict[str, Any]:
@@ -863,26 +1033,28 @@ def _handle_artifact_publish(args: argparse.Namespace) -> dict[str, Any]:
     token = args.token
     if not token and args.token_file:
         token = Path(args.token_file).expanduser().read_text(encoding="utf-8").strip()
-    result = publish_artifact_to_hub(
-        args.path,
-        repo_id=args.repo,
-        hardware=args.hardware,
-        quantization=args.quantization,
-        model_name=args.model_name,
-        branch=args.branch,
-        checkpoint=args.checkpoint,
-        tokenizer_repo=args.tokenizer_repo,
-        min_vram_gb=args.min_vram_gb,
-        flagtree_ref=args.flagtree_ref,
-        private=bool(args.private),
-        endpoint=args.endpoint,
-        token=token,
-        staging_dir=args.staging_dir,
-        num_workers=int(args.workers),
-        verify=True,
-        device=args.device,
-        dry_run=bool(args.dry_run),
-    )
+    publish_kwargs: dict[str, Any] = {
+        "repo_id": args.repo,
+        "hardware": args.hardware,
+        "quantization": args.quantization,
+        "model_name": args.model_name,
+        "branch": args.branch,
+        "checkpoint": args.checkpoint,
+        "tokenizer_repo": args.tokenizer_repo,
+        "min_vram_gb": args.min_vram_gb,
+        "flagtree_ref": args.flagtree_ref,
+        "private": bool(args.private),
+        "endpoint": args.endpoint,
+        "token": token,
+        "staging_dir": args.staging_dir,
+        "num_workers": int(args.workers),
+        "verify": True,
+        "device": args.device,
+        "dry_run": bool(args.dry_run),
+    }
+    if args.prefill_artifact:
+        publish_kwargs["prefill_artifacts"] = tuple(args.prefill_artifact)
+    result = publish_artifact_to_hub(args.path, **publish_kwargs)
     return _ok("artifact.publish", **result.to_dict())
 
 
@@ -949,6 +1121,23 @@ def _run_raw_tir_artifact(runtime, inputs, torch):
                  if argument.get("role") == "result")
 
 
+def _initialize_gcu_device(torch):
+    """Import torch_gcu before ``artifact run`` deserializes inputs to GCU.
+
+    The runtime HAL runs ``prepare_process_environment`` after the artifact is
+    loaded, while the CLI loads its ``--input`` tensors first.  Import the
+    extension here so ``torch.load(map_location="gcu:N")`` has the GCU device
+    registration/serialization hooks, and apply the same int64 default the
+    HAL uses before the import.
+    """
+    from flagmega.runtime.core.device_backend import initialize_gcu_runtime
+
+    try:
+        return initialize_gcu_runtime(torch)
+    except ImportError as error:
+        raise RuntimeContractError("Running a GCU artifact requires torch_gcu.") from error
+
+
 def _artifact_run_device(requested: str, torch) -> str:
     """Resolve the default accelerator device to each torchrun worker's local rank."""
     import os
@@ -961,6 +1150,8 @@ def _artifact_run_device(requested: str, torch) -> str:
             namespace = device_namespace(torch, requested)
         except ImportError as error:
             raise RuntimeContractError("Running an NPU artifact requires torch_npu.") from error
+    elif kind == "gcu":
+        namespace = _initialize_gcu_device(torch)
     elif kind == "cuda":
         namespace = torch.cuda
     else:
@@ -976,6 +1167,10 @@ def _artifact_run_device(requested: str, torch) -> str:
         raise RuntimeContractError(
             f"LOCAL_RANK must be an integer, got {local_rank!r}."
         ) from error
+    if namespace is None:
+        raise RuntimeContractError(
+            f"Running a {kind.upper()} artifact requires torch_{kind}."
+        )
     count = int(namespace.device_count())
     if index < 0 or index >= count:
         raise RuntimeContractError(
@@ -1153,6 +1348,7 @@ _COMMAND_HANDLERS = {
     ('artifact', 'run'): _handle_artifact_run,
     ('artifact', 'precompile-cubins'): _handle_artifact_precompile_cubins,
     ('artifact', 'export-serve'): _handle_artifact_export_serve,
+    ('artifact', 'build-hexagon'): _handle_artifact_build_hexagon,
     ('artifact', 'publish'): _handle_artifact_publish,
 }
 

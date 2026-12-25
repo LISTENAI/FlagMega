@@ -45,7 +45,7 @@ def test_operator_definitions_and_references(graph):
 
 @pytest.mark.parametrize(("name", "architecture"), [
     ("nvidia-sm120", "sm120"), ("nvidia-sm90", "sm90"), ("amd-gfx1100", "gfx1100"),
-    ("ascend-910", "c220"), ("iluvatar-bi-v150", "bi_v150"),
+    ("ascend-910", "c220"), ("iluvatar-bi-v150", "bi_v150"), ("iluvatar-mr100", "mr100"),
 ])
 def test_target_platform_resolution(graph, name, architecture):
     assert name in {item["name"] for item in query_target(graph, ROOT)["targets"]}

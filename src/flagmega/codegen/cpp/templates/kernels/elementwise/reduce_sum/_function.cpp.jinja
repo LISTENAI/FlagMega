@@ -1,0 +1,127 @@
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "reduce_sum" and call.variant == reduce_sum_variant %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.source is not none %}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+{% endif %}
+{% if platform == "amd" and call.variant == "local" and call.source is not none and not call.identity %}
+{% if cpp_task_loop | default(false) and call.capacity <= 32 %}
+    // Dynamic task, short rows: this CTA owns rows [block * tile, (block + 1) * tile); one thread sums one row.
+    const ftt::dim_t ftt_first = ftt::arch::block_id() * {{ native_task_recipe.tile_size }}LL;
+    for (ftt::dim_t _fm_row = ftt_first + ftt_thread;
+         _fm_row < {{ call.rows }}LL && _fm_row < ftt_first + {{ native_task_recipe.tile_size }}LL;
+         _fm_row += ftt_threads) {
+{% set span = 2 ** ((call.capacity - 1).bit_length()) if call.capacity > 1 else 1 %}
+        // Same association as the warp butterfly (warp_reduce_sum) of the one-warp-per-row form:
+        // lane l holds element l (zero past the row), then pairs at strides span/2 .. 1.
+        float ftt_part[{{ span }}];
+        FTT_UNROLL
+        for (ftt::dim_t _fm_offsets = 0; _fm_offsets < {{ span }}LL; ++_fm_offsets)
+            ftt_part[_fm_offsets] = (_fm_offsets < {{ call.capacity }}LL && ({{ call.active | cppexpr }}))
+                ? ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]) : 0.0f;
+        FTT_UNROLL
+        for (int ftt_stride = {{ span // 2 }}; ftt_stride > 0; ftt_stride >>= 1) {
+            FTT_UNROLL
+            for (int ftt_lane = 0; ftt_lane < ftt_stride; ++ftt_lane)
+                ftt_part[ftt_lane] += ftt_part[ftt_lane + ftt_stride];
+        }
+        const float ftt_sum = ftt_part[0];
+        if (({{ call.outer_active | cppexpr }}) && ({{ call.writer_active | cppexpr }}))
+            ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_sum);
+    }
+{% elif cpp_task_loop | default(false) %}
+    // Dynamic task: this CTA owns rows [block * tile, (block + 1) * tile); one warp reduces one row.
+    const ftt::dim_t ftt_lane = ftt_thread % {{ warp_size }}LL;
+    const ftt::dim_t ftt_first = ftt::arch::block_id() * {{ native_task_recipe.tile_size }}LL;
+    for (ftt::dim_t _fm_row = ftt_first + ftt_thread / {{ warp_size }}LL;
+         _fm_row < {{ call.rows }}LL && _fm_row < ftt_first + {{ native_task_recipe.tile_size }}LL;
+         _fm_row += {{ warps }}LL) {
+        float ftt_sum = 0.0f;
+        for (ftt::dim_t _fm_offsets = ftt_lane; _fm_offsets < {{ call.capacity }}LL; _fm_offsets += {{ warp_size }}LL) {
+            if (!({{ call.active | cppexpr }})) continue;
+            ftt_sum += ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+        }
+        ftt_sum = ftt::arch::warp_reduce_sum(ftt_sum);
+        if (ftt_lane == 0 && ({{ call.outer_active | cppexpr }}) && ({{ call.writer_active | cppexpr }}))
+            ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_sum);
+    }
+{% elif call.cpp_shared_gate_reduce is defined %}
+{% set gate = call.cpp_shared_gate_reduce %}
+    // Disjoint CTAs [cta_base .. cta_base + rows - 1] reduce one token's shared-expert gate each
+    // in parallel with staged_routing, reading scaled once instead of once per CTA.
+    const int ftt_row_id = (int)block_index - {{ gate.cta_base }};
+    if (ftt_row_id < 0 || ftt_row_id >= {{ call.rows }}) return;
+    const ftt::dim_t _fm_row = ftt_row_id;
+    float *const ftt_reduce_partial = reinterpret_cast<float *>(_ftt_lds_arena);
+    float ftt_sum = 0.0f;
+{{ entry.strided_loop("_fm_offsets", call.capacity) }} {
+        if (!({{ call.active | cppexpr }})) continue;
+        ftt_sum += ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+    }
+    ftt_sum = ftt::arch::warp_reduce_sum(ftt_sum);
+    ftt::arch::cta_sync();
+    if (ftt_thread % {{ warp_size }}LL == 0)
+        ftt_reduce_partial[ftt_thread / {{ warp_size }}LL] = ftt_sum;
+    ftt::arch::cta_sync();
+    if (ftt_thread == 0) {
+        for (int warp = 1; warp < {{ warps }}; ++warp)
+            ftt_sum += ftt_reduce_partial[warp];
+        reinterpret_cast<float *>(reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ gate.offset }}LL)[(long long)ftt_row_id * {{ gate.stride }}LL] = ftt::sigmoid(ftt_sum);
+    }
+{% else %}
+    __shared__ float ftt_reduce_partial[{{ warps }}];
+    for (ftt::dim_t _fm_row = 0; _fm_row < {{ call.rows }}LL; ++_fm_row) {
+        float ftt_sum = 0.0f;
+{{ entry.strided_loop("_fm_offsets", call.capacity) }} {
+            if (!({{ call.active | cppexpr }})) continue;
+            ftt_sum += ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+        }
+        ftt_sum = ftt::arch::warp_reduce_sum(ftt_sum);
+        if (ftt_thread % {{ warp_size }}LL == 0)
+            ftt_reduce_partial[ftt_thread / {{ warp_size }}LL] = ftt_sum;
+        ftt::arch::cta_sync();
+        if (ftt_thread == 0 && ({{ call.outer_active | cppexpr }}) && ({{ call.writer_active | cppexpr }})) {
+            for (int warp = 1; warp < {{ warps }}; ++warp)
+                ftt_sum += ftt_reduce_partial[warp];
+            ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_sum);
+        }
+        ftt::arch::cta_sync();
+    }
+{% endif %}
+{% else %}
+{{ entry.parallel_loop("_fm_row", call.rows) }} {
+        if (!({{ call.outer_active | cppexpr }}) || !({{ call.writer_active | cppexpr }})) {
+            continue;
+        }
+{% if call.identity %}
+        const ftt::dim_t _fm_offsets = 0;
+        (void)_fm_offsets;
+{% if call.source is not none %}
+        const float ftt_acc = ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+{% else %}
+        const float ftt_acc = ftt::to_float({{ call.scalar_value | cppexpr }});
+{% endif %}
+{% else %}
+        float ftt_acc = 0.0f;
+        for (ftt::dim_t _fm_offsets = 0; _fm_offsets < {{ call.capacity }}LL; ++_fm_offsets) {
+            if (!({{ call.active | cppexpr }})) {
+                continue;
+            }
+{% if call.source is not none %}
+            ftt_acc += ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+{% else %}
+            ftt_acc += ftt::to_float({{ call.scalar_value | cppexpr }});
+{% endif %}
+        }
+{% endif %}
+        ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_acc);
+    }
+{{ entry.parallel_loop_end() }}
+{% endif %}
+}
+{% endif %}
+{% endfor %}

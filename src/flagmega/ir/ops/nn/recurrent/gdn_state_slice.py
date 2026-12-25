@@ -15,7 +15,13 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir.core.memory_effect import MemoryEffect
 from flagmega.ir.core.model import DType, RefType, TensorType, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, ParameterKind, input_parameter, op_definition
-from flagmega.ir.schemas.states.gdn import GDN_STATE_REF_KIND, gdn_state_config_from_type, is_ragged_gdn_type
+from flagmega.ir.schemas.states.gdn import (
+    GDN_ACTIVATION_DTYPES,
+    GDN_STATE_REF_KIND,
+    GDN_UPDATES_REF,
+    gdn_state_config_from_type,
+    is_ragged_gdn_type,
+)
 from flagmega.ir.types import VectorType
 from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
@@ -31,6 +37,12 @@ class GatedDeltaNetStateSlice(OpDefinition):
     @classmethod
     def infer_type(cls, inputs, attrs):
         source = cls.state.type_of(inputs)
+        if source.name == GDN_UPDATES_REF:
+            fields = dict(source.fields)
+            recurrent = fields.get("recurrent")
+            if set(fields) != {"recurrent"} or not isinstance(recurrent, TensorType) or recurrent.rank < 1:
+                raise IRSchemaError("GatedDeltaNetStateSlice updates ref requires a rank>=1 recurrent field.")
+            return RefType(source.name, (("recurrent", tensor_type(recurrent.dtype, (1, *recurrent.shape[1:]))),))
         if source.name != GDN_STATE_REF_KIND:
             raise IRSchemaError("GatedDeltaNetStateSlice requires a configured GDN state reference.")
         if is_ragged_gdn_type(source):
@@ -45,7 +57,7 @@ class GatedDeltaNetStateSlice(OpDefinition):
             raise IRSchemaError("GatedDeltaNetStateSlice requires convolution/recurrent fields.")
         result = []
         for name, rank, dtype in (
-            ("convolution", 3, {DType.BFLOAT16, DType.FLOAT32}),
+            ("convolution", 3, GDN_ACTIVATION_DTYPES),
             ("recurrent", 4, {DType.FLOAT32}),
         ):
             field = fields[name]

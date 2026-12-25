@@ -333,6 +333,7 @@ register_stage(
         lambda module, target: decompose_complex_ops(
             module,
             interleaved_projection=getattr(getattr(target, "machine", None), "forms_interleaved_projection", True),
+            rms_norm_rope=getattr(getattr(target, "machine", None), "supports_rms_norm_rope", True),
         ),
         compatible_input_stages=frozenset(
             {"imported", "canonical", "egraph_candidates", "extracted", "normalization_decomposed"}
@@ -347,8 +348,12 @@ register_stage(Stage(
 
 register_stage(Stage(
     "form-parallel-ple", "dense_routing_formed", "dense_routing_formed",
-    lambda module, target: mark_parallel_ple_domains(
-        form_parallel_ple(module, prefill=getattr(target, "symbolic_prefill", False)),
+    lambda module, target: (
+        mark_parallel_ple_domains(
+            form_parallel_ple(module, prefill=getattr(target, "symbolic_prefill", False)),
+        )
+        if getattr(getattr(target, "machine", None), "forms_parallel_ple", True)
+        else module
     ),
     target_extension=True,
 ))
@@ -465,7 +470,9 @@ register_stage(
         "form-add-norm-stats",
         "attention_decomposed",
         "stats_combined",
-        lambda module, _target: form_add_norm_stats(module),
+        lambda module, target: (
+            form_add_norm_stats(module) if getattr(target, "combines_add_norm_stats", True) else module
+        ),
         compatible_input_stages=frozenset({"stats_threaded"}),
     ))
 
@@ -477,12 +484,22 @@ def _fuse_distributed_tensor_boundaries(module, target):
                         rewrite_constants=False).run(result)
 
 
+def _remove_unused_functions(module: IRModule, target: Target) -> IRModule:
+    result = remove_unused_functions(module)
+    if getattr(target, "entry_parameter_pack_views", False):
+        # Opt-in: the target passes entry tensors contiguously, so a pack of the
+        # innermost axis of an entry parameter is a view, not an adapter.
+        from flagmega.passes.functions.pack_entry_parameter_views import view_entry_parameter_packs
+        result = view_entry_parameter_packs(result)
+    return result
+
+
 register_stage(
     Stage(
         "remove-unused-functions",
         "stats_combined",
         "unused_functions_removed",
-        lambda module, _target: remove_unused_functions(module),
+        _remove_unused_functions,
         adapter_checkpoint="02_AutoPackingPass/After",
     ))
 register_stage(

@@ -8,8 +8,11 @@ from dataclasses import replace
 from math import prod
 
 from flagmega.errors import NumpyMaterializationUnsupported
+from flagmega.ir.core.model import logical_type
+from flagmega.ir.formats.quantized import decode_native_rows
 from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
 from flagmega.ir.ops.math.matmul import matmul_value
+from flagmega.ir.ops.nn.norm.norm_common import repack_default_vector, unpack_default_vector
 from flagmega.ir.ops.nn.residual.gated_residual_inject import _down_attrs, _reduce_routes
 from flagmega.ir.ops.nn.residual.hc_pre import (
     _HC_COUNT,
@@ -225,14 +228,86 @@ def evaluate_hc8_up_collapse(cls, node, arguments, context):
     return collapsed * float(node.attrs["stream_scale"])
 
 
+def evaluate_hc_gate_scale(cls, node, arguments, context):
+    inject = cls.inject.read(arguments)
+    value = cls.value.read(arguments)
+    multiplier = float(node.attrs.get("gate_multiplier", 2.0))
+    sigmoid = context.torch.sigmoid(inject.float()).to(inject.dtype)
+    gate = (sigmoid.float() * multiplier).to(inject.dtype)
+    output = gate.float().unsqueeze(-1) * value.float().unsqueeze(-2)
+    return output.to(value.dtype)
+
+
+def evaluate_hc_up_collapse_rows(cls, node, arguments, context):
+    streams, inverse, affine, head, weight = arguments
+    norm = ((streams.reshape(streams.shape[0], _HC_COUNT, -1) * inverse.unsqueeze(-1)).reshape_as(streams)
+            * (affine.float().reshape(1, -1) + node.attrs["weight_bias"]))
+    matrix = decode_native_rows(weight, node.attrs["weight_encoding"]).half().float()
+    gated = norm * (head.half().float() @ matrix.T).sigmoid()
+    return gated.reshape(norm.shape[0], _HC_COUNT, -1).sum(1) * node.attrs["stream_scale"]
+
+
+def evaluate_hc_inject_norm_rows(cls, node, arguments, context):
+    streams, value, injection, affine = arguments
+    groups = streams.reshape(streams.shape[0], _HC_COUNT, -1)
+    if value is not None:
+        groups = groups + value.unsqueeze(1) * injection.unsqueeze(-1)
+    inverse = (groups.square().sum(-1) / groups.shape[-1] + node.attrs["epsilon"]).rsqrt()
+    norm = ((groups * inverse.unsqueeze(-1)).reshape_as(streams)
+            * (affine.float().reshape(1, -1) + node.attrs["weight_bias"]))
+    return (*(() if value is None else (groups.reshape_as(streams),)), norm.half(), inverse)
+
+
+def evaluate_hc_inject_routed_rows(cls, node, arguments, context):
+    streams, rows, shared, gate, injection = arguments
+    routes = rows.float().reshape(streams.shape[0], -1, rows.shape[1])
+    value = routes[:, 0]
+    for route in range(1, routes.shape[1]):
+        value = value + routes[:, route]
+    value = value + shared * gate
+    return (
+        streams.reshape(streams.shape[0], _HC_COUNT, -1) + value.unsqueeze(1) * injection.unsqueeze(-1)
+    ).reshape_as(streams)
+
+
+def evaluate_query_norm_rope_rows(cls, node, arguments, context):
+    projection, scale, cosine, sine = arguments
+    heads, rotary = node.attrs["heads"], node.attrs["rotary_dim"]
+    value = projection.reshape(projection.shape[0], heads, 2, -1)[:, :, 0]
+    value = value * (value.square().mean(-1, keepdim=True) + node.attrs["epsilon"]).rsqrt() * scale
+    turned, rest = value[..., :rotary], value[..., rotary:]
+    low, high = turned.chunk(2, dim=-1)
+    turned = turned * cosine + context.torch.cat((-high, low), dim=-1) * sine
+    return repack_default_vector(context.torch.cat((turned, rest), dim=-1), logical_type(node.type))
+
+
+def evaluate_gated_attention_rows(cls, node, arguments, context):
+    attention, projection = arguments
+    attention = unpack_default_vector(attention, logical_type(context.module.node_map[node.inputs[0]].type))
+    gate = projection.reshape(attention.shape[0], attention.shape[1], 2, -1)[:, :, 1]
+    return (attention * gate.sigmoid()).flatten(1).half()
+
+
+def evaluate_gate_dot_rows(cls, node, arguments, context):
+    value, weight = arguments
+    return (value * weight.reshape(1, -1)).sum(-1, keepdim=True).sigmoid()
+
+
 HANDLERS = {
     "nn.gated_residual_inject": evaluate_gated_residual_inject,
     "nn.hc_pre_norm": evaluate_hc_pre_norm,
     "nn.hc_pre_down_gate": evaluate_hc_pre_down_gate,
     "nn.hc_pre_collapse": evaluate_hc_pre_collapse,
     "nn.hc8_up_collapse": evaluate_hc8_up_collapse,
+    "nn.hc_gate_scale": evaluate_hc_gate_scale,
     "nn.hc_norm_down_gate": evaluate_hc_norm_down_gate,
     "nn.hc_up_collapse": evaluate_hc_up_collapse,
+    "nn.hc_up_collapse_rows": evaluate_hc_up_collapse_rows,
+    "nn.hc_inject_norm_rows": evaluate_hc_inject_norm_rows,
+    "nn.hc_inject_routed_rows": evaluate_hc_inject_routed_rows,
+    "nn.query_norm_rope_rows": evaluate_query_norm_rope_rows,
+    "nn.gated_attention_rows": evaluate_gated_attention_rows,
+    "nn.gate_dot_rows": evaluate_gate_dot_rows,
     "nn.hyper_inject": evaluate_hyper_inject,
     "nn.mhc_post": evaluate_mhc_post,
     "nn.mhc_pre": evaluate_mhc_pre,

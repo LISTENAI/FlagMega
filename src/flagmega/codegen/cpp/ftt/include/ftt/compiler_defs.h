@@ -9,32 +9,44 @@
 // selects which arch backend the headers specialize against, so kernel code
 // stays arch-neutral and only `arch/<name>/*` changes per target.
 
+#if defined(FTT_ARCH_CPU)
+#if defined(FTT_ARCH_ILUVATAR) || defined(FTT_ARCH_NVIDIA) || defined(__CUDACC__) || defined(__CUDA_ARCH__)
+#error "FTT_ARCH_CPU selects host compilation; it cannot combine with a device arch."
+#endif
+#endif
+
 #if defined(__ILUVATAR__) || defined(FTT_ARCH_ILUVATAR)
 #define FTT_ARCH_ILUVATAR 1
 #endif
 
-#if !defined(FTT_ARCH_ILUVATAR) && (defined(FTT_ARCH_NVIDIA) || defined(__NVCC__))
+#if defined(FTT_ARCH_AMD) || defined(__HIP__)
+#define FTT_ARCH_AMD 1
+#endif
+
+#if !defined(FTT_ARCH_ILUVATAR) && !defined(FTT_ARCH_HEXAGON) && !defined(FTT_ARCH_AMD) \
+    && (defined(FTT_ARCH_NVIDIA) || defined(__NVCC__))
 #define FTT_ARCH_NVIDIA 1
 #endif
 
 // RISC-V 64 host side.  Detected from the compiler's own macros so
 // an SDK build picks it up without extra flags; vector code additionally needs
 // the V extension, which FTT_RVV gates.
-#if !defined(FTT_ARCH_ILUVATAR) && !defined(FTT_ARCH_NVIDIA) && (defined(__riscv) && __riscv_xlen == 64)
+#if !defined(FTT_ARCH_ILUVATAR) && !defined(FTT_ARCH_NVIDIA) && !defined(FTT_ARCH_HEXAGON) && (defined(__riscv) && __riscv_xlen == 64)
 #define FTT_ARCH_RISCV64 1
 #if defined(__riscv_v_intrinsic)
 #define FTT_RVV 1
 #endif
 #endif
 
-#if (defined(FTT_ARCH_ILUVATAR) + defined(FTT_ARCH_NVIDIA) + defined(FTT_ARCH_ESPRESSIF_ESP32P4)) > 1
-#error "Select exactly one FTT architecture."
-
+#if (defined(FTT_ARCH_ILUVATAR) + defined(FTT_ARCH_NVIDIA) + defined(FTT_ARCH_AMD) \
+     + defined(FTT_ARCH_ESPRESSIF_ESP32P4) + defined(FTT_ARCH_HEXAGON) \
+     + (defined(FTT_ARCH_SPACEMIT_K3) || defined(FTT_ARCH_RISCV64))) > 1
+#error "Select at most one FTT architecture."
 #endif
 
 // Device/host function qualifiers.  Iluvatar's COREX toolchain accepts the
 // CUDA-style attributes, so the shapes here match what the vendor clang wants.
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIP__)
 #define FTT_DEVICE __device__
 #define FTT_HOST __host__
 #define FTT_HOST_DEVICE __host__ __device__
@@ -44,6 +56,16 @@
 #define FTT_HOST
 #define FTT_HOST_DEVICE
 #define FTT_GLOBAL extern "C"
+#endif
+
+#if defined(FTT_ARCH_CPU)
+// The generated module source spells CUDA storage qualifiers (__device__,
+// __shared__) unconditionally; a plain host toolchain has no such keywords.
+// A CPU package has no device/global distinction, so they compile away to
+// ordinary static/global storage and every address is coherent.
+#define __device__
+#define __shared__
+#define __constant__
 #endif
 
 // Device-compilation guard.
@@ -56,7 +78,7 @@
 // on the wrong macro is silent: every primitive takes its host stub, so
 // `thread_id()` returns 0 on device and a kernel computes one lane's worth of
 // a correct-looking answer.  Spell the guard only through this macro.
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #define FTT_DEVICE_PASS 1
 #endif
 
@@ -76,7 +98,7 @@
 
 // Loop hints.  Kernel bodies are generated with statically known trip counts
 // wherever the IR knows them, so full unrolling is the common case.
-#if defined(FTT_ARCH_NVIDIA) || defined(FTT_ARCH_ILUVATAR)
+#if defined(FTT_ARCH_NVIDIA) || defined(FTT_ARCH_ILUVATAR) || defined(FTT_ARCH_HEXAGON) || defined(FTT_ARCH_AMD)
 #define FTT_UNROLL _Pragma("unroll")
 #if defined(FTT_ARCH_NVIDIA)
 #define FTT_NO_UNROLL _Pragma("unroll 1")

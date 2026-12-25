@@ -4,6 +4,7 @@
 import pytest
 
 from flagmega import ir as fm
+from flagmega.targets.cpu.aarch64.target import CpuAarch64Target
 from flagmega.targets.ftt.pyftt import (
     PagedAttentionWork,
     paged_attention_split_plan,
@@ -44,6 +45,30 @@ def test_split_plan_ignores_non_block_and_inconsistent_extent_axes():
     )
 
     assert paged_attention_split_plan(placements, GQA_WORK) == (1, 16)
+
+
+def test_cpu_worker_target_uses_single_block_distribution_by_default():
+    target = CpuAarch64Target(
+        execution_policy="cpu-worker/v1", worker_count=4
+    )
+
+    assert target.distribution_policy.placements(None) == (
+        fm.Placement((1, 1), "yx", "bb"),
+    )
+
+
+def test_switching_execution_policy_rebuilds_distribution_and_preserves_customization():
+    emulated = CpuAarch64Target()
+    worker = emulated.with_execution_policy("cpu-worker/v1", worker_count=4)
+
+    assert emulated.distribution_policy.placements(None) == (
+        fm.Placement((1, 1), "yx", "bb"),
+    )
+    assert worker.distribution_policy.placements(None) == (
+        fm.Placement((1, 1), "yx", "bb"),
+    )
+    assert worker.bufferization_policy is emulated.bufferization_policy
+    assert worker.packing_policy is emulated.packing_policy
 
 
 def test_split_plan_requires_the_attention_workload():

@@ -73,6 +73,18 @@ class PreparedKernel:
         if any(value < 0 or value >= len(self._arguments) for value in self._dynamic_indices):
             raise RuntimeContractError("Prepared dynamic argument index is outside the kernel signature.")
 
+    def with_static_arguments(self, replacements):
+        """Bind a second invocation without changing this specialization's launcher or scratch."""
+        arguments = list(self._arguments)
+        for index, value in replacements.items():
+            if index not in self.static_argument_indices:
+                raise RuntimeContractError("Expected a static kernel argument.")
+            arguments[index] = value
+        return PreparedKernel(
+            self.compiled_kernel, arguments, self._dynamic_indices, grid=self.grid,
+            contract=self.contract, allocation_device=self._allocation_device,
+        )
+
     @property
     def dynamic_argument_count(self) -> int:
         return len(self._dynamic_indices)

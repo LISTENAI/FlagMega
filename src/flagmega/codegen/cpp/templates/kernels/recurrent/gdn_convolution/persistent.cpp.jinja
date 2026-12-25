@@ -8,9 +8,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.thread_identity() }}
     auto *const ftt_gdn_qkv = {{ call.qkv | cppexpr }};
     auto *const ftt_gdn_state = {{ call.state | cppexpr }};
+{% set slots = call.token_states | default(()) %}
+{% for slot in slots %}
+    auto *const ftt_token_state_{{ loop.index0 }} = {{ slot | cppexpr }};
+{% endfor %}
     auto *const ftt_gdn_weight = {{ call.weight | cppexpr }};
     auto *const ftt_gdn_result = {{ call.result | cppexpr }};
-{{ entry.strided_loop("local_channels", call.local_capacity) }} {
+{{ entry.parallel_loop("local_channels", call.local_capacity) }} {
         if (!(local_channels < ({{ call.active_channels | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
         const ftt::dim_t channel = {{ call.global_channel | cppexpr }};
         const ftt::dim_t weight_base = {{ call.weight_offset | cppexpr }};
@@ -39,6 +43,14 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if call.history > 0 %}
             ftt_gdn_state[(channel / 8) * {{ call.history * 8 }}LL + {{ (call.history - 1) * 8 }}LL + channel % 8] = ftt::store_as(ftt_gdn_state, current);
 {% endif %}
+{% for slot in slots %}
+            // The state after token {{ loop.index0 }}, for rollback.
+            if (token_index == {{ loop.index0 }})
+                for (ftt::dim_t history_index = 0; history_index < {{ call.history }}LL; ++history_index) {
+                    const ftt::dim_t state_offset = (channel / 8) * {{ call.history * 8 }}LL + history_index * 8 + channel % 8;
+                    ftt_token_state_{{ loop.index0 }}[state_offset] = ftt_gdn_state[state_offset];
+                }
+{% endfor %}
 {% if not call.current_first %}
 {% if call.round_products %}
             accumulator += ftt::to_float(ftt::to_bfloat16(current * current_coefficient));
@@ -52,6 +64,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, ftt::silu(accumulator));
         }
     }
+{{ entry.parallel_loop_end() }}
 }
 {% endif %}
 {% endfor %}

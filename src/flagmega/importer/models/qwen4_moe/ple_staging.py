@@ -1,7 +1,5 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: MIT
 """Read checkpoint-native n-gram rows into the Qwen4 decode input."""
 
 import os
@@ -35,7 +33,13 @@ def _read_ple_table(checkpoint, config, model_prefix, layer):
 def _ple_source_table(checkpoint, config, model_prefix, layer):
     prefix = f"{model_prefix}layers.{layer}.ple.ple_embedding."
     stem = prefix + "ngram_embedding"
-    if checkpoint.config.get("gguf") or quantized_layers(checkpoint).get(stem) != {"quant_algo": "FP8"}:
+    if checkpoint.config.get("gguf"):
+        table = _read_ple_table(checkpoint, config, model_prefix, layer)
+        info = checkpoint.raw_tensor_meta(prefix + "weight")
+        if info.dtype_name == "float8_e4m3fn":
+            return table, ((checkpoint.ple_scale_range(), False),)
+        return table, ()
+    if quantized_layers(checkpoint).get(stem) != {"quant_algo": "FP8"}:
         return _read_ple_table(checkpoint, config, model_prefix, layer), ()
     keys = frozenset(checkpoint.keys)
     width = config.ple_embed_dim // config.ngram_heads
@@ -69,15 +73,16 @@ def _ple_source_table(checkpoint, config, model_prefix, layer):
 
 
 def build_ple_host_staging_metadata(
-    checkpoint, config, model_prefix: str, ple_layer_ids: Sequence[int], *, token_embedding=None,
+    checkpoint, config, model_prefix: str, ple_layer_ids: Sequence[int], *, token_embedding=None, batched=False,
 ) -> dict[str, object]:
     """Describe checkpoint-backed rows in the same order as the decode ABI."""
     tables, scales = zip(*(
         _ple_source_table(checkpoint, config, model_prefix, layer - 1) for layer in ple_layer_ids
     ), strict=True) if ple_layer_ids else ((), ())
     dimensions = {name: int(getattr(config, name)) for name in HOST_STAGING_DIMENSIONS}
+    packed = bool(checkpoint.config.get("gguf") and tables and tables[0].shards[0][0].quant_type) and not any(scales)
     metadata = build_host_staging_metadata(
-        dimensions, tables, packed=bool(checkpoint.config.get("gguf")), embedding_width=config.ple_embed_dim,
+        dimensions, tables, packed=packed, embedding_width=config.ple_embed_dim,
     )
     sources = metadata["sources"]
     indices = {source["path"]: index for index, source in enumerate(sources)}
@@ -89,15 +94,39 @@ def build_ple_host_staging_metadata(
             sources.append({"path": path})
         return {"source": indices[path], "offset": span.offset, "nbytes": span.nbytes}
 
-    for table, table_scales in zip(metadata["tables"], scales, strict=True):
+    for layer, table, table_scales in zip(ple_layer_ids, metadata["tables"], scales, strict=True):
+        if checkpoint.config.get("gguf"):
+            key = f"{model_prefix}layers.{layer - 1}.ple.ple_embedding.weight"
+            encoding = checkpoint.tensor_info(key).quant_type
+            if encoding:
+                table["ggml_type"] = encoding
+            if batched and encoding:
+                table.update(host_dtype="float32", host_shape=[1, config.ple_embed_dim], encoding="gguf")
         if table_scales:
             table["source_dtype"] = "float8_e4m3fn"
+            if checkpoint.config.get("gguf"):
+                table["host_dtype"] = "float32"
+                table["host_shape"] = [1, config.ple_embed_dim]
             for shard, (span, per_row) in zip(table["shards"], table_scales, strict=True):
                 shard["weight_scale"] = {**span_record(span), "per_row": per_row}
     if token_embedding is not None:
         width = config.hidden_size
-        span = tensor_range(checkpoint, token_embedding["key"], "bfloat16", (config.vocab_size, width))
+        key = token_embedding["key"]
+        native = checkpoint.config.get("gguf")
+        extra = {}
+        if native:
+            span = checkpoint.tensor_byte_range(key)
+            info = checkpoint.tensor_info(key)
+            row_bytes = width // 32 * 34
+            if (info.quant_type != "Q8_0" or info.shape != (config.vocab_size, width) or width % 32
+                    or span is None or span.nbytes != config.vocab_size * row_bytes):
+                raise ImporterError("Host GGUF token embedding requires contiguous Q8_0 rows.")
+            extra = {"encoding": "q8_0", "ggml_type": "Q8_0", "block_size": 32,
+                     "row_bytes": row_bytes, "host_dtype": "float32"}
+        else:
+            span = tensor_range(checkpoint, key, "bfloat16", (config.vocab_size, width))
         metadata["token_embedding"] = {
+            **extra,
             **span_record(span), "padding_idx": config.padding_idx, "host_shape": [1, width],
             "rows_parameter_index": 4 + 2 * len(tables),
         }
@@ -135,9 +164,14 @@ class PleHostTable:
         self.row_bytes = table.row_bytes
         spans, ends = zip(*table.shards, strict=True)
         self.ranges, self.shard_ends = list(spans), ends
-        if checkpoint.config.get("gguf"):
+        self.host_dtype = "bfloat16"
+        if checkpoint.config.get("gguf") and self.ranges[0].quant_type and not self.scale_ranges:
             self.host = torch.empty((config.ngram_heads, self.row_bytes), dtype=torch.uint8, pin_memory=pin_memory)
             self._host_bytes = memoryview(self.host.numpy()).cast("B")
+        elif checkpoint.config.get("gguf") and self.scale_ranges:
+            self.host_dtype = "float32"
+            self.host = torch.empty((1, config.ple_embed_dim), dtype=torch.float32, pin_memory=pin_memory)
+            self._host_bytes = memoryview(self.host.view(torch.uint8).numpy()).cast("B")
         else:
             self.host = torch.empty((1, config.ple_embed_dim), dtype=torch.bfloat16, pin_memory=pin_memory)
             self._host_bytes = memoryview(self.host.view(torch.uint8).numpy()).cast("B")
@@ -156,7 +190,7 @@ class PleHostTable:
             payload = self._read(source, local * self.row_bytes, self.row_bytes)
             if self.scale_ranges:
                 scale, per_row = self.scale_ranges[shard]
-                payload = dequantize_row(payload, self._read(scale, local * 4 if per_row else 0, 4), "bfloat16")
+                payload = dequantize_row(payload, self._read(scale, local * 4 if per_row else 0, 4), self.host_dtype)
             self._host_bytes[head * len(payload):(head + 1) * len(payload)] = payload
         return self.host
 

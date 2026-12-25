@@ -1,0 +1,124 @@
+# flagmega-kernel: dsa_paged_attention/bi_v150_decode_phased platform=iluvatar architecture=bi_v150
+{% for call in render_calls %}
+{% if call.family == "dsa_paged_attention" and call.variant == "bi_v150_decode_phased" %}
+@triton.jit(noinline=True)
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.corex_dsa_phase | default("") == "score" %}
+    query_dim = tl.arange(0, {{ call.head_dim }})
+    topk_offsets = tl.arange(0, {{ call.token_tile }})
+    query_position = tl.load({{ call.slot_mapping }}).to(tl.int32)
+    head = tl.program_id(0)
+    query_offset = (
+        head * {{ call.query_head_stride }}
+        + (query_dim // {{ call.query_dim_stride }}) * {{ call.query_dim_stride }}
+        + query_dim % {{ call.query_dim_stride }}
+    )
+    query_value = tl.load({{ call.query }} + query_offset).to(tl.float32)
+    kv_head = head // {{ call.heads_per_kv }}
+    layer_offset = (tl.full((), 0, tl.int64) + ({{ call.layer_id }})) * {{ call.cache_strides[1] }}
+    kv_head_offset = kv_head.to(tl.int64) * {{ call.cache_strides[4] }}
+    invalid_slot = tl.full((), -1, tl.int64)
+    running_max = -float("inf")
+    running_sum = 0.0
+    for token_start in tl.range(0, {{ call.topk_width }}, {{ call.token_tile }}):
+        token_slot = token_start + topk_offsets
+        in_bounds = token_slot < {{ call.topk_width }}
+        logical_token = tl.load(
+            {{ call.topk }} + token_slot * {{ call.topk_stride }},
+            mask=in_bounds,
+            other=-1,
+        ).to(tl.int32)
+        valid_token = in_bounds & (logical_token >= 0) & (logical_token <= query_position)
+        logical_block = logical_token // {{ call.block_size }}
+        block_offset = logical_token % {{ call.block_size }}
+        physical_block = tl.load({{ call.block_table }} + logical_block, mask=valid_token, other=0).to(tl.int64)
+        slot_base = (
+            physical_block * {{ call.cache_strides[0] }}
+            + layer_offset
+            + block_offset.to(tl.int64) * {{ call.cache_strides[3] }}
+        )
+        if head == 0:
+            tl.store(
+                {{ call.slot_base_ws }} + token_slot,
+                tl.where(valid_token, slot_base, invalid_slot),
+                mask=in_bounds,
+            )
+        cache_base = slot_base + kv_head_offset
+        key = tl.load(
+            {{ call.kv_cache }} + cache_base[:, None] + query_dim[None, :],
+            mask=valid_token[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        score = tl.sum(key * query_value[None, :], axis=1) * {{ call.scale }}
+        score = tl.where(valid_token, score, -float("inf"))
+        tl.store({{ call.scores_ws }} + head * {{ call.topk_width }} + token_slot, score, mask=in_bounds)
+        tile_max = tl.max(score, axis=0)
+        updated_max = tl.maximum(running_max, tile_max)
+        # Empty leading tiles have no normalization origin yet.
+        origin = tl.where(updated_max == -float("inf"), 0.0, updated_max)
+        previous_scale = tl.where(running_sum > 0.0, tl.exp(running_max - origin), 0.0)
+        probability = tl.where(valid_token, tl.exp(score - origin), 0.0)
+        running_sum = running_sum * previous_scale + tl.sum(probability, axis=0)
+        running_max = updated_max
+    tl.store({{ call.softmax_stats_ws }} + head * 2, running_max)
+    tl.store({{ call.softmax_stats_ws }} + head * 2 + 1, running_sum)
+{% elif call.corex_dsa_phase | default("") == "pv" %}
+    # Independent (head, tile, d_block) CTAs compute probability before loading
+    # each [64, d_chunk] FP32 value tile so PV stays within BI-V150 registers.
+    pid = tl.program_id(0)
+    d_block = pid % {{ call.d_chunks }}
+    head_tile = pid // {{ call.d_chunks }}
+    head = head_tile // {{ call.num_tiles }}
+    tile_idx = head_tile % {{ call.num_tiles }}
+    token_start = tile_idx * {{ call.token_tile }}
+    topk_offsets = tl.arange(0, {{ call.token_tile }})
+    token_slot = token_start + topk_offsets
+    in_bounds = token_slot < {{ call.topk_width }}
+    slot_base = tl.load({{ call.slot_base_ws }} + token_slot, mask=in_bounds, other=-1)
+    valid_token = in_bounds & (slot_base >= 0)
+    has_valid = tl.sum(valid_token.to(tl.int32), axis=0) > 0
+    if has_valid:
+        running_max = tl.load({{ call.softmax_stats_ws }} + head * 2)
+        running_sum = tl.load({{ call.softmax_stats_ws }} + head * 2 + 1)
+        score = tl.load(
+            {{ call.scores_ws }} + head * {{ call.topk_width }} + token_slot,
+            mask=valid_token,
+            other=-float("inf"),
+        )
+        probability = tl.where(valid_token, tl.exp(score - running_max) / tl.maximum(running_sum, 1e-20), 0.0)
+        rounded_probability = probability.to(tl.bfloat16).to(tl.float32)
+        kv_head = head // {{ call.heads_per_kv }}
+        cache_base = slot_base + kv_head * {{ call.cache_strides[4] }} + {{ call.cache_strides[2] }}
+        d = d_block * {{ call.d_chunk }} + tl.arange(0, {{ call.d_chunk }})
+        value = tl.load(
+            {{ call.kv_cache }} + cache_base[:, None] + d[None, :],
+            mask=valid_token[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        tile_acc = tl.sum(rounded_probability[:, None] * value, axis=0)
+        tl.store(
+            {{ call.tile_acc_ws }} + head_tile * {{ call.head_dim }} + d,
+            tile_acc,
+        )
+    else:
+        d = d_block * {{ call.d_chunk }} + tl.arange(0, {{ call.d_chunk }})
+        zeros = tl.zeros(({{ call.d_chunk }},), tl.float32)
+        tl.store(
+            {{ call.tile_acc_ws }} + head_tile * {{ call.head_dim }} + d,
+            zeros,
+        )
+{% elif call.corex_dsa_phase | default("") == "reduce" %}
+    pid = tl.program_id(0)
+    head = pid // {{ call.d_chunks }}
+    d_block = pid % {{ call.d_chunks }}
+    d = d_block * {{ call.d_chunk }} + tl.arange(0, {{ call.d_chunk }})
+    acc = tl.zeros(({{ call.d_chunk }},), tl.float32)
+    tile_base = head * {{ call.num_tiles * call.head_dim }} + d
+    for t in tl.range(0, {{ call.num_tiles }}):
+        acc += tl.load({{ call.tile_acc_ws }} + tile_base + t * {{ call.head_dim }})
+    tl.store({{ call.result }} + head * {{ call.result_head_stride }} + d, acc)
+{% else %}
+{{ require_codegen(false, "Unknown CoreX phased DSA decode phase.") }}
+{% endif %}
+{% endif %}
+{% endfor %}

@@ -14,7 +14,11 @@ loses nothing and never leaves a transition without its event.
 from __future__ import annotations
 
 import copy
-import fcntl
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import logging
@@ -176,7 +180,8 @@ def _locked(work_dir: str | Path) -> Iterator[None]:
     path = lock_path(work_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield
 
 

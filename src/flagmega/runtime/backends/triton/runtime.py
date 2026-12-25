@@ -13,6 +13,7 @@ from flagmega.runtime.backends.triton.cold_expert_prefill import (
     cold_stage_enabled,
     cold_stage_groups,
 )
+from flagmega.runtime.backends.triton.mr100 import prepare_native_prefill
 from flagmega.runtime.core.prepared import _BASE_PREPARED_LAUNCH, PreparedKernel, prepare_jit_kernel
 from flagmega.runtime.entries.tensor_abi import _device_core_count, _torch
 from flagmega.runtime.hal import builtin_device_hal
@@ -96,6 +97,20 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
         if len(self._prepared) == 1:
             return self._prepared[0].resource_report
         return tuple(prepared.resource_report for prepared in self._prepared)
+
+    @property
+    def required_prefill_chunk_size(self) -> int | None:
+        return getattr(getattr(self, "_mr100_native", None), "required_prefill_chunk_size", None)
+
+    def sequence_programs(self):
+        """Resolve the compiler's per-invocation ABI in verified launch order."""
+        from flagmega.abi.programs.sequence_launch import SequenceLaunchPlan
+
+        plan = SequenceLaunchPlan.verified(self.codegen)
+        programs = tuple(zip(plan.entries, self._prepared, strict=True))
+        pools = {root.buffer: self._pool_values[root.buffer] for root in plan.roots
+                 if root.role in ("workspace", "readonly")}
+        return plan, programs, pools
 
     def _kernel_launch_specs(self) -> tuple[dict[str, object], ...]:
         """Per-kernel (dynamic_argument_indices, grid) for each entry in
@@ -221,9 +236,16 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
                 return None
         return None
 
+    @staticmethod
+    def _wrap_optional_native(native_adapter, index: int, entry):
+        if native_adapter is None:
+            return entry
+        return native_adapter.wrap(index, entry)
+
     def _prepare_backend(self, external_arguments: tuple[object, ...]) -> None:
         self._clear_step_graphs()
         self._step_graph_compatible = False
+        self._mr100_native = None
         context = getattr(self, "_diagnostic_resources", None)
         if context is not None:
             context.verify_artifact(self.artifact, self.manifest, self.codegen)
@@ -245,6 +267,16 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
         stager = self._create_cold_stager(specs)
         staged_entries = stager.entry_variants() if stager is not None else {}
         is_serve_artifact = getattr(self.ir_module, "is_serve_artifact", False)
+        mr100_adapter = (
+            None
+            if is_serve_artifact or frozen is not None
+            else prepare_native_prefill(
+                self,
+                specs,
+                arguments,
+                device=self._device,
+            )
+        )
         program_context = (
             None if is_serve_artifact else self._triton_hal_method("triton_program_context")(self.ir_module)
         )
@@ -345,10 +377,15 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
                         and bindings[idx]["source"] not in self.codegen["dynamic_argument_indices"]
                     }
                 )
-                prepared.append(instance if bindings is None else BoundProgram(
-                    instance, bindings, spec['dynamic_argument_indices'],
-                    self.codegen['dynamic_argument_indices'], static_roots=static_roots,
-                ))
+                entry = (
+                    instance
+                    if bindings is None
+                    else BoundProgram(
+                        instance, bindings, spec['dynamic_argument_indices'],
+                        self.codegen['dynamic_argument_indices'], static_roots=static_roots,
+                    )
+                )
+                prepared.append(self._wrap_optional_native(mr100_adapter, index, entry))
                 if index in staged_entries:
                     staged_entries[index] = self._prepare_staged_variants(
                         stager, staged_entries[index], spec, bound_arguments, bindings,
@@ -368,6 +405,7 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
             self._runtime_grids = tuple(grid_functions)
             self._prepared = tuple(prepared)
             self._cold_stager = stager
+            self._mr100_native = mr100_adapter
             if stager is not None:
                 stager.bind_prepared(staged_entries)
             self._step_graph_compatible = (
@@ -571,6 +609,7 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
 
     def _release_backend(self):
         self._cold_stager = None
+        self._mr100_native = None
 
     def _can_capture_backend(self) -> bool:
         return PreparedKernel.launch is _BASE_PREPARED_LAUNCH

@@ -25,7 +25,13 @@ def test_import_cli_passes_bucket_and_dynamic_token_bound(monkeypatch):
         cli._run(args)
 
 
-@pytest.mark.parametrize("options", (("--max-num-seqs", "2"), ("--max-batched-tokens", "1")))
+@pytest.mark.parametrize("options", (
+    ("--max-num-seqs", "2"),
+    ("--max-batched-tokens", "1"),
+    ("--fixed-tokens", "1"),
+    ("--context-tokens", "4096"),
+    ("--qsa-query-block", "3"),
+))
 def test_compile_input_cannot_override_saved_execution_contract(monkeypatch, options):
     module = SimpleNamespace(metadata={"shape_bucket": {"schema": "flagmega.shape-bucket/v2", "enable": False}})
     monkeypatch.setattr(cli, "load_module", lambda _: module)

@@ -7,13 +7,14 @@ Axes whose index range changes must be broadcast; any inter-owner data
 movement is represented by an explicit Boxing in the input graph.
 """
 
+from collections.abc import Mapping
 from math import prod
 
 from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_local_scalar_offset
 from flagmega.codegen.triton.renderers.common import _active_prefix_size
 from flagmega.codegen.triton.renderers.common import _tensor_type as _tensor_type
-from flagmega.errors import CodegenError
-from flagmega.ir import SBP, DistributedType, Node, get_definition
+from flagmega.errors import CodegenError, IRSchemaError
+from flagmega.ir import SBP, DistributedType, Node, TaskLaunchRecipe, get_definition
 from flagmega.ir.ops.tensors.pack import normalize_axes
 from flagmega.ir.ops.tensors.slice import Slice
 from flagmega.ir.types.axis import normalize_axis
@@ -69,8 +70,15 @@ def tensor_transform_call(raw):
     from flagmega.codegen.triton.families.fixed_tensor_tiles import fixed_tensor_partition
 
     fixed_tile = raw["parameters"].get("fixed_tensor_tile")
+    tile = int(raw["parameters"]["elements_per_program"])
+    corex_fields = (
+        _validate_corex_slice_tiles(raw, source_type, result_type, input_abi, output_abi, tile, fixed_tile)
+        if raw["parameters"].get("corex_tensor_tiles") is True
+        else {}
+    )
     return {
         **({"tile_task": True} if "task_mapping" in raw["parameters"] else {}),
+        **corex_fields,
         **({"task_partition": fixed_tensor_partition(domain["capacity"], fixed_tile)} if fixed_tile else {}),
 
         "source":
@@ -94,7 +102,44 @@ def tensor_transform_call(raw):
         "pad_value":
         _transform_fill(input_abi, attrs.get("pad_value", 0)),
         "tile":
-        fixed_tile or int(raw["parameters"]["elements_per_program"]),
+        fixed_tile or tile,
+    }
+
+
+def _validate_corex_slice_tiles(raw, source_type, result_type, input_abi, output_abi, tile, fixed_tile):
+    from flagmega.codegen.triton.layout.single_owner import corex_slice_recipe
+
+    task_mapping = raw["parameters"].get("task_mapping")
+    if (
+        raw.get("platform") != "iluvatar"
+        or raw.get("family") != "slice"
+        or raw.get("variant") != "local"
+        or fixed_tile is not None
+        or input_abi.get("owner_count") != 1
+        or output_abi.get("owner_count") != 1
+        or int(input_abi.get("pool_scope_stride_bytes", 0)) != 0
+        or int(output_abi.get("pool_scope_stride_bytes", 0)) != 0
+        or not isinstance(task_mapping, Mapping)
+        or "work_size" not in task_mapping
+    ):
+        raise CodegenError("CoreX slice tiles require a complete ordinary task mapping.")
+    try:
+        recipe = TaskLaunchRecipe.from_data(task_mapping)
+    except IRSchemaError as error:
+        raise CodegenError("CoreX slice tiles require a complete ordinary task mapping.") from error
+    expected = corex_slice_recipe(raw["semantic_op"], source_type, result_type, tile)
+    if (
+        recipe.program_kind.value != "ordinary"
+        or recipe.tile_size != tile
+        or expected is None
+        or expected != recipe
+    ):
+        raise CodegenError("CoreX slice tiles require a complete ordinary task mapping.")
+    return {
+        "corex_tensor_tiles": True,
+        "tile_task": True,
+        "requires_task_launch": True,
+        "task_launch_recipe": recipe.to_data(),
     }
 
 
@@ -114,6 +159,8 @@ def vector_relayout_call(raw):
     """
     from flagmega.codegen.triton.renderers.common import _buffer, _pointer, _scalar_local_domain
 
+    if raw["parameters"].get("corex_tensor_tiles") is True:
+        raise CodegenError("CoreX tensor tiles are not supported for Pack/Unpack.")
     source, result = _buffer(raw, "inputs", "value"), _buffer(raw, "outputs", "result")
     input_abi, output_abi = source["abi"], result["abi"]
     source_type, result_type = _tensor_type(input_abi), _tensor_type(output_abi)

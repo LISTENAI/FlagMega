@@ -50,13 +50,15 @@ def broadcast_to_call(raw):
     program = {}
     if has_ops(attrs):
         _, base, _ = raw_semantics(raw)
-        pre, value = emit_body(attrs.get("pre_ops", {}).get("value"), "_fm_value", "_fm_broadcast_pre")
-        post, value = emit_body(next(iter(attrs.get("post_ops", ())), None),
-                               f"({value}).to({triton_type(base.type)})", "_fm_broadcast_post")
-        program = {"fusion_lines": (*pre, *post), "fusion_result": value}
+        pre, value = emit_body(attrs.get("pre_ops", {}).get("value"), "lhs_value", "pre_value")
+        result_cast = f"base_result = ({value}).to({triton_type(base.type)})"
+        post, value = emit_body(next(iter(attrs.get("post_ops", ())), None), "base_result", "post_result")
+        program = {"fusion_lines": (*pre, result_cast, *post), "fusion_value": value}
     return {
         **program,
         **({"tile_task": True} if "task_mapping" in raw["parameters"] else {}),
+        **({"corex_tensor_tiles": True, "requires_task_launch": True}
+           if raw["parameters"].get("corex_tensor_tiles") is True else {}),
         "writer_active":
         _canonical_writer_active(result["abi"]),
         "source":

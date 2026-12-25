@@ -16,8 +16,13 @@ The shared Qwen3 performance gate lives in `02-qwen3-1.7b/benchmark/`.
 | [04](04-qwen4-35b-a3b/nvidia-h800-iq4/README.md) | Qwen4 35B A3B IQ4_XS | NVIDIA H800 (SM90) | GGUF | Tuned MoE decode, CUDA Graph replay, and a perplexity gate |
 | [04](04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4/README.md) | Qwen4 35B A3B NVFP4 | NVIDIA RTX 5060 Ti 16 GB (SM120) | safetensors (ModelOpt NVFP4) | Tri-bucket `Artifact/v3` dynamic prefill + CUDA Graph decode, 256K INT8 KV tail borrowing, tiered MoE/PLE offloading, and `chat_cli` |
 | [04](04-qwen4-35b-a3b/ascend-910-q4_0/README.md) | Qwen4 35B A3B Q4_0 | Ascend 910 | GGUF | Native Q4_0 decode with a Q8_0 PLE companion and verified Triton artifacts |
+| [04](04-qwen4-35b-a3b/iluvatar-mr100-w4a16/README.md) | Qwen4 35B A3B W4A16 | Iluvatar MR-V100 (MR100) | GGUF | Dual-bucket prefill, optional MMA kernels and standalone versus paired token parity |
+| [04](04-qwen4-35b-a3b/radxa-orion-o6n-q4_0/README.md) | Qwen4 35B A3B Q4_0 | Radxa Orion O6N (CIX CD8180) CPU | GGUF | ARM cpu-aarch64 C++ artifacts run inside unmodified llama.cpp via the ggml-flagos provider, k15 fusion, in-process llama-bench |
+| [04](04-qwen4-35b-a3b/amd-ryzen-ai-max-395-int4-gs32/README.md) | Qwen4 35B A3B INT4-gs32 | AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151) | ONNX INT4-gs32 (`Q4_0X8`) | Pure C++ HIP FTT backend: WMMA chunked prefill + HIP Graph decode sharing leading weights via `MappedReadonlyPool` and `flagmega serve` |
+| [04](04-qwen4-35b-a3b/qualcomm-x2-elite-extreme-q4_k_m/README.md) | Qwen4 35B A3B Q4_K_M | Snapdragon X2 Elite Extreme (Hexagon v81 NPU) | GGUF | The Hexagon C++ backend under llama.cpp on Windows: all 40 decoder layers on the NPU, prefill and decode programs over one set of weights |
 | [05](05-qwen-image-2.1-nvfp4/nvidia-rtx5060ti/README.md) | Qwen-Image-2.1 NVFP4 | NVIDIA RTX 5060 Ti (SM120) | safetensors | Text-to-image compilation, numerical parity, and end-to-end comparisons |
 | [06](06-dreamwaq/esp32p4/README.md) | DreamWaQ FP32 | Espressif ESP32-P4 | Seeded safetensors | Verified C++ FTT and on-board FP32 parity, latency, and operator traces |
+| [07](07-qwen3.5-4b/qualcomm-qcs9075-q4_k_m/README.md) | Qwen3.5 4B Q4_K_M / Q8_0 | Qualcomm QCS9075 (Hexagon v73 cDSP) | GGUF | The Hexagon C++ backend: a whole model on the DSP over FastRPC, prefill chunks, long-context decode on HMX |
 
 ## Before you run
 

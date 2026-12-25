@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prove packed-row ABIs for warp-owned COREX SME transport."""
 
+from collections.abc import Mapping
 from itertools import product
 from math import prod
 
@@ -144,6 +145,7 @@ def _attach_qkv(call, alignments):
                     int(alignments.get(weight["runtime_argument"], 1)))
     if (alignment < 64 or "view_byte_offset" in w
             or int(w.get("pool_byte_offset", 0)) % 64
+            or not _aligned_linear_offset(w, 64)
             or call["weight_owner_stride"] * 2 % 64
             or int(w.get("pool_scope_stride_bytes", 0)) % 64):
         return
@@ -244,6 +246,16 @@ def _attach_down(call, alignments):
     }
 
 
+def _aligned_linear_offset(abi, alignment):
+    linear = abi.get("pool_byte_offset_linear")
+    if linear is None:
+        return True
+    if not isinstance(linear, Mapping):
+        return False
+    stride = linear.get("stride_bytes")
+    return type(stride) is int and stride >= 0 and stride % alignment == 0
+
+
 def _packed_weight(item, n, k, alignments):
     abi = item["abi"]
     shape = tuple(abi["local_capacity_shape"])
@@ -256,6 +268,7 @@ def _packed_weight(item, n, k, alignments):
     alignment = max(int(abi.get("alignment_bytes", 1)),
                     int(alignments.get(item["runtime_argument"], 1)))
     return (alignment >= 64 and not int(abi.get("pool_byte_offset", 0)) % 64
+            and _aligned_linear_offset(abi, 64)
             and "view_byte_offset" not in abi and not strides[0] * 2 % 64
             and not int(abi.get("pool_scope_stride_bytes", 0)) % 64
             and not int(abi.get("component_stride_scalar_elements", 0)) * 2 % 64)

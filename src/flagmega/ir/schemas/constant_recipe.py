@@ -23,6 +23,11 @@ if TYPE_CHECKING:
     from flagmega.ir.core.model import IRModule, Node
 
 
+CONSTANT_FOLDING = "constant_folding"
+"""Node metadata key. ``"never"`` keeps a pure expression of constants at run time, for a
+value whose folded form would cost more storage than the computation saves."""
+
+
 class ConstantPhase(str, Enum):
     OPEN = "open"
     FROZEN = "frozen"

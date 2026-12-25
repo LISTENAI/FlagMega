@@ -70,6 +70,7 @@ _LABELS = {
     "io": ("I/O and errors", "输入输出与错误"),
     "ir": ("Core IR", "核心 IR"),
     "contracts": ("Pattern matching and contracts", "模式匹配与契约"),
+    "weight_quantization": ("Weight quantization", "权重量化"),
     "abi": ("ABI", "ABI"),
     "engines": ("Evaluation, rewrites, e-graphs, and diagnostics", "求值、重写、等价图与诊断"),
     "passes": ("Passes and stages", "编译遍与阶段"),

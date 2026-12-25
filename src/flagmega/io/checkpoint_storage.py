@@ -138,6 +138,30 @@ class CheckpointStorage(Protocol):
 
     def raw_tensor_meta(self, key: str) -> RawTensorMeta: ...
 
+    @property
+    def alignment(self) -> int:
+        return int(self._reader.alignment)
+
+    def metadata(self, key: str, default: Any = None) -> Any:
+        return self._metadata(key, default)
+
+    def raw_tensor_range(self, key: str) -> TensorByteRange:
+        """Return the raw GGUF file byte range for any stored tensor (quantized or scalar)."""
+        raw = self._aliases.get(key, key)
+        tensor = self._raw.get(raw)
+        if tensor is None:
+            raise ImporterError(f"GGUF tensor {key!r} is missing.")
+        raw_type = str(tensor.tensor_type.name)
+        quant_type = raw_type if raw_type in self._QUANTIZED else None
+        return TensorByteRange(self._tensor_files[raw], int(tensor.data_offset), int(tensor.n_bytes), quant_type)
+
+    def read_raw_bytes(self, key: str, offset: int, nbytes: int) -> bytes:
+        """Read ``nbytes`` starting at ``offset`` bytes inside raw GGUF tensor ``key``."""
+        span = self.raw_tensor_range(key)
+        reader = self._readers[span.path]
+        start = span.offset + offset
+        return bytes(reader.data[start:start + nbytes])
+
     def tensor_byte_range(self, key: str) -> TensorByteRange | None: ...
 
     def load_tensor(self, key: str, *, device: str = "cpu") -> Any: ...
@@ -559,8 +583,15 @@ class GgufStorage:
         "Q8_1",
         "Q2_K",
         "Q3_K",
+        "Q3_K_S",
+        "Q3_K_M",
+        "Q3_K_L",
         "Q4_K",
+        "Q4_K_S",
+        "Q4_K_M",
         "Q5_K",
+        "Q5_K_S",
+        "Q5_K_M",
         "Q6_K",
         "Q8_K",
         "IQ2_XXS",
@@ -583,20 +614,6 @@ class GgufStorage:
         self.path = Path(path).resolve()
         if not self.path.is_file() or self.path.suffix.lower() != ".gguf":
             raise ImporterError(f"GGUF checkpoint must be an existing .gguf file: {self.path}")
-        try:
-            from gguf import GGUFEndian, GGUFReader
-        except ImportError as error:
-            raise ImporterError("GGUF checkpoints require the optional 'gguf' package; "
-                                "install it with `python -m pip install gguf`.") from error
-        def read(file):
-            try:
-                reader = GGUFReader(file)
-            except Exception as error:
-                raise ImporterError(f"Failed to read GGUF checkpoint {file}: {error}") from error
-            if reader.endianess != GGUFEndian.LITTLE:
-                raise ImporterError(f"Native GGUF kernels require a little-endian checkpoint: {file}.")
-            return reader
-
         match = self._SPLIT_NAME.fullmatch(self.path.name)
         if match:
             stem, ordinal, count = match.groups()
@@ -607,7 +624,7 @@ class GgufStorage:
             self.path = files[0]
         else:
             stem, files = self.path.stem, (self.path,)
-        self._reader = read(self.path)
+        self._reader = self._read_shard(self.path)
         self._readers = {self.path: self._reader}
         self._source_digests: dict[Path, tuple[FileIdentity, str]] = {}
         self._raw = {}
@@ -624,7 +641,7 @@ class GgufStorage:
         if self._metadata("split.count", 1) != len(files):
             raise ImporterError(f"GGUF split.count does not match the shard filenames: {self.path}.")
         for index, file in enumerate(files):
-            reader = self._reader if index == 0 else read(file)
+            reader = self._reader if index == 0 else self._read_shard(file)
             self._readers[file] = reader
             if match and (self._reader_metadata(reader, "split.no") != index
                           or self._reader_metadata(reader, "split.count") != len(files)):
@@ -634,7 +651,7 @@ class GgufStorage:
         count = self._metadata("split.tensors.count")
         sidecar = self._ple_sidecar(arch, stem)
         if sidecar is not None:
-            reader = read(sidecar)
+            reader = self._read_shard(sidecar)
             if [tensor.name for tensor in reader.tensors] != ["per_layer_token_embd.weight"]:
                 raise ImporterError(f"Qwen4 PLE sidecar must contain only the token embedding table: {sidecar}.")
             self._readers[sidecar] = reader
@@ -644,6 +661,24 @@ class GgufStorage:
             raise ImporterError(f"GGUF split tensor count is {backbone_count}, expected {count}: {self.path}.")
         if not self._raw:
             raise ImporterError(f"GGUF checkpoint {self.path} contains no tensors.")
+        self._initialize_tensor_views(arch)
+
+    @staticmethod
+    def _read_shard(file):
+        try:
+            from gguf import GGUFEndian, GGUFReader
+        except ImportError as error:
+            raise ImporterError("GGUF checkpoints require the optional 'gguf' package; "
+                                "install it with `python -m pip install gguf`.") from error
+        try:
+            reader = GGUFReader(file)
+        except Exception as error:
+            raise ImporterError(f"Failed to read GGUF checkpoint {file}: {error}") from error
+        if reader.endianess != GGUFEndian.LITTLE:
+            raise ImporterError(f"Native GGUF kernels require a little-endian checkpoint: {file}.")
+        return reader
+
+    def _initialize_tensor_views(self, arch):
         self._aliases: dict[str, str] = {}
         self._row_slices: dict[str, slice] = {}
         self._virtual_scales: dict[str, str] = {}
@@ -761,7 +796,7 @@ class GgufStorage:
         # gguf stores dimensions in reverse order.  Scalar tensors are the
         # only values currently materialized by the compiler-side loader.
         import numpy as np
-        values = np.asarray(tensor.data)
+        values = np.asarray(self._tensor_data(self._aliases.get(key, key)))
         if key in self._row_slices:
             values = values[self._row_slices[key]]
         if str(tensor.tensor_type.name) == "BF16":
@@ -782,14 +817,43 @@ class GgufStorage:
         }[info.dtype_name]
         return result.to(device=device, dtype=dtype)
 
+    def _tensor_data(self, raw_key):
+        return self._raw[raw_key].data
+
     def _transform_loaded_values(self, key, values):
         return values
 
+    @property
+    def alignment(self) -> int:
+        return int(self._reader.alignment)
+
+    def metadata(self, key: str, default: Any = None) -> Any:
+        return self._metadata(key, default)
+
+    def raw_tensor_range(self, key: str) -> TensorByteRange:
+        """Return the raw GGUF file byte range for any stored tensor (quantized or scalar)."""
+        raw = self._aliases.get(key, key)
+        tensor = self._raw.get(raw)
+        if tensor is None:
+            raise ImporterError(f"GGUF tensor {key!r} is missing.")
+        raw_type = str(tensor.tensor_type.name)
+        quant_type = raw_type if raw_type in self._QUANTIZED else None
+        return TensorByteRange(self._tensor_files[raw], int(tensor.data_offset), int(tensor.n_bytes), quant_type)
+
+    def read_raw_bytes(self, key: str, offset: int, nbytes: int) -> bytes:
+        """Read ``nbytes`` starting at ``offset`` bytes inside raw GGUF tensor ``key``."""
+        span = self.raw_tensor_range(key)
+        reader = self._readers[span.path]
+        start = span.offset + offset
+        return bytes(reader.data[start:start + nbytes])
+
     def tensor_byte_range(self, key: str) -> TensorByteRange | None:
         info = self.raw_tensor_meta(key)
-        if info.quant_type is None:
-            return None
         raw = self._aliases.get(key, key)
+        if info.quant_type is None and not (
+            raw == "per_layer_token_embd.weight" and info.dtype_name == "bfloat16"
+        ):
+            return None
         tensor = self._raw[raw]
         offset, size = int(tensor.data_offset), int(tensor.n_bytes)
         if (rows := self._row_slices.get(key)) is not None:

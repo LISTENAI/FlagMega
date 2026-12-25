@@ -8,10 +8,82 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_logical_coordinate,
     emit_triton_scalar_type,
 )
+from flagmega.codegen.triton.layout.single_owner import corex_complete_view, corex_token_rows
 from flagmega.codegen.triton.renderers.tensor.tensor_transform import _tensor_type
 from flagmega.errors import CodegenError
-from flagmega.ir import DistributedType, Node, local_shard_descriptor
+from flagmega.ir import (
+    DistributedType,
+    DType,
+    Node,
+    Placement,
+    TensorLayout,
+    VectorType,
+    is_fully_replicated,
+    local_shard_descriptor,
+)
 from flagmega.ir.formats.quantized import BLOCK_BYTES, block_elements
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+COREX_EXPERT_OPS = frozenset({"nn.sparse_experts_gate_up", "nn.sparse_experts_down"})
+COREX_EXPERT_OUTPUT_TILE = 32
+COREX_ROUTE_OPS = frozenset({"nn.sparse_experts_dispatch", "nn.sparse_experts_weighted_sum"})
+ROUTE_TILE = 128
+
+
+def corex_expert_task_recipe(op, attrs, parameters, activation, ids, result):
+    """Recognize the complete, unfused W4A16 route slot."""
+    if (op not in COREX_EXPERT_OPS or attrs.get("weight_encoding") != "Q4_0"
+            or attrs.get("activation_quantization") != "none"
+            or (parameters.get("block_n"), parameters.get("block_k")) != (8, 128)):
+        return None
+    owner = Placement((1,), "x", "b")
+    if any(not isinstance(value, DistributedType) or value.placement != owner or not is_fully_replicated(value)
+           for value in (activation, ids, result)):
+        return None
+    activation, ids, result = (value.tensor for value in (activation, ids, result))
+    up = op == "nn.sparse_experts_gate_up"
+    k, n = (2048, 512) if up else (512, 2048)
+    if (activation.rank != 3 or ids.rank != 2 or result.rank != 3
+            or activation.dtype != DType.BFLOAT16 or ids.dtype != DType.INT64
+            or result.dtype != (DType.BFLOAT16 if up else DType.FLOAT32)):
+        return None
+    tokens, routes, features = activation.shape
+    if (routes.value not in (1, 8) or features.value != k or result.shape[:2] != (tokens, routes)
+            or result.shape[2].value != n or ids.shape != (tokens, routes)
+            or tokens.minimum is None or tokens.maximum is None or not 1 <= tokens.minimum <= tokens.maximum <= 2048):
+        return None
+    work = (tokens.fixed_value if tokens.is_fixed else tokens) * routes.fixed_value * n
+    return TaskLaunchRecipe(work, COREX_EXPERT_OUTPUT_TILE, "ordinary")
+
+
+def corex_route_task_recipe(op, attrs, source, routing, result):
+    """Recognize full route transport and count output scalar lanes."""
+    if op not in COREX_ROUTE_OPS or not all(corex_complete_view(value) for value in (source, routing, result)):
+        return None
+    source, routing, result = (value.tensor for value in (source, routing, result))
+    if routing.rank != 2 or any(value.layout != TensorLayout() for value in (source, routing, result)):
+        return None
+    tokens, routes = routing.shape
+    if not corex_token_rows(tokens) or routes.value not in (1, 8):
+        return None
+    if op == "nn.sparse_experts_dispatch":
+        if (source.dtype != DType.BFLOAT16 or routing.dtype != DType.INT64 or result.dtype != DType.BFLOAT16
+                or source.rank != 2 or source.shape[0] != tokens or source.shape[1].value != 2048
+                or result.rank != 3 or result.shape[:2] != (tokens, routes) or result.shape[2].value != 2048):
+            return None
+        scalars_per_row = routes.fixed_value * 2048
+    else:
+        if (attrs.get("round_weighted_output", False) is not False
+                or source.dtype != DType.FLOAT32 or routing.dtype != DType.FLOAT32
+                or source.rank != 3 or source.shape[:2] != (tokens, routes) or source.shape[2].value != 2048
+                or result.rank != 2 or result.shape[0] != tokens):
+            return None
+        if not ((result.dtype == DType.BFLOAT16 and result.shape[1].value == 2048)
+                or (result.dtype == VectorType(DType.BFLOAT16, (8,)) and result.shape[1].value == 256)):
+            return None
+        scalars_per_row = 2048
+    rows = tokens.fixed_value if tokens.is_fixed else tokens
+    return TaskLaunchRecipe(rows * scalars_per_row, ROUTE_TILE, "ordinary")
 
 
 def last_axis_offset(abi, prefix, scalar):
@@ -28,6 +100,27 @@ def _axis_capacity_is_active(value_type, axis, capacity):
     else:
         extent = value_type.shape[axis]
     return extent.is_fixed and extent.fixed_value == capacity
+
+
+def _corex_expert_launch(raw, activation_type, routes, activation, output, operands, full_routes):
+    from flagmega.codegen.triton.renderers.common import dense_token_abi
+
+    if "task_mapping" not in raw["parameters"]:
+        return {}
+    recipe = corex_expert_task_recipe(
+        raw["semantic_op"], raw["semantic_attrs"], raw["parameters"], activation_type,
+        _tensor_type(routes), _tensor_type(output),
+    )
+    if raw.get("platform") != "iluvatar" or raw["variant"] != "simt" or recipe is None or not full_routes:
+        raise CodegenError("CoreX expert output tiles require complete independent Q4_0 route slots.")
+    weights = (binding["abi"] for name, binding in operands.items() if name.endswith("_weight"))
+    for abi in (activation, routes, output, *weights):
+        dense_token_abi(abi, abi["scalar_dtype"])
+    return {
+        "independent_output_tile": COREX_EXPERT_OUTPUT_TILE,
+        "task_launch_recipe": recipe.to_data(),
+        "requires_task_launch": True,
+    }
 
 
 def stage_context(raw, definition, weight_parameter, *, partitioned=False):
@@ -132,7 +225,9 @@ def stage_context(raw, definition, weight_parameter, *, partitioned=False):
         "activation_dtype": emit_triton_scalar_type(activation["scalar_dtype"]),
         "block_n": block_n,
         "block_k": block_k,
-        "tokens": int(output["local_capacity_shape"][token_axis]),
+        "tokens": (emit_active_extent(output, token_axis)
+                   if raw.get("corex_dynamic") and not partitioned and attrs.get("weight_encoding") == "Q4_0"
+                   else int(output["local_capacity_shape"][token_axis])),
         "routes": routes,
         "scalar_n": scalar_n,
         "scalar_k": scalar_k,
@@ -150,6 +245,7 @@ def stage_context(raw, definition, weight_parameter, *, partitioned=False):
         "weight_block_k": weight_block_k,
         "groups_per_tile": groups_per_tile,
     }
+    context.update(_corex_expert_launch(raw, inputs[0].type, routes_abi, activation, output, operands, full_routes))
     if partitioned:
         context["partitions"] = int(output["local_capacity_shape"][0])
         context["token_active"] += f" & (_fm_partition < ({emit_active_extent(output, 0)}))"

@@ -1,0 +1,177 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega exact packed BF16 dense projection kernel for single Iluvatar MR100
+// (CoreX5 / ivcore11, wave64), standalone numeric-parity alternative to q4_dense.cu.
+// Provenance: ABI, M=2048 shapes, and [K/16, N, 16] layout follow q4_dense.cu
+// (from the reference grouped packing kernel); math matches verified R39 #18/#48
+// TTGIR [1x2, 1x64, 2x2] + LLIR/ASM (256 FP32 FMA lanes, stride 256, pair sum,
+// descending wave64 __shfl_xor 32..1 per 128-half, half sum, BF16 round).
+// Configs (2x2 waves/CTA = 256 threads): cfg0=4x4, cfg1=4x8, cfg2=8x4 per wave.
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stddef.h>
+#include <stdint.h>
+
+namespace fm_dense_exact_mr100 {
+
+using B2 = __bf16 __attribute__((ext_vector_type(2)));
+
+constexpr int kMTotal = 2048;
+constexpr int kWaveSize = 64;
+constexpr int kWavesM = 2;
+constexpr int kWavesN = 2;
+constexpr int kThreadsPerCta = kWavesM * kWavesN * kWaveSize;
+constexpr int kGroupM = 8;
+constexpr uintptr_t kBf16Align = 2u;
+constexpr uintptr_t kPairAlign = 4u;
+
+__device__ __forceinline__ float wave64_sum(float v) {
+    v += __shfl_xor(v, 32, 64);
+    v += __shfl_xor(v, 16, 64);
+    v += __shfl_xor(v, 8, 64);
+    v += __shfl_xor(v, 4, 64);
+    v += __shfl_xor(v, 2, 64);
+    v += __shfl_xor(v, 1, 64);
+    return v;
+}
+
+template <int K, int N, int BM, int BN, int U>
+__global__ __launch_bounds__(kThreadsPerCta) void dense_exact_kernel(
+    const void* __restrict__ xp, const void* __restrict__ wp, void* __restrict__ yp) {
+    constexpr int kCtaM = kWavesM * BM;
+    constexpr int kCtaN = kWavesN * BN;
+    constexpr int kGroupSize = kGroupM * (N / kCtaN);
+    constexpr int kSteps = K / 256;
+    constexpr size_t kXRowB2 = static_cast<size_t>(K) / 2u;
+    constexpr size_t kWHalfB2 = static_cast<size_t>(N) * 64u;
+    constexpr size_t kWStepB2 = static_cast<size_t>(N) * 128u;
+
+    static_assert(sizeof(__bf16) == 2 && sizeof(B2) == 4, "Expected BF16 and B2 sizes");
+    static_assert(alignof(__bf16) <= kBf16Align && alignof(B2) <= kPairAlign, "Alignment mismatch");
+    static_assert(K > 0 && (K % 256) == 0 && (kSteps % U) == 0, "Invalid K or unroll factor");
+    static_assert(N > 0 && (N % kCtaN) == 0 && (kMTotal % kCtaM) == 0, "Tile must divide shape");
+    static_assert((BM * BN) <= kWaveSize && ((kMTotal / kCtaM) % kGroupM) == 0, "Invalid tiling");
+    const B2* __restrict__ x2 = static_cast<const B2*>(xp);
+    const B2* __restrict__ w2 = static_cast<const B2*>(wp);
+    __bf16* __restrict__ y = static_cast<__bf16*>(yp);
+    const int pid = static_cast<int>(blockIdx.x);
+    const int group_id = pid / kGroupSize;
+    const int in_group = pid % kGroupSize;
+    const int tile_m = (group_id * kGroupM) + (in_group % kGroupM);
+    const int tile_n = in_group / kGroupM;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int m_base = (tile_m * kCtaM) + ((wave >> 1) * BM);
+    const int n_base = (tile_n * kCtaN) + ((wave & 1) * BN);
+    const size_t x_off = (static_cast<size_t>(m_base) * kXRowB2) + static_cast<size_t>(lane);
+    const size_t w_row = (static_cast<size_t>(lane >> 3) * static_cast<size_t>(N)) + static_cast<size_t>(n_base);
+    const size_t w_off = (w_row * 8u) + static_cast<size_t>(lane & 7);
+    float saved_h0 = 0.0f;
+    float saved_h1 = 0.0f;
+    #pragma unroll 1
+    for (int half = 0; half < 2; ++half) {
+        float acc0[BM][BN] = {};
+        float acc1[BM][BN] = {};
+        const B2* __restrict__ x_cur = x2 + x_off + (static_cast<size_t>(half) * 64u);
+        const B2* __restrict__ w_cur = w2 + w_off + (static_cast<size_t>(half) * kWHalfB2);
+        #pragma unroll U
+        for (int step = 0; step < kSteps; ++step) {
+            B2 x_pair[BM];
+            #pragma unroll
+            for (int im = 0; im < BM; ++im) {
+                x_pair[im] = x_cur[static_cast<size_t>(im) * kXRowB2];
+            }
+            B2 w_pair[BN];
+            #pragma unroll
+            for (int in = 0; in < BN; ++in) {
+                w_pair[in] = w_cur[static_cast<size_t>(in) * 8u];
+            }
+            #pragma unroll
+            for (int in = 0; in < BN; ++in) {
+                const float wf0 = static_cast<float>(w_pair[in][0]);
+                const float wf1 = static_cast<float>(w_pair[in][1]);
+                #pragma unroll
+                for (int im = 0; im < BM; ++im) {
+                    acc0[im][in] = __builtin_fmaf(static_cast<float>(x_pair[im][0]), wf0, acc0[im][in]);
+                    acc1[im][in] = __builtin_fmaf(static_cast<float>(x_pair[im][1]), wf1, acc1[im][in]);
+                }
+            }
+            x_cur += 128u;
+            w_cur += kWStepB2;
+        }
+        #pragma unroll
+        for (int im = 0; im < BM; ++im) {
+            #pragma unroll
+            for (int in = 0; in < BN; ++in) {
+                const float reduced = wave64_sum(acc0[im][in] + acc1[im][in]);
+                const bool is_owner = (lane == ((im * BN) + in));
+                saved_h0 = (is_owner && (half == 0)) ? reduced : saved_h0;
+                saved_h1 = (is_owner && (half != 0)) ? reduced : saved_h1;
+            }
+        }
+    }
+    if (lane < (BM * BN)) {
+        const size_t out_m = static_cast<size_t>(m_base + (lane / BN));
+        const size_t out_n = static_cast<size_t>(n_base + (lane % BN));
+        y[(out_m * static_cast<size_t>(N)) + out_n] = static_cast<__bf16>(saved_h0 + saved_h1);
+    }
+}
+
+template <int K, int N, int BM, int BN>
+int launch_cfg(const void* x, const void* w, void* y, cudaStream_t st) {
+    constexpr int kSteps = K / 256;
+    constexpr int kUnroll = (kSteps >= 4 && (BM * BN) <= 16) ? 4 : ((kSteps >= 2) ? 2 : 1);
+    constexpr unsigned int kNumBlocks =
+        static_cast<unsigned int>((kMTotal / (kWavesM * BM)) * (N / (kWavesN * BN)));
+    dense_exact_kernel<K, N, BM, BN, kUnroll><<<dim3(kNumBlocks), kThreadsPerCta, 0, st>>>(x, w, y);
+    return static_cast<int>(cudaGetLastError());
+}
+
+template <int K, int N>
+int launch_shape(int cfg, const void* x, const void* w, void* y, cudaStream_t st) {
+    if (cfg == 0) {
+        return launch_cfg<K, N, 4, 4>(x, w, y, st);
+    }
+    if (cfg == 1) {
+        return launch_cfg<K, N, 4, 8>(x, w, y, st);
+    }
+    if (cfg == 2) {
+        return launch_cfg<K, N, 8, 4>(x, w, y, st);
+    }
+    return -1;
+}
+
+}  // namespace fm_dense_exact_mr100
+
+extern "C" int fm_dense(int cfg, int k, int n, const void* x, const void* w, void* y, cudaStream_t st) {
+    if (x == nullptr || w == nullptr || y == nullptr || y == x || y == w || cfg < 0 || cfg > 2) {
+        return -1;
+    }
+    const uintptr_t xw_addr = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w);
+    if ((xw_addr & (fm_dense_exact_mr100::kPairAlign - 1u)) != 0u ||
+        (reinterpret_cast<uintptr_t>(y) & (fm_dense_exact_mr100::kBf16Align - 1u)) != 0u) {
+        return -1;
+    }
+    if (k == 2048 && n == 12288) {
+        return fm_dense_exact_mr100::launch_shape<2048, 12288>(cfg, x, w, y, st);
+    }
+    if (k == 4096 && n == 2048) {
+        return fm_dense_exact_mr100::launch_shape<4096, 2048>(cfg, x, w, y, st);
+    }
+    if (k == 256 && n == 8192) {
+        return fm_dense_exact_mr100::launch_shape<256, 8192>(cfg, x, w, y, st);
+    }
+    if (k == 2048 && n == 8192) {
+        return fm_dense_exact_mr100::launch_shape<2048, 8192>(cfg, x, w, y, st);
+    }
+    if (k == 2048 && n == 2048) {
+        return fm_dense_exact_mr100::launch_shape<2048, 2048>(cfg, x, w, y, st);
+    }
+    if (k == 8192 && n == 256) {
+        return fm_dense_exact_mr100::launch_shape<8192, 256>(cfg, x, w, y, st);
+    }
+    return -2;
+}

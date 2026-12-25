@@ -72,6 +72,10 @@ class PagedAttention(OpDefinition):
         scalar = query.dtype.elem_type if isinstance(query.dtype, VectorType) else query.dtype
         if attrs.get("probability_rounding", "normalized") == "online_bf16" and scalar != DType.BFLOAT16:
             raise IRSchemaError("PagedAttention online BF16 probabilities require BF16 queries.")
+        if attrs.get("probability_rounding", "normalized") == "online_fp16" and scalar not in {
+            DType.FLOAT16, DType.FLOAT32,
+        }:
+            raise IRSchemaError("PagedAttention online FP16 probabilities require FP16 or FP32 queries.")
         layout = tuple(attrs["layout"])
         if attrs.get("compute_profile", "default") != "default":
             verify_complete_f32(query_type, "PagedAttention")
@@ -160,8 +164,8 @@ def normalize_paged_attention_attrs(
         raise IRSchemaError("PagedAttention hidden_size must be a positive integer.")
     rounding = attributes.get("probability_rounding", "normalized")
     block = attributes.get("softmax_block_size", 64)
-    if rounding not in {"normalized", "online_bf16"}:
-        raise IRSchemaError("PagedAttention probability_rounding must be normalized or online_bf16.")
+    if rounding not in {"normalized", "online_bf16", "online_fp16"}:
+        raise IRSchemaError("PagedAttention probability_rounding must be normalized, online_bf16 or online_fp16.")
     if isinstance(block, bool) or not isinstance(block, int) or block < 16 or block % 16:
         raise IRSchemaError("PagedAttention softmax_block_size must be a positive multiple of 16.")
     traversal = attributes.get("softmax_traversal", "forward")

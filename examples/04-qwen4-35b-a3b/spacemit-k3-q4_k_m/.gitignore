@@ -1,0 +1,8 @@
+/.local
+/artifacts/**/*.py
+/artifacts/generated/generated_kernels.cpp
+/figures/**/*.json
+**/assets/*.bin
+.flagmega-rdata-cache/
+__pycache__/
+*.pyc

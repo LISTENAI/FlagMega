@@ -1,0 +1,51 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen4-35b-a3b-radxa-orion-o6n-q4_0",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "family": "qwen4",
+    "task": "llm-prefill-decode",
+    "checkpoint": "Qwen4-35B-A3B-Q4_0.gguf (llama.cpp qwen4exp)"
+  },
+  "hardware": {
+    "vendor": "CIX",
+    "device": "Radxa Orion O6N (CIX CD8180, 8x Cortex-A720)",
+    "target": "cpu-aarch64",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "Q4_0",
+    "format": "GGUF"
+  },
+  "backend": "cpp",
+  "performance": {
+    "metric": "Historical batch-1 tg128 decode throughput (3-round median)",
+    "value": "14.33",
+    "unit": "tokens/s",
+    "boundary": "Archived in-process llama-bench on eight Cortex-A720 cores, 4,096-token KV capacity, resident 18.74 GiB rdata pool. The current recipe uses a 2,048-token KV capacity.",
+    "flagtree_ref": "N/A (native C++/FTT)",
+    "workload": "tg128 decode (128 tokens), 3 rounds x 3 reps; pp512 prefill measured alongside",
+    "baseline": {
+      "name": "llama.cpp build-kai (clang-19 + KleidiAI)",
+      "value": "12.16",
+      "speedup": "N/A (historical summary)"
+    },
+    "note": "See the archived round summaries and the separate resident-pool and chunked A/B protocols."
+  },
+  "commands": {
+    "setup": "CHECKPOINT=\"/path/to/Qwen4-35B-A3B-Q4_0.gguf\"\nOUT_ROOT=\"/path/to/artifacts\"",
+    "compile": "python3 examples/04-qwen4-35b-a3b/radxa-orion-o6n-q4_0/compile.py --checkpoint \"$CHECKPOINT\" --output \"$OUT_ROOT\"",
+    "run": "GGUF=\"$CHECKPOINT\" OUT=\"$OUT_ROOT\" bash examples/04-qwen4-35b-a3b/radxa-orion-o6n-q4_0/benchmark/benchmark.sh"
+  },
+  "figures": [
+    "figures/comparison.svg"
+  ],
+  "published_artifact": null,
+  "flagrelease": {
+    "release_id": "qwen4-35b-a3b-radxa-orion-o6n-q4_0",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

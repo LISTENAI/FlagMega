@@ -5,7 +5,7 @@
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
-{{ entry.strided_loop("local_offsets", call.active_elements | default(call.local_capacity)) }} {
+{{ entry.parallel_loop("local_offsets", call.active_elements | default(call.local_capacity)) }} {
         if (!({{ call.active | cppexpr }})) {
             continue;
         }
@@ -32,6 +32,16 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         const float ftt_value = lhs_value / rhs_value;
 {% elif call.variant == "sigmoid" %}
         const float ftt_value = ftt::sigmoid(lhs_value);
+{% elif call.variant == "ple_gate_arm" %}
+        const float ftt_sign = (lhs_value > 0.0f) ? 1.0f : ((lhs_value < 0.0f) ? -1.0f : 0.0f);
+        const float ftt_magnitude = fmaxf(fabsf(lhs_value), {{ call.floor_epsilon | default(1e-6) | cppfloat }});
+        const float ftt_value = ftt::sigmoid(ftt_sign * sqrtf(ftt_magnitude));
+{% elif call.variant == "signed_root_sigmoid" %}
+        const float ftt_mag = sqrtf(fmaxf(fabsf(lhs_value), 1e-6f));
+        const float ftt_signed = lhs_value > 0.0f ? ftt_mag : (lhs_value < 0.0f ? -ftt_mag : 0.0f);
+        const float ftt_value = ftt::sigmoid(ftt_signed);
+{% elif call.variant == "scale" %}
+        const float ftt_value = lhs_value * float({{ "%.9g" | format(call.scale) }});
 {% elif call.variant == "silu" %}
 {% if call.math_mode | default('fast') == 'accurate' %}
         const float ftt_value = lhs_value / (1.0f + expf(-lhs_value));
@@ -47,7 +57,14 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         auto *const ftt_result = {{ call.result | cppexpr }};
         ftt_result[{{ call.result_offset | cppexpr }}] =
             ftt::store_as(ftt_result, ftt_value);
+{% if cpu_attention_diagnostic and call.call == cpu_attention_diagnostic.after_attention_call %}
+        if (_ftt_attention_diagnostic_active) {
+            _ftt_after_attention_diagnostic[{{ call.result_offset | cppexpr }}] =
+                ftt_result[{{ call.result_offset | cppexpr }}];
+        }
+{% endif %}
     }
+{{ entry.parallel_loop_end() }}
 }
 
 

@@ -34,6 +34,18 @@ def {{ call.symbol }}({{ call.signature }}):
     _flagmega_amd_prefetch_slab({{ call.weight }} + ({{ dense_prefetch.base }} + {{ (tile % dense_prefetch.k_tiles) * dense_prefetch.k_tile_stride + (tile // dense_prefetch.k_tiles) * dense_prefetch.n_tile_stride }}), {{ dense_prefetch.chunks }})
 {% endfor %}
 {% endif %}
+{% if call.corex_prefill_bf16 | default(false) %}
+{% include "kernels/matmul/dense_matmul/platforms/iluvatar/bi_v150/_prefill_bf16.py.jinja" %}
+{% elif call.corex_prefill_gemv_bm | default(1) > 1 %}
+{% include "kernels/matmul/dense_matmul/platforms/iluvatar/bi_v150/_prefill_gemv_m_tiled.py.jinja" %}
+{% else %}
+{% if call.corex_projection_n_tiles is defined %}
+    dense_pid = tl.program_id(0)
+{% if call.local_m_capacity != 1 %}
+    dense_local_m = dense_pid // {{ call.corex_projection_n_tiles }}
+{% endif %}
+    dense_local_n_start = (dense_pid % {{ call.corex_projection_n_tiles }}) * {{ call.tile_n }}
+{% else %}
 {% if call.local_m_capacity != 1 %}
     for dense_local_m in tl.range(0, {{ call.active_m | default(call.local_m_capacity) }}):
 {% endif %}
@@ -41,122 +53,126 @@ def {{ call.symbol }}({{ call.signature }}):
     for dense_local_n_start in tl.range(
         0, {{ call.local_n_capacity }}, {{ call.tile_n }}
     ):
-        dense_local_n_offsets = dense_local_n_start + tl.arange(0, {{ call.tile_n }})
-        dense_global_n = {{ call.global_n }}
-        {# Mask elision when bounds divide exactly and the active
-           predicate folded to literal True -- see the matching note in
-           qkv_parallel_linear/packed_fused_gemv.py.jinja (Trial 65). #}
-        {% set dense_n_masked = (call.local_n_capacity % call.tile_n != 0) or (call.result_active != "True") %}
-        {% if dense_n_masked %}
-        dense_n_mask = (
-            (dense_local_n_offsets < {{ call.local_n_capacity }})
-            & ({{ call.result_active }})
+{% endfilter %}
+{% endif %}
+{% filter indent(0 if call.corex_projection_n_tiles is defined else (8 if call.local_m_capacity != 1 else 4), first=True) %}
+    dense_local_n_offsets = dense_local_n_start + tl.arange(0, {{ call.tile_n }})
+    dense_global_n = {{ call.global_n }}
+    {# Mask elision when bounds divide exactly and the active
+       predicate folded to literal True -- see the matching note in
+       qkv_parallel_linear/packed_fused_gemv.py.jinja (Trial 65). #}
+    {% set dense_n_masked = (call.local_n_capacity % call.tile_n != 0) or (call.result_active != "True") %}
+    {% if dense_n_masked %}
+    dense_n_mask = (
+        (dense_local_n_offsets < {{ call.local_n_capacity }})
+        & ({{ call.result_active }})
+    )
+    {% endif %}
+{% if dense_matmul_uses_descriptor %}
+    dense_accumulator = tl.zeros(({{ call.tile_n }},), tl.float32)
+{% else %}
+    {# 2D accumulator with the k-axis reduce deferred to loop exit:
+       see qkv_parallel_linear/packed_fused_gemv.py.jinja (Trial 60)
+       -- deferring broke the per-iteration reduce->add->reload
+       serial chain and measured -25.7% on BI-V150. The descriptor
+       path keeps the 1D form because its accumulate helper already
+       returns per-k-block reduced vectors. #}
+    dense_accumulator = tl.zeros(
+        ({{ call.tile_n }}, {{ call.block_k }}), tl.float32
+    )
+{% if dense_preserve_reduction %}
+    dense_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 4], [4, 16], [16, 1], [1, 0])
+    dense_accumulator = tle.gpu.set_layout(dense_accumulator, dense_layout)
+{% endif %}
+{% endif %}
+    for dense_local_k_start in tl.range(
+        0, {{ call.local_k_capacity }}, {{ call.block_k }}{% if dense_preserve_reduction %}, loop_unroll_factor=8{% endif %}
+    ):
+        dense_local_k_offsets = dense_local_k_start + tl.arange(0, {{ call.block_k }})
+        dense_global_k = {{ call.global_k }}
+        {% if dense_prefetch %}
+        dense_prefetch_tile = (dense_local_n_start // {{ call.tile_n }}) * {{ dense_prefetch.k_tiles }} + dense_local_k_start // {{ call.block_k }} + {{ dense_prefetch.distance }}
+        if dense_prefetch_tile < {{ dense_prefetch.tiles }}:
+            _flagmega_amd_prefetch_slab({{ call.weight }} + ({{ dense_prefetch.base }} + (dense_prefetch_tile % {{ dense_prefetch.k_tiles }}) * {{ dense_prefetch.k_tile_stride }} + (dense_prefetch_tile // {{ dense_prefetch.k_tiles }}) * {{ dense_prefetch.n_tile_stride }}), {{ dense_prefetch.chunks }})
+        {% endif %}
+        {% set dense_k_masked = (call.local_k_capacity % call.block_k != 0) or (call.source_active != "True") %}
+        {% if dense_k_masked or dense_matmul_uses_descriptor %}
+        dense_k_mask = (
+            (dense_local_k_offsets < {{ call.local_k_capacity }})
+            & ({{ call.source_active }})
         )
         {% endif %}
 {% if dense_matmul_uses_descriptor %}
-        dense_accumulator = tl.zeros(({{ call.tile_n }},), tl.float32)
-{% else %}
-        {# 2D accumulator with the k-axis reduce deferred to loop exit:
-           see qkv_parallel_linear/packed_fused_gemv.py.jinja (Trial 60)
-           -- deferring broke the per-iteration reduce->add->reload
-           serial chain and measured -25.7% on BI-V150. The descriptor
-           path keeps the 1D form because its accumulate helper already
-           returns per-k-block reduced vectors. #}
-        dense_accumulator = tl.zeros(
-            ({{ call.tile_n }}, {{ call.block_k }}), tl.float32
+        dense_accumulator += {{ call.accumulate_helper }}(
+            {{ call.source }}, {{ call.weight_descriptor }},
+            {{ call.source_offset }},
+            {{ call.descriptor_n_offset }}, {{ call.descriptor_k_offset }},
+            dense_k_mask, {{ call.transpose_b }},
         )
-{% if dense_preserve_reduction %}
-        dense_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 4], [4, 16], [16, 1], [1, 0])
-        dense_accumulator = tle.gpu.set_layout(dense_accumulator, dense_layout)
-{% endif %}
-{% endif %}
-        for dense_local_k_start in tl.range(
-            0, {{ call.local_k_capacity }}, {{ call.block_k }}{% if dense_preserve_reduction %}, loop_unroll_factor=8{% endif %}
-        ):
-            dense_local_k_offsets = dense_local_k_start + tl.arange(0, {{ call.block_k }})
-            dense_global_k = {{ call.global_k }}
-            {% if dense_prefetch %}
-            dense_prefetch_tile = (dense_local_n_start // {{ call.tile_n }}) * {{ dense_prefetch.k_tiles }} + dense_local_k_start // {{ call.block_k }} + {{ dense_prefetch.distance }}
-            if dense_prefetch_tile < {{ dense_prefetch.tiles }}:
-                _flagmega_amd_prefetch_slab({{ call.weight }} + ({{ dense_prefetch.base }} + (dense_prefetch_tile % {{ dense_prefetch.k_tiles }}) * {{ dense_prefetch.k_tile_stride }} + (dense_prefetch_tile // {{ dense_prefetch.k_tiles }}) * {{ dense_prefetch.n_tile_stride }}), {{ dense_prefetch.chunks }})
-            {% endif %}
-            {% set dense_k_masked = (call.local_k_capacity % call.block_k != 0) or (call.source_active != "True") %}
-            {% if dense_k_masked or dense_matmul_uses_descriptor %}
-            dense_k_mask = (
-                (dense_local_k_offsets < {{ call.local_k_capacity }})
-                & ({{ call.source_active }})
-            )
-            {% endif %}
-{% if dense_matmul_uses_descriptor %}
-            dense_accumulator += {{ call.accumulate_helper }}(
-                {{ call.source }}, {{ call.weight_descriptor }},
-                {{ call.source_offset }},
-                {{ call.descriptor_n_offset }}, {{ call.descriptor_k_offset }},
-                dense_k_mask, {{ call.transpose_b }},
-            )
 {% else %}
 {# Preserve FP32 products while deferring the K reduction. #}
-            {% if dense_k_masked %}
-            dense_source_value = tl.load(
-                {{ dense_source_pointer }},
-                mask=dense_k_mask, other=0.0,
-            )
-            {% else %}
-            dense_source_value = tl.load({{ dense_source_pointer }})
-            {% endif %}
-            {% if dense_n_masked and dense_k_masked %}
-            dense_weight_value = tl.load(
-                {{ dense_weight_pointer }},
-                mask=dense_n_mask[:, None] & dense_k_mask[None, :],
-                other=0.0,
-            )
-            {% elif dense_n_masked %}
-            dense_weight_value = tl.load(
-                {{ dense_weight_pointer }},
-                mask=dense_n_mask[:, None],
-                other=0.0,
-            )
-            {% elif dense_k_masked %}
-            dense_weight_value = tl.load(
-                {{ dense_weight_pointer }},
-                mask=dense_k_mask[None, :],
-                other=0.0,
-            )
-            {% else %}
-            dense_weight_value = tl.load({{ dense_weight_pointer }})
-            {% endif %}
-            dense_accumulator += (
-                dense_weight_value.to(tl.float32) * dense_source_value[None, :].to(tl.float32)
-            ).to(tl.float32)
-{% endif %}
-{% if dense_matmul_uses_descriptor %}
-        dense_result = dense_accumulator
-{% else %}
-{% if dense_preserve_reduction %}
-        # Preserve the K register and lane folds when N ownership moves from
-        # thirty-two warps to sixteen. Constrain the reduction input itself.
-        dense_accumulator = tle.gpu.set_layout(
-            dense_accumulator, tle.gpu.BlockEncoding([1, 4], [4, 16], [16, 1], [1, 0])
-        )
-{% endif %}
-        dense_result = tl.sum(dense_accumulator, axis=1)
-{% endif %}
-{% for line in call.fusion_post_lines | default(()) %}
-        {{ line }}
-{% endfor %}
-        {% if dense_n_masked %}
-        tl.store(
-            {{ call.result }} + ({{ call.result_offset }}),
-            {% if call.fusion_post_lines | default(()) %}{{ call.fusion_post_value }}{% else %}dense_result.to({{ call.output_type }}){% endif %},
-            mask=dense_n_mask,
+        {% if dense_k_masked %}
+        dense_source_value = tl.load(
+            {{ dense_source_pointer }},
+            mask=dense_k_mask, other=0.0,
         )
         {% else %}
-        tl.store(
-            {{ call.result }} + ({{ call.result_offset }}),
-            {% if call.fusion_post_lines | default(()) %}{{ call.fusion_post_value }}{% else %}dense_result.to({{ call.output_type }}){% endif %},
-        )
+        dense_source_value = tl.load({{ dense_source_pointer }})
         {% endif %}
+        {% if dense_n_masked and dense_k_masked %}
+        dense_weight_value = tl.load(
+            {{ dense_weight_pointer }},
+            mask=dense_n_mask[:, None] & dense_k_mask[None, :],
+            other=0.0,
+        )
+        {% elif dense_n_masked %}
+        dense_weight_value = tl.load(
+            {{ dense_weight_pointer }},
+            mask=dense_n_mask[:, None],
+            other=0.0,
+        )
+        {% elif dense_k_masked %}
+        dense_weight_value = tl.load(
+            {{ dense_weight_pointer }},
+            mask=dense_k_mask[None, :],
+            other=0.0,
+        )
+        {% else %}
+        dense_weight_value = tl.load({{ dense_weight_pointer }})
+        {% endif %}
+        dense_accumulator += (
+            dense_weight_value.to(tl.float32) * dense_source_value[None, :].to(tl.float32)
+        ).to(tl.float32)
+{% endif %}
+{% if dense_matmul_uses_descriptor %}
+    dense_result = dense_accumulator
+{% else %}
+{% if dense_preserve_reduction %}
+    # Preserve the K register and lane folds when N ownership moves from
+    # thirty-two warps to sixteen. Constrain the reduction input itself.
+    dense_accumulator = tle.gpu.set_layout(
+        dense_accumulator, tle.gpu.BlockEncoding([1, 4], [4, 16], [16, 1], [1, 0])
+    )
+{% endif %}
+    dense_result = tl.sum(dense_accumulator, axis=1)
+{% endif %}
+{% for line in call.fusion_post_lines | default(()) %}
+    {{ line }}
+{% endfor %}
+    {% if dense_n_masked %}
+    tl.store(
+        {{ call.result }} + ({{ call.result_offset }}),
+        {% if call.fusion_post_lines | default(()) %}{{ call.fusion_post_value }}{% else %}dense_result.to({{ call.output_type }}){% endif %},
+        mask=dense_n_mask,
+    )
+    {% else %}
+    tl.store(
+        {{ call.result }} + ({{ call.result_offset }}),
+        {% if call.fusion_post_lines | default(()) %}{{ call.fusion_post_value }}{% else %}dense_result.to({{ call.output_type }}){% endif %},
+    )
+    {% endif %}
 {% endfilter %}
+{% endif %}
 
 
 {% endif %}

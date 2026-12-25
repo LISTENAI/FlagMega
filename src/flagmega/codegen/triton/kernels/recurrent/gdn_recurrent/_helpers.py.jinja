@@ -248,6 +248,7 @@ def _flagmega_gdn_recurrent_local_norm_tile(
     ACCURATE_SILU: tl.constexpr = False,
     OUTPUT_GATE: tl.constexpr = "silu",
     UNIFORM_HEAD: tl.constexpr = False,
+    COMPLETE_HEAD_SCRATCH: tl.constexpr = False,
 ):
     """Normalize complete heads after every owner has published core values."""
     value_head = global_values // VALUE_DIM
@@ -260,11 +261,13 @@ def _flagmega_gdn_recurrent_local_norm_tile(
                             mask=head_mask & (tl.sum(active.to(tl.int32), 0) > 0), other=0.0)
         inverse_rms = tl.rsqrt(tl.sum(head_core * head_core, 0) / VALUE_DIM + EPS)
     else:
-        head_core = tl.load(
-            core_scratch + value_head[:, None] * VALUE_DIM + head_offsets[None, :],
-            mask=active[:, None] & head_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
+        head_ptr = core_scratch + value_head[:, None] * VALUE_DIM + head_offsets[None, :]
+        if COMPLETE_HEAD_SCRATCH:
+            # Keep both FP32 squares in the reduction's basic block so the
+            # backend can contract the same pair as in the serial recurrence.
+            head_core = tl.load(head_ptr).to(tl.float32)
+        else:
+            head_core = tl.load(head_ptr, mask=active[:, None] & head_mask[None, :], other=0.0).to(tl.float32)
         inverse_rms = tl.rsqrt(tl.sum(head_core * head_core, axis=1) / VALUE_DIM + EPS)
     core = tl.load(core_scratch + global_values, mask=active, other=0.0)
     norm = tl.load(

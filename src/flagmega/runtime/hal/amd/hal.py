@@ -128,7 +128,7 @@ __all__ = ["RDNA_LDS_BYTES_PER_WGP", "RESIDENT_LAUNCH_ENVIRONMENT", "RdnaLaunchA
 
 class AmdDeviceHal(BaseDeviceHal):
     platform = "amd"
-    shared_memory_limits = {"amd-gfx1100": 65536, "amd-gfx1201": 65536}
+    shared_memory_limits = {"amd-gfx1100": 65536, "amd-gfx1151": 65536, "amd-gfx1201": 65536}
 
     def supports_target(self, target):
         return target.startswith("amd-")

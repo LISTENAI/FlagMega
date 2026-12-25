@@ -1,0 +1,215 @@
+// flagmega-kernel: dsa_paged_attention/decode platform=amd
+#include <ftt/kernels/q4_0x8.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "dsa_paged_attention" and call.variant == "decode" %}
+{% set split_axis = call.cpp_split_axis %}
+{% set split = mesh_hierarchy[split_axis] %}
+{% set heads = call.num_query_heads %}
+{% set dim = call.head_dim %}
+{% set tokens = call.tokens | default(1) | int %}
+// The CTAs that hold the same query heads each reduce one contiguous slice of
+// the selected tokens, publish (maximum, sum, weighted values) in launch
+// scratch, then merge every slice.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    const int lane = (int)ftt_thread & 31, warp = (int)ftt_thread >> 5;
+    float *const ftt_accumulated = reinterpret_cast<float *>(_ftt_lds_arena);             // [warps][heads][dim]
+    float *const ftt_scores = ftt_accumulated + {{ warps * heads * dim }};                // [slice][heads]
+    __shared__ float ftt_partial[{{ warps }}][{{ heads }}];
+    auto *const ftt_query_rows = {{ call.query | cppexpr }};
+    auto *const ftt_token_rows = {{ call.topk | cppexpr }};
+    auto *const ftt_cache = {{ call.kv_cache | cppexpr }};
+    auto *const ftt_table = {{ call.block_table | cppexpr }};
+    auto *const ftt_result_rows = {{ call.result | cppexpr }};
+    // Scratch record per CTA and row: heads x (maximum, sum), then heads x dim values.
+    constexpr int record = {{ heads * (dim + 2) }};
+    float *const ftt_records = reinterpret_cast<float *>(reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ call.cpp_scratch_offset }}LL);
+    // Row r of a {{ tokens }}-token step is the query at position first + r: it
+    // sees its own selection, and every row's partials merge after one barrier.
+    for (int ftt_row = 0; ftt_row < {{ tokens }}; ++ftt_row) {
+    auto *const ftt_query = ftt_query_rows + ftt_row * {{ call.query_token_stride | default(0) }}LL;
+{% if call.cpp_query_offset is defined %}
+    auto *const ftt_tokens = ftt_token_rows + ({{ call.cpp_topk_offset | cppexpr }});
+{% else %}
+    auto *const ftt_tokens = ftt_token_rows + ftt_row * {{ call.topk_token_stride | default(0) }}LL;
+{% endif %}
+    const int position = (int)({{ call.slot_mapping | cppexpr }})[0] + ftt_row;
+    const int limit = ftt::min(position + 1, {{ call.topk_width }});
+    const int slice = (limit + {{ split - 1 }}) / {{ split }};
+    const int begin = ftt::min((int)shard_coord{{ split_axis }} * slice, limit);
+    const int count = ftt::min(slice, limit - begin);
+    const ftt::dim_t head = 0;
+    const ftt::dim_t kv_head = ({{ call.global_head | cppexpr }}) / {{ call.global_query_heads // call.num_kv_heads }}LL;
+    const ftt::dim_t layer_base = ({{ call.layer_id | cppexpr }}) * {{ call.cache_strides[1] }}LL + kv_head * {{ call.cache_strides[4] }}LL;
+    auto token_base = [&](int token) -> ftt::dim_t {
+        return (ftt::dim_t)ftt_table[token / {{ call.block_size }}] * {{ call.cache_strides[0] }}LL + layer_base
+            + (token % {{ call.block_size }}) * {{ call.cache_strides[3] }}LL;
+    };
+    constexpr int width = {{ dim // 32 }};
+    float query[{{ heads }}][width];
+    FTT_UNROLL
+    for (int h = 0; h < {{ heads }}; ++h)
+        FTT_UNROLL
+{% if call.cpp_query_offset is defined %}
+        for (int d = 0; d < width; ++d) query[h][d] = ftt::to_float(ftt_query_rows[({{ call.cpp_query_offset | cppexpr }}) + lane * width + d]);
+{% else %}
+        for (int d = 0; d < width; ++d) query[h][d] = ftt::to_float(ftt_query[h * {{ call.query_head_stride }} + lane * width + d]);
+{% endif %}
+    ftt::arch::cta_sync();
+    float maximum[{{ heads }}];
+    FTT_UNROLL
+    for (int h = 0; h < {{ heads }}; ++h) maximum[h] = -__builtin_inff();
+    // Each warp issues the reads of `depth` tokens before using any, so the
+    // dependent index -> cache loads overlap instead of costing one latency per
+    // token. Tokens are still visited, and summed, in the same order.
+    constexpr int depth = 8;
+    using cache_type = std::remove_cv_t<std::remove_pointer_t<decltype(ftt_cache)>>;
+    struct alignas(16) run { cache_type at[width]; };
+    for (int first = warp; first < count; first += {{ warps }} * depth) {
+        int token[depth];
+        run key[depth];
+        // Branch-free issue: every slot loads (an out-of-range slot reads index 0 / token 0, a
+        // valid address) so the `depth` dependent loads leave back to back; `valid` masks below.
+        FTT_UNROLL
+        for (int u = 0; u < depth; ++u) {
+            const int index = first + u * {{ warps }};
+            const int fetched = (int)ftt_tokens[(begin + ftt::min(index, count - 1)) * {{ call.topk_stride }}];
+            token[u] = index < count ? fetched : -1;
+        }
+        FTT_UNROLL
+        for (int u = 0; u < depth; ++u) {
+            const bool usable = token[u] >= 0 && token[u] <= position;
+            key[u] = *reinterpret_cast<const run *>(ftt_cache + token_base(usable ? token[u] : 0) + lane * width);
+        }
+        FTT_UNROLL
+        for (int u = 0; u < depth; ++u) {
+            const int index = first + u * {{ warps }};
+            if (index >= count) continue;
+            const bool valid = token[u] >= 0 && token[u] <= position;
+            float score[{{ heads }}];
+            FTT_UNROLL
+            for (int h = 0; h < {{ heads }}; ++h) score[h] = 0.0f;
+            if (valid) {
+                FTT_UNROLL
+                for (int d = 0; d < width; ++d) {
+                    const float value = ftt::to_float(key[u].at[d]);
+                    FTT_UNROLL
+                    for (int h = 0; h < {{ heads }}; ++h) score[h] += value * query[h][d];
+                }
+            }
+            FTT_UNROLL
+            for (int h = 0; h < {{ heads }}; ++h) {
+                const float total = valid ? ftt::arch::warp_reduce_sum(score[h]) * {{ call.scale | cppfloat }} : -__builtin_inff();
+                maximum[h] = ftt::max(maximum[h], total);
+                if (lane == 0) ftt_scores[index * {{ heads }} + h] = total;
+            }
+        }
+    }
+    if (lane == 0) for (int h = 0; h < {{ heads }}; ++h) ftt_partial[warp][h] = maximum[h];
+    ftt::arch::cta_sync();
+    float sum[{{ heads }}], accumulated[{{ heads }}][width];
+    FTT_UNROLL
+    for (int h = 0; h < {{ heads }}; ++h) {
+        sum[h] = 0.0f;
+        maximum[h] = ftt_partial[0][h];
+        for (int other = 1; other < {{ warps }}; ++other) maximum[h] = ftt::max(maximum[h], ftt_partial[other][h]);
+        FTT_UNROLL
+        for (int d = 0; d < width; ++d) accumulated[h][d] = 0.0f;
+    }
+    ftt::arch::cta_sync();
+    for (int first = warp; first < count; first += {{ warps }} * depth) {
+      int token[depth];
+      run values[depth];
+      FTT_UNROLL
+      for (int u = 0; u < depth; ++u) {
+          const int index = first + u * {{ warps }};
+          const int fetched = (int)ftt_tokens[(begin + ftt::min(index, count - 1)) * {{ call.topk_stride }}];
+          token[u] = index < count ? fetched : -1;
+      }
+      FTT_UNROLL
+      for (int u = 0; u < depth; ++u) {
+          const bool usable = token[u] >= 0 && token[u] <= position;
+          values[u] = *reinterpret_cast<const run *>(ftt_cache + token_base(usable ? token[u] : 0) + {{ call.cache_strides[2] }}LL + lane * width);
+      }
+      FTT_UNROLL
+      for (int u = 0; u < depth; ++u) {
+        const int index = first + u * {{ warps }};
+        if (token[u] < 0 || token[u] > position) continue;
+        const run &value = values[u];
+        float weight[{{ heads }}];
+        FTT_UNROLL
+        for (int h = 0; h < {{ heads }}; ++h) {
+            weight[h] = ftt::exp(ftt_scores[index * {{ heads }} + h] - maximum[h]);
+            sum[h] += weight[h];
+        }
+        FTT_UNROLL
+        for (int d = 0; d < width; ++d) {
+            const float element = ftt::to_float(value.at[d]);
+            FTT_UNROLL
+            for (int h = 0; h < {{ heads }}; ++h) accumulated[h][d] += weight[h] * element;
+        }
+      }
+    }
+    FTT_UNROLL
+    for (int h = 0; h < {{ heads }}; ++h) {
+        if (lane == 0) ftt_partial[warp][h] = sum[h];
+        FTT_UNROLL
+        for (int d = 0; d < width; ++d) ftt_accumulated[(warp * {{ heads }} + h) * {{ dim }} + lane * width + d] = accumulated[h][d];
+    }
+    ftt::arch::cta_sync();
+    float *const ftt_mine = ftt_records + (ftt_row * {{ grid_total_blocks }}LL + block_index) * record;
+    if (ftt_thread < {{ heads }}) {
+        float total = 0.0f;
+        for (int other = 0; other < {{ warps }}; ++other) total += ftt_partial[other][ftt_thread];
+        ftt_mine[ftt_thread * 2] = maximum[ftt_thread];
+        ftt_mine[ftt_thread * 2 + 1] = total;
+    }
+{{ entry.strided_loop("element", heads * dim) }} {
+        float total = 0.0f;
+        FTT_UNROLL
+        for (int other = 0; other < {{ warps }}; ++other) total += ftt_accumulated[other * {{ heads * dim }} + element];
+        ftt_mine[{{ heads * 2 }} + element] = total;
+    }
+    // The next row reuses the LDS scores and partials.
+    ftt::arch::cta_sync();
+    }
+{{ entry.stage_barrier() }}
+    for (int ftt_row = 0; ftt_row < {{ tokens }}; ++ftt_row) {
+    auto *const ftt_result = ftt_result_rows + ftt_row * {{ call.result_token_stride | default(0) }}LL;
+    const float *const ftt_mine = ftt_records + (ftt_row * {{ grid_total_blocks }}LL + block_index) * record;
+    const ftt::dim_t sibling_stride = {{ "record * " ~ mesh_hierarchy[1] if split_axis == 0 else "record" }};
+    const float *const ftt_group = ftt_mine - shard_coord{{ split_axis }} * sibling_stride;
+    float merge_maximum[{{ heads }}], merge_total[{{ heads }}], merge_scale[{{ heads }}][{{ split }}];
+    FTT_UNROLL
+    for (int h = 0; h < {{ heads }}; ++h) {
+        merge_maximum[h] = -__builtin_inff();
+        merge_total[h] = 0.0f;
+        FTT_UNROLL
+        for (int sibling = 0; sibling < {{ split }}; ++sibling)
+            merge_maximum[h] = ftt::max(merge_maximum[h], ftt_group[sibling * sibling_stride + h * 2]);
+        FTT_UNROLL
+        for (int sibling = 0; sibling < {{ split }}; ++sibling) {
+            const float total = ftt_group[sibling * sibling_stride + h * 2 + 1];
+            merge_scale[h][sibling] = total > 0.0f ? ftt::exp(ftt_group[sibling * sibling_stride + h * 2] - merge_maximum[h]) : 0.0f;
+            merge_total[h] += total * merge_scale[h][sibling];
+        }
+    }
+{{ entry.strided_loop("element", heads * dim) }} {
+        const int h = (int)element / {{ dim }};
+        float total = 0.0f;
+        FTT_UNROLL
+        for (int sibling = 0; sibling < {{ split }}; ++sibling)
+            total += ftt_group[sibling * sibling_stride + {{ heads * 2 }} + element] * merge_scale[h][sibling];
+        if ({{ call.writer_active | cppexpr }})
+{% if call.cpp_result_offset is defined %}
+            ftt_result_rows[({{ call.cpp_result_offset | cppexpr }}) + element % {{ dim }}] = ftt::store_as(ftt_result, total / ftt::max(merge_total[h], 1e-20f));
+{% else %}
+            ftt_result[h * {{ call.result_head_stride }} + element % {{ dim }}] = ftt::store_as(ftt_result, total / ftt::max(merge_total[h], 1e-20f));
+{% endif %}
+    }
+    }
+}
+{% endif %}
+{% endfor %}

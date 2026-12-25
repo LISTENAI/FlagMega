@@ -94,12 +94,19 @@ def describe_tir_package(
         return count, frozenset(registry.counter_families(platform, architecture)) if count else frozenset()
 
     services = replace(default_source_services(), counter_contract=counter_contract)
-    return project_source_package(
+    descriptor = project_source_package(
         module, abi, services=services, resolve_templates=resolve_templates,
         descriptor_schema=TIR_PACKAGE_DESCRIPTOR_SCHEMA, pool_function_arguments=pool_function_arguments,
         template_target=(platform, architecture), specialize_readonly_layout=specialize_readonly_layout,
         triton_trace=triton_trace, readonly_layout_policy=readonly_layout_policy,
     )
+    if (platform == "iluvatar" and descriptor.get("kernel_program_schema") == "flagmega.kernel-programs/v6-structured"
+            and "qsa_rank_workspace" in descriptor.get("pool_arguments", {})
+            and not runtime_dimension_arguments(descriptor.get("runtime_binding", {}))):
+        from flagmega.abi.programs.sequence_launch import SequenceLaunchPlan
+
+        descriptor["sequence_launch_plan"] = SequenceLaunchPlan.derive(descriptor).to_data()
+    return descriptor
 
 
 def prepare_tir_package(

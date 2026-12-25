@@ -10,22 +10,40 @@
 {% set projection_tile = call.projection_dim if uniform_qk
     and not call.b_weight_encoding and not call.a_weight_encoding
     and call.projection_dim in (1024, 2048, 4096) else call.projection_tile %}
-{{ entry.kernel_decorator(call, prefer_inline=call.whole_head_cta | default(false)) }}
-def {{ call.symbol }}({{ call.signature }}):
-{{ entry.mesh_coordinates() }}
 {% set ascend_head_tasks = platform | default("") == "ascend" and tasks_per_owner | default(1) > 1 %}
 {% set whole_head = call.whole_head_cta | default(false) or ascend_head_tasks %}
-{% set capacity = call.value_dim if ascend_head_tasks else call.local_capacity %}
-{% if whole_head %}
+{% set corex_head = call.corex_gdn_tiles | default(false) %}
+{# The CoreX renderer validates the G32 arithmetic, identity views, and launch
+   recipe. The ordinary local grid gives each CTA one fully active head, and
+   the zero owner coordinate makes all 128 core stores active before the fence. #}
+{% set complete_head_scratch = corex_head and platform == "iluvatar" and target_architecture == "bi_v150"
+    and program_kind | default("") == "ordinary" and grid | default([]) | list == [32, 1, 1]
+    and not distributed_entry and num_warps == 4 and call.value_dim == 128
+    and core_tile == 4 and norm_tile == 4 and call.active_values == "4096" %}
+{% set row_scan = not corex_head and call.local_m | default(1) != 1 %}
+{% set head_local_loop = whole_head or corex_head %}
+{% set capacity = call.value_dim if ascend_head_tasks or corex_head else call.local_capacity %}
+{% if corex_head %}
+{# Keep the CTA barriers at device-function scope, outside the token scan. #}
+@triton.jit(noinline=True)
+def {{ call.symbol }}_row({{ call.signature }}, recurrent_token):
+{% else %}
+{{ entry.kernel_decorator(call, prefer_inline=call.whole_head_cta | default(false)) }}
+def {{ call.symbol }}({{ call.signature }}):
+{% endif %}
+{{ entry.mesh_coordinates() }}
+{% if corex_head %}
+    recurrent_head_start = tl.program_id(0) * {{ call.value_dim }}
+{% elif whole_head %}
     recurrent_head_start = _flagmega_task_index * {{ call.value_dim }}
 {% endif %}
-{% if call.local_m | default(1) != 1 %}
+{% if row_scan %}
     # One owner-local row per token, replayed in decode-1 order: token r's
     # state update is token r+1's input, so rows are a sequential loop and are
     # never folded into a wider reduction.
-    for recurrent_token in tl.range(0, {{ call.local_m }}):
+    for recurrent_token in tl.range(0, {{ call.active_rows | default(call.local_m) }}):
 {% endif %}
-{% filter indent(4 if call.local_m | default(1) != 1 else 0, first=True) %}
+{% filter indent(4 if row_scan else 0, first=True) %}
     # Read-only projections and gates depend on the head, not the value
     # coordinate. Their cache is reset on every invocation (including tokens).
 {% if call.uniform_projection_rows | default(false) %}
@@ -44,15 +62,15 @@ def {{ call.symbol }}({{ call.signature }}):
     for recurrent_start in tl.range(
         0, {{ capacity }}, {{ core_tile }}
     ):
-        local_values = {% if whole_head %}recurrent_head_start + {% endif %}recurrent_start + tl.arange(0, {{ core_tile }})
+        local_values = {% if head_local_loop %}recurrent_head_start + {% endif %}recurrent_start + tl.arange(0, {{ core_tile }})
         recurrent_mask = (
             (local_values < ({{ call.active_values }}))
             & ({{ call.writer_active }})
         )
         global_values = {{ call.global_value }}
 {% if call.uniform_projection_rows | default(false) %}
-        value_heads = {% if ascend_head_tasks %}_flagmega_task_index{% else %}(({{ call.global_projection_value }}) // {{ call.value_dim }}).to(tl.int64){% endif %}{{ "\n" }}
-        projection_active = ({% if whole_head %}recurrent_head_start + {% endif %}recurrent_start < ({{ call.active_values }})) & ({{ call.writer_active }})
+        value_heads = {% if corex_head %}tl.program_id(0).to(tl.int64){% elif ascend_head_tasks %}_flagmega_task_index{% else %}(({{ call.global_projection_value }}) // {{ call.value_dim }}).to(tl.int64){% endif %}{{ "\n" }}
+        projection_active = ({% if head_local_loop %}recurrent_head_start + {% endif %}recurrent_start < ({{ call.active_values }})) & ({{ call.writer_active }})
         if projection_active & (value_heads != cached_heads):
 {% else %}
         value_heads = (global_values // {{ call.value_dim }}).to(tl.int64)
@@ -95,7 +113,7 @@ def {{ call.symbol }}({{ call.signature }}):
             uniform_head=value_heads,
 {% endif %}
         )
-{% if full_head or whole_head %}
+{% if full_head or whole_head or corex_head %}
     # Publish all of this CTA's core stores before any warp reads the head.
     tl.debug_barrier()
 {% else %}
@@ -104,7 +122,7 @@ def {{ call.symbol }}({{ call.signature }}):
     for recurrent_norm_start in tl.range(
         0, {{ capacity }}, {{ norm_tile }}
     ):
-        local_values = {% if whole_head %}recurrent_head_start + {% endif %}recurrent_norm_start + tl.arange(0, {{ norm_tile }})
+        local_values = {% if head_local_loop %}recurrent_head_start + {% endif %}recurrent_norm_start + tl.arange(0, {{ norm_tile }})
         recurrent_norm_mask = (
             (local_values < ({{ call.active_values }}))
             & ({{ call.writer_active }})
@@ -119,8 +137,18 @@ def {{ call.symbol }}({{ call.signature }}):
 {% if full_head %}
             UNIFORM_HEAD=True,
 {% endif %}
+{% if complete_head_scratch %}
+            COMPLETE_HEAD_SCRATCH=True,
+{% endif %}
         )
-{% if whole_head and call.local_m | default(1) != 1 %}
+{% if corex_head %}
+    # Complete the row before the next row reuses scratch and reloads state.
+    tl.debug_barrier()
+{% elif row_scan and call.active_rows is defined %}
+    # Row t+1 cannot overwrite shared scratch until row t has finished reading it.
+{{ entry.stage_barrier() }}
+{% elif call.local_m | default(1) != 1
+    and (whole_head or (platform | default("") == "iluvatar" and not distributed_entry)) %}
     if recurrent_token + 1 < {{ call.local_m }}:
         # The next row reuses core scratch and reads the updated state.
         tl.debug_barrier()
@@ -128,5 +156,12 @@ def {{ call.symbol }}({{ call.signature }}):
 
 {% endfilter %}
 
+{% if corex_head %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    for recurrent_token in tl.range(0, {{ call.active_rows }}):
+        {{ call.symbol }}_row({{ call.arguments | join(", ") }}, recurrent_token)
+
+{% endif %}
 {% endif %}
 {% endfor %}

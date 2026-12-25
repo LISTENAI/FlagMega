@@ -4,9 +4,14 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
+import platform
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from flagmega.errors import ArtifactError
@@ -30,10 +35,30 @@ _KNOWN_HARDWARE: Mapping[str, tuple[str, str, str, tuple[str, ...]]] = {
     "amd-rx9070xt": ("amd", "amd-gfx1201", "gfx1201", ("rx9070xt", "9070xt", "rx-9070-xt")),
     "amd-w7900": ("amd", "amd-gfx1100", "gfx1100", ("w7900", "radeon-pro-w7900")),
     "amd-rx7900xtx": ("amd", "amd-gfx1100", "gfx1100", ("rx7900xtx", "7900xtx", "rx-7900-xtx")),
+    "amd-ryzen-ai-max-395": (
+        "amd",
+        "amd-gfx1151",
+        "gfx1151",
+        ("ryzen-ai-max-395", "ryzen-ai-max-plus-395", "radeon-8060s", "8060s"),
+    ),
     "ascend-910c-24aic": ("ascend", "ascend-910", "910", ("ascend-910c", "910c")),
     "ascend-910b-24aic": ("ascend", "ascend-910", "910", ("ascend-910b", "910b", "910b-24aic")),
     "ascend-910b-20aic": ("ascend", "ascend-910", "910", ("910b-20aic",)),
+    "iluvatar-mr100": ("iluvatar", "iluvatar-mr100", "ivcore11", ("mr100", "mr-v100", "iluvatar-mr-v100")),
     "iluvatar-bi-v150": ("iluvatar", "iluvatar-bi-v150", "bi-v150", ("bi-v150", "biv150")),
+    "qualcomm-x2-elite-extreme": (
+        "qualcomm",
+        "hexagon-v81",
+        "v81",
+        ("x2-elite-extreme", "x2ee", "x2e94100", "snapdragon-x2-elite-extreme"),
+    ),
+    "qualcomm-x2-elite": (
+        "qualcomm",
+        "hexagon-v81",
+        "v81",
+        ("x2-elite", "x2e", "x2e88100", "snapdragon-x2-elite"),
+    ),
+    "spacemit-k3": ("spacemit", "spacemit-k3", "k3", ("k3", "spacemit-k3-pico-itx")),
 }
 
 # Architecture-only tokens that cannot uniquely identify a card model.
@@ -48,7 +73,11 @@ _ARCH_ONLY_EXAMPLES: Mapping[str, tuple[str, ...]] = {
     "gfx1201": ("amd-r9700", "amd-rx9070xt"),
     "amd-gfx1100": ("amd-w7900", "amd-rx7900xtx"),
     "gfx1100": ("amd-w7900", "amd-rx7900xtx"),
+    "amd-gfx1151": ("amd-ryzen-ai-max-395",),
+    "gfx1151": ("amd-ryzen-ai-max-395",),
     "ascend-910": ("ascend-910b-24aic", "ascend-910b-20aic", "ascend-910c-24aic"),
+    "hexagon-v81": ("qualcomm-x2-elite-extreme", "qualcomm-x2-elite"),
+    "hexagon-v73": ("qualcomm-x2-elite-extreme", "qualcomm-x2-elite"),
 }
 
 _CUDA_CC_NAME_MATCHERS: tuple[tuple[tuple[int, int], str, str, int | None], ...] = (
@@ -72,6 +101,13 @@ _ROCM_NAME_MATCHERS: tuple[tuple[str, str], ...] = (
     (r"\b9070\s*xt\b", "amd-rx9070xt"),
     (r"\bw7900\b", "amd-w7900"),
     (r"\b7900\s*xtx\b", "amd-rx7900xtx"),
+    (r"\b8060s\b", "amd-ryzen-ai-max-395"),
+    (r"\bryzen\s+ai\s+max(?:\s*\+)?\s+395\b", "amd-ryzen-ai-max-395"),
+)
+
+_QUALCOMM_NAME_MATCHERS: tuple[tuple[str, str], ...] = (
+    (r"\bx2e94100\b|\bx2\s+elite\s+extreme\b", "qualcomm-x2-elite-extreme"),
+    (r"\bx2e88100\b|\bx2\s+elite\b", "qualcomm-x2-elite"),
 )
 
 
@@ -222,11 +258,15 @@ def _detect_cuda_or_hip(torch: Any, device: str) -> HardwareProfile | None:
     cc = (major, minor) if major or minor else None
 
     if getattr(torch, "corex", False):
+        card = canonicalize_hardware_id(device_name)
+        if card not in ("iluvatar-mr100", "iluvatar-bi-v150"):
+            card = "iluvatar-bi-v150"
+        vendor, target, arch, _ = _KNOWN_HARDWARE[card]
         return HardwareProfile(
-            vendor="iluvatar",
-            target="iluvatar-bi-v150",
-            hardware="iluvatar-bi-v150",
-            arch="bi-v150",
+            vendor=vendor,
+            target=target,
+            hardware=card,
+            arch=arch,
             device=selected,
             device_name=device_name or None,
             sm_count=sm_count,
@@ -308,34 +348,188 @@ def _detect_ascend(torch: Any, device: str) -> HardwareProfile | None:
     )
 
 
+def _match_qualcomm_sku(device_name: str) -> str:
+    lowered = re.sub(r"[\W_]+", " ", device_name.casefold())
+    for pattern, sku in _QUALCOMM_NAME_MATCHERS:
+        if re.search(pattern, lowered):
+            return sku
+    return _slugify_unknown_card("qualcomm", device_name, "v81")
+
+
+def _windows_processor_name() -> str | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            value, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            return str(value).strip() or None
+    except OSError:
+        return None
+
+
+def _windows_total_memory_bytes() -> int | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.ullTotalPhys) or None
+    except (AttributeError, OSError):
+        return None
+    return None
+
+
+def _windows_has_hexagon_driver() -> bool:
+    if sys.platform != "win32":
+        return False
+    repo = Path(r"C:\Windows\System32\DriverStore\FileRepository")
+    if not repo.is_dir():
+        return False
+    return any(entry.is_dir() for entry in repo.glob("qcnspmcdm*"))
+
+
+def _detect_qualcomm_hexagon(device: str) -> HardwareProfile | None:
+    if sys.platform != "win32" or platform.machine().upper() not in {"ARM64", "AARCH64"}:
+        return None
+    if not _windows_has_hexagon_driver():
+        return None
+    device_name = _windows_processor_name() or ""
+    if not device_name or ("qualcomm" not in device_name.casefold() and "snapdragon" not in device_name.casefold()):
+        return None
+    hardware = _match_qualcomm_sku(device_name)
+    selected = device if device.startswith("hexagon") else "hexagon:0"
+    return HardwareProfile(
+        vendor="qualcomm",
+        target="hexagon-v81",
+        hardware=hardware,
+        arch="v81",
+        device=selected,
+        device_name=device_name,
+        sm_count=None,
+        vram_bytes=_windows_total_memory_bytes(),
+        compute_capability=None,
+        detected=True,
+    )
+
+
+def _host_ram_bytes(*, proc_root: Path = Path("/proc")) -> int | None:
+    try:
+        for line in (proc_root / "meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _detect_spacemit_k3(
+    *,
+    machine: str | None = None,
+    proc_root: Path = Path("/proc"),
+) -> HardwareProfile | None:
+    arch_machine = (machine or platform.machine() or "").casefold()
+    if arch_machine != "riscv64":
+        return None
+    compat_text = ""
+    model_text = ""
+    for rel, target in (("device-tree/compatible", "compat"), ("device-tree/model", "model")):
+        try:
+            raw = (proc_root / rel).read_bytes().replace(b"\x00", b"\n").decode("utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if target == "compat":
+            compat_text = raw
+        else:
+            model_text = raw
+    haystack = f"{compat_text}\n{model_text}".casefold()
+    if "spacemit,k3" not in haystack and not ("spacemit" in haystack and "k3" in haystack):
+        return None
+    device_name = model_text.splitlines()[0].strip() if model_text else "SpacemiT K3"
+    return HardwareProfile(
+        vendor="spacemit",
+        target="spacemit-k3",
+        hardware="spacemit-k3",
+        arch="k3",
+        device="cpu",
+        device_name=device_name,
+        sm_count=os.cpu_count() or None,
+        vram_bytes=_host_ram_bytes(proc_root=proc_root),
+        compute_capability=None,
+        detected=True,
+    )
+
+
+def _detect_cpu_or_k3(device: str) -> HardwareProfile:
+    k3 = _detect_spacemit_k3()
+    if k3 is not None:
+        return k3
+    return HardwareProfile("cpu", "cpu", "cpu", "cpu", device, device_name="CPU", detected=True)
+
+
 def detect_hardware(device: str | None = None, *, torch_module: Any = None) -> HardwareProfile:
     """Auto-detect the active accelerator card model."""
     requested = None if device in (None, "", "auto") else str(device)
     if requested == "cpu":
-        return HardwareProfile("cpu", "cpu", "cpu", "cpu", "cpu", device_name="CPU", detected=True)
+        return _detect_cpu_or_k3("cpu")
+
+    if requested is not None and requested.startswith("hexagon"):
+        profile = _detect_qualcomm_hexagon(requested)
+        if profile is not None:
+            return profile
+        raise ArtifactError(f"Requested Qualcomm Hexagon device {requested!r} is not available.")
+
     torch = torch_module
     if torch is None:
         try:
             import torch as imported_torch
         except ImportError:
-            return HardwareProfile("cpu", "cpu", "cpu", "cpu", requested or "cpu", device_name="CPU", detected=True)
-        torch = imported_torch
+            torch = None
+        else:
+            torch = imported_torch
 
-    if requested is not None and requested.startswith("npu"):
-        profile = _detect_ascend(torch, requested)
-        if profile is not None:
-            return profile
+    if torch is not None:
+        if requested is not None and requested.startswith("npu"):
+            profile = _detect_ascend(torch, requested)
+            if profile is not None:
+                return profile
+            raise ArtifactError(f"Requested Ascend device {requested!r} is not available.")
+
+        for probe in (_detect_cuda_or_hip, _detect_ascend):
+            try:
+                profile = probe(torch, requested or "auto")
+            except (RuntimeError, ValueError, TypeError, AssertionError, OSError):
+                profile = None
+            if profile is not None:
+                return profile
+    elif requested is not None and requested.startswith("npu"):
         raise ArtifactError(f"Requested Ascend device {requested!r} is not available.")
 
-    for probe in (_detect_cuda_or_hip, _detect_ascend):
+    if torch_module is None:
         try:
-            profile = probe(torch, requested or "auto")
-        except (RuntimeError, ValueError, TypeError, AssertionError, OSError):
+            profile = _detect_qualcomm_hexagon(requested or "auto")
+        except OSError:
             profile = None
         if profile is not None:
             return profile
 
-    return HardwareProfile("cpu", "cpu", "cpu", "cpu", requested or "cpu", device_name="CPU", detected=True)
+    return _detect_cpu_or_k3(requested or "cpu")
 
 
 def _default_device_for_vendor(vendor: str) -> str:
@@ -343,6 +537,8 @@ def _default_device_for_vendor(vendor: str) -> str:
         return "cuda:0"
     if vendor == "ascend":
         return "npu:0"
+    if vendor == "qualcomm":
+        return "hexagon:0"
     return "cpu"
 
 

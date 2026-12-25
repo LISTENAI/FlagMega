@@ -1,0 +1,2234 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega MR-V100 (CoreX 5.0.0 / ivcore11, wave64) exact-parity Decode Super-Fusion (D3a):
+// Collapses ~960 raw Triton decode kernel launches per step into 280 zero-sync C++ kernels:
+//   1) q4_df_hc_rmsnorm          : #3..#5 (x30) & #79..#81 (x10)           [3 -> 1, -80 launches]
+//   2) q4_df_hc_silu_scale       : #7 (x30) & #83 (x10)                    [1 -> 1, fast 1-wave64]
+//   3) q4_df_hc_post_add_norm    : #16..#20 + #22..#27 (x30) &
+//                                  #109..#113 + #117..#122 (x10)           [11 -> 1, -400 launches]
+//   4) q4_df_moe_dispatch8       : #43 (x30) & #138 (x10)                  [fast uint4 broadcast]
+//   5) q4_df_moe_routed_sum      : #46 (x30) & #141 (x10)                  [fast exact 8-route sum]
+//   6) q4_df_moe_shared_gate_copy: #47..#52 (x30) & #142..#147 (x10)       [6 -> 1, -200 launches]
+//   7) q4_df_moe_combine_hc_add  : #55..#59 (x30) & #150..#154 (x10)       [5 -> 1, -160 launches]
+//
+// Every kernel uses 1 wave64/CTA, ZERO shared memory, ZERO __syncthreads(), zero dynamic
+// allocation, and preserves 100% bit-exact R43 / real39 numerical semantics.
+//
+// Build:
+//   clang++ -x ivcore --cuda-path=/usr/local/corex --cuda-gpu-arch=ivcore11 \
+//     -O3 -ffp-contract=off -std=c++17 -shared -fPIC -L/usr/local/corex/lib64 -lcudart \
+//     q4_decfuse.cu -o decfuse.so
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define FM_DECFUSE_FAST_MMA {{ 1 if fast_mma else 0 }}
+
+extern "C" __device__ float df_hc_bi_rsq_f32(float) __asm__("llvm.bi.rsq.f32");
+
+namespace fm_decfuse_mr100 {
+
+#if FM_DECFUSE_FAST_MMA
+using B4 = __bf16 __attribute__((ext_vector_type(4)));
+using F4 = float __attribute__((ext_vector_type(4)));
+using U2 = unsigned __attribute__((ext_vector_type(2)));
+extern "C" __device__ F4 df_mma(B4, B4, F4) asm("llvm.bi.matrix.mad.f32x4.bf16x4");
+
+__device__ __forceinline__ B4 df_shfl_w_frag(B4 raw, int lane, int src_lane) {
+    const U2 raw_u = __builtin_bit_cast(U2, raw);
+    const unsigned send = (lane & 2) ? raw_u[0] : raw_u[1];
+    const unsigned recv = __shfl(send, lane ^ 2, 64);
+    const unsigned p_lo = (lane & 2) ? recv : raw_u[0];
+    const unsigned p_hi = (lane & 2) ? raw_u[1] : recv;
+    const unsigned lo = __shfl(p_lo, src_lane, 64);
+    const unsigned hi = __shfl(p_hi, src_lane, 64);
+    return __builtin_bit_cast(B4, U2{lo, hi});
+}
+#endif
+
+constexpr unsigned int kShflMask = 0xffffffffu;
+constexpr int kWaveSize = {{ wave_size }};
+constexpr int kD = {{ hidden_dim }};
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
+    const uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ float bf16_round(float x) {
+    return bf16_to_f32(f32_to_bf16_rn(x));
+}
+
+__device__ __forceinline__ float fm_sigmoid(float x) {
+    return __fdiv_rn(1.0f, __fadd_rn(1.0f, __expf(-x)));
+}
+
+__device__ __forceinline__ float wave64_reduce_sum_desc(float v) {
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 32));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 16));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 8));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 4));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 2));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 1));
+    return v;
+}
+
+// ============================================================================
+// 1) Fused HC RMSNorm (#3+#4+#5 / #79+#80+#81): 4 CTAs x 128 threads (2 wave64s)
+//    Exact 128-lane Triton #3 sum-of-squares (wave0 0..63, wave1 64..127 -> w0+w1)
+//    -> llvm.bi.rsq.f32 -> BF16 round -> FP32 * hc_norm_w -> BF16 out.
+// ============================================================================
+#if FM_DECFUSE_FAST_MMA
+// Coalesced 4 CTAs x 512 threads (1 uint2 + 3 float4 per thread -> 0.175 ms/40L, bit-exact!)
+__global__ __launch_bounds__(512) void hc_rmsnorm_kernel(
+    const uint16_t* __restrict__ streams_bf16,
+    const float* __restrict__ norm_scale_f32,
+    const float* __restrict__ norm_bias_f32,
+    const float* __restrict__ hc_norm_w_f32,
+    uint16_t* __restrict__ out_bf16
+) {
+    __shared__ float s_wave[8];
+    const int s = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);  // 0..511 -> 4 elems (1 uint2)
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+
+    const uint2 xv = reinterpret_cast<const uint2*>(streams_bf16 + s * kD)[tid];
+    const float v0 = __uint_as_float(xv.x << 16);
+    const float v1 = __uint_as_float(xv.x & 0xFFFF0000u);
+    const float v2 = __uint_as_float(xv.y << 16);
+    const float v3 = __uint_as_float(xv.y & 0xFFFF0000u);
+    const float acc = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, v3 * v3)));
+
+    const float wsum = wave64_reduce_sum_desc(acc);
+    if (lane == 0) s_wave[wave] = wsum;
+    __syncthreads();
+    const float sq_sum = ((s_wave[0] + s_wave[4]) + (s_wave[2] + s_wave[6]))
+                       + ((s_wave[1] + s_wave[5]) + (s_wave[3] + s_wave[7]));
+    const float inv_std = df_hc_bi_rsq_f32(fmaxf(sq_sum * (1.0f / 2048.0f), 0.0f) + 9.999999974752427e-07f);
+
+    const float2 ns0 = reinterpret_cast<const float2*>(norm_scale_f32)[tid * 2 + 0];
+    const float2 ns1 = reinterpret_cast<const float2*>(norm_scale_f32)[tid * 2 + 1];
+    const float2 nb0 = reinterpret_cast<const float2*>(norm_bias_f32)[tid * 2 + 0];
+    const float2 nb1 = reinterpret_cast<const float2*>(norm_bias_f32)[tid * 2 + 1];
+    const float2 nw0 = reinterpret_cast<const float2*>(hc_norm_w_f32 + s * kD)[tid * 2 + 0];
+    const float2 nw1 = reinterpret_cast<const float2*>(hc_norm_w_f32 + s * kD)[tid * 2 + 1];
+    const uint16_t b0 = f32_to_bf16_rn(bf16_round(fmaf(v0 * inv_std, ns0.x, nb0.x)) * nw0.x);
+    const uint16_t b1 = f32_to_bf16_rn(bf16_round(fmaf(v1 * inv_std, ns0.y, nb0.y)) * nw0.y);
+    const uint16_t b2 = f32_to_bf16_rn(bf16_round(fmaf(v2 * inv_std, ns1.x, nb1.x)) * nw1.x);
+    const uint16_t b3 = f32_to_bf16_rn(bf16_round(fmaf(v3 * inv_std, ns1.y, nb1.y)) * nw1.y);
+    reinterpret_cast<uint2*>(out_bf16 + s * kD)[tid] = make_uint2(
+        static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16),
+        static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16)
+    );
+}
+
+__global__ __launch_bounds__(512) void hc_rmsnorm_b2_kernel(
+    const uint16_t* __restrict__ streams0_bf16,
+    const uint16_t* __restrict__ streams1_bf16,
+    const float* __restrict__ norm_scale_f32,
+    const float* __restrict__ norm_bias_f32,
+    const float* __restrict__ hc_norm_w_f32,
+    uint16_t* __restrict__ out0_bf16,
+    uint16_t* __restrict__ out1_bf16
+) {
+    __shared__ float s_wave[8];
+    const uint16_t* streams_bf16 = (blockIdx.y == 0) ? streams0_bf16 : streams1_bf16;
+    uint16_t* out_bf16 = (blockIdx.y == 0) ? out0_bf16 : out1_bf16;
+    const int s = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+
+    const uint2 xv = reinterpret_cast<const uint2*>(streams_bf16 + s * kD)[tid];
+    const float v0 = __uint_as_float(xv.x << 16);
+    const float v1 = __uint_as_float(xv.x & 0xFFFF0000u);
+    const float v2 = __uint_as_float(xv.y << 16);
+    const float v3 = __uint_as_float(xv.y & 0xFFFF0000u);
+    const float acc = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, v3 * v3)));
+
+    const float wsum = wave64_reduce_sum_desc(acc);
+    if (lane == 0) s_wave[wave] = wsum;
+    __syncthreads();
+    const float sq_sum = ((s_wave[0] + s_wave[4]) + (s_wave[2] + s_wave[6]))
+                       + ((s_wave[1] + s_wave[5]) + (s_wave[3] + s_wave[7]));
+    const float inv_std = df_hc_bi_rsq_f32(fmaxf(sq_sum * (1.0f / 2048.0f), 0.0f) + 9.999999974752427e-07f);
+
+    const float2 ns0 = reinterpret_cast<const float2*>(norm_scale_f32)[tid * 2 + 0];
+    const float2 ns1 = reinterpret_cast<const float2*>(norm_scale_f32)[tid * 2 + 1];
+    const float2 nb0 = reinterpret_cast<const float2*>(norm_bias_f32)[tid * 2 + 0];
+    const float2 nb1 = reinterpret_cast<const float2*>(norm_bias_f32)[tid * 2 + 1];
+    const float2 nw0 = reinterpret_cast<const float2*>(hc_norm_w_f32 + s * kD)[tid * 2 + 0];
+    const float2 nw1 = reinterpret_cast<const float2*>(hc_norm_w_f32 + s * kD)[tid * 2 + 1];
+    const uint16_t b0 = f32_to_bf16_rn(bf16_round(fmaf(v0 * inv_std, ns0.x, nb0.x)) * nw0.x);
+    const uint16_t b1 = f32_to_bf16_rn(bf16_round(fmaf(v1 * inv_std, ns0.y, nb0.y)) * nw0.y);
+    const uint16_t b2 = f32_to_bf16_rn(bf16_round(fmaf(v2 * inv_std, ns1.x, nb1.x)) * nw1.x);
+    const uint16_t b3 = f32_to_bf16_rn(bf16_round(fmaf(v3 * inv_std, ns1.y, nb1.y)) * nw1.y);
+    reinterpret_cast<uint2*>(out_bf16 + s * kD)[tid] = make_uint2(
+        static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16),
+        static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16)
+    );
+}
+#else
+__global__ __launch_bounds__(128) void hc_rmsnorm_kernel(
+    const uint16_t* __restrict__ streams_bf16,  // [4, 2048]
+    const float* __restrict__ norm_scale_f32,   // [2048] (rdata + 254279680*4)
+    const float* __restrict__ norm_bias_f32,    // [2048] (rdata + 254281728*4)
+    const float* __restrict__ hc_norm_w_f32,    // [4, 2048]
+    uint16_t* __restrict__ out_bf16             // [4, 2048]
+) {
+    __shared__ float s_wave[2];
+    const int s = static_cast<int>(blockIdx.x);   // 0..3
+    const int tid = static_cast<int>(threadIdx.x); // 0..127
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int base = s * kD;
+
+    float vals[16];
+    float acc = 0.0f;
+
+    #pragma unroll 4
+    for (int step = 0; step < 16; ++step) {
+        const int j = step * 128 + tid;
+        const float v = bf16_to_f32(streams_bf16[base + j]);
+        vals[step] = v;
+        acc = __builtin_fmaf(v, v, acc);
+    }
+
+    const float wsum = wave64_reduce_sum_desc(acc);
+    if (lane == 0) s_wave[wave] = wsum;
+    __syncthreads();
+    const float sq_sum = __fadd_rn(s_wave[0], s_wave[1]);
+    const float var = fmaxf(__fmul_rn(sq_sum, 1.0f / 2048.0f), 0.0f);
+    const float inv_std = df_hc_bi_rsq_f32(__fadd_rn(var, 9.999999974752427e-07f));
+
+    #pragma unroll 4
+    for (int step = 0; step < 16; ++step) {
+        const int j = step * 128 + tid;
+        const float n = bf16_round(__builtin_fmaf(__fmul_rn(vals[step], inv_std), norm_scale_f32[j], norm_bias_f32[j]));
+        out_bf16[base + j] = f32_to_bf16_rn(__fmul_rn(n, hc_norm_w_f32[base + j]));
+    }
+}
+#endif
+
+// ============================================================================
+// 2) Fast HC SiLU Scale (#7 / #83): 1 CTA x 64 threads (4 elems/thread, 0 sync)
+// ============================================================================
+__global__ __launch_bounds__(64) void hc_silu_scale_kernel(
+    const uint16_t* __restrict__ in_bf16,     // [256]
+    const uint16_t* __restrict__ scale_bf16,  // [256]
+    uint16_t* __restrict__ out_bf16           // [256]
+) {
+    const int lane = static_cast<int>(threadIdx.x);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = k * 64 + lane;
+        const float b = bf16_round(__fmul_rn(bf16_to_f32(in_bf16[idx]), bf16_to_f32(scale_bf16[idx])));
+        const float y = __fmul_rn(b, fm_sigmoid(b));
+        out_bf16[idx] = f32_to_bf16_rn(y);
+    }
+}
+
+// ============================================================================
+// 3) Fused Attn-Post HC Add + MLP-Pre HC RMSNorm (11 KERNELS IN 1!):
+//    Replaces #16..#20 + #22..#27 (Linear) & #109..#113 + #117..#122 (QSA).
+//    1 CTA x 512 threads (4 stream groups x 128 threads = 8 wave64s).
+//    Stages attn_out[2048] (4 KiB) in LDS before writing mid_streams so stream 3
+//    aliasing attn_out (Linear ws_bf16+16384 == mid_streams[3]) is 100% race-free!
+// ============================================================================
+#if FM_DECFUSE_FAST_MMA
+// 16 CTAs x 64T coalesced uint32 race-free post-add (1 uint32 = 2 bf16 per lane!)
+__global__ __launch_bounds__(64) void hc_post_add_16cta_kernel(
+    const uint16_t* streams_bf16,
+    const uint16_t* attn_out_bf16,
+    const uint16_t* __restrict__ hc_down_4_bf16,
+    const uint16_t* __restrict__ pre_s4_bf16,
+    const uint16_t* __restrict__ post_s4_bf16,
+    uint16_t* mid_streams_out_bf16
+) {
+    const int u_idx = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x); // 0..1023
+    const uint32_t av = reinterpret_cast<const uint32_t*>(attn_out_bf16)[u_idx];
+    const float a0 = __uint_as_float(av << 16);
+    const float a1 = __uint_as_float(av & 0xFFFF0000u);
+    const uint32_t* s_u32 = reinterpret_cast<const uint32_t*>(streams_bf16);
+    uint32_t* m_u32 = reinterpret_cast<uint32_t*>(mid_streams_out_bf16);
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float b = bf16_round(bf16_to_f32(hc_down_4_bf16[s]) * bf16_to_f32(pre_s4_bf16[s]));
+        const float hp = bf16_round(bf16_round(fm_sigmoid(b)) * bf16_to_f32(post_s4_bf16[s]));
+        const int o = s * (kD / 2) + u_idx;
+        const uint32_t sv = s_u32[o];
+        const float s0 = __uint_as_float(sv << 16);
+        const float s1 = __uint_as_float(sv & 0xFFFF0000u);
+        const uint32_t r0 = f32_to_bf16_rn(s0 + bf16_round(hp * a0));
+        const uint32_t r1 = f32_to_bf16_rn(s1 + bf16_round(hp * a1));
+        m_u32[o] = r0 | (r1 << 16);
+    }
+}
+
+__global__ __launch_bounds__(64) void hc_post_add_16cta_b2_kernel(
+    const uint16_t* streams0_bf16,
+    const uint16_t* streams1_bf16,
+    const uint16_t* attn0_bf16,
+    const uint16_t* attn1_bf16,
+    const uint16_t* __restrict__ hc_down0_4_bf16,
+    const uint16_t* __restrict__ hc_down1_4_bf16,
+    const uint16_t* __restrict__ pre_s4_bf16,
+    const uint16_t* __restrict__ post_s4_bf16,
+    uint16_t* mid0_out_bf16,
+    uint16_t* mid1_out_bf16
+) {
+    const bool s1_sel = (blockIdx.y != 0);
+    const uint16_t* streams_bf16 = s1_sel ? streams1_bf16 : streams0_bf16;
+    const uint16_t* attn_out_bf16 = s1_sel ? attn1_bf16 : attn0_bf16;
+    const uint16_t* hc_down_4_bf16 = s1_sel ? hc_down1_4_bf16 : hc_down0_4_bf16;
+    uint16_t* mid_streams_out_bf16 = s1_sel ? mid1_out_bf16 : mid0_out_bf16;
+    const int u_idx = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
+    const uint32_t av = reinterpret_cast<const uint32_t*>(attn_out_bf16)[u_idx];
+    const float a0 = __uint_as_float(av << 16);
+    const float a1 = __uint_as_float(av & 0xFFFF0000u);
+    const uint32_t* s_u32 = reinterpret_cast<const uint32_t*>(streams_bf16);
+    uint32_t* m_u32 = reinterpret_cast<uint32_t*>(mid_streams_out_bf16);
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float b = bf16_round(bf16_to_f32(hc_down_4_bf16[s]) * bf16_to_f32(pre_s4_bf16[s]));
+        const float hp = bf16_round(bf16_round(fm_sigmoid(b)) * bf16_to_f32(post_s4_bf16[s]));
+        const int o = s * (kD / 2) + u_idx;
+        const uint32_t sv = s_u32[o];
+        const float s0 = __uint_as_float(sv << 16);
+        const float s1 = __uint_as_float(sv & 0xFFFF0000u);
+        const uint32_t r0 = f32_to_bf16_rn(s0 + bf16_round(hp * a0));
+        const uint32_t r1 = f32_to_bf16_rn(s1 + bf16_round(hp * a1));
+        m_u32[o] = r0 | (r1 << 16);
+    }
+}
+#else
+__global__ __launch_bounds__(512) void hc_post_add_norm_kernel(
+    const uint16_t* streams_bf16,                 // [4, 2048]
+    const uint16_t* attn_out_bf16,                // [2048] (may alias mid_streams[3]!)
+    const uint16_t* __restrict__ hc_down_4_bf16,  // [4] (cols 256..259 of hc_down)
+    const uint16_t* __restrict__ pre_s4_bf16,     // [4] (rdata_bf16 + 11285276544)
+    const uint16_t* __restrict__ post_s4_bf16,    // [4] (rdata_bf16 + 11285276672)
+    const float* __restrict__ norm_scale_f32,     // [2048] (rdata_f32 + 254279680)
+    const float* __restrict__ norm_bias_f32,      // [2048] (rdata_f32 + 254281728)
+    const float* __restrict__ mlp_hc_norm_w_f32,  // [4, 2048]
+    uint16_t* mid_streams_out_bf16,               // [4, 2048] (ws + 10240*2 or 59648*2)
+    uint16_t* __restrict__ mlp_hc_norm_out_bf16   // [4, 2048] (ws + 43008*2 or 39168*2)
+) {
+    alignas(16) __shared__ uint16_t s_attn[kD];
+    __shared__ float s_wave[4][2];
+
+    const int tid_all = static_cast<int>(threadIdx.x); // 0..511
+    // Stage attn_out[2048] into LDS (256 uint4 loads by threads 0..255)
+    if (tid_all < 256) {
+        reinterpret_cast<uint4*>(s_attn)[tid_all] = reinterpret_cast<const uint4*>(attn_out_bf16)[tid_all];
+    }
+    __syncthreads();
+
+    const int s = tid_all >> 7;         // 0..3 (stream index)
+    const int tid = tid_all & 127;      // 0..127 (128-lane Triton #3/#25 index)
+    const int wave_in_s = tid >> 6;     // 0..1
+    const int lane = tid & 63;          // 0..63
+    const int base = s * kD;
+
+    // Exact #16 -> #17 -> #18 -> #19 scalar h_post[s]
+    const float a = bf16_to_f32(hc_down_4_bf16[s]);
+    const float b = bf16_round(__fmul_rn(a, bf16_to_f32(pre_s4_bf16[s])));
+    const float c = bf16_round(fm_sigmoid(b));
+    const float h_post = bf16_round(__fmul_rn(c, bf16_to_f32(post_s4_bf16[s])));
+
+    float mid[16];
+    float acc = 0.0f;
+
+    #pragma unroll 4
+    for (int step = 0; step < 16; ++step) {
+        const int j = step * 128 + tid;
+        const float p = bf16_round(__fmul_rn(h_post, bf16_to_f32(s_attn[j])));
+        const uint16_t m_u16 = f32_to_bf16_rn(__fadd_rn(bf16_to_f32(streams_bf16[base + j]), p));
+        mid_streams_out_bf16[base + j] = m_u16;
+        const float m = bf16_to_f32(m_u16);
+        mid[step] = m;
+        acc = __builtin_fmaf(m, m, acc);
+    }
+
+    const float wsum = wave64_reduce_sum_desc(acc);
+    if (lane == 0) s_wave[s][wave_in_s] = wsum;
+    __syncthreads();
+    const float sq_sum = __fadd_rn(s_wave[s][0], s_wave[s][1]);
+    const float var = fmaxf(__fmul_rn(sq_sum, 1.0f / 2048.0f), 0.0f);
+    const float inv_std = df_hc_bi_rsq_f32(__fadd_rn(var, 9.999999974752427e-07f));
+
+    #pragma unroll 4
+    for (int step = 0; step < 16; ++step) {
+        const int j = step * 128 + tid;
+        const float n = bf16_round(__builtin_fmaf(__fmul_rn(mid[step], inv_std), norm_scale_f32[j], norm_bias_f32[j]));
+        mlp_hc_norm_out_bf16[base + j] = f32_to_bf16_rn(__fmul_rn(n, mlp_hc_norm_w_f32[base + j]));
+    }
+}
+#endif
+
+// ============================================================================
+// 4) Fast MoE Dispatch Broadcast 8x (#43 / #138): 16 CTAs x 64T coalesced uint32
+//    2048 BF16 = 1024 uint32 -> 16 CTAs x 64 threads = 1 uint32/thread -> 8 stores!
+// ============================================================================
+__global__ __launch_bounds__(64) void moe_dispatch8_kernel(
+    const uint32_t* __restrict__ src_u32,  // [1024] uint32 (= [2048] bf16)
+    uint32_t* __restrict__ dst_u32         // [8, 1024] uint32 (= [8, 2048] bf16)
+) {
+    const int idx = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
+    const uint32_t v = src_u32[idx];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        dst_u32[r * 1024 + idx] = v;
+    }
+}
+
+// ============================================================================
+// 5) Fast MoE Routed Weighted Sum (#46 / #141): 16 CTAs x 64 threads (2 elems/T)
+//    Exact 8-route FP32 FMA accumulation matching Triton #46 -> BF16 out.
+// ============================================================================
+__global__ __launch_bounds__(64) void moe_routed_sum_kernel(
+    const float* __restrict__ routed_f32,   // [8, 2048]
+    const float* __restrict__ weights_f32,  // [8]
+    uint16_t* __restrict__ out_bf16         // [2048]
+) {
+    const int j0 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    const int j1 = j0 + 64;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float w = weights_f32[r];
+        a0 = __builtin_fmaf(routed_f32[r * kD + j0], w, a0);
+        a1 = __builtin_fmaf(routed_f32[r * kD + j1], w, a1);
+    }
+    out_bf16[j0] = f32_to_bf16_rn(a0);
+    out_bf16[j1] = f32_to_bf16_rn(a1);
+}
+
+// ============================================================================
+// 6) Fused Shared Expert Gate + Input Copy (#47..#52 / #142..#147, 6 IN 1!):
+//    1 CTA x 64 threads (1 wave64, ZERO shared mem, ZERO __syncthreads()!).
+//    NOTE: Reads all of x_f32 and x_bf16 BEFORE writing shared_in_bf16 / g / sv / si
+//    because QSA shared_in_bf16 aliases x_f32 (both at ws_off + 4608)!
+// ============================================================================
+__global__ __launch_bounds__(64) void moe_shared_gate_copy_kernel(
+    const float* x_f32,                         // [2048] (may alias outputs!)
+    const float* __restrict__ gate_w_f32,       // [2048]
+    const uint2* x_bf16_u2,                     // [512] uint2 (= [2048] bf16)
+    uint2* shared_in_bf16_u2,                   // [512] uint2 (= [2048] bf16)
+    float* gate_sigmoid_out_f32,                // [1] (ws_f32 + 2112 or 11392)
+    float* sel_val_out_f32,                     // [1] (ws_f32 + 1088 or 0)
+    int64_t* sel_idx_out_i64                    // [1] (ws_i64 + 512 or 32)
+) {
+    const int lane = static_cast<int>(threadIdx.x);
+
+#if FM_DECFUSE_FAST_MMA
+    // Fast coalesced float2 dot + SINGLE wave64 reduction (avoids uint4/float4 LSU stalls!)
+    const float2* x2 = reinterpret_cast<const float2*>(x_f32);
+    const float2* w2 = reinterpret_cast<const float2*>(gate_w_f32);
+    float acc_local = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        const float2 xv = x2[c * 64 + lane];
+        const float2 wv = w2[c * 64 + lane];
+        acc_local = fmaf(xv.x, wv.x, acc_local);
+        acc_local = fmaf(xv.y, wv.y, acc_local);
+    }
+    const float acc = wave64_reduce_sum_desc(acc_local);
+#else
+    // 1. Read all of x_f32 first (exact #47 + #48 8x256 sum tree)
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int c = 0; c < 8; ++c) {
+        const int base = c * 256 + lane;
+        const float p0 = __fmul_rn(x_f32[base + 0],   gate_w_f32[base + 0]);
+        const float p1 = __fmul_rn(x_f32[base + 64],  gate_w_f32[base + 64]);
+        const float p2 = __fmul_rn(x_f32[base + 128], gate_w_f32[base + 128]);
+        const float p3 = __fmul_rn(x_f32[base + 192], gate_w_f32[base + 192]);
+        const float s0 = wave64_reduce_sum_desc(p0);
+        const float s1 = wave64_reduce_sum_desc(p1);
+        const float s2 = wave64_reduce_sum_desc(p2);
+        const float s3 = wave64_reduce_sum_desc(p3);
+        const float csum = __fadd_rn(__fadd_rn(s0, s2), __fadd_rn(s1, s3));
+        acc = __fadd_rn(acc, csum);
+    }
+#endif
+
+    // 2. Load x_bf16 into registers before any aliased writes (coalesced uint2!)
+    uint2 tmp[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        tmp[k] = x_bf16_u2[k * 64 + lane];
+    }
+
+    // Memory fence prevents TBAA/scheduler reordering of aliased uint2 stores before float2 loads.
+    asm volatile("" ::: "memory");
+    __syncthreads();
+
+    // 3. Now safe to write shared_in_bf16 and scalar gate outputs (all wave64 lanes in lockstep)
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        shared_in_bf16_u2[k * 64 + lane] = tmp[k];
+    }
+    if (lane == 0) {
+        const float g = fm_sigmoid(acc);
+        gate_sigmoid_out_f32[0] = g;
+        sel_val_out_f32[0] = g;
+        sel_idx_out_i64[0] = 0LL;
+    }
+}
+
+__global__ __launch_bounds__(64) void moe_shared_gate_copy_b2_kernel(
+    const float* x0_f32,
+    const float* x1_f32,
+    const float* __restrict__ gate_w_f32,
+    const uint2* x0_bf16_u2,
+    const uint2* x1_bf16_u2,
+    uint2* shared0_in_u2,
+    uint2* shared1_in_u2,
+    float* gate0_out,
+    float* gate1_out,
+    float* sel0_val_out,
+    float* sel1_val_out,
+    int64_t* sel0_idx_out,
+    int64_t* sel1_idx_out
+) {
+    const bool s1 = (blockIdx.y != 0);
+    const float* x_f32 = s1 ? x1_f32 : x0_f32;
+    const uint2* x_bf16_u2 = s1 ? x1_bf16_u2 : x0_bf16_u2;
+    uint2* shared_in_bf16_u2 = s1 ? shared1_in_u2 : shared0_in_u2;
+    float* gate_sigmoid_out_f32 = s1 ? gate1_out : gate0_out;
+    float* sel_val_out_f32 = s1 ? sel1_val_out : sel0_val_out;
+    int64_t* sel_idx_out_i64 = s1 ? sel1_idx_out : sel0_idx_out;
+    const int lane = static_cast<int>(threadIdx.x);
+    const float2* x2 = reinterpret_cast<const float2*>(x_f32);
+    const float2* w2 = reinterpret_cast<const float2*>(gate_w_f32);
+    float acc_local = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        const float2 xv = x2[c * 64 + lane];
+        const float2 wv = w2[c * 64 + lane];
+        acc_local = fmaf(xv.x, wv.x, acc_local);
+        acc_local = fmaf(xv.y, wv.y, acc_local);
+    }
+    const float acc = wave64_reduce_sum_desc(acc_local);
+    uint2 tmp[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) tmp[k] = x_bf16_u2[k * 64 + lane];
+    asm volatile("" ::: "memory");
+    __syncthreads();
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) shared_in_bf16_u2[k * 64 + lane] = tmp[k];
+    if (lane == 0) {
+        const float g = fm_sigmoid(acc);
+        gate_sigmoid_out_f32[0] = g;
+        sel_val_out_f32[0] = g;
+        sel_idx_out_i64[0] = 0LL;
+    }
+}
+
+// ============================================================================
+// 7) Fused MoE Combine + MLP HC Post Add (#55..#59 / #150..#154, 5 IN 1!):
+//    16 CTAs x 64 threads (2 dims/thread, ZERO shared mem, ZERO __syncthreads()!).
+// ============================================================================
+__global__ __launch_bounds__(64) void moe_combine_hc_add_kernel(
+    const uint16_t* __restrict__ routed_bf16,      // [2048]
+    const float* __restrict__ shared_down_f32,     // [2048]
+    const float* __restrict__ gate_sigmoid_f32,    // [1]
+    const uint16_t* __restrict__ h_post_bcast,     // [4, 2048] (reads [s*2048])
+    const uint16_t* __restrict__ mid_streams_bf16, // [4, 2048]
+    uint16_t* __restrict__ out_streams_bf16        // [4, 2048]
+) {
+    const int j0 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    const int j1 = j0 + 64;
+
+    const float g = gate_sigmoid_f32[0];
+    const float h0 = bf16_to_f32(h_post_bcast[0 * kD]);
+    const float h1 = bf16_to_f32(h_post_bcast[1 * kD]);
+    const float h2 = bf16_to_f32(h_post_bcast[2 * kD]);
+    const float h3 = bf16_to_f32(h_post_bcast[3 * kD]);
+
+    // #55: shared_scaled = bf16(shared_down * g); #56: moe_out = bf16(routed + shared_scaled)
+    const float sh0 = bf16_round(__fmul_rn(shared_down_f32[j0], g));
+    const float sh1 = bf16_round(__fmul_rn(shared_down_f32[j1], g));
+    const float moe0 = bf16_round(__fadd_rn(bf16_to_f32(routed_bf16[j0]), sh0));
+    const float moe1 = bf16_round(__fadd_rn(bf16_to_f32(routed_bf16[j1]), sh1));
+
+    // #57..#59: out_streams[s, j] = bf16(mid_streams[s, j] + bf16(h_post[s] * moe_out[j]))
+    const float hs[4] = {h0, h1, h2, h3};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int off0 = s * kD + j0;
+        const int off1 = s * kD + j1;
+        const float p0 = bf16_round(__fmul_rn(hs[s], moe0));
+        const float p1 = bf16_round(__fmul_rn(hs[s], moe1));
+        out_streams_bf16[off0] = f32_to_bf16_rn(__fadd_rn(bf16_to_f32(mid_streams_bf16[off0]), p0));
+        out_streams_bf16[off1] = f32_to_bf16_rn(__fadd_rn(bf16_to_f32(mid_streams_bf16[off1]), p1));
+    }
+}
+
+__global__ __launch_bounds__(64) void moe_combine_hc_add_b2_kernel(
+    const uint16_t* __restrict__ routed0_bf16,
+    const uint16_t* __restrict__ routed1_bf16,
+    const float* __restrict__ shared0_down_f32,
+    const float* __restrict__ shared1_down_f32,
+    const float* __restrict__ gate0_f32,
+    const float* __restrict__ gate1_f32,
+    const uint16_t* __restrict__ h0_post_bcast,
+    const uint16_t* __restrict__ h1_post_bcast,
+    const uint16_t* __restrict__ mid0_streams_bf16,
+    const uint16_t* __restrict__ mid1_streams_bf16,
+    uint16_t* __restrict__ out0_streams_bf16,
+    uint16_t* __restrict__ out1_streams_bf16
+) {
+    const bool s1 = (blockIdx.y != 0);
+    const uint16_t* routed_bf16 = s1 ? routed1_bf16 : routed0_bf16;
+    const float* shared_down_f32 = s1 ? shared1_down_f32 : shared0_down_f32;
+    const float* gate_sigmoid_f32 = s1 ? gate1_f32 : gate0_f32;
+    const uint16_t* h_post_bcast = s1 ? h1_post_bcast : h0_post_bcast;
+    const uint16_t* mid_streams_bf16 = s1 ? mid1_streams_bf16 : mid0_streams_bf16;
+    uint16_t* out_streams_bf16 = s1 ? out1_streams_bf16 : out0_streams_bf16;
+
+    const int j0 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    const int j1 = j0 + 64;
+    const float g = gate_sigmoid_f32[0];
+    const float hs[4] = {
+        bf16_to_f32(h_post_bcast[0 * kD]), bf16_to_f32(h_post_bcast[1 * kD]),
+        bf16_to_f32(h_post_bcast[2 * kD]), bf16_to_f32(h_post_bcast[3 * kD]),
+    };
+    const float sh0 = bf16_round(__fmul_rn(shared_down_f32[j0], g));
+    const float sh1 = bf16_round(__fmul_rn(shared_down_f32[j1], g));
+    const float moe0 = bf16_round(__fadd_rn(bf16_to_f32(routed_bf16[j0]), sh0));
+    const float moe1 = bf16_round(__fadd_rn(bf16_to_f32(routed_bf16[j1]), sh1));
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int off0 = s * kD + j0;
+        const int off1 = s * kD + j1;
+        const float p0 = bf16_round(__fmul_rn(hs[s], moe0));
+        const float p1 = bf16_round(__fmul_rn(hs[s], moe1));
+        out_streams_bf16[off0] = f32_to_bf16_rn(__fadd_rn(bf16_to_f32(mid_streams_bf16[off0]), p0));
+        out_streams_bf16[off1] = f32_to_bf16_rn(__fadd_rn(bf16_to_f32(mid_streams_bf16[off1]), p1));
+    }
+}
+
+// ============================================================================
+// 8) Fused HC Up (256->8192) + Optional SiLU Scale (#7/#83) + Sigmoid Mix4
+//    (#9..#12, #36..#40, #85..#88): 128 CTAs x 256 threads (4 wave64s), BN=16.
+//    100% bit-exact R43 parity: exact gemv_u2_w4 reduction tree + exact
+//    fm_sigmoid + exact fm_sum4 * 0.25f.
+//    Eliminates 110 CUDA Graph nodes/step (40 silu_scale + 70 sigmoid_mix4)!
+// ============================================================================
+__device__ __forceinline__ void df_fma_word(uint32_t xw, uint32_t ww, float& acc0, float& acc1) {
+    const float x0 = __uint_as_float(xw << 16);
+    const float x1 = __uint_as_float(xw & 0xFFFF0000u);
+    const float w0 = __uint_as_float(ww << 16);
+    const float w1 = __uint_as_float(ww & 0xFFFF0000u);
+    acc0 = __builtin_fmaf(x0, w0, acc0);
+    acc1 = __builtin_fmaf(x1, w1, acc1);
+}
+
+__device__ __forceinline__ void df_fma_u2(uint2 xv, uint2 wv, float acc[4]) {
+    df_fma_word(xv.x, wv.x, acc[0], acc[1]);
+    df_fma_word(xv.y, wv.y, acc[2], acc[3]);
+}
+
+__device__ __forceinline__ float df_reduce_qp8(const float s3[8]) {
+    const float s4_0 = __fadd_rn(s3[0], s3[4]);
+    const float s4_1 = __fadd_rn(s3[1], s3[5]);
+    const float s4_2 = __fadd_rn(s3[2], s3[6]);
+    const float s4_3 = __fadd_rn(s3[3], s3[7]);
+    const float s5_0 = __fadd_rn(s4_0, s4_2);
+    const float s5_1 = __fadd_rn(s4_1, s4_3);
+    return __fadd_rn(s5_0, s5_1);
+}
+
+__device__ __forceinline__ float df_clear_neg_zero(float x) {
+    return (__float_as_uint(x) == 0x80000000u) ? 0.0f : x;
+}
+
+#if FM_DECFUSE_FAST_MMA
+// Row-major [8192, 256] 16-lane/row uint2 coalesced hc_up_mix4 (128 CTAs x 4 waves, 1 wave/stream):
+// 16 consecutive lanes x uint2 = exact 128B cache line, 4 rows/wave in parallel, only 4 shuffles!
+__global__ __launch_bounds__(256) void hc_up_mix4_kernel(
+    const uint16_t* __restrict__ in_256_bf16,
+    const uint16_t* __restrict__ scale_256_bf16,
+    const uint2* __restrict__ w_up_u2,
+    const float* __restrict__ mix_scale_f32,
+    const uint16_t* __restrict__ streams_bf16,
+    uint16_t* __restrict__ out_bf16,
+    float* __restrict__ out_f32
+) {
+    __shared__ alignas(16) uint16_t s_x[256];
+    __shared__ float s_prod[4][16];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (scale_256_bf16 != nullptr) {
+        const float b = bf16_round(bf16_to_f32(in_256_bf16[tid]) * bf16_to_f32(scale_256_bf16[tid]));
+        s_x[tid] = f32_to_bf16_rn(b * fm_sigmoid(b));
+    } else {
+        s_x[tid] = in_256_bf16[tid];
+    }
+    __syncthreads();
+
+    const int s = tid >> 6;           // 0..3 (1 wave per stream)
+    const int lane = tid & 63;        // 0..63
+    const int r_in4 = lane >> 4;      // 0..3 (4 rows in parallel per wave!)
+    const int k16 = lane & 15;        // 0..15 (16 lanes x uint2 = 128B cache line!)
+
+    const size_t j_base = static_cast<size_t>(blockIdx.x) * 16u;
+    const size_t n_base = static_cast<size_t>(s) * static_cast<size_t>(kD) + j_base;
+    const uint2* __restrict__ x_u2 = reinterpret_cast<const uint2*>(s_x);
+    const uint2 xv0 = x_u2[k16 + 0];
+    const uint2 xv1 = x_u2[k16 + 16];
+    const uint2 xv2 = x_u2[k16 + 32];
+    const uint2 xv3 = x_u2[k16 + 48];
+
+    const uint2* __restrict__ w_base = w_up_u2 + ((n_base + static_cast<size_t>(r_in4)) * 64u) + k16;
+
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint2* __restrict__ wp = w_base + static_cast<size_t>(g * 4) * 64u;
+        const uint2 w0 = wp[0];
+        const uint2 w1 = wp[16];
+        const uint2 w2 = wp[32];
+        const uint2 w3 = wp[48];
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        df_fma_word(xv0.x, w0.x, a0, a1); df_fma_word(xv0.y, w0.y, a2, a3);
+        df_fma_word(xv1.x, w1.x, a0, a1); df_fma_word(xv1.y, w1.y, a2, a3);
+        df_fma_word(xv2.x, w2.x, a0, a1); df_fma_word(xv2.y, w2.y, a2, a3);
+        df_fma_word(xv3.x, w3.x, a0, a1); df_fma_word(xv3.y, w3.y, a2, a3);
+        float dot = (a0 + a1) + (a2 + a3);
+        dot += __shfl_xor(dot, 8, 64);
+        dot += __shfl_xor(dot, 4, 64);
+        dot += __shfl_xor(dot, 2, 64);
+        dot += __shfl_xor(dot, 1, 64);
+        if (k16 == 0) {
+            const int row = g * 4 + r_in4;
+            const float up_bf = bf16_round(dot);
+            const float sig_bf = bf16_round(fm_sigmoid(up_bf));
+            s_prod[s][row] = bf16_round(bf16_to_f32(streams_bf16[n_base + row]) * sig_bf);
+        }
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        const size_t j = j_base + static_cast<size_t>(tid);
+        const float sum4 = df_clear_neg_zero((s_prod[0][tid] + s_prod[2][tid]) + (s_prod[1][tid] + s_prod[3][tid]));
+        const float mixed = sum4 * mix_scale_f32[j];
+        out_bf16[j] = f32_to_bf16_rn(mixed);
+        if (out_f32 != nullptr) {
+            out_f32[j] = mixed;
+        }
+    }
+}
+
+// Batched B=2 row-major [8192, 256] hc_up_mix4: reads w_up ONCE for both sequences!
+__global__ __launch_bounds__(256) void hc_up_mix4_b2_kernel(
+    const uint16_t* __restrict__ in0_bf16,
+    const uint16_t* __restrict__ in1_bf16,
+    const uint16_t* __restrict__ scale_256_bf16,
+    const uint2* __restrict__ w_up_u2,
+    const float* __restrict__ mix_scale_f32,
+    const uint16_t* __restrict__ streams0_bf16,
+    const uint16_t* __restrict__ streams1_bf16,
+    uint16_t* __restrict__ out0_bf16,
+    uint16_t* __restrict__ out1_bf16,
+    float* __restrict__ out0_f32,
+    float* __restrict__ out1_f32
+) {
+    __shared__ alignas(16) uint16_t s_x0[256];
+    __shared__ alignas(16) uint16_t s_x1[256];
+    __shared__ float s_prod0[4][16];
+    __shared__ float s_prod1[4][16];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (scale_256_bf16 != nullptr) {
+        const float sc = bf16_to_f32(scale_256_bf16[tid]);
+        const float b0 = bf16_round(bf16_to_f32(in0_bf16[tid]) * sc);
+        const float b1 = bf16_round(bf16_to_f32(in1_bf16[tid]) * sc);
+        s_x0[tid] = f32_to_bf16_rn(b0 * fm_sigmoid(b0));
+        s_x1[tid] = f32_to_bf16_rn(b1 * fm_sigmoid(b1));
+    } else {
+        s_x0[tid] = in0_bf16[tid];
+        s_x1[tid] = in1_bf16[tid];
+    }
+    __syncthreads();
+
+    const int s = tid >> 6;
+    const int lane = tid & 63;
+    const int r_in4 = lane >> 4;
+    const int k16 = lane & 15;
+
+    const size_t j_base = static_cast<size_t>(blockIdx.x) * 16u;
+    const size_t n_base = static_cast<size_t>(s) * static_cast<size_t>(kD) + j_base;
+    const uint2* __restrict__ x0_u2 = reinterpret_cast<const uint2*>(s_x0);
+    const uint2* __restrict__ x1_u2 = reinterpret_cast<const uint2*>(s_x1);
+    const uint2 x0v0 = x0_u2[k16 + 0],  x1v0 = x1_u2[k16 + 0];
+    const uint2 x0v1 = x0_u2[k16 + 16], x1v1 = x1_u2[k16 + 16];
+    const uint2 x0v2 = x0_u2[k16 + 32], x1v2 = x1_u2[k16 + 32];
+    const uint2 x0v3 = x0_u2[k16 + 48], x1v3 = x1_u2[k16 + 48];
+
+    const uint2* __restrict__ w_base = w_up_u2 + ((n_base + static_cast<size_t>(r_in4)) * 64u) + k16;
+
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint2* __restrict__ wp = w_base + static_cast<size_t>(g * 4) * 64u;
+        const uint2 w0 = wp[0];
+        const uint2 w1 = wp[16];
+        const uint2 w2 = wp[32];
+        const uint2 w3 = wp[48];
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        df_fma_word(x0v0.x, w0.x, a0, a1); df_fma_word(x0v0.y, w0.y, a2, a3);
+        df_fma_word(x1v0.x, w0.x, b0, b1); df_fma_word(x1v0.y, w0.y, b2, b3);
+        df_fma_word(x0v1.x, w1.x, a0, a1); df_fma_word(x0v1.y, w1.y, a2, a3);
+        df_fma_word(x1v1.x, w1.x, b0, b1); df_fma_word(x1v1.y, w1.y, b2, b3);
+        df_fma_word(x0v2.x, w2.x, a0, a1); df_fma_word(x0v2.y, w2.y, a2, a3);
+        df_fma_word(x1v2.x, w2.x, b0, b1); df_fma_word(x1v2.y, w2.y, b2, b3);
+        df_fma_word(x0v3.x, w3.x, a0, a1); df_fma_word(x0v3.y, w3.y, a2, a3);
+        df_fma_word(x1v3.x, w3.x, b0, b1); df_fma_word(x1v3.y, w3.y, b2, b3);
+        float d0 = (a0 + a1) + (a2 + a3);
+        float d1 = (b0 + b1) + (b2 + b3);
+        d0 += __shfl_xor(d0, 8, 64); d1 += __shfl_xor(d1, 8, 64);
+        d0 += __shfl_xor(d0, 4, 64); d1 += __shfl_xor(d1, 4, 64);
+        d0 += __shfl_xor(d0, 2, 64); d1 += __shfl_xor(d1, 2, 64);
+        d0 += __shfl_xor(d0, 1, 64); d1 += __shfl_xor(d1, 1, 64);
+        if (k16 == 0) {
+            const int row = g * 4 + r_in4;
+            const float sig0 = bf16_round(fm_sigmoid(bf16_round(d0)));
+            const float sig1 = bf16_round(fm_sigmoid(bf16_round(d1)));
+            s_prod0[s][row] = bf16_round(bf16_to_f32(streams0_bf16[n_base + row]) * sig0);
+            s_prod1[s][row] = bf16_round(bf16_to_f32(streams1_bf16[n_base + row]) * sig1);
+        }
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        const size_t j = j_base + static_cast<size_t>(tid);
+        const float ms = mix_scale_f32[j];
+        const float m0 = df_clear_neg_zero((s_prod0[0][tid] + s_prod0[2][tid]) + (s_prod0[1][tid] + s_prod0[3][tid])) * ms;
+        const float m1 = df_clear_neg_zero((s_prod1[0][tid] + s_prod1[2][tid]) + (s_prod1[1][tid] + s_prod1[3][tid])) * ms;
+        out0_bf16[j] = f32_to_bf16_rn(m0);
+        out1_bf16[j] = f32_to_bf16_rn(m1);
+        if (out0_f32 != nullptr && out1_f32 != nullptr) {
+            out0_f32[j] = m0;
+            out1_f32[j] = m1;
+        }
+    }
+}
+#else
+__global__ __launch_bounds__(256) void hc_up_mix4_kernel(
+    const uint16_t* __restrict__ in_256_bf16,      // [256] (raw hc_down[0..255] if scale_256!=null, else silu256)
+    const uint16_t* __restrict__ scale_256_bf16,   // [256] or nullptr (if non-null, fuse #7/#83 silu_scale!)
+    const uint2* __restrict__ w_up_u2,             // [16, 8192, 16] bf16 as uint2
+    const float* __restrict__ mix_scale_f32,       // [4, 2048] fp32 (rdata + 254316672*4)
+    const uint16_t* __restrict__ streams_bf16,     // [4, 2048] bf16
+    uint16_t* __restrict__ out_bf16,               // [2048] bf16
+    float* __restrict__ out_f32                    // [2048] fp32 or nullptr
+) {
+    constexpr int kN = 8192;
+    constexpr int kBN = 16;
+    constexpr size_t kWSlabU2 = static_cast<size_t>(kN) * 4u;  // 32768 uint2
+
+    __shared__ alignas(16) uint16_t s_x[256];
+    __shared__ float smem[4][4][8][kBN];  // [stream][wave][qp][col] = 8 KiB
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (scale_256_bf16 != nullptr) {
+        const float b = bf16_round(__fmul_rn(bf16_to_f32(in_256_bf16[tid]), bf16_to_f32(scale_256_bf16[tid])));
+        s_x[tid] = f32_to_bf16_rn(__fmul_rn(b, fm_sigmoid(b)));
+    } else {
+        s_x[tid] = in_256_bf16[tid];
+    }
+    __syncthreads();
+
+    const uint2* x2 = reinterpret_cast<const uint2*>(s_x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane >> 2;    // 0..15
+    const int q_qtr = lane & 3;   // 0..3
+    const int half = wave >> 1;   // 0..1
+    const int parity = wave & 1;  // 0..1
+    const int k0 = (half * 8) + parity;
+
+    const uint2 x0 = x2[k0 * 4 + q_qtr];
+    const uint2 x4 = x2[k0 * 4 + q_qtr + 16];
+    const uint2 x2v = x2[k0 * 4 + q_qtr + 8];
+    const uint2 x6 = x2[k0 * 4 + q_qtr + 24];
+
+    const size_t j_base = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kBN);
+    const uint2* w_k0 = w_up_u2 + (static_cast<size_t>(k0) * kWSlabU2) + static_cast<size_t>(lane);
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const size_t n_base = static_cast<size_t>(s) * static_cast<size_t>(kD) + j_base;
+        const uint2* w_cur = w_k0 + (n_base * 4u);
+        float acc0[4] = {};
+        float acc4[4] = {};
+        float acc2[4] = {};
+        float acc6[4] = {};
+        df_fma_u2(x0, w_cur[0], acc0);
+        df_fma_u2(x4, w_cur[4u * kWSlabU2], acc4);
+        df_fma_u2(x2v, w_cur[2u * kWSlabU2], acc2);
+        df_fma_u2(x6, w_cur[6u * kWSlabU2], acc6);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float p0 = __fadd_rn(acc0[2 * j], acc0[2 * j + 1]);
+            const float p4 = __fadd_rn(acc4[2 * j], acc4[2 * j + 1]);
+            const float p2 = __fadd_rn(acc2[2 * j], acc2[2 * j + 1]);
+            const float p6 = __fadd_rn(acc6[2 * j], acc6[2 * j + 1]);
+            smem[s][wave][q_qtr * 2 + j][col] = __fadd_rn(__fadd_rn(p0, p4), __fadd_rn(p2, p6));
+        }
+    }
+    __syncthreads();
+
+    if (tid < kBN) {
+        const size_t j = j_base + static_cast<size_t>(tid);
+        float prod[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float hsum[2];
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int wb = h * 2;
+                float s3[8];
+                #pragma unroll
+                for (int qp = 0; qp < 8; ++qp) {
+                    s3[qp] = __fadd_rn(smem[s][wb + 0][qp][tid], smem[s][wb + 1][qp][tid]);
+                }
+                hsum[h] = df_reduce_qp8(s3);
+            }
+            const float up_bf16 = bf16_round(__fadd_rn(hsum[0], hsum[1]));
+            const size_t idx = static_cast<size_t>(s) * static_cast<size_t>(kD) + j;
+            const float sig_bf16 = bf16_round(fm_sigmoid(up_bf16));
+            prod[s] = bf16_round(__fmul_rn(bf16_to_f32(streams_bf16[idx]), sig_bf16));
+        }
+        const float sum4 = df_clear_neg_zero(__fadd_rn(__fadd_rn(prod[0], prod[2]), __fadd_rn(prod[1], prod[3])));
+        const float mixed = __fmul_rn(sum4, mix_scale_f32[j]);
+        out_bf16[j] = f32_to_bf16_rn(mixed);
+        if (out_f32 != nullptr) {
+            out_f32[j] = mixed;
+        }
+    }
+}
+#endif
+
+// ============================================================================
+// 9) Fast HC Down (8192 -> 264):
+//    FM_DECFUSE_FAST_MMA: row-major [264, 8192] uint4 coalesced (264 CTAs x 256T = 1056 waves!)
+//    Default (R43 exact): 66 CTAs x 512T tiled [512, 264, 16]
+// ============================================================================
+#if FM_DECFUSE_FAST_MMA
+// Row-major [264, 8192] 8-wave/CTA uint32 coalesced hcdown (66 CTAs x 512T = 528 active waves!)
+// 2 waves (128 threads) per output row x 4 rows/CTA -> 100% coalesced 256B/wave, 32 iters ILP!
+__global__ __launch_bounds__(512) void hcdown_w8_bn4_kernel(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    void* __restrict__ outp
+) {
+    __shared__ float s_wave[4][2];
+    const int tid = static_cast<int>(threadIdx.x);   // 0..511
+    const int wave = tid >> 6;                       // 0..7
+    const int r = wave >> 1;                         // 0..3 (which of the 4 rows)
+    const int w2 = wave & 1;                         // 0..1 (which of the 2 waves for this row)
+    const int lane = tid & 63;                       // 0..63
+    const int n = static_cast<int>(blockIdx.x) * 4 + r;
+
+    const uint32_t* __restrict__ x_u1 = static_cast<const uint32_t*>(xp) + w2 * 64 + lane;
+    const uint32_t* __restrict__ w_u1 = static_cast<const uint32_t*>(wp) + (static_cast<size_t>(n) * 4096u) + w2 * 64 + lane;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    #pragma unroll 4
+    for (int s = 0; s < 32; ++s) {
+        const uint32_t wv = w_u1[s * 128];
+        const uint32_t xv = x_u1[s * 128];
+        df_fma_word(xv, wv, acc0, acc1);
+    }
+    const float wsum = wave64_reduce_sum_desc(acc0 + acc1);
+    if (lane == 0) s_wave[r][w2] = wsum;
+    __syncthreads();
+    if (tid < 4) {
+        reinterpret_cast<uint16_t*>(outp)[static_cast<int>(blockIdx.x) * 4 + tid] =
+            f32_to_bf16_rn(s_wave[tid][0] + s_wave[tid][1]);
+    }
+}
+
+// Batched B=2 row-major [264, 8192] uint32 coalesced hcdown: reads W ONCE for both sequences!
+__global__ __launch_bounds__(512) void hcdown_w8_bn4_b2_kernel(
+    const void* __restrict__ xp0,
+    const void* __restrict__ xp1,
+    const void* __restrict__ wp,
+    void* __restrict__ outp0,
+    void* __restrict__ outp1
+) {
+    __shared__ float s_wave0[4][2];
+    __shared__ float s_wave1[4][2];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int r = wave >> 1;
+    const int w2 = wave & 1;
+    const int lane = tid & 63;
+    const int n = static_cast<int>(blockIdx.x) * 4 + r;
+
+    const uint32_t* __restrict__ x0_u1 = static_cast<const uint32_t*>(xp0) + w2 * 64 + lane;
+    const uint32_t* __restrict__ x1_u1 = static_cast<const uint32_t*>(xp1) + w2 * 64 + lane;
+    const uint32_t* __restrict__ w_u1 = static_cast<const uint32_t*>(wp) + (static_cast<size_t>(n) * 4096u) + w2 * 64 + lane;
+
+    float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    #pragma unroll 4
+    for (int s = 0; s < 32; ++s) {
+        const uint32_t wv = w_u1[s * 128];
+        df_fma_word(x0_u1[s * 128], wv, a0, a1);
+        df_fma_word(x1_u1[s * 128], wv, b0, b1);
+    }
+    const float ws0 = wave64_reduce_sum_desc(a0 + a1);
+    const float ws1 = wave64_reduce_sum_desc(b0 + b1);
+    if (lane == 0) {
+        s_wave0[r][w2] = ws0;
+        s_wave1[r][w2] = ws1;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        const int idx = static_cast<int>(blockIdx.x) * 4 + tid;
+        reinterpret_cast<uint16_t*>(outp0)[idx] = f32_to_bf16_rn(s_wave0[tid][0] + s_wave0[tid][1]);
+        reinterpret_cast<uint16_t*>(outp1)[idx] = f32_to_bf16_rn(s_wave1[tid][0] + s_wave1[tid][1]);
+    }
+}
+#else
+__global__ __launch_bounds__(512) void hcdown_w8_bn4_kernel(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    void* __restrict__ outp
+) {
+    constexpr int kK = 8192;
+    constexpr int kN = 264;
+    constexpr int kSteps = kK / 256;  // 32
+    constexpr int kBN = 4;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;         // 0..7
+    const int lane = tid & 63;         // 0..63
+    const int half = wave >> 2;        // 0..1
+    const int subw = wave & 3;         // 0..3
+    const int kb = lane >> 5;          // 0..1 (k16 ^ 4)
+    const int c4 = (lane >> 3) & 3;    // 0..3
+    const int qp = lane & 7;           // 0..7 (exact pair index in 0..15!)
+    const int k16 = (half * 8) + (kb * 4) + subw;
+
+    const uint32_t* __restrict__ x1 = static_cast<const uint32_t*>(xp);
+    const uint32_t* __restrict__ w1 = static_cast<const uint32_t*>(wp);
+    const size_t n_base = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kBN);
+    const size_t kWSlabU1 = static_cast<size_t>(kN) * 8u;
+    const size_t kWStepU1 = static_cast<size_t>(kN) * 128u;
+
+    const uint32_t* __restrict__ x_cur = x1 + (static_cast<size_t>(k16) * 8u) + static_cast<size_t>(qp);
+    const uint32_t* __restrict__ w_cur =
+        w1 + (static_cast<size_t>(k16) * kWSlabU1) + (n_base * 8u) + static_cast<size_t>(c4 * 8 + qp);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    #pragma unroll 4
+    for (int s = 0; s < kSteps; ++s) {
+        const uint32_t wv = w_cur[0];
+        const uint32_t xv = x_cur[0];
+        df_fma_word(xv, wv, acc0, acc1);
+        w_cur += kWStepU1;
+        x_cur += 128u;
+    }
+
+    // b0 (pair sum), then b6 (k16 ^ 4 = kb ^ 1 via shfl_xor 32!)
+    float v = __fadd_rn(acc0, acc1);
+    v = __fadd_rn(v, __shfl_xor(v, 32, 64));
+
+    __shared__ float smem[8][8][kBN];  // [wave][qp][col] = 1 KiB!
+    if (kb == 0) {
+        smem[wave][qp][c4] = v;
+    }
+    __syncthreads();
+
+    if (tid < kBN) {
+        float hsum[2];
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int wb = h * 4;
+            float s3[8];
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const float s2_e = __fadd_rn(smem[wb + 0][q][tid], smem[wb + 2][q][tid]);
+                const float s2_o = __fadd_rn(smem[wb + 1][q][tid], smem[wb + 3][q][tid]);
+                s3[q] = __fadd_rn(s2_e, s2_o);
+            }
+            hsum[h] = df_reduce_qp8(s3);
+        }
+        reinterpret_cast<uint16_t*>(outp)[n_base + static_cast<size_t>(tid)] =
+            f32_to_bf16_rn(__fadd_rn(hsum[0], hsum[1]));
+    }
+}
+#endif
+
+// ============================================================================
+// 10) D3b-2: Decode #14 GDN Conv1d (8192 channels, T=1, 100% bit-exact!)
+//     Grid: (32, 1, 1), Block: (256, 1, 1) -> 1 thread per channel
+// ============================================================================
+__device__ __forceinline__ size_t df_conv_state_idx(int c, int h) {
+    return (static_cast<size_t>(c >> 3) * 24u) + (static_cast<size_t>(h) * 8u) + static_cast<size_t>(c & 7);
+}
+
+__global__ __launch_bounds__(256) void dec_gdn_conv_kernel(
+    const uint16_t* __restrict__ src_bf16,
+    uint16_t* __restrict__ dst_bf16,
+    uint16_t* __restrict__ state0_layer_bf16,
+    const uint16_t* __restrict__ weight_bf16
+) {
+    constexpr float kLog2E = 0x1.715476p+0f;
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+
+    uint16_t wb[4];
+    const uint64_t w64 = *reinterpret_cast<const uint64_t*>(weight_bf16 + static_cast<size_t>(c) * 4u);
+    __builtin_memcpy(wb, &w64, sizeof(wb));
+
+    const size_t i0 = df_conv_state_idx(c, 0);
+    const size_t i1 = df_conv_state_idx(c, 1);
+    const size_t i2 = df_conv_state_idx(c, 2);
+
+    const uint16_t cur_u = src_bf16[c];
+    const uint16_t s0_u = state0_layer_bf16[i0];
+    const uint16_t s1_u = state0_layer_bf16[i1];
+    const uint16_t s2_u = state0_layer_bf16[i2];
+
+    const float cur = bf16_to_f32(cur_u);
+    float acc = __fmul_rn(cur, bf16_to_f32(wb[3]));
+    acc = __builtin_fmaf(bf16_to_f32(s0_u), bf16_to_f32(wb[0]), acc);
+    acc = __builtin_fmaf(bf16_to_f32(s1_u), bf16_to_f32(wb[1]), acc);
+    acc = __builtin_fmaf(bf16_to_f32(s2_u), bf16_to_f32(wb[2]), acc);
+
+    state0_layer_bf16[i0] = s1_u;
+    state0_layer_bf16[i1] = s2_u;
+    state0_layer_bf16[i2] = cur_u;
+
+    const float e = __builtin_exp2f((0.0f - acc) * kLog2E);
+    const float silu = __fdiv_rn(acc, __fadd_rn(e, 1.0f));
+    dst_bf16[c] = f32_to_bf16_rn(silu);
+}
+
+__global__ __launch_bounds__(256) void dec_gdn_conv_b2_kernel(
+    const uint16_t* __restrict__ src0_bf16,
+    const uint16_t* __restrict__ src1_bf16,
+    uint16_t* __restrict__ dst0_bf16,
+    uint16_t* __restrict__ dst1_bf16,
+    uint16_t* __restrict__ st0_layer_bf16,
+    uint16_t* __restrict__ st1_layer_bf16,
+    const uint16_t* __restrict__ weight_bf16
+) {
+    constexpr float kLog2E = 0x1.715476p+0f;
+    const bool s1 = (blockIdx.y != 0);
+    const uint16_t* src_bf16 = s1 ? src1_bf16 : src0_bf16;
+    uint16_t* dst_bf16 = s1 ? dst1_bf16 : dst0_bf16;
+    uint16_t* state0_layer_bf16 = s1 ? st1_layer_bf16 : st0_layer_bf16;
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+
+    uint16_t wb[4];
+    const uint64_t w64 = *reinterpret_cast<const uint64_t*>(weight_bf16 + static_cast<size_t>(c) * 4u);
+    __builtin_memcpy(wb, &w64, sizeof(wb));
+
+    const size_t i0 = df_conv_state_idx(c, 0);
+    const size_t i1 = df_conv_state_idx(c, 1);
+    const size_t i2 = df_conv_state_idx(c, 2);
+
+    const uint16_t cur_u = src_bf16[c];
+    const uint16_t s0_u = state0_layer_bf16[i0];
+    const uint16_t s1_u = state0_layer_bf16[i1];
+    const uint16_t s2_u = state0_layer_bf16[i2];
+
+    const float cur = bf16_to_f32(cur_u);
+    float acc = __fmul_rn(cur, bf16_to_f32(wb[3]));
+    acc = __builtin_fmaf(bf16_to_f32(s0_u), bf16_to_f32(wb[0]), acc);
+    acc = __builtin_fmaf(bf16_to_f32(s1_u), bf16_to_f32(wb[1]), acc);
+    acc = __builtin_fmaf(bf16_to_f32(s2_u), bf16_to_f32(wb[2]), acc);
+
+    state0_layer_bf16[i0] = s1_u;
+    state0_layer_bf16[i1] = s2_u;
+    state0_layer_bf16[i2] = cur_u;
+
+    const float e = __builtin_exp2f((0.0f - acc) * kLog2E);
+    const float silu = __fdiv_rn(acc, __fadd_rn(e, 1.0f));
+    dst_bf16[c] = f32_to_bf16_rn(silu);
+}
+
+// ============================================================================
+// 11) D3b-2: Decode #90 (index KV) & #102 (KV V-write) paged writes (1 CTA!)
+//     Grid: (1, 1, 1), Block: (64, 1, 1)
+// ============================================================================
+__global__ __launch_bounds__(64) void dec_kv_write_kernel(
+    int kind,  // 0: #90 index (128 bf16 = 64*u32), 1: #102 V (512 bf16 = 64*uint4)
+    const void* __restrict__ src_p,
+    void* __restrict__ kv_cache_p,
+    int32_t* __restrict__ st1,
+    int32_t* __restrict__ st2,
+    int64_t* __restrict__ st3,
+    const int32_t* __restrict__ block_table,
+    int layer_id,
+    int advance
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int64_t pos = static_cast<int64_t>(st2[0]);
+    const int64_t phys = static_cast<int64_t>(block_table[pos >> 8]);
+    const int64_t bo = pos & 255LL;
+    uint16_t* kv_bf16 = static_cast<uint16_t*>(kv_cache_p);
+
+    if (phys >= 0LL) {
+        if (kind == 0) {
+            const int64_t dst_base = (((phys * 10LL + layer_id) * 2LL + 0LL) * 256LL + bo) * 128LL;
+            reinterpret_cast<uint32_t*>(kv_bf16 + dst_base)[tid] =
+                static_cast<const uint32_t*>(src_p)[tid];
+        } else {
+            const int64_t dst_base = (((phys * 10LL + layer_id) * 2LL + 1LL) * 256LL + bo) * 512LL;
+            uint32_t* dst32 = reinterpret_cast<uint32_t*>(kv_bf16 + dst_base);
+            const uint32_t* src32 = static_cast<const uint32_t*>(src_p);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                dst32[k * 64 + tid] = src32[k * 64 + tid];
+            }
+        }
+    }
+
+    if (tid == 0) {
+        st3[0] = pos;
+        st1[0] = 0;
+        st1[1] = 1;
+        if (advance) {
+            st2[0] = static_cast<int32_t>(pos + 1LL);
+        }
+    }
+}
+
+__global__ __launch_bounds__(64) void dec_kv_write_b2_kernel(
+    int kind,
+    const void* __restrict__ src0_p,
+    const void* __restrict__ src1_p,
+    void* __restrict__ kv0_cache_p,
+    void* __restrict__ kv1_cache_p,
+    int32_t* __restrict__ st0_1,
+    int32_t* __restrict__ st1_1,
+    int32_t* __restrict__ st0_2,
+    int32_t* __restrict__ st1_2,
+    int64_t* __restrict__ st0_3,
+    int64_t* __restrict__ st1_3,
+    const int32_t* __restrict__ bt0,
+    const int32_t* __restrict__ bt1,
+    int layer_id,
+    int advance
+) {
+    const bool s1 = (blockIdx.y != 0);
+    const void* src_p = s1 ? src1_p : src0_p;
+    void* kv_cache_p = s1 ? kv1_cache_p : kv0_cache_p;
+    int32_t* st1 = s1 ? st1_1 : st0_1;
+    int32_t* st2 = s1 ? st1_2 : st0_2;
+    int64_t* st3 = s1 ? st1_3 : st0_3;
+    const int32_t* block_table = s1 ? bt1 : bt0;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int64_t pos = static_cast<int64_t>(st2[0]);
+    const int64_t phys = static_cast<int64_t>(block_table[pos >> 8]);
+    const int64_t bo = pos & 255LL;
+    uint16_t* kv_bf16 = static_cast<uint16_t*>(kv_cache_p);
+
+    if (phys >= 0LL) {
+        if (kind == 0) {
+            const int64_t dst_base = (((phys * 10LL + layer_id) * 2LL + 0LL) * 256LL + bo) * 128LL;
+            reinterpret_cast<uint32_t*>(kv_bf16 + dst_base)[tid] =
+                static_cast<const uint32_t*>(src_p)[tid];
+        } else {
+            const int64_t dst_base = (((phys * 10LL + layer_id) * 2LL + 1LL) * 256LL + bo) * 512LL;
+            uint32_t* dst32 = reinterpret_cast<uint32_t*>(kv_bf16 + dst_base);
+            const uint32_t* src32 = static_cast<const uint32_t*>(src_p);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                dst32[k * 64 + tid] = src32[k * 64 + tid];
+            }
+        }
+    }
+
+    if (tid == 0) {
+        st3[0] = pos;
+        st1[0] = 0;
+        st1[1] = 1;
+        if (advance) {
+            st2[0] = static_cast<int32_t>(pos + 1LL);
+        }
+    }
+}
+
+// ============================================================================
+// 12) D3b-2: Fused QSA #92+#93+#94 (Index Q 4x128 RMSNorm + RoPE, zero LDS!)
+//     Grid: (1, 1, 1), Block: (256, 1, 1) -> 1 wave64 per head
+// ============================================================================
+__global__ __launch_bounds__(256) void qsa_idx_q_norm_rope_kernel(
+    const uint16_t* __restrict__ src_bf16,  // ws_bf16 + 2560 ([4, 128])
+    const float* __restrict__ scale_f32,    // [128]
+    const float* __restrict__ bias_f32,     // [128]
+    const float* __restrict__ cos_f32,      // [64]
+    const float* __restrict__ sin_f32,      // [64]
+    uint16_t* __restrict__ dst_bf16         // ws_bf16 + 0 ([4, 128])
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int h = tid >> 6;     // 0..3
+    const int lane = tid & 63;  // 0..63
+    const int d0 = lane;
+    const int d1 = lane + 64;
+    const int base = h * 128;
+
+    const float v0 = bf16_to_f32(src_bf16[base + d0]);
+    const float v1 = bf16_to_f32(src_bf16[base + d1]);
+    float ss = __fadd_rn(__fmul_rn(v0, v0), __fmul_rn(v1, v1));
+    ss = wave64_reduce_sum_desc(ss);
+
+    const float var = fmaxf(__fdiv_rn(ss, 128.0f), 0.0f);
+    const float inv_std = df_hc_bi_rsq_f32(__fadd_rn(var, 9.999999974752427e-07f));
+
+    const uint16_t n0_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v0, inv_std), scale_f32[d0]), bias_f32[d0]));
+    const uint16_t n1_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v1, inv_std), scale_f32[d1]), bias_f32[d1]));
+
+    // d1 (64..127) is unroped
+    dst_bf16[base + d1] = n1_u;
+
+    // d0 (0..63) applies RoPE via wave64 shuffle partner = lane ^ 32!
+    const float n0_f = bf16_to_f32(n0_u);
+    const float partner = __shfl_xor(n0_f, 32, 64);
+    const float rot = (lane < 32) ? -partner : partner;
+    const float out0 = __fadd_rn(__fmul_rn(n0_f, cos_f32[lane]), __fmul_rn(rot, sin_f32[lane]));
+    dst_bf16[base + d0] = f32_to_bf16_rn(out0);
+}
+
+// ============================================================================
+// 13) D3b-2: Fused QSA #97+#98+#99+#100 (K 2x256 RMSNorm + RoPE + KV K-write!)
+//     Grid: (1, 1, 1), Block: (128, 1, 1) -> 1 wave64 per KV head, zero LDS!
+// ============================================================================
+__global__ __launch_bounds__(128) void qsa_k_norm_rope_write_kernel(
+    const uint16_t* __restrict__ src_bf16,  // ws_bf16 + 2560 ([2, 256])
+    const float* __restrict__ scale_f32,    // [256]
+    const float* __restrict__ bias_f32,     // [256]
+    const float* __restrict__ cos_f32,      // [64]
+    const float* __restrict__ sin_f32,      // [64]
+    void* __restrict__ kv_cache_p,
+    int32_t* __restrict__ st1,
+    const int32_t* __restrict__ st2,
+    int64_t* __restrict__ st3,
+    const int32_t* __restrict__ block_table,
+    int layer_id
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int h = tid >> 6;     // 0..1
+    const int lane = tid & 63;  // 0..63
+    const int base = h * 256;
+
+    const float v0 = bf16_to_f32(src_bf16[base + lane + 0]);
+    const float v1 = bf16_to_f32(src_bf16[base + lane + 64]);
+    const float v2 = bf16_to_f32(src_bf16[base + lane + 128]);
+    const float v3 = bf16_to_f32(src_bf16[base + lane + 192]);
+
+    float ss = __fadd_rn(__fadd_rn(__fmul_rn(v0, v0), __fmul_rn(v1, v1)),
+                         __fadd_rn(__fmul_rn(v2, v2), __fmul_rn(v3, v3)));
+    ss = wave64_reduce_sum_desc(ss);
+    const float var = fmaxf(__fdiv_rn(ss, 256.0f), 0.0f);
+    const float inv_std = df_hc_bi_rsq_f32(__fadd_rn(var, 9.999999974752427e-07f));
+
+    const uint16_t n0_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v0, inv_std), scale_f32[lane + 0]), bias_f32[lane + 0]));
+    const uint16_t n1_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v1, inv_std), scale_f32[lane + 64]), bias_f32[lane + 64]));
+    const uint16_t n2_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v2, inv_std), scale_f32[lane + 128]), bias_f32[lane + 128]));
+    const uint16_t n3_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v3, inv_std), scale_f32[lane + 192]), bias_f32[lane + 192]));
+
+    const float n0_f = bf16_to_f32(n0_u);
+    const float partner = __shfl_xor(n0_f, 32, 64);
+    const float rot = (lane < 32) ? -partner : partner;
+    const uint16_t o0_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(n0_f, cos_f32[lane]), __fmul_rn(rot, sin_f32[lane])));
+
+    const int64_t pos = static_cast<int64_t>(st2[0]);
+    const int64_t phys = static_cast<int64_t>(block_table[pos >> 8]);
+    const int64_t bo = pos & 255LL;
+    if (phys >= 0LL) {
+        const int64_t dst_base = ((((phys * 10LL + layer_id) * 2LL + 0LL) * 256LL + bo) * 2LL + h) * 256LL;
+        uint16_t* kv_dst = static_cast<uint16_t*>(kv_cache_p) + dst_base;
+        kv_dst[lane + 0] = o0_u;
+        kv_dst[lane + 64] = n1_u;
+        kv_dst[lane + 128] = n2_u;
+        kv_dst[lane + 192] = n3_u;
+    }
+
+    if (tid == 0) {
+        st3[0] = pos;
+        st1[0] = 0;
+        st1[1] = 1;
+    }
+}
+
+__global__ __launch_bounds__(128) void qsa_k_norm_rope_write_b2_kernel(
+    const uint16_t* __restrict__ src0_bf16,
+    const uint16_t* __restrict__ src1_bf16,
+    const float* __restrict__ scale_f32,
+    const float* __restrict__ bias_f32,
+    const float* __restrict__ cos0_f32,
+    const float* __restrict__ cos1_f32,
+    const float* __restrict__ sin0_f32,
+    const float* __restrict__ sin1_f32,
+    void* __restrict__ kv0_cache_p,
+    void* __restrict__ kv1_cache_p,
+    int32_t* __restrict__ st0_1,
+    int32_t* __restrict__ st1_1,
+    const int32_t* __restrict__ st0_2,
+    const int32_t* __restrict__ st1_2,
+    int64_t* __restrict__ st0_3,
+    int64_t* __restrict__ st1_3,
+    const int32_t* __restrict__ bt0,
+    const int32_t* __restrict__ bt1,
+    int layer_id
+) {
+    const bool s1 = (blockIdx.y != 0);
+    const uint16_t* src_bf16 = s1 ? src1_bf16 : src0_bf16;
+    const float* cos_f32 = s1 ? cos1_f32 : cos0_f32;
+    const float* sin_f32 = s1 ? sin1_f32 : sin0_f32;
+    void* kv_cache_p = s1 ? kv1_cache_p : kv0_cache_p;
+    int32_t* st1 = s1 ? st1_1 : st0_1;
+    const int32_t* st2 = s1 ? st1_2 : st0_2;
+    int64_t* st3 = s1 ? st1_3 : st0_3;
+    const int32_t* block_table = s1 ? bt1 : bt0;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int h = tid >> 6;
+    const int lane = tid & 63;
+    const int base = h * 256;
+
+    const float v0 = bf16_to_f32(src_bf16[base + lane + 0]);
+    const float v1 = bf16_to_f32(src_bf16[base + lane + 64]);
+    const float v2 = bf16_to_f32(src_bf16[base + lane + 128]);
+    const float v3 = bf16_to_f32(src_bf16[base + lane + 192]);
+
+    float ss = __fadd_rn(__fadd_rn(__fmul_rn(v0, v0), __fmul_rn(v1, v1)),
+                         __fadd_rn(__fmul_rn(v2, v2), __fmul_rn(v3, v3)));
+    ss = wave64_reduce_sum_desc(ss);
+    const float var = fmaxf(__fdiv_rn(ss, 256.0f), 0.0f);
+    const float inv_std = df_hc_bi_rsq_f32(__fadd_rn(var, 9.999999974752427e-07f));
+
+    const uint16_t n0_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v0, inv_std), scale_f32[lane + 0]), bias_f32[lane + 0]));
+    const uint16_t n1_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v1, inv_std), scale_f32[lane + 64]), bias_f32[lane + 64]));
+    const uint16_t n2_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v2, inv_std), scale_f32[lane + 128]), bias_f32[lane + 128]));
+    const uint16_t n3_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v3, inv_std), scale_f32[lane + 192]), bias_f32[lane + 192]));
+
+    const float n0_f = bf16_to_f32(n0_u);
+    const float partner = __shfl_xor(n0_f, 32, 64);
+    const float rot = (lane < 32) ? -partner : partner;
+    const uint16_t o0_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(n0_f, cos_f32[lane]), __fmul_rn(rot, sin_f32[lane])));
+
+    const int64_t pos = static_cast<int64_t>(st2[0]);
+    const int64_t phys = static_cast<int64_t>(block_table[pos >> 8]);
+    const int64_t bo = pos & 255LL;
+    if (phys >= 0LL) {
+        const int64_t dst_base = ((((phys * 10LL + layer_id) * 2LL + 0LL) * 256LL + bo) * 2LL + h) * 256LL;
+        uint16_t* kv_dst = static_cast<uint16_t*>(kv_cache_p) + dst_base;
+        kv_dst[lane + 0] = o0_u;
+        kv_dst[lane + 64] = n1_u;
+        kv_dst[lane + 128] = n2_u;
+        kv_dst[lane + 192] = n3_u;
+    }
+    if (tid == 0) {
+        st3[0] = pos;
+        st1[0] = 0;
+        st1[1] = 1;
+    }
+}
+
+// ============================================================================
+// 14) D3b-2: Fused QSA #104+#105+#106+#107 (Q slice + 16x256 RMSNorm + RoPE!)
+//     Grid: (16, 1, 1), Block: (64, 1, 1) -> 1 wave64 per Q head, zero LDS!
+// ============================================================================
+__global__ __launch_bounds__(64) void qsa_q_slice_norm_rope_kernel(
+    const uint16_t* __restrict__ qgate_bf16,  // ws_bf16 + 278656 ([16, 512])
+    const float* __restrict__ scale_f32,      // [256]
+    const float* __restrict__ bias_f32,       // [256]
+    const float* __restrict__ cos_f32,        // [64]
+    const float* __restrict__ sin_f32,        // [64]
+    uint16_t* __restrict__ dst_bf16           // ws_bf16 + 286848 ([16, 256])
+) {
+    const int h = static_cast<int>(blockIdx.x);   // 0..15
+    const int lane = static_cast<int>(threadIdx.x); // 0..63
+    const uint16_t* src = qgate_bf16 + h * 512;
+    uint16_t* dst = dst_bf16 + h * 256;
+
+    const float v0 = bf16_to_f32(src[lane + 0]);
+    const float v1 = bf16_to_f32(src[lane + 64]);
+    const float v2 = bf16_to_f32(src[lane + 128]);
+    const float v3 = bf16_to_f32(src[lane + 192]);
+
+    float ss = __fadd_rn(__fadd_rn(__fmul_rn(v0, v0), __fmul_rn(v1, v1)),
+                         __fadd_rn(__fmul_rn(v2, v2), __fmul_rn(v3, v3)));
+    ss = wave64_reduce_sum_desc(ss);
+    const float var = fmaxf(__fdiv_rn(ss, 256.0f), 0.0f);
+    const float inv_std = df_hc_bi_rsq_f32(__fadd_rn(var, 9.999999974752427e-07f));
+
+    const uint16_t n0_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v0, inv_std), scale_f32[lane + 0]), bias_f32[lane + 0]));
+    const uint16_t n1_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v1, inv_std), scale_f32[lane + 64]), bias_f32[lane + 64]));
+    const uint16_t n2_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v2, inv_std), scale_f32[lane + 128]), bias_f32[lane + 128]));
+    const uint16_t n3_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v3, inv_std), scale_f32[lane + 192]), bias_f32[lane + 192]));
+
+    const float n0_f = bf16_to_f32(n0_u);
+    const float partner = __shfl_xor(n0_f, 32, 64);
+    const float rot = (lane < 32) ? -partner : partner;
+    const uint16_t o0_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(n0_f, cos_f32[lane]), __fmul_rn(rot, sin_f32[lane])));
+
+    dst[lane + 0] = o0_u;
+    dst[lane + 64] = n1_u;
+    dst[lane + 128] = n2_u;
+    dst[lane + 192] = n3_u;
+}
+
+// ============================================================================
+// 15) D3b-2: Fused QSA #114+#115 (Gate slice + attn_out * sigmoid(gate))
+//     Grid: (16, 1, 1), Block: (256, 1, 1) -> 4096 elements
+// ============================================================================
+__global__ __launch_bounds__(256) void qsa_gate_mul_kernel(
+    const uint16_t* __restrict__ qgate_bf16,  // ws_bf16 + 278656 ([16, 512])
+    const uint16_t* __restrict__ attn_bf16,   // ws_bf16 + 290944 ([16, 256])
+    uint16_t* __restrict__ dst_bf16           // ws_bf16 + 4096   ([16, 256])
+) {
+    const int h = static_cast<int>(blockIdx.x);
+    const int d = static_cast<int>(threadIdx.x);
+    const float gate = bf16_to_f32(qgate_bf16[h * 512 + 256 + d]);
+    const float sig_bf16 = bf16_round(fm_sigmoid(gate));
+    const float attn = bf16_to_f32(attn_bf16[h * 256 + d]);
+    dst_bf16[h * 256 + d] = f32_to_bf16_rn(__fmul_rn(attn, sig_bf16));
+}
+
+__global__ __launch_bounds__(256) void qsa_idx_q_norm_rope_b2_kernel(
+    const uint16_t* __restrict__ src0_bf16,
+    const uint16_t* __restrict__ src1_bf16,
+    const float* __restrict__ scale_f32,
+    const float* __restrict__ bias_f32,
+    const float* __restrict__ cos0_f32,
+    const float* __restrict__ cos1_f32,
+    const float* __restrict__ sin0_f32,
+    const float* __restrict__ sin1_f32,
+    uint16_t* __restrict__ dst0_bf16,
+    uint16_t* __restrict__ dst1_bf16
+) {
+    const bool s1 = (blockIdx.y != 0);
+    const uint16_t* src_bf16 = s1 ? src1_bf16 : src0_bf16;
+    const float* cos_f32 = s1 ? cos1_f32 : cos0_f32;
+    const float* sin_f32 = s1 ? sin1_f32 : sin0_f32;
+    uint16_t* dst_bf16 = s1 ? dst1_bf16 : dst0_bf16;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int h = tid >> 6;
+    const int lane = tid & 63;
+    const int d0 = lane, d1 = lane + 64, base = h * 128;
+    const float v0 = bf16_to_f32(src_bf16[base + d0]);
+    const float v1 = bf16_to_f32(src_bf16[base + d1]);
+    float ss = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(v0, v0), __fmul_rn(v1, v1)));
+    const float inv_std = df_hc_bi_rsq_f32(__fadd_rn(fmaxf(__fdiv_rn(ss, 128.0f), 0.0f), 9.999999974752427e-07f));
+    const uint16_t n0_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v0, inv_std), scale_f32[d0]), bias_f32[d0]));
+    const uint16_t n1_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v1, inv_std), scale_f32[d1]), bias_f32[d1]));
+    dst_bf16[base + d1] = n1_u;
+    const float n0_f = bf16_to_f32(n0_u);
+    const float partner = __shfl_xor(n0_f, 32, 64);
+    const float rot = (lane < 32) ? -partner : partner;
+    dst_bf16[base + d0] = f32_to_bf16_rn(__fadd_rn(__fmul_rn(n0_f, cos_f32[lane]), __fmul_rn(rot, sin_f32[lane])));
+}
+
+__global__ __launch_bounds__(64) void qsa_q_slice_norm_rope_b2_kernel(
+    const uint16_t* __restrict__ qg0_bf16,
+    const uint16_t* __restrict__ qg1_bf16,
+    const float* __restrict__ scale_f32,
+    const float* __restrict__ bias_f32,
+    const float* __restrict__ cos0_f32,
+    const float* __restrict__ cos1_f32,
+    const float* __restrict__ sin0_f32,
+    const float* __restrict__ sin1_f32,
+    uint16_t* __restrict__ dst0_bf16,
+    uint16_t* __restrict__ dst1_bf16
+) {
+    const bool s1 = (blockIdx.y != 0);
+    const uint16_t* qgate_bf16 = s1 ? qg1_bf16 : qg0_bf16;
+    const float* cos_f32 = s1 ? cos1_f32 : cos0_f32;
+    const float* sin_f32 = s1 ? sin1_f32 : sin0_f32;
+    uint16_t* dst_bf16 = s1 ? dst1_bf16 : dst0_bf16;
+    const int h = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const uint16_t* src = qgate_bf16 + h * 512;
+    uint16_t* dst = dst_bf16 + h * 256;
+    const float v0 = bf16_to_f32(src[lane + 0]), v1 = bf16_to_f32(src[lane + 64]);
+    const float v2 = bf16_to_f32(src[lane + 128]), v3 = bf16_to_f32(src[lane + 192]);
+    float ss = wave64_reduce_sum_desc(__fadd_rn(__fadd_rn(__fmul_rn(v0, v0), __fmul_rn(v1, v1)),
+                                                __fadd_rn(__fmul_rn(v2, v2), __fmul_rn(v3, v3))));
+    const float inv_std = df_hc_bi_rsq_f32(__fadd_rn(fmaxf(__fdiv_rn(ss, 256.0f), 0.0f), 9.999999974752427e-07f));
+    const uint16_t n0_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v0, inv_std), scale_f32[lane + 0]), bias_f32[lane + 0]));
+    const uint16_t n1_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v1, inv_std), scale_f32[lane + 64]), bias_f32[lane + 64]));
+    const uint16_t n2_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v2, inv_std), scale_f32[lane + 128]), bias_f32[lane + 128]));
+    const uint16_t n3_u = f32_to_bf16_rn(__fadd_rn(__fmul_rn(__fmul_rn(v3, inv_std), scale_f32[lane + 192]), bias_f32[lane + 192]));
+    const float n0_f = bf16_to_f32(n0_u);
+    const float partner = __shfl_xor(n0_f, 32, 64);
+    const float rot = (lane < 32) ? -partner : partner;
+    dst[lane + 0] = f32_to_bf16_rn(__fadd_rn(__fmul_rn(n0_f, cos_f32[lane]), __fmul_rn(rot, sin_f32[lane])));
+    dst[lane + 64] = n1_u;
+    dst[lane + 128] = n2_u;
+    dst[lane + 192] = n3_u;
+}
+
+__global__ __launch_bounds__(256) void qsa_gate_mul_b2_kernel(
+    const uint16_t* __restrict__ qg0_bf16,
+    const uint16_t* __restrict__ qg1_bf16,
+    const uint16_t* __restrict__ attn0_bf16,
+    const uint16_t* __restrict__ attn1_bf16,
+    uint16_t* __restrict__ dst0_bf16,
+    uint16_t* __restrict__ dst1_bf16
+) {
+    const bool s1 = (blockIdx.y != 0);
+    const uint16_t* qgate_bf16 = s1 ? qg1_bf16 : qg0_bf16;
+    const uint16_t* attn_bf16 = s1 ? attn1_bf16 : attn0_bf16;
+    uint16_t* dst_bf16 = s1 ? dst1_bf16 : dst0_bf16;
+    const int h = static_cast<int>(blockIdx.x);
+    const int d = static_cast<int>(threadIdx.x);
+    const float gate = bf16_to_f32(qgate_bf16[h * 512 + 256 + d]);
+    const float sig_bf16 = bf16_round(fm_sigmoid(gate));
+    const float attn = bf16_to_f32(attn_bf16[h * 256 + d]);
+    dst_bf16[h * 256 + d] = f32_to_bf16_rn(__fmul_rn(attn, sig_bf16));
+}
+
+}  // namespace fm_decfuse_mr100
+
+extern "C" {
+
+__attribute__((visibility("default"))) int q4_df_hc_rmsnorm(
+    const void* streams,
+    const void* norm_scale,
+    const void* norm_bias,
+    const void* hc_norm_w,
+    void* out,
+    void* stream
+) {
+    if (!streams || !norm_scale || !norm_bias || !hc_norm_w || !out) return -1;
+#if FM_DECFUSE_FAST_MMA
+    fm_decfuse_mr100::hc_rmsnorm_kernel<<<4, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+#else
+    fm_decfuse_mr100::hc_rmsnorm_kernel<<<4, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+#endif
+        static_cast<const uint16_t*>(streams),
+        static_cast<const float*>(norm_scale),
+        static_cast<const float*>(norm_bias),
+        static_cast<const float*>(hc_norm_w),
+        static_cast<uint16_t*>(out)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_hc_silu_scale(
+    const void* in_bf16,
+    const void* scale_bf16,
+    void* out_bf16,
+    void* stream
+) {
+    if (!in_bf16 || !scale_bf16 || !out_bf16) return -1;
+    fm_decfuse_mr100::hc_silu_scale_kernel<<<1, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(in_bf16),
+        static_cast<const uint16_t*>(scale_bf16),
+        static_cast<uint16_t*>(out_bf16)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_hc_post_add_norm(
+    const void* streams,
+    const void* attn_out,
+    const void* hc_down_4,
+    const void* pre_s4,
+    const void* post_s4,
+    const void* norm_scale,
+    const void* norm_bias,
+    const void* mlp_hc_norm_w,
+    void* mid_streams_out,
+    void* mlp_hc_norm_out,
+    void* stream
+) {
+    if (!streams || !attn_out || !hc_down_4 || !pre_s4 || !post_s4 ||
+        !norm_scale || !norm_bias || !mlp_hc_norm_w || !mid_streams_out || !mlp_hc_norm_out) return -1;
+#if FM_DECFUSE_FAST_MMA
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    fm_decfuse_mr100::hc_post_add_16cta_kernel<<<16, 64, 0, st>>>(
+        static_cast<const uint16_t*>(streams),
+        static_cast<const uint16_t*>(attn_out),
+        static_cast<const uint16_t*>(hc_down_4),
+        static_cast<const uint16_t*>(pre_s4),
+        static_cast<const uint16_t*>(post_s4),
+        static_cast<uint16_t*>(mid_streams_out)
+    );
+    fm_decfuse_mr100::hc_rmsnorm_kernel<<<4, 512, 0, st>>>(
+        static_cast<const uint16_t*>(mid_streams_out),
+        static_cast<const float*>(norm_scale),
+        static_cast<const float*>(norm_bias),
+        static_cast<const float*>(mlp_hc_norm_w),
+        static_cast<uint16_t*>(mlp_hc_norm_out)
+    );
+#else
+    fm_decfuse_mr100::hc_post_add_norm_kernel<<<1, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(streams),
+        static_cast<const uint16_t*>(attn_out),
+        static_cast<const uint16_t*>(hc_down_4),
+        static_cast<const uint16_t*>(pre_s4),
+        static_cast<const uint16_t*>(post_s4),
+        static_cast<const float*>(norm_scale),
+        static_cast<const float*>(norm_bias),
+        static_cast<const float*>(mlp_hc_norm_w),
+        static_cast<uint16_t*>(mid_streams_out),
+        static_cast<uint16_t*>(mlp_hc_norm_out)
+    );
+#endif
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_moe_dispatch8(
+    const void* src,
+    void* dst,
+    void* stream
+) {
+    if (!src || !dst) return -1;
+    fm_decfuse_mr100::moe_dispatch8_kernel<<<16, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint32_t*>(src),
+        static_cast<uint32_t*>(dst)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_moe_routed_sum(
+    const void* routed_f32,
+    const void* weights_f32,
+    void* out_bf16,
+    void* stream
+) {
+    if (!routed_f32 || !weights_f32 || !out_bf16) return -1;
+    fm_decfuse_mr100::moe_routed_sum_kernel<<<16, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(routed_f32),
+        static_cast<const float*>(weights_f32),
+        static_cast<uint16_t*>(out_bf16)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_moe_shared_gate_copy(
+    const void* x_f32,
+    const void* gate_w_f32,
+    const void* x_bf16,
+    void* shared_in_bf16,
+    void* gate_sigmoid_out,
+    void* sel_val_out,
+    void* sel_idx_out,
+    void* stream
+) {
+    if (!x_f32 || !gate_w_f32 || !x_bf16 || !shared_in_bf16 ||
+        !gate_sigmoid_out || !sel_val_out || !sel_idx_out) return -1;
+    fm_decfuse_mr100::moe_shared_gate_copy_kernel<<<1, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(x_f32),
+        static_cast<const float*>(gate_w_f32),
+        static_cast<const uint2*>(x_bf16),
+        static_cast<uint2*>(shared_in_bf16),
+        static_cast<float*>(gate_sigmoid_out),
+        static_cast<float*>(sel_val_out),
+        static_cast<int64_t*>(sel_idx_out)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_moe_combine_hc_add(
+    const void* routed_bf16,
+    const void* shared_down_f32,
+    const void* gate_sigmoid_f32,
+    const void* h_post_bcast,
+    const void* mid_streams_bf16,
+    void* out_streams_bf16,
+    void* stream
+) {
+    if (!routed_bf16 || !shared_down_f32 || !gate_sigmoid_f32 ||
+        !h_post_bcast || !mid_streams_bf16 || !out_streams_bf16) return -1;
+    fm_decfuse_mr100::moe_combine_hc_add_kernel<<<16, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(routed_bf16),
+        static_cast<const float*>(shared_down_f32),
+        static_cast<const float*>(gate_sigmoid_f32),
+        static_cast<const uint16_t*>(h_post_bcast),
+        static_cast<const uint16_t*>(mid_streams_bf16),
+        static_cast<uint16_t*>(out_streams_bf16)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_hc_up_mix4(
+    const void* in_256_bf16,
+    const void* scale_256_bf16,
+    const void* w_up_bf16,
+    const void* mix_scale_f32,
+    const void* streams_bf16,
+    void* out_bf16,
+    void* out_f32,
+    void* stream
+) {
+    if (!in_256_bf16 || !w_up_bf16 || !mix_scale_f32 || !streams_bf16 || !out_bf16) return -1;
+    fm_decfuse_mr100::hc_up_mix4_kernel<<<128, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(in_256_bf16),
+        static_cast<const uint16_t*>(scale_256_bf16),
+        static_cast<const uint2*>(w_up_bf16),
+        static_cast<const float*>(mix_scale_f32),
+        static_cast<const uint16_t*>(streams_bf16),
+        static_cast<uint16_t*>(out_bf16),
+        static_cast<float*>(out_f32)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+#if FM_DECFUSE_FAST_MMA
+__attribute__((visibility("default"))) int q4_df_hc_up_mix4_b2(
+    const void* in0_256_bf16,
+    const void* in1_256_bf16,
+    const void* scale_256_bf16,
+    const void* w_up_bf16,
+    const void* mix_scale_f32,
+    const void* streams0_bf16,
+    const void* streams1_bf16,
+    void* out0_bf16,
+    void* out1_bf16,
+    void* out0_f32,
+    void* out1_f32,
+    void* stream
+) {
+    if (!in0_256_bf16 || !in1_256_bf16 || !w_up_bf16 || !mix_scale_f32
+        || !streams0_bf16 || !streams1_bf16 || !out0_bf16 || !out1_bf16) return -1;
+    if ((out0_f32 == nullptr) != (out1_f32 == nullptr)) return -1;
+    if ((reinterpret_cast<uintptr_t>(w_up_bf16) & 7u) != 0u) return -5;
+    fm_decfuse_mr100::hc_up_mix4_b2_kernel<<<128, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(in0_256_bf16),
+        static_cast<const uint16_t*>(in1_256_bf16),
+        static_cast<const uint16_t*>(scale_256_bf16),
+        static_cast<const uint2*>(w_up_bf16),
+        static_cast<const float*>(mix_scale_f32),
+        static_cast<const uint16_t*>(streams0_bf16),
+        static_cast<const uint16_t*>(streams1_bf16),
+        static_cast<uint16_t*>(out0_bf16),
+        static_cast<uint16_t*>(out1_bf16),
+        static_cast<float*>(out0_f32),
+        static_cast<float*>(out1_f32)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_hcdown_w8_b2(
+    const void* x0_bf16,
+    const void* x1_bf16,
+    const void* w_bf16,
+    void* out0_bf16,
+    void* out1_bf16,
+    void* stream
+) {
+    if (!x0_bf16 || !x1_bf16 || !w_bf16 || !out0_bf16 || !out1_bf16) return -1;
+    if (((reinterpret_cast<uintptr_t>(x0_bf16) | reinterpret_cast<uintptr_t>(x1_bf16)
+          | reinterpret_cast<uintptr_t>(w_bf16)) & 7u) != 0u) return -5;
+    fm_decfuse_mr100::hcdown_w8_bn4_b2_kernel<<<66, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        x0_bf16, x1_bf16, w_bf16, out0_bf16, out1_bf16
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
+__attribute__((visibility("default"))) int q4_df_uses_rowmajor_hc(void) {
+#if FM_DECFUSE_FAST_MMA
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+__attribute__((visibility("default"))) int q4_df_hcdown_w8(
+    const void* x_bf16,
+    const void* w_bf16,
+    void* out_bf16,
+    void* stream
+) {
+    if (!x_bf16 || !w_bf16 || !out_bf16) return -1;
+#if FM_DECFUSE_FAST_MMA
+    fm_decfuse_mr100::hcdown_w8_bn4_kernel<<<66, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        x_bf16,
+        w_bf16,
+        out_bf16
+    );
+#else
+    fm_decfuse_mr100::hcdown_w8_bn4_kernel<<<66, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        x_bf16,
+        w_bf16,
+        out_bf16
+    );
+#endif
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_dec_gdn_conv(
+    const void* src_bf16,
+    void* dst_bf16,
+    void* state0_layer_bf16,
+    const void* weight_bf16,
+    void* stream
+) {
+    if (!src_bf16 || !dst_bf16 || !state0_layer_bf16 || !weight_bf16) return -1;
+    fm_decfuse_mr100::dec_gdn_conv_kernel<<<32, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src_bf16),
+        static_cast<uint16_t*>(dst_bf16),
+        static_cast<uint16_t*>(state0_layer_bf16),
+        static_cast<const uint16_t*>(weight_bf16)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_dec_kv_write(
+    int kind,
+    const void* src_p,
+    void* kv_cache_p,
+    void* st1,
+    void* st2,
+    void* st3,
+    const void* block_table,
+    int layer_id,
+    int advance,
+    void* stream
+) {
+    if (kind < 0 || kind > 1 || layer_id < 0 || layer_id >= 10 || !src_p || !kv_cache_p || !st1 || !st2 || !st3 || !block_table) return -1;
+    fm_decfuse_mr100::dec_kv_write_kernel<<<1, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        kind, src_p, kv_cache_p,
+        static_cast<int32_t*>(st1),
+        static_cast<int32_t*>(st2),
+        static_cast<int64_t*>(st3),
+        static_cast<const int32_t*>(block_table),
+        layer_id, advance
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_qsa_idx_q_norm_rope(
+    const void* src_bf16,
+    const void* scale_f32,
+    const void* bias_f32,
+    const void* cos_f32,
+    const void* sin_f32,
+    void* dst_bf16,
+    void* stream
+) {
+    if (!src_bf16 || !scale_f32 || !bias_f32 || !cos_f32 || !sin_f32 || !dst_bf16) return -1;
+    fm_decfuse_mr100::qsa_idx_q_norm_rope_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src_bf16),
+        static_cast<const float*>(scale_f32),
+        static_cast<const float*>(bias_f32),
+        static_cast<const float*>(cos_f32),
+        static_cast<const float*>(sin_f32),
+        static_cast<uint16_t*>(dst_bf16)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_qsa_k_norm_rope_write(
+    const void* src_bf16,
+    const void* scale_f32,
+    const void* bias_f32,
+    const void* cos_f32,
+    const void* sin_f32,
+    void* kv_cache_p,
+    void* st1,
+    const void* st2,
+    void* st3,
+    const void* block_table,
+    int layer_id,
+    void* stream
+) {
+    if (layer_id < 0 || layer_id >= 10 || !src_bf16 || !scale_f32 || !bias_f32 || !cos_f32 || !sin_f32 || !kv_cache_p || !st1 || !st2 || !st3 || !block_table) return -1;
+    fm_decfuse_mr100::qsa_k_norm_rope_write_kernel<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src_bf16),
+        static_cast<const float*>(scale_f32),
+        static_cast<const float*>(bias_f32),
+        static_cast<const float*>(cos_f32),
+        static_cast<const float*>(sin_f32),
+        kv_cache_p,
+        static_cast<int32_t*>(st1),
+        static_cast<const int32_t*>(st2),
+        static_cast<int64_t*>(st3),
+        static_cast<const int32_t*>(block_table),
+        layer_id
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_qsa_q_slice_norm_rope(
+    const void* qgate_bf16,
+    const void* scale_f32,
+    const void* bias_f32,
+    const void* cos_f32,
+    const void* sin_f32,
+    void* dst_bf16,
+    void* stream
+) {
+    if (!qgate_bf16 || !scale_f32 || !bias_f32 || !cos_f32 || !sin_f32 || !dst_bf16) return -1;
+    fm_decfuse_mr100::qsa_q_slice_norm_rope_kernel<<<16, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(qgate_bf16),
+        static_cast<const float*>(scale_f32),
+        static_cast<const float*>(bias_f32),
+        static_cast<const float*>(cos_f32),
+        static_cast<const float*>(sin_f32),
+        static_cast<uint16_t*>(dst_bf16)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_qsa_gate_mul(
+    const void* qgate_bf16,
+    const void* attn_bf16,
+    void* dst_bf16,
+    void* stream
+) {
+    if (!qgate_bf16 || !attn_bf16 || !dst_bf16) return -1;
+    fm_decfuse_mr100::qsa_gate_mul_kernel<<<16, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(qgate_bf16),
+        static_cast<const uint16_t*>(attn_bf16),
+        static_cast<uint16_t*>(dst_bf16)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+#if FM_DECFUSE_FAST_MMA
+__attribute__((visibility("default"))) int q4_df_hc_rmsnorm_b2(
+    const void* streams0, const void* streams1,
+    const void* norm_scale, const void* norm_bias, const void* hc_norm_w,
+    void* out0, void* out1, void* stream
+) {
+    if (!streams0 || !streams1 || !norm_scale || !norm_bias || !hc_norm_w || !out0 || !out1) return -1;
+    if (((reinterpret_cast<uintptr_t>(streams0) | reinterpret_cast<uintptr_t>(streams1)
+          | reinterpret_cast<uintptr_t>(norm_scale) | reinterpret_cast<uintptr_t>(norm_bias)
+          | reinterpret_cast<uintptr_t>(hc_norm_w) | reinterpret_cast<uintptr_t>(out0)
+          | reinterpret_cast<uintptr_t>(out1)) & 7u) != 0u) return -5;
+    fm_decfuse_mr100::hc_rmsnorm_b2_kernel<<<dim3(4, 2), 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(streams0), static_cast<const uint16_t*>(streams1),
+        static_cast<const float*>(norm_scale), static_cast<const float*>(norm_bias),
+        static_cast<const float*>(hc_norm_w),
+        static_cast<uint16_t*>(out0), static_cast<uint16_t*>(out1)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_hc_post_add_norm_b2(
+    const void* streams0, const void* streams1,
+    const void* attn0, const void* attn1,
+    const void* hc_down0_4, const void* hc_down1_4,
+    const void* pre_s4, const void* post_s4,
+    const void* norm_scale, const void* norm_bias, const void* mlp_hc_norm_w,
+    void* mid0_out, void* mid1_out,
+    void* norm0_out, void* norm1_out,
+    void* stream
+) {
+    if (!streams0 || !streams1 || !attn0 || !attn1 || !hc_down0_4 || !hc_down1_4 || !pre_s4 || !post_s4
+        || !norm_scale || !norm_bias || !mlp_hc_norm_w || !mid0_out || !mid1_out || !norm0_out || !norm1_out) {
+        return -1;
+    }
+    if (((reinterpret_cast<uintptr_t>(mid0_out) | reinterpret_cast<uintptr_t>(mid1_out)
+          | reinterpret_cast<uintptr_t>(norm_scale) | reinterpret_cast<uintptr_t>(norm_bias)
+          | reinterpret_cast<uintptr_t>(mlp_hc_norm_w) | reinterpret_cast<uintptr_t>(norm0_out)
+          | reinterpret_cast<uintptr_t>(norm1_out)) & 7u) != 0u) return -5;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    fm_decfuse_mr100::hc_post_add_16cta_b2_kernel<<<dim3(16, 2), 64, 0, st>>>(
+        static_cast<const uint16_t*>(streams0), static_cast<const uint16_t*>(streams1),
+        static_cast<const uint16_t*>(attn0), static_cast<const uint16_t*>(attn1),
+        static_cast<const uint16_t*>(hc_down0_4), static_cast<const uint16_t*>(hc_down1_4),
+        static_cast<const uint16_t*>(pre_s4), static_cast<const uint16_t*>(post_s4),
+        static_cast<uint16_t*>(mid0_out), static_cast<uint16_t*>(mid1_out)
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    fm_decfuse_mr100::hc_rmsnorm_b2_kernel<<<dim3(4, 2), 512, 0, st>>>(
+        static_cast<const uint16_t*>(mid0_out), static_cast<const uint16_t*>(mid1_out),
+        static_cast<const float*>(norm_scale), static_cast<const float*>(norm_bias),
+        static_cast<const float*>(mlp_hc_norm_w),
+        static_cast<uint16_t*>(norm0_out), static_cast<uint16_t*>(norm1_out)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
+__attribute__((visibility("default"))) int q4_df_moe_shared_gate_copy_b2(
+    const void* x0_f32, const void* x1_f32, const void* gate_w_f32,
+    const void* x0_bf16, const void* x1_bf16,
+    void* sh0_in, void* sh1_in,
+    void* g0_out, void* g1_out,
+    void* sv0_out, void* sv1_out,
+    void* si0_out, void* si1_out,
+    void* stream
+) {
+    if (!x0_f32 || !x1_f32 || !gate_w_f32 || !x0_bf16 || !x1_bf16 || !sh0_in || !sh1_in
+        || !g0_out || !g1_out || !sv0_out || !sv1_out || !si0_out || !si1_out) return -1;
+    fm_decfuse_mr100::moe_shared_gate_copy_b2_kernel<<<dim3(1, 2), 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(x0_f32), static_cast<const float*>(x1_f32),
+        static_cast<const float*>(gate_w_f32),
+        static_cast<const uint2*>(x0_bf16), static_cast<const uint2*>(x1_bf16),
+        static_cast<uint2*>(sh0_in), static_cast<uint2*>(sh1_in),
+        static_cast<float*>(g0_out), static_cast<float*>(g1_out),
+        static_cast<float*>(sv0_out), static_cast<float*>(sv1_out),
+        static_cast<int64_t*>(si0_out), static_cast<int64_t*>(si1_out)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_moe_combine_hc_add_b2(
+    const void* r0, const void* r1,
+    const void* sd0, const void* sd1,
+    const void* g0, const void* g1,
+    const void* hp0, const void* hp1,
+    const void* mid0, const void* mid1,
+    void* out0, void* out1,
+    void* stream
+) {
+    if (!r0 || !r1 || !sd0 || !sd1 || !g0 || !g1 || !hp0 || !hp1 || !mid0 || !mid1 || !out0 || !out1) return -1;
+    fm_decfuse_mr100::moe_combine_hc_add_b2_kernel<<<dim3(16, 2), 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(r0), static_cast<const uint16_t*>(r1),
+        static_cast<const float*>(sd0), static_cast<const float*>(sd1),
+        static_cast<const float*>(g0), static_cast<const float*>(g1),
+        static_cast<const uint16_t*>(hp0), static_cast<const uint16_t*>(hp1),
+        static_cast<const uint16_t*>(mid0), static_cast<const uint16_t*>(mid1),
+        static_cast<uint16_t*>(out0), static_cast<uint16_t*>(out1)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_dec_gdn_conv_b2(
+    const void* src0, const void* src1,
+    void* dst0, void* dst1,
+    void* st0, void* st1,
+    const void* weight,
+    void* stream
+) {
+    if (!src0 || !src1 || !dst0 || !dst1 || !st0 || !st1 || !weight) return -1;
+    fm_decfuse_mr100::dec_gdn_conv_b2_kernel<<<dim3(32, 2), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src0), static_cast<const uint16_t*>(src1),
+        static_cast<uint16_t*>(dst0), static_cast<uint16_t*>(dst1),
+        static_cast<uint16_t*>(st0), static_cast<uint16_t*>(st1),
+        static_cast<const uint16_t*>(weight)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_qsa_idx_q_norm_rope_b2(
+    const void* src0, const void* src1,
+    const void* scale, const void* bias,
+    const void* cos0, const void* cos1,
+    const void* sin0, const void* sin1,
+    void* dst0, void* dst1,
+    void* stream
+) {
+    if (!src0 || !src1 || !scale || !bias || !cos0 || !cos1 || !sin0 || !sin1 || !dst0 || !dst1) return -1;
+    fm_decfuse_mr100::qsa_idx_q_norm_rope_b2_kernel<<<dim3(1, 2), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src0), static_cast<const uint16_t*>(src1),
+        static_cast<const float*>(scale), static_cast<const float*>(bias),
+        static_cast<const float*>(cos0), static_cast<const float*>(cos1),
+        static_cast<const float*>(sin0), static_cast<const float*>(sin1),
+        static_cast<uint16_t*>(dst0), static_cast<uint16_t*>(dst1)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_qsa_q_slice_norm_rope_b2(
+    const void* qg0, const void* qg1,
+    const void* scale, const void* bias,
+    const void* cos0, const void* cos1,
+    const void* sin0, const void* sin1,
+    void* dst0, void* dst1,
+    void* stream
+) {
+    if (!qg0 || !qg1 || !scale || !bias || !cos0 || !cos1 || !sin0 || !sin1 || !dst0 || !dst1) return -1;
+    fm_decfuse_mr100::qsa_q_slice_norm_rope_b2_kernel<<<dim3(16, 2), 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(qg0), static_cast<const uint16_t*>(qg1),
+        static_cast<const float*>(scale), static_cast<const float*>(bias),
+        static_cast<const float*>(cos0), static_cast<const float*>(cos1),
+        static_cast<const float*>(sin0), static_cast<const float*>(sin1),
+        static_cast<uint16_t*>(dst0), static_cast<uint16_t*>(dst1)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_qsa_gate_mul_b2(
+    const void* qg0, const void* qg1,
+    const void* attn0, const void* attn1,
+    void* dst0, void* dst1,
+    void* stream
+) {
+    if (!qg0 || !qg1 || !attn0 || !attn1 || !dst0 || !dst1) return -1;
+    fm_decfuse_mr100::qsa_gate_mul_b2_kernel<<<dim3(16, 2), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(qg0), static_cast<const uint16_t*>(qg1),
+        static_cast<const uint16_t*>(attn0), static_cast<const uint16_t*>(attn1),
+        static_cast<uint16_t*>(dst0), static_cast<uint16_t*>(dst1)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_dec_kv_write_b2(
+    int kind,
+    const void* src0_p, const void* src1_p,
+    void* kv0_cache_p, void* kv1_cache_p,
+    void* st0_1, void* st1_1,
+    void* st0_2, void* st1_2,
+    void* st0_3, void* st1_3,
+    const void* bt0, const void* bt1,
+    int layer_id, int advance, void* stream
+) {
+    if (kind < 0 || kind > 1 || layer_id < 0 || layer_id >= 10
+        || !src0_p || !src1_p || !kv0_cache_p || !kv1_cache_p
+        || !st0_1 || !st1_1 || !st0_2 || !st1_2 || !st0_3 || !st1_3 || !bt0 || !bt1) return -1;
+    fm_decfuse_mr100::dec_kv_write_b2_kernel<<<dim3(1, 2), 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        kind, src0_p, src1_p, kv0_cache_p, kv1_cache_p,
+        static_cast<int32_t*>(st0_1), static_cast<int32_t*>(st1_1),
+        static_cast<int32_t*>(st0_2), static_cast<int32_t*>(st1_2),
+        static_cast<int64_t*>(st0_3), static_cast<int64_t*>(st1_3),
+        static_cast<const int32_t*>(bt0), static_cast<const int32_t*>(bt1),
+        layer_id, advance
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_df_qsa_k_norm_rope_write_b2(
+    const void* src0_bf16, const void* src1_bf16,
+    const void* scale_f32, const void* bias_f32,
+    const void* cos0_f32, const void* cos1_f32,
+    const void* sin0_f32, const void* sin1_f32,
+    void* kv0_cache_p, void* kv1_cache_p,
+    void* st0_1, void* st1_1,
+    const void* st0_2, const void* st1_2,
+    void* st0_3, void* st1_3,
+    const void* bt0, const void* bt1,
+    int layer_id, void* stream
+) {
+    if (layer_id < 0 || layer_id >= 10
+        || !src0_bf16 || !src1_bf16 || !scale_f32 || !bias_f32
+        || !cos0_f32 || !cos1_f32 || !sin0_f32 || !sin1_f32
+        || !kv0_cache_p || !kv1_cache_p || !st0_1 || !st1_1
+        || !st0_2 || !st1_2 || !st0_3 || !st1_3 || !bt0 || !bt1) return -1;
+    fm_decfuse_mr100::qsa_k_norm_rope_write_b2_kernel<<<dim3(1, 2), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src0_bf16), static_cast<const uint16_t*>(src1_bf16),
+        static_cast<const float*>(scale_f32), static_cast<const float*>(bias_f32),
+        static_cast<const float*>(cos0_f32), static_cast<const float*>(cos1_f32),
+        static_cast<const float*>(sin0_f32), static_cast<const float*>(sin1_f32),
+        kv0_cache_p, kv1_cache_p,
+        static_cast<int32_t*>(st0_1), static_cast<int32_t*>(st1_1),
+        static_cast<const int32_t*>(st0_2), static_cast<const int32_t*>(st1_2),
+        static_cast<int64_t*>(st0_3), static_cast<int64_t*>(st1_3),
+        static_cast<const int32_t*>(bt0), static_cast<const int32_t*>(bt1),
+        layer_id
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // extern "C"

@@ -755,7 +755,24 @@ class _math:
         condition: Condition = ...,
     ) -> CallPattern: ...
     @staticmethod
+    def is_scale(
+        value: PatternInput = ...,
+        *,
+        scale: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
     def is_sigmoid(
+        value: PatternInput = ...,
+        *,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_signed_root_sigmoid(
         value: PatternInput = ...,
         *,
         target_name: str | None = ...,
@@ -1188,6 +1205,7 @@ class _nn:
         round_products: Any = ...,
         round_before_activation: Any = ...,
         accumulation_order: Any = ...,
+        token_states: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -1219,10 +1237,12 @@ class _nn:
         output_gate: Any = ...,
         b_weight_encoding: Any = ...,
         a_weight_encoding: Any = ...,
+        projection_activation_quantization: Any = ...,
         value_head_order: Any = ...,
         packed_projection_q8_1: Any = ...,
         preprojected_gates: Any = ...,
         phase_plan: Any = ...,
+        deferred_updates: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -1362,6 +1382,16 @@ class _nn:
         *,
         hc_count: Any = ...,
         stream_scale: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_hc_gate_scale(
+        inject: PatternInput = ...,
+        value: PatternInput = ...,
+        *,
+        gate_multiplier: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -1710,6 +1740,7 @@ class _nn:
         epsilon: Any = ...,
         use_mean: Any = ...,
         round_before_scale: Any = ...,
+        wider_parameters: Any = ...,
         output_dtype: Any = ...,
         input_dtype: Any = ...,
         math_mode: Any = ...,
@@ -1811,6 +1842,14 @@ class _nn:
         weight: PatternInput = ...,
         *,
         scale_policy: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_pack_q4_0x8_weight(
+        weight: PatternInput = ...,
+        *,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -1950,9 +1989,30 @@ class _nn:
         condition: Condition = ...,
     ) -> CallPattern: ...
     @staticmethod
+    def is_ple_convolution(
+        normalized: PatternInput = ...,
+        state: PatternInput = ...,
+        conv_weight: PatternInput = ...,
+        *,
+        conv_kernel_size: Any = ...,
+        dilation: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
     def is_ple_gate(
         value: PatternInput = ...,
         *,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_ple_gate_arm(
+        value: PatternInput = ...,
+        *,
+        floor_epsilon: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -1989,6 +2049,15 @@ class _nn:
         weight: PatternInput = ...,
         *residuals: PatternInput,
         dilation: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_ple_state_slice(
+        state: PatternInput = ...,
+        layer_id: PatternInput = ...,
+        *,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2093,6 +2162,71 @@ class _nn:
         theta: Any = ...,
         epsilon: Any = ...,
         selection_order: Any = ...,
+        query_block: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_quantized_moe_decode(
+        value: PatternInput = ...,
+        router_weight: PatternInput = ...,
+        gate_weight: PatternInput = ...,
+        up_weight: PatternInput = ...,
+        down_weight: PatternInput = ...,
+        *,
+        top_k: Any = ...,
+        activation: Any = ...,
+        gate_weight_encoding: Any = ...,
+        up_weight_encoding: Any = ...,
+        down_weight_encoding: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_quantized_moe_packed_shared_decode(
+        value: PatternInput = ...,
+        router_weight: PatternInput = ...,
+        expert_bank: PatternInput = ...,
+        shared_gate_weight: PatternInput = ...,
+        shared_up_weight: PatternInput = ...,
+        shared_down_weight: PatternInput = ...,
+        shared_gate_row: PatternInput = ...,
+        *,
+        top_k: Any = ...,
+        intermediate_size: Any = ...,
+        activation: Any = ...,
+        gate_weight_encoding: Any = ...,
+        up_weight_encoding: Any = ...,
+        down_weight_encoding: Any = ...,
+        shared_gate_weight_encoding: Any = ...,
+        shared_up_weight_encoding: Any = ...,
+        shared_down_weight_encoding: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_quantized_moe_shared_decode(
+        value: PatternInput = ...,
+        router_weight: PatternInput = ...,
+        gate_weight: PatternInput = ...,
+        up_weight: PatternInput = ...,
+        down_weight: PatternInput = ...,
+        shared_gate_weight: PatternInput = ...,
+        shared_up_weight: PatternInput = ...,
+        shared_down_weight: PatternInput = ...,
+        shared_gate_row: PatternInput = ...,
+        *,
+        top_k: Any = ...,
+        activation: Any = ...,
+        gate_weight_encoding: Any = ...,
+        up_weight_encoding: Any = ...,
+        down_weight_encoding: Any = ...,
+        shared_gate_weight_encoding: Any = ...,
+        shared_up_weight_encoding: Any = ...,
+        shared_down_weight_encoding: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2308,6 +2442,9 @@ class _nn:
         weight_encoding: Any = ...,
         activation_quantization: Any = ...,
         output_dtype: Any = ...,
+        tokens: Any = ...,
+        per_route: Any = ...,
+        group_rows: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2323,6 +2460,32 @@ class _nn:
         activation_quantization: Any = ...,
         activation: Any = ...,
         output_dtype: Any = ...,
+        tokens: Any = ...,
+        group_rows: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_routed_experts(
+        value: PatternInput = ...,
+        router_weight: PatternInput = ...,
+        gate_weight: PatternInput = ...,
+        up_weight: PatternInput = ...,
+        down_weight: PatternInput = ...,
+        shared: PatternInput = ...,
+        shared_gate_weight: PatternInput = ...,
+        router_bias: PatternInput = ...,
+        *,
+        top_k: Any = ...,
+        intermediate_size: Any = ...,
+        gate_encoding: Any = ...,
+        up_encoding: Any = ...,
+        down_encoding: Any = ...,
+        activation_quantization: Any = ...,
+        normalize: Any = ...,
+        scoring: Any = ...,
+        scaling: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2723,6 +2886,90 @@ class _shapes:
     ) -> CallPattern: ...
 
 
+class _spacemit_k3:
+    @staticmethod
+    def is_pack_panel(
+        weight: PatternInput = ...,
+        *,
+        panel_kind: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_packed_block_scaled_matmul(
+        value: PatternInput = ...,
+        weight: PatternInput = ...,
+        *,
+        weight_encoding: Any = ...,
+        activation_quantization: Any = ...,
+        weight_shape: Any = ...,
+        panel_kind: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_packed_gdn_convolution(
+        qkv: PatternInput = ...,
+        state: PatternInput = ...,
+        conv_weight: PatternInput = ...,
+        *state_out: PatternInput,
+        conv_kernel_size: Any = ...,
+        round_products: Any = ...,
+        round_before_activation: Any = ...,
+        accumulation_order: Any = ...,
+        panel_kind: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_packed_matmul(
+        a: PatternInput = ...,
+        b: PatternInput = ...,
+        *,
+        transpose_a: Any = ...,
+        transpose_b: Any = ...,
+        weight_shape: Any = ...,
+        weight_dtype: Any = ...,
+        panel_kind: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_packed_routed_bank_down(
+        value: PatternInput = ...,
+        router_expert_ids: PatternInput = ...,
+        down_weight: PatternInput = ...,
+        router_expert_weights: PatternInput = ...,
+        *,
+        weight_encoding: Any = ...,
+        activation_quantization: Any = ...,
+        weight_shape: Any = ...,
+        panel_kind: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
+    def is_packed_routed_bank_gate_up(
+        value: PatternInput = ...,
+        router_expert_ids: PatternInput = ...,
+        gate_weight: PatternInput = ...,
+        up_weight: PatternInput = ...,
+        *,
+        weight_encoding: Any = ...,
+        activation_quantization: Any = ...,
+        weight_shape: Any = ...,
+        panel_kind: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+
+
 class _tensors:
     @staticmethod
     def is_bitcast(
@@ -3011,5 +3258,6 @@ class F:
     math: type[_math]
     nn: type[_nn]
     shapes: type[_shapes]
+    spacemit_k3: type[_spacemit_k3]
     tensors: type[_tensors]
     tir: type[_tir]

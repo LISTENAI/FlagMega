@@ -40,6 +40,8 @@ class BlockFormatTrait:
 BLOCK_FORMAT_TRAITS = MappingProxyType({
     trait.encoding: trait for trait in (
         BlockFormatTrait("IQ4_XS", 256, 136, 8, ("none", "ggml_q8_1_fp32"), True, False),
+        # Eight Q4_0 blocks regrouped as 8 FP16 scales and Q4_K-ordered codes.
+        BlockFormatTrait("Q4_0X8", 256, 144, 16, ("none", "ggml_q8_1"), True, False),
         BlockFormatTrait("Q4_K", 256, 144, 16, ("none", "ggml_q8_1"), True, False),
         BlockFormatTrait("Q5_K", 256, 176, 16, ("none", "ggml_q8_1_ds4"), True, False),
         BlockFormatTrait("Q6_K", 256, 210, 2, ("none", "ggml_q8_1"), True, False),

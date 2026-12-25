@@ -7,6 +7,7 @@ from math import prod
 
 from flagmega.codegen.triton.renderers.common import (
     _buffer,
+    _logical_dimensions,
     _next_power_of_two,
     _pointer,
     _static_shape,
@@ -15,6 +16,7 @@ from flagmega.codegen.triton.renderers.common import (
 )
 from flagmega.codegen.triton.renderers.distributed.boxing import _tensor_output_writer_active
 from flagmega.errors import CodegenError
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 
 
 def _ple_short_conv_call(raw) -> dict[str, object]:
@@ -38,8 +40,10 @@ def _ple_short_conv_call(raw) -> dict[str, object]:
     rows, width = _static_shape(history["abi"], "logical_shape")
     _, _, taps = _static_shape(weight["abi"], "logical_shape")
     value_shape = _static_shape(value["abi"], "logical_shape")
-    if value_shape != (1, width):
-        raise CodegenError("PLE decode convolution requires a single token.")
+    if len(value_shape) != 2 or value_shape[1] != width or value_shape[0] < 1:
+        raise CodegenError("PLE convolution requires matching token rows and channel width.")
+    if value_shape[0] != 1 and raw.get("platform") != "amd":
+        raise CodegenError("PLE decode convolution supports multi-token rows on AMD C++ codegen only.")
     for binding in residuals:
         abi = binding["abi"]
         if (_static_shape(abi, "logical_shape") != value_shape
@@ -51,6 +55,7 @@ def _ple_short_conv_call(raw) -> dict[str, object]:
     return {"value": _pointer(value), "history": _pointer(history), "weight": _pointer(weight),
             "result": _pointer(result), "updated": _pointer(updated), "rows": rows, "width": width,
             "residuals": tuple(map(_pointer, residuals)),
+            "tokens": value_shape[0] if len(value_shape) == 2 else 1,
             "result_dtype": _triton_dtype(str(result["abi"]["scalar_dtype"])),
             "tile": min(256, _next_power_of_two(width)) if channel_tile is None else channel_tile,
             "channel_sharded": channel_tile is not None, "taps": taps,
@@ -148,8 +153,14 @@ def _ple_gate_call(raw) -> dict[str, object]:
         tokens, width = dense_token_abi(value["abi"], dtype)
         if dense_token_abi(result["abi"], dtype) != (tokens, width):
             raise CodegenError("PLE gate requires matching input and output rows.")
+        shape = _logical_dimensions(value["abi"])
+        if _logical_dimensions(result["abi"]) != shape or raw["parameters"].get("elements_per_program") != 128:
+            raise CodegenError("PLE prefill gate requires matching dimensions and 128 elements per program.")
+        recipe = TaskLaunchRecipe(shape[0] * width, 128, "ordinary").to_data()
+        if "task_mapping" not in raw["parameters"]:
+            raise CodegenError("PLE prefill gate requires an explicit task mapping.")
         return {"value": _pointer(value), "result": _pointer(result), "count": f"({tokens}) * {width}",
-                "tile": raw["parameters"]["elements_per_program"]}
+                "tile": 128, "task_launch_recipe": recipe, "requires_task_launch": True}
     shape = _static_shape(value["abi"], "logical_shape")
     for binding in (value, result):
         if shape != _static_shape(binding["abi"], "local_capacity_shape"):

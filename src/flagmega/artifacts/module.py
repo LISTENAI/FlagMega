@@ -58,6 +58,7 @@ from flagmega.ir import (
 from flagmega.ir.core.model import _to_data
 from flagmega.ir.schemas.pinned_readonly import extract_pinned_readonly_plan
 from flagmega.ir.schemas.shape_bucket import DECLARATION_SCHEMA_V2
+from flagmega.weight_quantization import uses_int8_weights
 
 if TYPE_CHECKING:
     from flagmega.diagnostics import Dumper
@@ -110,6 +111,7 @@ def write_artifact(
     backend_options: Mapping[str, object] | None = None,
     cpp_max_registers: int | None = None,
     cpp_operator_profile: str | None = None,
+    cpp_build_library: bool = True,
     triton_trace=None,
     readonly_layout_policy=None,
     dumper: Dumper | None = None,
@@ -124,7 +126,13 @@ def write_artifact(
 
     The explicit policy crosses the asset worker boundary. It does not prohibit
     ordinary checkpoint materialization or copying small metadata files.
+
+    ``cpp_build_library=False`` writes a Hexagon C++ intermediate for a caller
+    that links several programs into one library. The linked library is
+    required to run the programs.
     """
+    if not cpp_build_library and (codegen_backend != "cpp" or not emit_executable):
+        raise ArtifactError("cpp_build_library=False requires an executable C++ artifact.")
     if type(require_reflink) is not bool:
         raise TypeError("require_reflink must be a bool")
     backend = _registered_codegen_backend(codegen_backend, backend)
@@ -132,6 +140,7 @@ def write_artifact(
     options.update({key: value for key, value in (
         ("cpp_max_registers", cpp_max_registers),
         ("cpp_operator_profile", cpp_operator_profile),
+        ("cpp_build_library", None if cpp_build_library else False),
         ("triton_trace", triton_trace),
         ("readonly_layout_policy", readonly_layout_policy),
     ) if value is not None})
@@ -146,7 +155,12 @@ def write_artifact(
         emit_executable or checkpoint is not None or backend.name != "triton" or module.stage != "bufferized_tir"
     ):
         raise ArtifactError("Source-only emission requires bufferized Triton IR and no executable or checkpoint.")
-    if checkpoint is not None and module.stage != "bufferized_tir":
+    if uses_int8_weights(module) and codegen_backend != "cpp":
+        raise ArtifactError(
+            "int8 weights are only implemented by the C++ backend; "
+            f"codegen_backend is {codegen_backend!r}."
+        )
+    if checkpoint is not None and plan is None:
         raise ArtifactError("Readonly data can only be packed from bufferized_tir.")
     if emit_executable and plan is not None and plan.rdata_bytes and checkpoint is None:
         raise ArtifactError(
@@ -212,7 +226,6 @@ def write_artifact(
         launch_section = _write_launch_abi(destination, module, codegen)
         if launch_section is not None:
             sections.append(launch_section)
-
     manifest = {
         "flagmega_artifact_version": ARTIFACT_VERSION,
         "schema": ARTIFACT_SCHEMA,
@@ -224,13 +237,13 @@ def write_artifact(
         "semantic_hash": module.semantic_hash,
         "abi": module_abi(module),
         "sections": [section.to_data() for section in (*sections, *bank_sections, *host_staging_sections)],
-        "final_ir": str(final_ir.relative_to(destination)),
-        "final_text": str(final_ir.with_suffix(companion_suffix(module)).relative_to(destination)),
+        "final_ir": final_ir.relative_to(destination).as_posix(),
+        "final_text": final_ir.with_suffix(companion_suffix(module)).relative_to(destination).as_posix(),
         "selections": [record.to_data() for record in module.selections],
         "metadata": _to_data(module.metadata),
         "rdata": None if rdata is None else {
             "index": "assets/rdata.index.json",
-            "image": "assets/rdata.bin",
+            "image": None if rdata["image"] is None else "assets/rdata.bin",
             "nbytes": rdata["nbytes"],
             "sha256": rdata["sha256"],
             "digest_kind": rdata.get("digest_kind", "sha256"),
@@ -251,11 +264,15 @@ def write_artifact(
 def _readonly_sections(destination, rdata):
     yield record_section(destination, destination / "assets" / "rdata.index.json",
                          name="rdata.index", kind="rdata.index/v1")
+    if rdata["image"] is None:
+        return
     yield record_section(
         destination, destination / "assets" / "rdata.bin", name="rdata.image",
         kind=_image_kind(rdata.get("digest_kind")), known_sha256=rdata["sha256"], known_nbytes=rdata["nbytes"],
     )
     for index, source in enumerate(rdata.get("sources", [])):
+        if "external" in source:
+            continue  # referenced in place, not part of the artifact (verified against the index at load)
         yield record_section(
             destination, destination / "assets" / source["path"], name=f"rdata.source.{index}", kind="rdata.source/v1",
             known_sha256=source["sha256"], known_nbytes=source["nbytes"],
@@ -289,9 +306,14 @@ def write_multi_bucket_artifact(
 
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    descriptors = [
-        _write_bucket_package(destination, bucket, backend, target, options) for bucket in result.buckets
-    ]
+    def write_bucket(bucket):
+        return _write_bucket_package(destination, bucket, backend, target, options)
+
+    if len(result.buckets) > 1 and os.getenv("FLAGMEGA_PARALLEL_BUCKET_BUILD") == "1":
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="flagmega-bucket") as workers:
+            descriptors = list(workers.map(write_bucket, result.buckets))
+    else:
+        descriptors = [write_bucket(bucket) for bucket in result.buckets]
     anchor_descriptor = next(item for item in descriptors if item["id"] == anchor.spec.id)
     declaration = result.declaration
     declared = declaration is not None and declaration["schema"] == DECLARATION_SCHEMA_V2 and declaration["enable"]
@@ -312,7 +334,8 @@ def write_multi_bucket_artifact(
         index = pack_rdata(anchor.module, checkpoint, destination / "assets", cache_dir=rdata_cache_dir)
         sections.extend(_readonly_sections(destination, index))
         shared.update({
-            "index": "assets/rdata.index.json", "image": "assets/rdata.bin", "nbytes": index["nbytes"],
+            "index": "assets/rdata.index.json", "image": None if index["image"] is None else "assets/rdata.bin",
+            "nbytes": index["nbytes"],
             "sha256": index["sha256"], "digest_kind": index.get("digest_kind", "sha256"),
         })
     bank = verify_buffer_plan(anchor.module).expert_bank

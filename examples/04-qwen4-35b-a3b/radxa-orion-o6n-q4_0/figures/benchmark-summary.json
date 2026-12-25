@@ -1,0 +1,24 @@
+{
+  "source": "https://github.com/flagos-ai/FlagMega/blob/34f66e868f69ee9b4374ad5bca5a0bc909707ad8/examples/04-qwen4-35b-a3b/radxa-orion-o6n-q4_0/README.md#performance",
+  "source_type": "Historical author-reported round summaries. Raw repetitions and the artifact build revision were not archived.",
+  "hardware": "Radxa Orion O6N (CIX CD8180, 8 Cortex-A720 cores)",
+  "target": "cpu-aarch64",
+  "checkpoint_sha256": "5e11353aa0d491b399c67f6a27faec40574f33d85c8c6359a3fe1951c541f196",
+  "context_capacity": 4096,
+  "llama_cpp_revision": "d3178706c44cca43ac5f4c37b60715f9aa254938",
+  "provider_revision": "ed34d338dd37c5b82deb2cd56dd40ae1dc8c8310",
+  "boundary": "llama-bench in process, tokens/s; 8 big cores, 3 rounds of 3 repetitions",
+  "results": {
+    "pp512": {
+      "resident_pool": [68.95, 68.40, 69.29],
+      "chunked_ab": [65.95, 66.16, 65.51],
+      "llama_cpp_reported": 53.72,
+      "llama_cpp_reported_dispersion": 0.83
+    },
+    "tg128": {
+      "resident_pool": [14.18, 14.34, 14.33],
+      "chunked_ab": [14.28, 14.30, 14.31],
+      "llama_cpp_reported": 12.16
+    }
+  }
+}

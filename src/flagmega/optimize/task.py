@@ -14,7 +14,10 @@ orchestrator asks the user those questions and records the answers, and
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import math
@@ -37,7 +40,7 @@ FROZEN_FILE = "task.frozen.yaml"
 FROZEN_SHA_FILE = "task.frozen.sha256"
 EXAMPLE_FILE = Path(__file__).with_name("assets") / "task.example.yaml"
 
-DEVICE_VENDORS = ("nvidia", "amd", "iluvatar", "ascend", "espressif")
+DEVICE_VENDORS = ("nvidia", "amd", "iluvatar", "ascend", "espressif", "spacemit")
 METRIC_DIRECTIONS = ("higher", "lower")
 WORKLOAD_MODES = ("decode", "prefill", "inference")
 VERIFIER_MODES = ("async", "sync", "none")
@@ -365,7 +368,8 @@ _LOCAL_IGNORE = ("/" + hook.LOCAL_DIR_NAME).encode()
 
 def _append_gitignore(work: Path, entries: tuple[bytes, ...]) -> None:
     with (work / ".gitignore").open("a+b") as ignore:
-        fcntl.flock(ignore, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(ignore, fcntl.LOCK_EX)
         ignore.seek(0)
         content = ignore.read()
         existing = set(content.splitlines())

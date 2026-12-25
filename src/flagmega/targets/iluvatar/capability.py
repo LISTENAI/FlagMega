@@ -14,6 +14,7 @@ from flagmega.errors import IRSchemaError
 class IluvatarBiV150Capability:
     """The capabilities exposed by the BI-V150 COREX compiler/runtime."""
 
+    schema = "flagmega.iluvatar-bi-v150-capability/v1"
     compute_capability: tuple[int, int] = (7, 1)
     warp_size: int = 64
     max_threads_per_block: int = 4096
@@ -71,7 +72,7 @@ class IluvatarBiV150Capability:
 
     def to_data(self) -> dict[str, object]:
         return {
-            "schema": "flagmega.iluvatar-bi-v150-capability/v1",
+            "schema": self.schema,
             "compute_capability": list(self.compute_capability),
             "warp_size": self.warp_size,
             "max_threads_per_block": self.max_threads_per_block,
@@ -93,8 +94,8 @@ class IluvatarBiV150Capability:
 
     @classmethod
     def from_data(cls, data: Mapping[str, object]) -> IluvatarBiV150Capability:
-        if data.get("schema") != "flagmega.iluvatar-bi-v150-capability/v1":
-            raise IRSchemaError(f"Unsupported BI-V150 capability schema {data.get('schema')!r}.")
+        if data.get("schema") != cls.schema:
+            raise IRSchemaError(f"Unsupported {cls.__name__} schema {data.get('schema')!r}.")
         return cls(
             compute_capability=tuple(data["compute_capability"]),
             warp_size=data["warp_size"],

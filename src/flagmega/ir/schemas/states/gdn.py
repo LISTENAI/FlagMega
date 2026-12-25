@@ -14,6 +14,7 @@ from flagmega.ir.types import DType, VectorType
 from flagmega.ir.types.dim_expr import Dimension
 
 GDN_STATE_REF_KIND = "qwen3_5_gated_delta_net_state"
+GDN_UPDATES_REF = "gated_delta_net_updates"
 
 
 class GatedDeltaNetStateKind(str, Enum):
@@ -28,6 +29,9 @@ class GatedDeltaNetStateDimKind(str, Enum):
     NUM_VALUE_HEADS = "num_value_heads"
     KEY_HEAD_DIM = "key_head_dim"
     VALUE_HEAD_DIM = "value_head_dim"
+
+
+GDN_ACTIVATION_DTYPES = frozenset({DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32})
 
 
 @dataclass(frozen=True)
@@ -87,8 +91,9 @@ class GatedDeltaNetStateConfig:
             raise IRSchemaError("GDN convolution kernel size must be at least two.")
         if self.num_value_heads % self.num_key_heads:
             raise IRSchemaError("GDN value heads must be divisible by key heads.")
-        if self.activation_dtype not in (DType.BFLOAT16, DType.FLOAT32):
-            raise IRSchemaError("GDN state requires BF16 or F32 activations.")
+        object.__setattr__(self, "activation_dtype", DType(self.activation_dtype))
+        if self.activation_dtype not in GDN_ACTIVATION_DTYPES:
+            raise IRSchemaError("GDN convolution state requires BF16, FP16 or FP32 activations.")
         self._validate_layout(
             GatedDeltaNetStateKind.CONVOLUTION,
             self.convolution_layout,
@@ -175,6 +180,12 @@ class GatedDeltaNetStateConfig:
             (("hidden_size", (self.hidden_size,)), ("activation_lanes", self.activation_lanes))
             if self.is_ragged else (),
         )
+
+    def updates_type(self, capacity: int) -> RefType:
+        """The updates a verify step leaves for the next one."""
+        record = self.key_head_dim + self.value_head_dim + 4
+        return RefType(GDN_UPDATES_REF, (
+            ("recurrent", tensor_type("float32", (self.num_layers, capacity, self.num_value_heads, record))),))
 
     def _parts(self, kind: GatedDeltaNetStateKind):
         if kind == GatedDeltaNetStateKind.CONVOLUTION:

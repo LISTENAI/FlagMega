@@ -223,7 +223,7 @@ def _rms_norm_rope_call(raw) -> dict[str, object]:
     rope_type = _triton_dtype(attrs.get("norm_dtype") or attrs.get("rope_input_dtype") or result["abi"]["scalar_dtype"])
     cos_shape = _static_shape(cos["abi"], "logical_shape")
     sin_shape = _static_shape(sin["abi"], "logical_shape")
-    prefill = raw["variant"] == "sm120_prefill"
+    prefill = raw["variant"] in ("sm120_prefill", "bi_v150_prefill")
     return {
         "value": value_pointer,
         "tokens": emit_active_extent(result["abi"], 0),

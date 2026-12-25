@@ -12,14 +12,30 @@ def load_tokenizer(checkpoint, backend, *, require_config=True):
     from transformers import AutoTokenizer
     checkpoint = Path(checkpoint)
     config_path = checkpoint / "config.json"
+    genai_path = checkpoint / "genai_config.json"
     config = {}
-    if config_path.is_file() or require_config:
+    if config_path.is_file():
         config = json.loads(config_path.read_text())
         config = config.get("text_config", config)
         if config.get("vocab_size") != backend.vocab_size:
             raise ValueError("Tokenizer checkpoint and artifact vocabulary sizes differ")
         if config.get("num_hidden_layers") != backend.num_layers:
             raise ValueError("Text serving requires the complete checkpoint, not a layer-only artifact")
+    elif genai_path.is_file():
+        genai = json.loads(genai_path.read_text())
+        model_cfg = genai.get("model") if isinstance(genai.get("model"), Mapping) else {}
+        decoder_cfg = model_cfg.get("decoder") if isinstance(model_cfg.get("decoder"), Mapping) else {}
+        config = {
+            "vocab_size": model_cfg.get("vocab_size"),
+            "num_hidden_layers": decoder_cfg.get("num_hidden_layers"),
+            "eos_token_id": model_cfg.get("eos_token_id"),
+        }
+        if config.get("vocab_size") != backend.vocab_size:
+            raise ValueError("Tokenizer checkpoint and artifact vocabulary sizes differ")
+        if config.get("num_hidden_layers") != backend.num_layers:
+            raise ValueError("Text serving requires the complete checkpoint, not a layer-only artifact")
+    elif require_config:
+        config = json.loads(config_path.read_text())
     tokenizer_root = checkpoint
     if not (checkpoint / "tokenizer.json").is_file() and (checkpoint / "tokenizer-compat" / "tokenizer.json").is_file():
         tokenizer_root = checkpoint / "tokenizer-compat"

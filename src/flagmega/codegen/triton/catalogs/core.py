@@ -7,6 +7,7 @@ from dataclasses import replace
 from flagmega.codegen.triton.catalogs.attention.mla import mla_projection_implementations
 from flagmega.codegen.triton.catalogs.attention.mma_tile import mma_tile_implementations as mma_tile_implementations
 from flagmega.codegen.triton.catalogs.distributed.tile import tile_implementations as distributed_tile_implementations
+from flagmega.codegen.triton.catalogs.elementwise.portable import portable_ple_gate_arm_implementations
 from flagmega.codegen.triton.catalogs.elementwise.tile import tile_implementations as elementwise_tile_implementations
 from flagmega.codegen.triton.catalogs.embedding.tile import tile_implementations as embedding_tile_implementations
 from flagmega.codegen.triton.catalogs.matmul.dense_descriptor import dense_descriptor_implementations
@@ -19,6 +20,7 @@ from flagmega.codegen.triton.catalogs.matmul.qkv_descriptor import (
     qkv_descriptor_implementations as qkv_descriptor_implementations,
 )
 from flagmega.codegen.triton.catalogs.matmul.qkv_tile import qkv_tile_implementations as qkv_tile_implementations
+from flagmega.codegen.triton.catalogs.moe.portable import portable_quantized_moe_decode_implementations
 from flagmega.codegen.triton.catalogs.moe.sparse_experts import sparse_experts_wgmma_implementations
 from flagmega.codegen.triton.catalogs.norm.cooperative import cooperative_implementations as cooperative_implementations
 from flagmega.codegen.triton.catalogs.norm.tile import tile_implementations as norm_tile_implementations
@@ -51,8 +53,10 @@ from flagmega.codegen.triton.catalogs.recurrent.gdn import (
     gdn_state_pipeline_implementations,
 )
 from flagmega.codegen.triton.catalogs.recurrent.kda_input_projection import kda_input_projection_implementations
+from flagmega.codegen.triton.catalogs.recurrent.portable import portable_ple_convolution_implementations
 from flagmega.codegen.triton.catalogs.recurrent.tile import tile_implementations as recurrent_tile_implementations
 from flagmega.codegen.triton.catalogs.residual.mhc import mhc_contiguous_tf32_implementations
+from flagmega.codegen.triton.catalogs.residual.portable import portable_hc_gate_scale_implementations
 from flagmega.codegen.triton.catalogs.residual.tile import tile_implementations as residual_tile_implementations
 from flagmega.codegen.triton.catalogs.sampling.tile import tile_implementations as sampling_tile_implementations
 from flagmega.codegen.triton.catalogs.specification import (
@@ -101,6 +105,10 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
         *sparse_experts_wgmma_implementations(),
         *portable_axis_reduction_implementations(),
         *portable_router_elementwise_implementations(),
+        *portable_ple_gate_arm_implementations(),
+        *portable_quantized_moe_decode_implementations(),
+        *portable_ple_convolution_implementations(),
+        *portable_hc_gate_scale_implementations(),
         *portable_attention_implementations(),
         *portable_local_reduction_implementations(),
         *portable_normalization_implementations(),
@@ -229,6 +237,7 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
         "block_fp8": ("tir.block_fp8.mma", "tir.block_fp8.gguf_simt", "tir.block_fp8.simt"),
         "interleaved_projection": ("tir.interleaved_projection.simt",),
         "matmul_glu": ("tir.matmul_glu.mma", "tir.matmul_glu.gguf_simt", "tir.matmul_glu.simt"),
+        "quantized_moe_decode": ("tir.quantized_moe_decode.gemv",),
         "greedy_sample": ("tir.greedy_sample.distributed_argmax",),
         "rms_norm": ("tir.rms_norm.local",),
         "norm_stats": (
@@ -241,6 +250,8 @@ def portable_triton_implementation_model() -> TritonImplementationModel:
             "tir.gated_norm_apply.local",
         ),
         "gdn_convolution": ("tir.gdn_convolution.persistent",),
+        "ple_convolution": ("tir.ple_convolution.persistent",),
+        "hc_gate_scale": ("tir.hc_gate_scale.local",),
         "gdn_recurrent": ("tir.gdn_recurrent.persistent", "tir.gdn_recurrent.persistent_k256",
                           "tir.gdn_recurrent.persistent_k512"),
         "distributed_boxing": (

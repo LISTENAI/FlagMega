@@ -649,6 +649,29 @@ def test_artifact_runner_keeps_the_single_tensor_run_contract(
     assert runtime.ran == [(value,), (value,)]
 
 
+def test_artifact_runner_initializes_gcu_before_loading_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from flagmega.runtime.core import device_backend
+
+    events: list[tuple[Any, ...]] = []
+
+    def initialize_gcu_runtime(torch: Any) -> None:
+        events.append(("initialize_gcu",))
+
+    monkeypatch.setattr(device_backend, "initialize_gcu_runtime", initialize_gcu_runtime)
+    runtime = RunRuntime([_ARGUMENTS[0]])
+    monkeypatch.setattr("flagmega.runtime.load", lambda path, device=None: runtime)
+
+    class OrderTorch(FakeTorch):
+        def load(self, path: str, **kwargs: Any) -> Any:
+            events.append(("load", str(path), kwargs.get("map_location")))
+            return super().load(path, **kwargs)
+
+    profile._ArtifactRunner(OrderTorch({"input.pt": object()}), Path("artifact"), ("input.pt",), "gcu:0")
+    assert events == [("initialize_gcu",), ("load", "input.pt", "gcu:0")]
+
+
 def test_artifact_runner_profiles_the_qwen4_logits_token_state_abi(monkeypatch):
     token_input, state, logits, next_token = object(), object(), object(), object()
     prepared, ran = [], []

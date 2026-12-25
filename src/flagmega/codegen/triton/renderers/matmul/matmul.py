@@ -18,6 +18,9 @@ from flagmega.codegen.triton.renderers.matmul.gemv import (
     _split_n_gemv_call as _split_n_gemv_call,
 )
 from flagmega.codegen.triton.renderers.matmul.gemv import (
+    _split_wmma_call as _split_wmma_call,
+)
+from flagmega.codegen.triton.renderers.matmul.gemv import (
     _warp_gemv_call as _warp_gemv_call,
 )
 from flagmega.codegen.triton.renderers.matmul.glu import (

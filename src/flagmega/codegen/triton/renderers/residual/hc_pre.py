@@ -21,9 +21,23 @@ def _is_dynamic_task(raw):
     return isinstance(mapping, Mapping) and "work_size" in mapping
 
 
+def _task_loop(raw):
+    return {"cpp_task_mapping": "independent-cta"} if _is_dynamic_task(raw) else {}
+
+
+def _is_chip_shared(*bindings):
+    return all(
+        b["abi"].get("memory_sharing_scope") != "block"
+        and str(b["abi"].get("storage_kind")) in {"canonical_global", "compact_per_chip"}
+        for b in bindings
+    )
+
+
 def hc_pre_norm_call(raw):
     if raw["variant"] == "norm_down_gate":
         return _hc_pre_norm_call(raw)
+    if raw["variant"] == "inject_norm_rows":
+        return _hc_inject_norm_rows_call(raw)
     attrs = raw["semantic_attrs"]
     streams = _buffer(raw, "inputs", "streams")
     weight = _buffer(raw, "inputs", "norm_weight")
@@ -61,11 +75,14 @@ def hc_pre_norm_call(raw):
             if any(dense_token_abi(binding["abi"], "float32") != (tokens, *features) for binding in (delta, updated)):
                 raise CodegenError("HcPreNorm requires full residual and updated stream rows.")
             optional = {"residual": _pointer(delta), "updated": _pointer(updated)}
+    chip_shared = _is_chip_shared(result, updated) if residual else _is_chip_shared(result)
     return {
         **attrs, **optional, "streams": _pointer(streams), "weight": _pointer(weight), "result": _pointer(result),
         "tokens": tokens, "packed": packed, "width": width,
         "block_width": 1 << (width - 1).bit_length(), "dynamic_grid": _is_dynamic_task(raw),
+        "chip_shared": chip_shared,
         "weight_stride": 0 if weight_elements == packed else packed, "tile": raw["parameters"]["elements_per_program"],
+        **_task_loop(raw),
     }
 
 
@@ -84,15 +101,19 @@ def hc_pre_down_gate_call(raw):
         if dense_token_abi(inject["abi"], "float32") != (tokens, rank - head):
             raise CodegenError("HcPreDownGate requires a dense injection output.")
         optional["inject"] = _pointer(inject)
+    chip_shared = _is_chip_shared(up, inject) if has_injection else _is_chip_shared(up)
     return {
         **attrs, **optional, "down": _pointer(down), "result": _pointer(up), "tokens": tokens, "rank": rank,
-        "tile": raw["parameters"]["elements_per_program"], "dynamic_grid": _is_dynamic_task(raw),
+        "chip_shared": chip_shared,
+        "tile": raw["parameters"]["elements_per_program"], "dynamic_grid": _is_dynamic_task(raw), **_task_loop(raw),
     }
 
 
 def hc_pre_collapse_call(raw):
     if raw["variant"] == "up_collapse":
         return _hc_pre_collapse_call(raw)
+    if raw["variant"] == "q4_wmma":
+        return _hc_up_collapse_rows_call(raw)
     if raw["variant"] == "sm120_hc8_up_collapse":
         return _sm120_hc8_up_collapse_call(raw)
     attrs = raw["semantic_attrs"]
@@ -120,8 +141,60 @@ def hc_pre_collapse_call(raw):
     return {
         **attrs, **optional, "norm": _pointer(norm), "up": _pointer(up), "result": _pointer(result),
         "tokens": tokens, "packed": packed, "width": width, "tile": tile,
-        "tiles_per_token": (width + tile - 1) // tile, "dynamic_grid": _is_dynamic_task(raw),
+        "chip_shared": _is_chip_shared(result),
+        "tiles_per_token": (width + tile - 1) // tile, "dynamic_grid": _is_dynamic_task(raw), **_task_loop(raw),
     }
+
+
+def _dense_affine(abi, packed):
+    """One packed row of normalization weights, in any shape that keeps it contiguous."""
+    shape = _static_shape(abi, "logical_shape")
+    return (prod(shape) == packed and _static_shape(abi, "local_capacity_shape") == shape
+            and tuple(abi["scalar_storage_strides"]) == tuple(prod(shape[i + 1:]) for i in range(len(shape)))
+            and abi["scalar_dtype"] in ("float32", "bfloat16"))
+
+
+def _hc_inject_norm_rows_call(raw):
+    """Whole dense rows of a prefill chunk; one ordinary CTA per (token, stream)."""
+    attrs = raw["semantic_attrs"]
+    inject = bool(_parameter(raw, "inputs", "value")["buffers"])
+    names = [*(("updated",) if inject else ()), "half_norm", "inverse"]
+    outputs = {name: _buffer(raw, "outputs", f"result_{index}") for index, name in enumerate(names)}
+    inputs = {name: _buffer(raw, "inputs", name)
+              for name in ("streams", "norm_weight", *(("value", "injection") if inject else ()))}
+    tokens, packed = dense_row_abi(inputs["streams"]["abi"], "float32")
+    width = packed // 4
+    expected = {"updated": ("float32", packed), "half_norm": ("float16", packed), "inverse": ("float32", 4),
+                "value": ("float32", width), "injection": ("float32", 4)}
+    if (attrs["hc_count"] != 4 or width % 256 or not _is_dynamic_task(raw)
+            or not _dense_affine(inputs["norm_weight"]["abi"], packed)
+            or any(dense_row_abi(item["abi"], expected[name][0]) != (tokens, expected[name][1])
+                   for name, item in (*inputs.items(), *outputs.items()) if name in expected)):
+        raise CodegenError("HC injection and norm over rows needs dense chunk rows.")
+    return {**{name: _pointer(item) for name, item in (*inputs.items(), *outputs.items())},
+            "tokens": tokens, "packed": packed, "width": width, "epsilon": attrs["epsilon"],
+            "weight_bias": attrs["weight_bias"], **_task_loop(raw)}
+
+
+def _hc_up_collapse_rows_call(raw):
+    """Whole dense rows of a prefill chunk; one ordinary CTA per 64 x 64 result tile."""
+    attrs = raw["semantic_attrs"]
+    streams, inverse, affine, head, weight = (
+        _buffer(raw, "inputs", name) for name in ("streams", "inverse", "norm_weight", "head", "up_weight"))
+    result = _buffer(raw, "outputs", "result")
+    tokens, packed = dense_row_abi(streams["abi"], "float32")
+    rank = _static_shape(head["abi"], "logical_shape")[1]
+    width, row_bytes = packed // 4, rank // 256 * 144
+    if (attrs["hc_count"] != 4 or width % 64 or rank % 256 or not _is_dynamic_task(raw)
+            or dense_row_abi(head["abi"], head["abi"]["scalar_dtype"]) != (tokens, rank)
+            or dense_row_abi(weight["abi"], "uint8") != (packed, row_bytes)
+            or dense_row_abi(inverse["abi"], "float32") != (tokens, 4) or not _dense_affine(affine["abi"], packed)
+            or dense_row_abi(result["abi"], "float32") != (tokens, width)):
+        raise CodegenError("The fused HC up projection needs dense chunk rows and whole Q4_0X8 weight rows.")
+    return {"streams": _pointer(streams), "inverse": _pointer(inverse), "norm_weight": _pointer(affine),
+            "weight_bias": attrs["weight_bias"], "head": _pointer(head), "up_weight": _pointer(weight),
+            "result": _pointer(result), "tokens": tokens, "packed": packed, "width": width, "rank": rank,
+            "row_bytes": row_bytes, "stream_scale": attrs["stream_scale"], **_task_loop(raw)}
 
 
 def _hc_pre_norm_call(raw):

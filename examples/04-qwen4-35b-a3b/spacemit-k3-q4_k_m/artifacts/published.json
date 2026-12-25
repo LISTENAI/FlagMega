@@ -1,0 +1,16 @@
+{
+  "entries": {
+    ".": {
+      "artifact_path": "/Users/sunnycase/Documents/repos/FlagMega/examples/04-qwen4-35b-a3b/spacemit-k3-q4_k_m/.local/bw90/winner-artifact",
+      "artifact_sha256": "c66166a78f9070808ec572b0eff5bfe120e4371ec99a10329f62c5785128a702",
+      "files": {
+        "generated/generated_kernels.cpp": "c0dc963c5f6b2879880869f31234c0176c620893b64867cd33e9c259e475f1b4",
+        "ir/buckets/decode/bufferized_tir/final.script": "4424e4c1b14db539db09acbaf41b864b5c354aebc996001d04bbed633a25b6c1",
+        "ir/buckets/prefill/bufferized_tir/final.script": "2d0d6071ccbe793e746bb4a8f491d7ba58b7f7eb884f1b8f06238aa05df13fbe",
+        "ir/bufferized_tir/final.script": "2d0d6071ccbe793e746bb4a8f491d7ba58b7f7eb884f1b8f06238aa05df13fbe"
+      },
+      "target": "spacemit-k3"
+    }
+  },
+  "schema": "flagmega.optimize.published-artifacts/v1"
+}

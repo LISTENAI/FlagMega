@@ -17,11 +17,15 @@ from math import prod
 
 from flagmega.errors import CodegenError, IRVerificationError
 from flagmega.ir import Node, TensorType, VectorType, logical_type
-from flagmega.ir.fusion.contracts import ELEMENTWISE_OP_NAMES
+from flagmega.ir.fusion.contracts import ELEMENTWISE_OP_NAMES as _CONTRACT_ELEMENTWISE_OP_NAMES
 from flagmega.ir.ops.tensors.pack import normalize_axes
 from flagmega.ir.types.dim_expr import Dimension, ceil_div, dim, dim_mul
 
 SCALAR_VECTORIZATION = {"kind": "scalar", "axes": (), "lanes": (), "lane_count": 1}
+ELEMENTWISE_OP_NAMES = _CONTRACT_ELEMENTWISE_OP_NAMES | {"nn.ple_gate_arm"}
+
+# Operations that only the elementwise kernels of a C++ backend (Hexagon) implement; they take no part in fusion.
+NATIVE_ELEMENTWISE_OP_NAMES = frozenset({"math.signed_root_sigmoid", "math.scale"})
 _TYPED_LANE_OP_NAMES = ELEMENTWISE_OP_NAMES - {"ftt.vectorized_cast", "math.div", "math.exp", "math.sigmoid"}
 
 
@@ -246,6 +250,7 @@ def require_vector_schedule(parameters: Mapping[str, object], node_id: str) -> M
 
 __all__ = [
     "ELEMENTWISE_OP_NAMES",
+    "NATIVE_ELEMENTWISE_OP_NAMES",
     "SCALAR_VECTORIZATION",
     "configured_vector_schedule",
     "elementwise_work_size",

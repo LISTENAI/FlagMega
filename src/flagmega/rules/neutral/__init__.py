@@ -17,6 +17,7 @@ from flagmega.rules.neutral.algebraic.promote_auto_packing import (
 from flagmega.rules.neutral.algebraic.rewrite_unpack_to_bitcast import unpack_to_bitcast_rule
 from flagmega.rules.neutral.fusion.decompose_layer_norm import decompose_layer_norm_rule
 from flagmega.rules.neutral.fusion.decompose_rms_norm import decompose_rms_norm_rule
+from flagmega.rules.neutral.fusion.decompose_rms_norm_rope import decompose_rms_norm_rope_rule
 from flagmega.rules.neutral.fusion.decompose_sparse_experts import decompose_sparse_experts_rule
 from flagmega.rules.neutral.fusion.fuse_norm_apply_cast import fuse_norm_apply_cast_rule
 from flagmega.rules.neutral.fusion.fuse_norm_apply_input_cast import fuse_norm_apply_input_cast_rule
@@ -29,6 +30,7 @@ __all__ = [
     "auto_packing_neutral_rules",
     "decompose_layer_norm_rule",
     "decompose_rms_norm_rule",
+    "decompose_rms_norm_rope_rule",
     "decompose_sparse_experts_rule",
     "fuse_norm_stats_apply_rule",
     "fuse_wide_glu_rule",

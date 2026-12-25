@@ -1,0 +1,586 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+// MR100 W4A16 G32 routed experts. Reuse fm_group scratch, keep packed weights
+// in LDS as decoded FP32 values. Both projections use 32 rows per block.
+// Gate/Up uses two columns, Down uses four with full K reuse.
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <stddef.h>
+#include <stdint.h>
+
+namespace fm_mr100_gate_up {
+
+constexpr int NUM_EXPERTS = {{ num_experts }};
+constexpr int VALID = {{ valid_tokens }};
+constexpr int BLOCK_M = {{ block_m }};
+constexpr int MAX_BLOCKS = {{ max_blocks }};
+constexpr int Q4_0_BYTES = {{ q4_0_bytes }};
+constexpr int WAVES_PER_CTA = {{ waves_per_cta }};
+constexpr int WAVE_SIZE = {{ wave_size }};
+constexpr int THREADS_PER_CTA = WAVES_PER_CTA * WAVE_SIZE;
+constexpr int HALF_WAVES = WAVES_PER_CTA * 2;
+
+constexpr int K_GATE = {{ k }};
+constexpr int N_GATE = {{ n }};
+constexpr int K_DOWN = {{ n }};
+constexpr int N_DOWN = {{ k }};
+
+constexpr int GROUP_M_32 = 4;
+
+// R41/R43 scratch layout inside caller-provided contiguous int32_t[1 << 20]:
+// [0..31]: padded[0], [32..1023]: block_experts[760], [1024..25343]: slots[760*32].
+constexpr int OFF_PADDED = 0;
+constexpr int OFF_BLOCK_EXPERTS = 32;
+constexpr int OFF_SLOTS = 1024;
+constexpr int SCRATCH_REQUIRED_INTS = OFF_SLOTS + MAX_BLOCKS * BLOCK_M;
+
+static_assert(OFF_BLOCK_EXPERTS + MAX_BLOCKS <= OFF_SLOTS, "block_experts overlaps slots");
+static_assert(SCRATCH_REQUIRED_INTS <= (1 << 20), "scratch layout exceeds 1<<20 int32");
+static_assert(Q4_0_BYTES == 18, "GGUF Q4_0 G32 block must be 18 bytes");
+static_assert(WAVE_SIZE == 64 && WAVES_PER_CTA == 4 && HALF_WAVES == 8,
+              "MR100 ivcore11 MR100 expects 4x wave64 (8 half-waves)");
+static_assert(NUM_EXPERTS == 256 && VALID == 16384 && BLOCK_M == 32 && MAX_BLOCKS == 760,
+              "Unexpected routed MoE grouping shape");
+static_assert(K_GATE == 2048 && N_GATE == 512, "MR100 Gate+Up expects K=2048, N=512");
+static_assert(K_DOWN == 512 && N_DOWN == 2048, "MR100 Down expects K=512, N=2048");
+static_assert(GROUP_M_32 > 0 && (MAX_BLOCKS % GROUP_M_32) == 0, "group_m_32 must divide MAX_BLOCKS");
+static_assert(sizeof(__bf16) == 2 && sizeof(uint32_t) == 4 && sizeof(uint2) == 8,
+              "Unexpected scalar/vector type sizes");
+
+struct F4Bins {
+    float v0;
+    float v16;
+    float v1;
+    float v17;
+};
+
+__device__ __forceinline__ float bf16_lo_to_f32(uint32_t packed) {
+    return __uint_as_float(static_cast<unsigned int>(packed << 16));
+}
+
+__device__ __forceinline__ float bf16_hi_to_f32(uint32_t packed) {
+    return __uint_as_float(static_cast<unsigned int>(packed & 0xFFFF0000u));
+}
+
+// Decode 4 GGUF Q4_0 nibbles for k = k0 + {0, 16, 1, 17} in exact FP32.
+__device__ __forceinline__ F4Bins decode_q4_bins(const uint8_t *blk, int q_off) {
+    const float scale = __half2float(*reinterpret_cast<const __half *>(blk));
+    const unsigned q = static_cast<unsigned>(*reinterpret_cast<const uint16_t *>(blk + q_off));
+    F4Bins w;
+    w.v0 = scale * static_cast<float>(static_cast<int>(q & 15u) - 8);
+    w.v16 = scale * static_cast<float>(static_cast<int>((q >> 4) & 15u) - 8);
+    w.v1 = scale * static_cast<float>(static_cast<int>((q >> 8) & 15u) - 8);
+    w.v17 = scale * static_cast<float>(static_cast<int>((q >> 12) & 15u) - 8);
+    return w;
+}
+
+__device__ __forceinline__ void store_w_smem(float dst[4][32], int l, const F4Bins &w) {
+    dst[0][l] = w.v0;
+    dst[1][l] = w.v16;
+    dst[2][l] = w.v1;
+    dst[3][l] = w.v17;
+}
+
+__device__ __forceinline__ F4Bins load_w_smem(const float src[4][32], int l) {
+    F4Bins w;
+    w.v0 = src[0][l];
+    w.v16 = src[1][l];
+    w.v1 = src[2][l];
+    w.v17 = src[3][l];
+    return w;
+}
+
+__device__ __forceinline__ void fma_bins(
+    F4Bins &acc, float x0, float x16, float x1, float x17, const F4Bins &w
+) {
+    acc.v0 = __builtin_fmaf(x0, w.v0, acc.v0);
+    acc.v16 = __builtin_fmaf(x16, w.v16, acc.v16);
+    acc.v1 = __builtin_fmaf(x1, w.v1, acc.v1);
+    acc.v17 = __builtin_fmaf(x17, w.v17, acc.v17);
+}
+
+__device__ __forceinline__ float sum_local_bins(const F4Bins &acc) {
+    float sum = acc.v0 + acc.v16;
+    sum = sum + acc.v1;
+    sum = sum + acc.v17;
+    return sum;
+}
+
+// Keep 4 row slots in registers (avoid local-memory array spill on dynamic r).
+__device__ __forceinline__ int select_slot4(const int slot[4], int r) {
+    return (r == 0) ? slot[0] : ((r == 1) ? slot[1] : ((r == 2) ? slot[2] : slot[3]));
+}
+
+// Exact R39 BF16-rounded gate/up SiLU epilogue matching Triton llvm.exp2.f32 lowering.
+__device__ __forceinline__ __bf16 silu_mul_bf16(float acc_g, float acc_u) {
+    const float g = static_cast<float>(__bf16(acc_g));
+    const float u = static_cast<float>(__bf16(acc_u));
+    const float sig = 1.0f / (1.0f + __builtin_exp2f(-g * 1.4426950408889634f));
+    const float s = static_cast<float>(__bf16(g * sig));
+    return __bf16(s * u);
+}
+
+// M-grouped 1D grid swizzle (inspired by q4_big.cu GridMap) for simultaneous
+// expert-block W L2 locality and N-tile X L2 locality.
+template <int GroupM, int GridM, int GridN>
+__device__ __forceinline__ void map_grid_m(int pid, int &tile_m, int &tile_n) {
+    static_assert(GroupM > 0 && (GridM % GroupM) == 0, "GroupM must divide GridM");
+    constexpr int kGroupSize = GroupM * GridN;
+    const int group_id = pid / kGroupSize;
+    const int in_group = pid % kGroupSize;
+    tile_m = (group_id * GroupM) + (in_group % GroupM);
+    tile_n = in_group / GroupM;
+}
+
+// Finish stages (2, 1, 16, 8) of the exact R39/R43 16-output butterfly reduce-scatter
+// after stage 1 (mask 4) produced t1[0..7].
+// Lane l (0..31) receives output o = ((l & 7) << 1) | ((l >> 4) & 1);
+// both (l & 8) == 0 and (l & 8) != 0 hold identical sums for o.
+__device__ __forceinline__ float finish_butterfly16(const float t1[8], int l) {
+    float t2[4];
+    const bool b1 = ((l & 2) != 0);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float keep = b1 ? t1[i + 4] : t1[i];
+        const float send = b1 ? t1[i] : t1[i + 4];
+        t2[i] = keep + __shfl_xor(send, 2, WAVE_SIZE);
+    }
+    float t3[2];
+    const bool b0 = ((l & 1) != 0);
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float keep = b0 ? t2[i + 2] : t2[i];
+        const float send = b0 ? t2[i] : t2[i + 2];
+        t3[i] = keep + __shfl_xor(send, 1, WAVE_SIZE);
+    }
+    const bool b4 = ((l & 16) != 0);
+    const float keep4 = b4 ? t3[1] : t3[0];
+    const float send4 = b4 ? t3[0] : t3[1];
+    const float t4 = keep4 + __shfl_xor(send4, 16, WAVE_SIZE);
+    return t4 + __shfl_xor(t4, 8, WAVE_SIZE);
+}
+
+// Finish stages (2, 1, 16, 8) of the exact R39/R43 32-output butterfly reduce-scatter
+// after stage 1 (mask 4) produced t1[0..15].
+// Lane l (0..31) uniquely owns output o = ((l & 7) << 2) | (((l >> 4) & 1) << 1) | ((l >> 3) & 1).
+__device__ __forceinline__ float finish_butterfly32(const float t1[16], int l) {
+    float t2[8];
+    const bool b1 = ((l & 2) != 0);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float keep = b1 ? t1[i + 8] : t1[i];
+        const float send = b1 ? t1[i] : t1[i + 8];
+        t2[i] = keep + __shfl_xor(send, 2, WAVE_SIZE);
+    }
+    float t3[4];
+    const bool b0 = ((l & 1) != 0);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float keep = b0 ? t2[i + 4] : t2[i];
+        const float send = b0 ? t2[i] : t2[i + 4];
+        t3[i] = keep + __shfl_xor(send, 1, WAVE_SIZE);
+    }
+    float t4[2];
+    const bool b4 = ((l & 16) != 0);
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float keep = b4 ? t3[i + 2] : t3[i];
+        const float send = b4 ? t3[i] : t3[i + 2];
+        t4[i] = keep + __shfl_xor(send, 16, WAVE_SIZE);
+    }
+    const bool b3 = ((l & 8) != 0);
+    const float keep3 = b3 ? t4[1] : t4[0];
+    const float send3 = b3 ? t4[0] : t4[1];
+    return keep3 + __shfl_xor(send3, 8, WAVE_SIZE);
+}
+
+// Butterfly reduce-scatter epilogue specialized on (IsGate, C_HW) for R_HW == 4.
+// Exact bit-for-bit equivalent of reduce_bins ((((a0+a16)+a1)+a17), xor 4,2,1,16,8).
+template <bool IsGate, int N, int C_HW>
+struct ButterflyEpilogue;
+
+// Gate+Up, 4 rows x 2 cols -> 16 reductions -> 17 shuffles total (vs 80 naive), 8 parallel SiLU lanes.
+template <int N>
+struct ButterflyEpilogue<true, N, 2> {
+    __device__ __forceinline__ static void run(
+        const F4Bins acc0[4][2],
+        const F4Bins acc1[4][2],
+        const int slot[4],
+        int l,
+        int col0_hw,
+        void *yp
+    ) {
+        float t1[8];
+        const bool b2 = ((l & 4) != 0);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int k0 = i >> 1;
+            const int r0 = k0 >> 1;
+            const int j0 = k0 & 1;
+            const float v0 = sum_local_bins((i & 1) ? acc1[r0][j0] : acc0[r0][j0]);
+            const float v1 = sum_local_bins((i & 1) ? acc1[r0 + 2][j0] : acc0[r0 + 2][j0]);
+            const float keep = b2 ? v1 : v0;
+            const float send = b2 ? v0 : v1;
+            t1[i] = keep + __shfl_xor(send, 4, WAVE_SIZE);
+        }
+        const float my_sum = finish_butterfly16(t1, l);
+        // Lanes 0..7 hold gate (o = 2*l), lanes 16..23 hold up (o = 2*l + 1).
+        const float up_sum = __shfl_xor(my_sum, 16, WAVE_SIZE);
+        if (l < 8) {
+            const int r = l >> 1;
+            const int j = l & 1;
+            const int idx = select_slot4(slot, r);
+            if (static_cast<unsigned>(idx) < static_cast<unsigned>(VALID)) {
+                const size_t out_idx = static_cast<size_t>(idx) * static_cast<size_t>(N)
+                    + static_cast<size_t>(col0_hw + j);
+                reinterpret_cast<__bf16 *>(yp)[out_idx] = silu_mul_bf16(my_sum, up_sum);
+            }
+        }
+    }
+};
+
+// Down, 4 rows x 4 cols -> 16 reductions -> 16 shuffles total (vs 80 naive), 16 parallel FP32 stores.
+template <int N>
+struct ButterflyEpilogue<false, N, 4> {
+    __device__ __forceinline__ static void run(
+        const F4Bins acc0[4][4],
+        const F4Bins acc1[4][4],
+        const int slot[4],
+        int l,
+        int col0_hw,
+        void *yp
+    ) {
+        (void)acc1;
+        float t1[8];
+        const bool b2 = ((l & 4) != 0);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r0 = i >> 2;
+            const int j0 = i & 3;
+            const float v0 = sum_local_bins(acc0[r0][j0]);
+            const float v1 = sum_local_bins(acc0[r0 + 2][j0]);
+            const float keep = b2 ? v1 : v0;
+            const float send = b2 ? v0 : v1;
+            t1[i] = keep + __shfl_xor(send, 4, WAVE_SIZE);
+        }
+        const float sum0 = finish_butterfly16(t1, l);
+        if ((l & 8) == 0) {
+            const int o = ((l & 7) << 1) | ((l >> 4) & 1);
+            const int r = o >> 2;
+            const int j = o & 3;
+            const int idx = select_slot4(slot, r);
+            if (static_cast<unsigned>(idx) < static_cast<unsigned>(VALID)) {
+                const __bf16 rounded = __bf16(sum0);
+                const size_t out_idx = static_cast<size_t>(idx) * static_cast<size_t>(N)
+                    + static_cast<size_t>(col0_hw + j);
+                reinterpret_cast<float *>(yp)[out_idx] = static_cast<float>(rounded);
+            }
+        }
+    }
+};
+
+// Compute helper for one K_STAGE of W-only LDS kernel (shared by FULL_K and double-buffered modes).
+template <bool IsGate, int C_HW, int N_CTA, int K_STAGE, int SLICES_PER_STAGE>
+__device__ __forceinline__ void wlds_compute_stage(
+    const uint32_t *x2,
+    const int row_off[4],
+    const float smem_w[SLICES_PER_STAGE][4][32],
+    int c_base,
+    int hw_n,
+    int l,
+    F4Bins acc0[4][C_HW],
+    F4Bins acc1[4][C_HW]
+) {
+    constexpr int MATS = IsGate ? 2 : 1;
+    const int c_col_base = hw_n * C_HW;
+    constexpr int K_UNROLL = IsGate ? 2 : K_STAGE;
+    #pragma unroll K_UNROLL
+    for (int kc = 0; kc < K_STAGE; ++kc) {
+        const int c = c_base + kc;
+        float x0[4];
+        float x16[4];
+        float x1[4];
+        float x17[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int x_idx = row_off[r] + c * 64;
+            const uint32_t p0 = x2[x_idx];
+            const uint32_t p1 = x2[x_idx + 8];
+            x0[r] = bf16_lo_to_f32(p0);
+            x16[r] = bf16_lo_to_f32(p1);
+            x1[r] = bf16_hi_to_f32(p0);
+            x17[r] = bf16_hi_to_f32(p1);
+        }
+        const int stage_slice_base = (kc * MATS) * N_CTA + c_col_base;
+        #pragma unroll
+        for (int j = 0; j < C_HW; ++j) {
+            const F4Bins wb0 = load_w_smem(smem_w[stage_slice_base + j], l);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                fma_bins(acc0[r][j], x0[r], x16[r], x1[r], x17[r], wb0);
+            }
+            if (IsGate) {
+                const F4Bins wb1 = load_w_smem(smem_w[stage_slice_base + N_CTA + j], l);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    fma_bins(acc1[r][j], x0[r], x16[r], x1[r], x17[r], wb1);
+                }
+            }
+        }
+    }
+}
+
+// Kernel 2: W-only LDS kernel supporting both 2D Full-K single-barrier Down
+// (cfg 0: 16x8, cfg 2: 32x4, cfg 3: 32x8) and double-buffered Gate+Up
+// (cfg 2: 32x2, cfg 3: 32x4) with GridMapM swizzle and ButterflyEpilogue.
+template <bool IsGate, int K, int N, int HW_M, int HW_N, int C_HW, int K_STAGE, bool FULL_K, int GROUP_M, bool DirectTokenX = false>
+__global__ __launch_bounds__(THREADS_PER_CTA) void grouped_q4_wlds_kernel(
+    const void *xp, const void *w0_p, const void *w1_p, const int32_t *scratch, void *yp
+) {
+    static_assert(!DirectTokenX || (IsGate && K == 2048 && N == 512 && VALID == 2048 * 8),
+                  "Direct token reads require the top-8 MR100 Gate/Up ABI");
+    constexpr int R_HW = 4;
+    constexpr int M_CTA = HW_M * R_HW;
+    constexpr int N_CTA = HW_N * C_HW;
+    constexpr int SUB_M = BLOCK_M / M_CTA;
+    constexpr int GRID_M = MAX_BLOCKS * SUB_M;
+    constexpr int GRID_N = N / N_CTA;
+    constexpr int NUM_CHUNKS = K / 128;
+    constexpr int NUM_STAGES = NUM_CHUNKS / K_STAGE;
+    constexpr int MATS = IsGate ? 2 : 1;
+    constexpr int SLICES_PER_STAGE = K_STAGE * MATS * N_CTA;
+    constexpr int DECODES_PER_HW = SLICES_PER_STAGE / HALF_WAVES;
+    constexpr int BUFS = FULL_K ? 1 : 2;
+    constexpr size_t COL_BYTES = static_cast<size_t>(K / 32) * static_cast<size_t>(Q4_0_BYTES);
+    constexpr size_t CHUNK_BYTES = 4u * static_cast<size_t>(Q4_0_BYTES);
+    constexpr size_t STAGE_BYTES = static_cast<size_t>(K_STAGE) * CHUNK_BYTES;
+
+    static_assert(HW_M * HW_N == HALF_WAVES, "HW_M * HW_N must equal HALF_WAVES");
+    static_assert((BLOCK_M % M_CTA) == 0 && (N % N_CTA) == 0, "CTA tile must divide shape");
+    static_assert((K % 128) == 0 && (NUM_CHUNKS % K_STAGE) == 0, "K/128 must be divisible by K_STAGE");
+    static_assert(!FULL_K || NUM_STAGES == 1, "FULL_K requires NUM_STAGES == 1");
+    static_assert((SLICES_PER_STAGE % HALF_WAVES) == 0, "W slices must divide evenly across half-waves");
+    static_assert(VALID * (K / 2) <= (1 << 30), "row_off must fit in int32");
+
+    int tile_m = 0;
+    int tile_n = 0;
+    if constexpr (DirectTokenX) {
+        // Schedule 16 adjacent output tiles per row to reuse the input token cache lines.
+        constexpr int GROUP_N = 16;
+        static_assert(GRID_N % GROUP_N == 0, "incomplete column group");
+        const int pid = static_cast<int>(blockIdx.x);
+        tile_m = (pid / GROUP_N) % GRID_M;
+        tile_n = (pid / (GRID_M * GROUP_N)) * GROUP_N + (pid % GROUP_N);
+    } else {
+        map_grid_m<GROUP_M, GRID_M, GRID_N>(static_cast<int>(blockIdx.x), tile_m, tile_n);
+    }
+
+    // Uniform CTA-level early exits before any __syncthreads().
+    const int blk_idx = tile_m / SUB_M;
+    const int sub_m = tile_m % SUB_M;
+    const int blk_start = blk_idx * BLOCK_M;
+    if (blk_start >= scratch[OFF_PADDED]) {
+        return;
+    }
+    const int32_t *slots = scratch + OFF_SLOTS;
+    const int m_cta_start = blk_start + sub_m * M_CTA;
+    if (static_cast<unsigned>(slots[m_cta_start]) >= static_cast<unsigned>(VALID)) {
+        return;
+    }
+    const int e = scratch[OFF_BLOCK_EXPERTS + blk_idx];
+    if (static_cast<unsigned>(e) >= static_cast<unsigned>(NUM_EXPERTS)) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int hw = tid >> 5;
+    const int l = tid & 31;
+    const int hw_m = hw / HW_N;
+    const int hw_n = hw % HW_N;
+
+    const int blk_in_chunk = l >> 3;
+    const int pair_in_blk = l & 7;
+    const int k0_2 = blk_in_chunk * 16 + pair_in_blk;
+    const int q_off = 2 + 2 * pair_in_blk;
+    const int col0_cta = tile_n * N_CTA;
+    const int col0_hw = col0_cta + hw_n * C_HW;
+
+    int slot[R_HW];
+    int row_off[R_HW];
+    bool hw_valid = false;
+    const int hw_m_start = m_cta_start + hw_m * R_HW;
+    #pragma unroll
+    for (int r = 0; r < R_HW; ++r) {
+        const int idx = slots[hw_m_start + r];
+        slot[r] = idx;
+        const bool v = static_cast<unsigned>(idx) < static_cast<unsigned>(VALID);
+        hw_valid = hw_valid || v;
+        const int safe_idx = v ? idx : 0;
+        // Route order is token-major, while output still uses the original slot.
+        const int x_row = DirectTokenX ? static_cast<int>(static_cast<unsigned>(safe_idx) >> 3) : safe_idx;
+        row_off[r] = x_row * (K / 2) + k0_2;
+    }
+
+    const uint32_t *x2 = reinterpret_cast<const uint32_t *>(xp);
+    const size_t base_off =
+        (static_cast<size_t>(e) * static_cast<size_t>(N) + static_cast<size_t>(col0_cta)) * COL_BYTES
+        + static_cast<size_t>(blk_in_chunk) * static_cast<size_t>(Q4_0_BYTES);
+    const uint8_t *w0_ptr = reinterpret_cast<const uint8_t *>(w0_p) + base_off;
+    const uint8_t *w1_ptr = IsGate ? (reinterpret_cast<const uint8_t *>(w1_p) + base_off) : nullptr;
+
+    const uint8_t *load_ptr[DECODES_PER_HW];
+    #pragma unroll
+    for (int d = 0; d < DECODES_PER_HW; ++d) {
+        const int slice = d * HALF_WAVES + hw;
+        const int col_cta = slice % N_CTA;
+        const int mat = IsGate ? ((slice / N_CTA) & 1) : 0;
+        const int kc = slice / (MATS * N_CTA);
+        const uint8_t *w_base = (mat == 0) ? w0_ptr : w1_ptr;
+        load_ptr[d] = w_base
+            + static_cast<size_t>(col_cta) * COL_BYTES
+            + static_cast<size_t>(kc) * CHUNK_BYTES;
+    }
+
+    __shared__ float smem_w[BUFS][SLICES_PER_STAGE][4][32];
+
+    // Prologue: cooperatively decode stage 0 (or full K when FULL_K == true) into buffer 0.
+    #pragma unroll
+    for (int d = 0; d < DECODES_PER_HW; ++d) {
+        const F4Bins w = decode_q4_bins(load_ptr[d], q_off);
+        store_w_smem(smem_w[0][d * HALF_WAVES + hw], l, w);
+    }
+    __syncthreads();
+
+    F4Bins acc0[R_HW][C_HW] = {};
+    F4Bins acc1[R_HW][C_HW] = {};
+
+    if (FULL_K) {
+        if (hw_valid) {
+            wlds_compute_stage<IsGate, C_HW, N_CTA, K_STAGE, SLICES_PER_STAGE>(
+                x2, row_off, smem_w[0], 0, hw_n, l, acc0, acc1
+            );
+        }
+    } else {
+        #pragma unroll {{ unroll_stages }}
+        for (int s = 0; s < NUM_STAGES; ++s) {
+            const int cur_buf = FULL_K ? 0 : (s & 1);
+            const int nxt_buf = FULL_K ? 0 : (cur_buf ^ 1);
+
+            F4Bins pref_w[DECODES_PER_HW];
+            if (s + 1 < NUM_STAGES) {
+                const size_t nxt_stage_off = static_cast<size_t>(s + 1) * STAGE_BYTES;
+                #pragma unroll
+                for (int d = 0; d < DECODES_PER_HW; ++d) {
+                    pref_w[d] = decode_q4_bins(load_ptr[d] + nxt_stage_off, q_off);
+                }
+            }
+
+            if (hw_valid) {
+                wlds_compute_stage<IsGate, C_HW, N_CTA, K_STAGE, SLICES_PER_STAGE>(
+                    x2, row_off, smem_w[cur_buf], s * K_STAGE, hw_n, l, acc0, acc1
+                );
+            }
+
+            if (s + 1 < NUM_STAGES) {
+                #pragma unroll
+                for (int d = 0; d < DECODES_PER_HW; ++d) {
+                    store_w_smem(smem_w[nxt_buf][d * HALF_WAVES + hw], l, pref_w[d]);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (!hw_valid) {
+        return;
+    }
+    ButterflyEpilogue<IsGate, N, C_HW>::run(acc0, acc1, slot, l, col0_hw, yp);
+}
+
+__host__ inline bool ranges_overlap(uintptr_t a, size_t a_bytes, uintptr_t b, size_t b_bytes) {
+    const uintptr_t max_addr = ~static_cast<uintptr_t>(0u);
+    if (a > (max_addr - static_cast<uintptr_t>(a_bytes)) ||
+        b > (max_addr - static_cast<uintptr_t>(b_bytes))) {
+        return true;
+    }
+    const uintptr_t a_end = a + static_cast<uintptr_t>(a_bytes);
+    const uintptr_t b_end = b + static_cast<uintptr_t>(b_bytes);
+    return (a < b_end) && (b < a_end);
+}
+
+template <bool DirectTokenX = false>
+inline int launch_gate_up(
+    const void *x,
+    const void *gate,
+    const void *up,
+    const int32_t *scratch,
+    void *y,
+    cudaStream_t st
+) {
+    if (!x || !gate || !up || !scratch || !y) {
+        return -1;
+    }
+    const uintptr_t x_addr = reinterpret_cast<uintptr_t>(x);
+    const uintptr_t g_addr = reinterpret_cast<uintptr_t>(gate);
+    const uintptr_t u_addr = reinterpret_cast<uintptr_t>(up);
+    const uintptr_t scr_addr = reinterpret_cast<uintptr_t>(scratch);
+    const uintptr_t y_addr = reinterpret_cast<uintptr_t>(y);
+    if (((x_addr | scr_addr) & 3u) != 0u || ((g_addr | u_addr | y_addr) & 1u) != 0u) {
+        return -1;
+    }
+    const size_t x_bytes = static_cast<size_t>(DirectTokenX ? VALID / 8 : VALID) * static_cast<size_t>(K_GATE) * 2u;
+    const size_t w_bytes = static_cast<size_t>(NUM_EXPERTS) * static_cast<size_t>(N_GATE)
+        * static_cast<size_t>(K_GATE / 32) * static_cast<size_t>(Q4_0_BYTES);
+    const size_t scr_bytes = static_cast<size_t>(SCRATCH_REQUIRED_INTS) * sizeof(int32_t);
+    const size_t y_bytes = static_cast<size_t>(VALID) * static_cast<size_t>(N_GATE) * 2u;
+    if (ranges_overlap(y_addr, y_bytes, x_addr, x_bytes) ||
+        ranges_overlap(y_addr, y_bytes, g_addr, w_bytes) ||
+        ranges_overlap(y_addr, y_bytes, u_addr, w_bytes) ||
+        ranges_overlap(y_addr, y_bytes, scr_addr, scr_bytes)) {
+        return -1;
+    }
+
+    const dim3 block(THREADS_PER_CTA);
+    constexpr unsigned int kBlocks = static_cast<unsigned int>(MAX_BLOCKS) * (N_GATE / 2u);
+    grouped_q4_wlds_kernel<true, K_GATE, N_GATE, 8, 1, {{ gate_cols }}, (DirectTokenX ? 4 : {{ gate_kstage }}), false, GROUP_M_32, DirectTokenX>
+        <<<dim3(kBlocks), block, 0, st>>>(x, gate, up, scratch, y);
+    return static_cast<int>(cudaGetLastError());
+}
+
+inline int launch_down(
+    const void *x,
+    const void *down,
+    const int32_t *scratch,
+    void *y,
+    cudaStream_t st
+) {
+    if (!x || !down || !scratch || !y) {
+        return -1;
+    }
+    const uintptr_t x_addr = reinterpret_cast<uintptr_t>(x);
+    const uintptr_t d_addr = reinterpret_cast<uintptr_t>(down);
+    const uintptr_t scr_addr = reinterpret_cast<uintptr_t>(scratch);
+    const uintptr_t y_addr = reinterpret_cast<uintptr_t>(y);
+    if (((x_addr | scr_addr | y_addr) & 3u) != 0u || (d_addr & 1u) != 0u) {
+        return -1;
+    }
+    const size_t x_bytes = static_cast<size_t>(VALID) * static_cast<size_t>(K_DOWN) * 2u;
+    const size_t w_bytes = static_cast<size_t>(NUM_EXPERTS) * static_cast<size_t>(N_DOWN)
+        * static_cast<size_t>(K_DOWN / 32) * static_cast<size_t>(Q4_0_BYTES);
+    const size_t scr_bytes = static_cast<size_t>(SCRATCH_REQUIRED_INTS) * sizeof(int32_t);
+    const size_t y_bytes = static_cast<size_t>(VALID) * static_cast<size_t>(N_DOWN) * 4u;
+    if (ranges_overlap(y_addr, y_bytes, x_addr, x_bytes) ||
+        ranges_overlap(y_addr, y_bytes, d_addr, w_bytes) ||
+        ranges_overlap(y_addr, y_bytes, scr_addr, scr_bytes)) {
+        return -1;
+    }
+
+    const dim3 block(THREADS_PER_CTA);
+    constexpr unsigned int kBlocks = static_cast<unsigned int>(MAX_BLOCKS) * (N_DOWN / 4u);
+    grouped_q4_wlds_kernel<false, K_DOWN, N_DOWN, 8, 1, 4, 4, true, GROUP_M_32>
+        <<<dim3(kBlocks), block, 0, st>>>(x, down, nullptr, scratch, y);
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // namespace fm_mr100_gate_up

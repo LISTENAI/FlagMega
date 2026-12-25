@@ -37,6 +37,7 @@ def share_bucket_readonly(modules):
     recipes = {}
     rewritten = []
     recipe_occupied = set()
+    non_assets = {node.id for module in modules for node in module.nodes if node.op not in _READONLY}
     occupied = {node.id for module in modules for node in module.nodes}
     for index, module in enumerate(modules):
         suffix = f".bucket{index}"
@@ -44,7 +45,8 @@ def share_bucket_readonly(modules):
         assets = [node for node in module.nodes if node.op in _READONLY]
         local_signatures = {node.id: _signature(node, local_recipes) for node in assets}
         conflicts = {node.id for node in assets
-                     if node.id in roots and local_signatures[node.id] != signatures[node.id]}
+                     if node.id in non_assets
+                     or (node.id in roots and local_signatures[node.id] != signatures[node.id])}
         groups = {module.node_map[name].metadata["rdata_group"]["name"] for name in conflicts
                   if module.node_map[name].metadata.get("rdata_group")}
         redirects = {}
@@ -70,14 +72,14 @@ def share_bucket_readonly(modules):
             if node.op == "builtin.const_asset":
                 recipe_id = node.attrs["recipe"]
                 new_outputs.setdefault(recipe_id, set()).add(node.attrs["output"])
-                if index:
+                if index or redirects.get(node.attrs["output"]):
                     output = node.attrs["output"]
-                    node = replace(node, attrs={**node.attrs, "recipe": recipe_id + suffix,
+                    node = replace(node, attrs={**node.attrs, "recipe": (recipe_id + suffix if index else recipe_id),
                                                 "output": redirects.get(output, output)})
             roots[node.id] = node
         for recipe_id, outputs in new_outputs.items():
             recipe = local_recipes[recipe_id]
-            if index:
+            if index or redirects.keys() & outputs:
                 retained = tuple(value for value in recipe.outputs if value in outputs)
                 required = _recipe_nodes(recipe, retained)
                 recipe_names = {
@@ -86,7 +88,8 @@ def share_bucket_readonly(modules):
                     ) for node in required
                 }
                 recipe = replace(
-                    recipe, id=recipe_id + suffix, outputs=tuple(recipe_names[value] for value in retained),
+                    recipe, id=recipe_id + suffix if index else recipe_id,
+                    outputs=tuple(recipe_names[value] for value in retained),
                     nodes=tuple(replace(node, id=recipe_names[node.id],
                                         inputs=tuple(recipe_names[value] for value in node.inputs))
                                 for node in required),

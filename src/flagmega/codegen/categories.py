@@ -61,6 +61,7 @@ KERNEL_FAMILY_CATEGORIES: Mapping[str, str] = MappingProxyType({
     "kda_gated_recurrent_core": "recurrent",
     "kda_input_projection": "recurrent",
     "kda_recurrent_core": "recurrent",
+    "ple_convolution": "recurrent",
     "ple_gate": "recurrent",
     "ple_gated_norm": "recurrent",
     "ple_grouped_gate": "recurrent",
@@ -90,6 +91,7 @@ KERNEL_FAMILY_CATEGORIES: Mapping[str, str] = MappingProxyType({
 
     "fp32_router_logits": "moe",
     "partitioned_sparse_experts_down": "moe",
+    "quantized_moe_decode": "moe",
     "routed_bank_down": "moe",
     "routed_bank_gate_up": "moe",
     "routed_experts": "moe",
@@ -123,6 +125,7 @@ KERNEL_FAMILY_CATEGORIES: Mapping[str, str] = MappingProxyType({
     "vectorized_add_norm_stats": "norm",
 
     "gated_residual_inject": "residual",
+    "hc_gate_scale": "residual",
     "hc_pre_collapse": "residual",
     "hc_pre_down_gate": "residual",
     "hc_pre_norm": "residual",

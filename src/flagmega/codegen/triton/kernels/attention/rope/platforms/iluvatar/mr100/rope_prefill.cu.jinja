@@ -1,0 +1,367 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega QSA prefill RoPE exact parallel kernels for MR100 (ivcore11).
+//
+// Replaces single-CTA Triton reference kernels:
+//   - entry 130 (ref_130.py / flagmega_main_program_130): [ntokens, 16, 256] BF16, rotary_dim=64
+//   - entry 117 (ref_117.py / flagmega_main_program_117): [ntokens,  4, 128] BF16, rotary_dim=64
+//   - entry 122 (ref_122.py / flagmega_main_program_122): [ntokens,  2, 256] BF16, rotary_dim=64
+// with cos/sin in contiguous [ntokens, 64] FP32.
+//
+// Build (ivcore11):
+//   clang++ -x cuda --cuda-gpu-arch=ivcore11 -O3 -ffp-contract=off -DQ4_ROPE_FMA=1 \
+//       -shared -fPIC q4_rope.cu -o libq4_rope.so -lcudart
+//
+// Q4_ROPE_FMA variants (default 1):
+//   0: both products rounded (__fmul_rn) + non-FMA add (__fadd_rn)
+//   1: cos product rounded (__fmul_rn) + __builtin_fmaf(rotated, sin, cp)
+//   2: sin product rounded (__fmul_rn) + __builtin_fmaf(x, cos, sp)
+//
+// No BF16 types appear in __global__ signatures or template arguments; BF16 elements
+// are passed as raw uint16_t storage and converted via exact IEEE-754 RNE bit ops.
+
+#include <cuda_runtime.h>
+#include <cstddef>
+#include <cstdint>
+
+#ifndef Q4_ROPE_FMA
+#define Q4_ROPE_FMA {{ fma_mode }}
+#endif
+
+#if Q4_ROPE_FMA != 0 && Q4_ROPE_FMA != 1 && Q4_ROPE_FMA != 2
+#error "Q4_ROPE_FMA must be 0, 1, or 2"
+#endif
+
+namespace {
+
+constexpr int kMaxTokens = {{ max_tokens }};
+constexpr int kRotaryDim = {{ rotary_dim }};
+constexpr int kHalfRotaryDim = kRotaryDim / 2;
+static_assert(kMaxTokens == 2048, "rope_prefill requires max_tokens == 2048");
+static_assert(kRotaryDim == 64, "rope_prefill requires rotary_dim == 64");
+
+constexpr int kEntry130 = 130;
+constexpr int kEntry117 = 117;
+constexpr int kEntry122 = 122;
+
+static inline bool range_wraps(uintptr_t base, size_t len) {
+    return base > ((~static_cast<uintptr_t>(0)) - len);
+}
+
+// Half-open byte intervals [a, a + len_a) and [b, b + len_b) overlap iff
+// they share at least one byte. Adjacent buffers (e.g. entry 122 where
+// dst_end == src_start) return false.
+static inline bool ranges_overlap(uintptr_t a, size_t len_a, uintptr_t b, size_t len_b) {
+    if (len_a == 0 || len_b == 0) {
+        return false;
+    }
+    return (a < b) ? ((b - a) < len_a) : ((a - b) < len_b);
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+// IEEE-754 round-to-nearest-even float32 -> bfloat16 conversion.
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float val) {
+    uint32_t u = __float_as_uint(val);
+    if ((u & 0x7fffffffU) > 0x7f800000U) {
+        return static_cast<uint16_t>(0x7fc0U);
+    }
+    const uint32_t lsb = (u >> 16) & 1U;
+    u += 0x7fffU + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ float rope_combine(float x, float c, float rotated, float s) {
+#if Q4_ROPE_FMA == 1
+    const float cp = __fmul_rn(x, c);
+    return __builtin_fmaf(rotated, s, cp);
+#elif Q4_ROPE_FMA == 2
+    const float sp = __fmul_rn(rotated, s);
+    return __builtin_fmaf(x, c, sp);
+#else
+    const float cp = __fmul_rn(x, c);
+    const float sp = __fmul_rn(rotated, s);
+    return __fadd_rn(cp, sp);
+#endif
+}
+
+// Processes one head using 32 contiguous lanes (lane = 0..31):
+//   - Rotary dims [0, 64): lane loads d0 = lane and d1 = lane + 32 once each,
+//     applies rope_combine (controlled by Q4_ROPE_FMA) + RNE bf16 conversion.
+//   - Pass-through dims [64, HEAD_DIM): exact raw bit copy (32 * 4B = 128B per
+//     unrolled iteration when 4-byte aligned, or 32 * 2B fallback otherwise).
+template <int PASSTHROUGH_U32_ITERS, bool ALIGNED4>
+__device__ __forceinline__ void apply_rope_head_warp(
+    const uint16_t *__restrict__ head_src,
+    uint16_t *__restrict__ head_dst,
+    int lane,
+    float c0,
+    float s0,
+    float c1,
+    float s1
+) {
+    const uint16_t x0_bits = head_src[lane];
+    const uint16_t x1_bits = head_src[lane + kHalfRotaryDim];
+
+    const float x0 = bf16_to_f32(x0_bits);
+    const float x1 = bf16_to_f32(x1_bits);
+
+    // dim = lane < 32: partner = lane + 32, rotated = -x1
+    const uint16_t y0_bits = f32_to_bf16_rn(rope_combine(x0, c0, -x1, s0));
+
+    // dim = lane + 32 >= 32: partner = lane, rotated = +x0
+    const uint16_t y1_bits = f32_to_bf16_rn(rope_combine(x1, c1, x0, s1));
+
+    head_dst[lane] = y0_bits;
+    head_dst[lane + kHalfRotaryDim] = y1_bits;
+
+    if (ALIGNED4) {
+        const uint32_t *src32 = reinterpret_cast<const uint32_t *>(head_src + kRotaryDim);
+        uint32_t *dst32 = reinterpret_cast<uint32_t *>(head_dst + kRotaryDim);
+        #pragma unroll
+        for (int k = 0; k < PASSTHROUGH_U32_ITERS; ++k) {
+            dst32[k * 32 + lane] = src32[k * 32 + lane];
+        }
+    } else {
+        const uint16_t *src16 = head_src + kRotaryDim;
+        uint16_t *dst16 = head_dst + kRotaryDim;
+        #pragma unroll
+        for (int k = 0; k < PASSTHROUGH_U32_ITERS * 2; ++k) {
+            dst16[k * 32 + lane] = src16[k * 32 + lane];
+        }
+    }
+}
+
+// Entry 130: [ntokens, 16, 256] BF16, rotary_dim=64.
+// 256 threads/CTA, 1 token per CTA (8 warps x 2 iterations = 16 heads).
+template <bool ALIGNED4>
+__global__ __launch_bounds__(256) void fm_rope_130_kernel(
+    const uint16_t *__restrict__ src,
+    const float *__restrict__ cos_ptr,
+    const float *__restrict__ sin_ptr,
+    uint16_t *__restrict__ dst,
+    int ntokens
+) {
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= ntokens) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ float s_cos[kRotaryDim];
+    __shared__ float s_sin[kRotaryDim];
+
+    const size_t freq_base = static_cast<size_t>(tok) * static_cast<size_t>(kRotaryDim);
+    if (tid < kRotaryDim) {
+        s_cos[tid] = cos_ptr[freq_base + static_cast<size_t>(tid)];
+    } else if (tid < 2 * kRotaryDim) {
+        const int d = tid - kRotaryDim;
+        s_sin[d] = sin_ptr[freq_base + static_cast<size_t>(d)];
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;   // 0..31
+    const float c0 = s_cos[lane];
+    const float s0 = s_sin[lane];
+    const float c1 = s_cos[lane + kHalfRotaryDim];
+    const float s1 = s_sin[lane + kHalfRotaryDim];
+
+    const size_t tok_base = static_cast<size_t>(tok) * 4096U;
+    #pragma unroll
+    for (int iter = 0; iter < 2; ++iter) {
+        const size_t head_off = tok_base + static_cast<size_t>(warp + iter * 8) * 256U;
+        apply_rope_head_warp<3, ALIGNED4>(
+            src + head_off, dst + head_off, lane, c0, s0, c1, s1);
+    }
+}
+
+// Entry 117: [ntokens, 4, 128] BF16, rotary_dim=64.
+// 128 threads/CTA, 1 token per CTA (4 warps = 4 heads).
+template <bool ALIGNED4>
+__global__ __launch_bounds__(128) void fm_rope_117_kernel(
+    const uint16_t *__restrict__ src,
+    const float *__restrict__ cos_ptr,
+    const float *__restrict__ sin_ptr,
+    uint16_t *__restrict__ dst,
+    int ntokens
+) {
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= ntokens) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ float s_cos[kRotaryDim];
+    __shared__ float s_sin[kRotaryDim];
+
+    const size_t freq_base = static_cast<size_t>(tok) * static_cast<size_t>(kRotaryDim);
+    if (tid < kRotaryDim) {
+        s_cos[tid] = cos_ptr[freq_base + static_cast<size_t>(tid)];
+    } else {
+        const int d = tid - kRotaryDim;
+        s_sin[d] = sin_ptr[freq_base + static_cast<size_t>(d)];
+    }
+    __syncthreads();
+
+    const int head = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const float c0 = s_cos[lane];
+    const float s0 = s_sin[lane];
+    const float c1 = s_cos[lane + kHalfRotaryDim];
+    const float s1 = s_sin[lane + kHalfRotaryDim];
+
+    const size_t head_off =
+        static_cast<size_t>(tok) * 512U + static_cast<size_t>(head) * 128U;
+    apply_rope_head_warp<1, ALIGNED4>(
+        src + head_off, dst + head_off, lane, c0, s0, c1, s1);
+}
+
+// Entry 122: [ntokens, 2, 256] BF16, rotary_dim=64.
+// 128 threads/CTA, 2 tokens per CTA (2 groups x 2 warps = 2 tokens x 2 heads).
+template <bool ALIGNED4>
+__global__ __launch_bounds__(128) void fm_rope_122_kernel(
+    const uint16_t *__restrict__ src,
+    const float *__restrict__ cos_ptr,
+    const float *__restrict__ sin_ptr,
+    uint16_t *__restrict__ dst,
+    int ntokens
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sub = tid >> 6;     // 0 or 1
+    const int local = tid & 63;   // 0..63
+    const int tok = static_cast<int>(blockIdx.x) * 2 + sub;
+
+    __shared__ float s_cos[2][kRotaryDim];
+    __shared__ float s_sin[2][kRotaryDim];
+
+    if (tok < ntokens) {
+        const size_t freq_off =
+            static_cast<size_t>(tok) * static_cast<size_t>(kRotaryDim) +
+            static_cast<size_t>(local);
+        s_cos[sub][local] = cos_ptr[freq_off];
+        s_sin[sub][local] = sin_ptr[freq_off];
+    }
+    __syncthreads();
+
+    if (tok >= ntokens) {
+        return;
+    }
+
+    const int head = local >> 5;  // 0 or 1
+    const int lane = local & 31;  // 0..31
+    const float c0 = s_cos[sub][lane];
+    const float s0 = s_sin[sub][lane];
+    const float c1 = s_cos[sub][lane + kHalfRotaryDim];
+    const float s1 = s_sin[sub][lane + kHalfRotaryDim];
+
+    const size_t head_off =
+        static_cast<size_t>(tok) * 512U + static_cast<size_t>(head) * 256U;
+    apply_rope_head_warp<3, ALIGNED4>(
+        src + head_off, dst + head_off, lane, c0, s0, c1, s1);
+}
+
+}  // namespace
+
+extern "C" int fm_rope(
+    int entry,
+    int ntokens,
+    const void *src,
+    const void *cos,
+    const void *sin,
+    void *dst,
+    void *stream
+) {
+    size_t elems_per_token = 0;
+    if (entry == kEntry130) {
+        elems_per_token = 4096U;
+    } else if (entry == kEntry117 || entry == kEntry122) {
+        elems_per_token = 512U;
+    } else {
+        return -1;
+    }
+
+    if (ntokens <= 0 || ntokens > kMaxTokens) {
+        return -2;
+    }
+
+    if (src == nullptr || cos == nullptr || sin == nullptr || dst == nullptr) {
+        return -3;
+    }
+
+    const uintptr_t src_addr = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t cos_addr = reinterpret_cast<uintptr_t>(cos);
+    const uintptr_t sin_addr = reinterpret_cast<uintptr_t>(sin);
+    const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst);
+
+    // BF16 requires >=2B alignment; FP32 requires >=4B alignment.
+    if (((src_addr | dst_addr) & 1U) != 0U || ((cos_addr | sin_addr) & 3U) != 0U) {
+        return -4;
+    }
+
+    const size_t data_bytes = static_cast<size_t>(ntokens) * elems_per_token * sizeof(uint16_t);
+    const size_t freq_bytes =
+        static_cast<size_t>(ntokens) * static_cast<size_t>(kRotaryDim) * sizeof(float);
+
+    if (range_wraps(src_addr, data_bytes) ||
+        range_wraps(dst_addr, data_bytes) ||
+        range_wraps(cos_addr, freq_bytes) ||
+        range_wraps(sin_addr, freq_bytes)) {
+        return -5;
+    }
+
+    // Separate input/output alias guard: dst must not overlap src, cos, or sin.
+    // Adjacent non-overlapping ranges (such as entry 122 where dst_end == src_start)
+    // are allowed.
+    if (ranges_overlap(dst_addr, data_bytes, src_addr, data_bytes) ||
+        ranges_overlap(dst_addr, data_bytes, cos_addr, freq_bytes) ||
+        ranges_overlap(dst_addr, data_bytes, sin_addr, freq_bytes)) {
+        return -6;
+    }
+
+    const uint16_t *src_u16 = static_cast<const uint16_t *>(src);
+    const float *cos_f32 = static_cast<const float *>(cos);
+    const float *sin_f32 = static_cast<const float *>(sin);
+    uint16_t *dst_u16 = static_cast<uint16_t *>(dst);
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+
+    const bool aligned4 = (((src_addr | dst_addr) & 3U) == 0U);
+
+    if (entry == kEntry130) {
+        const dim3 grid(static_cast<unsigned int>(ntokens), 1U, 1U);
+        const dim3 block(256U, 1U, 1U);
+        if (aligned4) {
+            fm_rope_130_kernel<true><<<grid, block, 0, cu_stream>>>(
+                src_u16, cos_f32, sin_f32, dst_u16, ntokens);
+        } else {
+            fm_rope_130_kernel<false><<<grid, block, 0, cu_stream>>>(
+                src_u16, cos_f32, sin_f32, dst_u16, ntokens);
+        }
+    } else if (entry == kEntry117) {
+        const dim3 grid(static_cast<unsigned int>(ntokens), 1U, 1U);
+        const dim3 block(128U, 1U, 1U);
+        if (aligned4) {
+            fm_rope_117_kernel<true><<<grid, block, 0, cu_stream>>>(
+                src_u16, cos_f32, sin_f32, dst_u16, ntokens);
+        } else {
+            fm_rope_117_kernel<false><<<grid, block, 0, cu_stream>>>(
+                src_u16, cos_f32, sin_f32, dst_u16, ntokens);
+        }
+    } else {
+        const dim3 grid(static_cast<unsigned int>((ntokens + 1) / 2), 1U, 1U);
+        const dim3 block(128U, 1U, 1U);
+        if (aligned4) {
+            fm_rope_122_kernel<true><<<grid, block, 0, cu_stream>>>(
+                src_u16, cos_f32, sin_f32, dst_u16, ntokens);
+        } else {
+            fm_rope_122_kernel<false><<<grid, block, 0, cu_stream>>>(
+                src_u16, cos_f32, sin_f32, dst_u16, ntokens);
+        }
+    }
+
+    const cudaError_t err = cudaGetLastError();
+    return (err == cudaSuccess) ? 0 : static_cast<int>(err);
+}

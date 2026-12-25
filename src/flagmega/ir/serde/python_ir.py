@@ -564,8 +564,8 @@ def _type_count_fragment(value: object) -> tuple[tuple[IRType, int], ...]:
         for item in value:
             merge(_type_count_fragment(item))
     elif is_dataclass(value) and not isinstance(value, type):
-        for field in fields(value):
-            merge(_type_count_fragment(getattr(value, field.name)))
+        for dc_field in fields(value):
+            merge(_type_count_fragment(getattr(value, dc_field.name)))
     result = tuple(counts.values())
     if cacheable:
         def discard(

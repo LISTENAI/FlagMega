@@ -6,11 +6,19 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir.core.model import tensor_type
 from flagmega.ir.types import DType, VectorType
 
-BLOCK_BYTES = {"IQ4_NL": 18, "IQ4_XS": 136, "Q4_0": 18, "Q4_K": 144, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34}
+# Encoding -> (bytes, logical elements) of one GGML quantization block.
+BLOCK_BYTES = {
+    "IQ4_NL": 18, "IQ4_XS": 136, "Q4_0": 18, "Q4_0X8": 144, "Q4_1": 20, "Q4_K": 144,
+    "Q5_0": 22, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34,
+}
+BLOCK_ELEMENTS = {
+    "IQ4_NL": 32, "IQ4_XS": 256, "Q4_0": 32, "Q4_0X8": 256, "Q4_1": 32, "Q4_K": 256,
+    "Q5_0": 32, "Q5_K": 256, "Q6_K": 256, "Q8_0": 32,
+}
 
 
 def block_elements(encoding):
-    return 32 if encoding in {"IQ4_NL", "Q4_0", "Q8_0"} else 256
+    return BLOCK_ELEMENTS[encoding]
 
 
 def matrix_width(weight, encoding):
@@ -97,6 +105,21 @@ def decode_native_rows(weight, encoding, *, logical_k=None, return_group_minima=
     d = blocks[..., :2].contiguous().view(torch.float16).float()
     if encoding == "Q8_0":
         return (d * blocks[..., 2:].view(torch.int8).float()).reshape(weight.shape[0], k)
+    if encoding == "Q5_0":
+        qh = (blocks[..., 2].long() | (blocks[..., 3].long() << 8)
+              | (blocks[..., 4].long() << 16) | (blocks[..., 5].long() << 24))
+        qs = blocks[..., 6:22].long()
+        j = torch.arange(16, device=weight.device)
+        lo = (qs & 15) | (((qh[..., None] >> j) & 1) << 4)
+        hi = (qs >> 4) | (((qh[..., None] >> (j + 16)) & 1) << 4)
+        codes = torch.cat((lo, hi), dim=-1) - 16
+        return (d * codes.float()).reshape(weight.shape[0], k)
+    if encoding == "Q4_0X8":
+        scales = blocks[..., :16].contiguous().view(torch.float16).float()
+        group = torch.arange(8, device=weight.device)
+        packed = blocks[..., 16:].long().reshape(*blocks.shape[:2], 4, 32)[..., group // 2, :]
+        codes = (packed >> (4 * (group % 2))[:, None]) & 15
+        return (scales[..., None] * (codes.float() - 8)).reshape(weight.shape[0], k)
     if encoding in ("IQ4_NL", "IQ4_XS"):
         values = torch.tensor([-127, -104, -83, -65, -49, -35, -22, -10,
                                1, 13, 25, 38, 53, 69, 89, 113], device=weight.device, dtype=torch.float32)
@@ -106,6 +129,18 @@ def decode_native_rows(weight, encoding, *, logical_k=None, return_group_minima=
         codes = torch.cat((packed & 15, packed >> 4), dim=-1)
         decoded = codes.float() - 8 if encoding == "Q4_0" else values[codes]
         return (d * decoded).reshape(weight.shape[0], k)
+    if encoding == "Q4_1":
+        minimum = blocks[..., 2:4].contiguous().view(torch.float16).float()
+        packed = blocks[..., 4:].long()
+        codes = torch.cat((packed & 15, packed >> 4), dim=-1)
+        return (d * codes.float() + minimum).reshape(weight.shape[0], k)
+    if encoding == "Q5_0":
+        # d (2) | qh[4] (top bit of every 32-wide group) | qs[16] nibbles.
+        packed = blocks[..., 6:].long()
+        codes = torch.cat((packed & 15, packed >> 4), dim=-1)
+        feature = torch.arange(32, device=weight.device)
+        high = (blocks[..., 2 + feature // 8].long() >> feature % 8) & 1
+        return (d * ((codes | (high << 4)).float() - 16)).reshape(weight.shape[0], k)
     group = torch.arange(8, device=weight.device)
     if encoding == "IQ4_XS":
         low = (blocks[..., 4:8].long()[..., group // 2] >> (4 * (group % 2))) & 15
@@ -131,6 +166,63 @@ def decode_native_rows(weight, encoding, *, logical_k=None, return_group_minima=
         if return_group_minima:
             return decoded.reshape(weight.shape[0], k), group_minima.reshape(weight.shape[0], k // 32)
     return decoded.reshape(weight.shape[0], k)
+
+
+def decode_native_rows_fp16_hmx(weight, encoding, *, logical_k=None):
+    """The FP16 weights of the fp16_hmx form (Hexagon HMX prefill), as FP32.
+
+    Q8_0, IQ4_XS: the FP32 decode rounded to FP16. Q4_K, Q5_K: per 32-column
+    sub-block the scale S = fp16(d * sc) and offset B = fp16(dmin * m) first,
+    weight fp16(fp16(code * S) - B). Q6_K: per 16 columns S = fp16(d * sc),
+    weight fp16((code - 32) * S). Each rounding is one IEEE round-to-nearest-even
+    of the exact value (kquant_hvx.h computes them in FP16 arithmetic).
+    """
+    if encoding not in ("Q4_K", "Q5_K", "Q6_K"):
+        return decode_native_rows(weight, encoding, logical_k=logical_k).half().float()
+    import numpy as np
+
+    from flagmega.errors import EvaluationError
+    from flagmega.ir.formats.block_scaled import _torch
+    torch = _torch()
+    block_bytes = BLOCK_BYTES[encoding]
+    if weight.dtype != torch.uint8 or weight.ndim != 2 or weight.shape[1] % block_bytes:
+        raise EvaluationError("Native GGUF decoding requires supported encoding and complete UINT8 rows.")
+    k = weight.shape[1] // block_bytes * 256
+    if logical_k is not None and k != logical_k:
+        raise EvaluationError(f"Native GGUF logical K mismatch: activation {logical_k}, weight {k}.")
+    blocks = weight.contiguous().reshape(weight.shape[0], -1, block_bytes)
+    group = torch.arange(8, device=weight.device)
+    def half(x):
+        return x.cpu().numpy().astype(np.float64).astype(np.float16)
+    if encoding == "Q6_K":
+        d = blocks[..., 208:210].contiguous().view(torch.float16).float()
+        scales = blocks[..., 192:208].contiguous().view(torch.int8).float()
+        low_bytes = blocks[..., :128].long().reshape(*blocks.shape[:2], 2, 64)
+        high_bytes = blocks[..., 128:192].long().reshape(*blocks.shape[:2], 2, 32)
+        part, nibble, column = group // 4, (group // 2) % 2, (group % 2) * 32
+        index = column[:, None] + torch.arange(32, device=weight.device)
+        low = (low_bytes[..., part, :].gather(-1, index.expand(*blocks.shape[:2], 8, 32)) >> (4 * nibble)[:, None]) & 15
+        high = (high_bytes[..., part, :] >> (2 * (group % 4))[:, None]) & 3
+        codes = ((low | (high << 4)) - 32).reshape(*blocks.shape[:2], 16, 16)
+        s = half(d * scales)[..., None].astype(np.float64)  # FP32 d * sc is exact
+        decoded = (codes.cpu().numpy().astype(np.float64) * s).astype(np.float16)
+    else:
+        d = blocks[..., :2].contiguous().view(torch.float16).float()
+        dmin = blocks[..., 2:4].contiguous().view(torch.float16).float()
+        sc = blocks[..., 4:16].long()
+        a, b, c = (sc[..., offset + group % 4] for offset in (0, 4, 8))
+        scale = torch.where(group < 4, a & 63, (c & 15) | ((a >> 2) & 48))
+        minimum = torch.where(group < 4, b & 63, (c >> 4) | ((b >> 2) & 48))
+        start = 48 if encoding == "Q5_K" else 16
+        packed = blocks[..., start:].long().reshape(*blocks.shape[:2], 4, 32)[..., group // 2, :]
+        codes = (packed >> (4 * (group % 2))[:, None]) & 15
+        if encoding == "Q5_K":
+            codes = codes | (((blocks[..., 16:48].long()[..., None, :] >> group[:, None]) & 1) << 4)
+        s = half(d * scale.float())[..., None].astype(np.float64)
+        o = half(dmin * minimum.float())[..., None].astype(np.float64)
+        product = (codes.cpu().numpy().astype(np.float64) * s).astype(np.float16).astype(np.float64)
+        decoded = (product - o).astype(np.float16)
+    return torch.from_numpy(decoded.astype(np.float32)).to(weight.device).reshape(weight.shape[0], k)
 
 
 def native_linear(value, weight, encoding, *, output_dtype=None):

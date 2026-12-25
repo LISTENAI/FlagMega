@@ -11,10 +11,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from flagmega.contracts.tir_backend import default_tir_backend
-from flagmega.errors import IRVerificationError
-from flagmega.ir import IRModule
-from flagmega.passes.distributed.cost.reshard_cost import DistributedReshardCostModel
-from flagmega.targets.core.selection import CapabilitySelectionPolicy
+from flagmega.targets.core.geometry import FttGeometryMachine
 from flagmega.targets.core.topology import (
     H800_SXM_132SM,
     RTX_4090_128SM,
@@ -26,22 +23,16 @@ from flagmega.targets.core.topology import (
 )
 from flagmega.targets.ftt.options import FttTargetOptions
 from flagmega.targets.nvidia.capability import Sm89Capability, Sm90Capability
-from flagmega.targets.nvidia.launch import sm90_launch_parameters
-from flagmega.targets.nvidia.memory import sm90_bufferization_options
-from flagmega.targets.nvidia.package import sm90_codegen_package_plan
 from flagmega.targets.nvidia.shared_layout import verify_shared_workspaces
-from flagmega.targets.nvidia.verifier import verify_sm90_module
-from flagmega.targets.nvidia.workspaces import attach_workspace_requirements
 
 
-class NvidiaSm90Machine:
+class NvidiaSm90Machine(FttGeometryMachine):
     """Physical services for an SM90 device, independent of FTT graph rules."""
 
     name = "nvidia-sm90"
     policy_version = "nvidia-sm90-machine/v4"
     codegen_platform = "nvidia"
     codegen_architecture = "sm90"
-    forms_interleaved_projection = True
 
     def __init__(
         self,
@@ -73,9 +64,6 @@ class NvidiaSm90Machine:
             hopper_decode=self.codegen_architecture == "sm90"
         )
 
-    def bufferization_options(self):
-        return sm90_bufferization_options(self.capability)
-
     def memory_synchronization_protocol(self, module):
         from collections.abc import Mapping
 
@@ -94,90 +82,8 @@ class NvidiaSm90Machine:
             2 if cooperative else 1,
         )
 
-    def distributed_reshard_cost_model(self):
-        operation_cost = self.distributed_operation_cost_model()
-        return DistributedReshardCostModel(
-            grid_synchronization_cost=operation_cost.grid_synchronization_cycles,
-            operation_cost_model=operation_cost,
-        )
-
     def distributed_operation_cost_model(self):
         return cost_model_from_topology(self.topology)
-
-    def selection_policy(self, options: FttTargetOptions):
-        del options
-        return CapabilitySelectionPolicy()
-
-    def annotate_workspaces(self, node, candidates, module, *, mesh_hierarchy):
-        return attach_workspace_requirements(
-            node,
-            candidates,
-            module,
-            mesh_hierarchy=mesh_hierarchy,
-            topology=getattr(self, "topology", None),
-        )
-
-    def plan_launch(self, module, kernel_nodes) -> dict[str, object]:
-        return sm90_launch_parameters(module, kernel_nodes)
-
-    def plan_codegen_package(
-        self,
-        module,
-        kernel_nodes,
-        options: FttTargetOptions,
-    ) -> dict[str, object]:
-        return sm90_codegen_package_plan(
-            module,
-            kernel_nodes,
-            self.capability,
-            options,
-        )
-
-    def verify(
-        self,
-        module: IRModule,
-        *,
-        target_name: str,
-        target_backend: str,
-        policy_version: str,
-        target_options: FttTargetOptions,
-        implementation_model,
-    ) -> None:
-        if module.stage in {
-            "selected_tir",
-            "canonicalized_tir",
-            "microkernel_candidates",
-            "selected_microkernels",
-            "packaged_tir",
-            "memory_placed_tir",
-            "allocated_tir",
-            "scheduled_tir",
-            "synchronized_tir",
-            "bufferized_tir",
-        }:
-            expected = {
-                "target_backend": target_backend,
-                "target_machine": self.name,
-                "target_machine_policy": self.policy_version,
-            }
-            mismatches = {
-                name: (value, module.metadata.get(name))
-                for name, value in expected.items()
-                if module.metadata.get(name) != value
-            }
-            if mismatches:
-                raise IRVerificationError(
-                    f"SM90 backend/machine identity differs from the active target: {mismatches}.",
-                    stage=module.stage,
-                )
-        verify_sm90_module(
-            module,
-            self.capability,
-            target_name=target_name,
-            policy_version=policy_version,
-            target_options=target_options,
-            implementation_model=implementation_model,
-        )
 
 
 class NvidiaSm89Machine(NvidiaSm90Machine):

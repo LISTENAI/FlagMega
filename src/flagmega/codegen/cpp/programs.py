@@ -20,6 +20,14 @@ from flagmega.abi.package.runtime_binding import runtime_dimension_arguments
 from flagmega.errors import CodegenError
 from flagmega.ir.types.dim_expr import Dimension, dim
 
+# Launched as ordinary grids whose CTAs each own one independent linear tile.
+_INDEPENDENT_TASK_FAMILIES = frozenset({"ple_grouped_gate", "ple_gated_norm", "ple_short_conv"})
+_TASK_LOOP_FAMILIES = frozenset({
+    "elementwise", "reduce_sum", "staged_routing", "norm_stats", "norm_apply", "rope",
+    "slice", "pad", "concat", "broadcast_to",
+})
+_READONLY_TABLES = ("kernels", "runtime_binding", "function_schedule")
+
 
 def _events(values):
     for value in values:
@@ -65,14 +73,15 @@ def describe_cpp_programs(module, descriptor, describe_entry):
 
     from .renderer import _argument_types
     buffer_plan = verify_buffer_plan(module)
-    if descriptor['platform'] != 'nvidia':
-        raise CodegenError('Native serial programs currently require NVIDIA.')
+    if descriptor['platform'] not in ('nvidia', 'amd'):
+        raise CodegenError('Native serial programs require NVIDIA or AMD.')
     if any('stream_index' in launch or 'depends_on' in launch for launch in descriptor['kernels']):
         raise CodegenError('Native serial programs do not implement multistream DAG control.')
     root_types = _argument_types(descriptor, module)
     definitions = {p['symbol']: p for p in descriptor['programs'] if not p.get('entry_alias')}
     launches = descriptor['kernels']
     contexts, entries, symbols, invocations = [], [], {}, []
+    runtime_bindings = {}
     for ordinal, launch in enumerate(launches):
         if launch.get('maxnreg') is not None:
             raise CodegenError('Native v3 does not implement per-entry register caps.')
@@ -107,6 +116,7 @@ def describe_cpp_programs(module, descriptor, describe_entry):
                 buffer_plan,
                 bindings,
                 contexts,
+                runtime_bindings,
             )
         entry_id = symbols[symbol]
         context = contexts[entry_id]
@@ -127,11 +137,16 @@ def describe_cpp_programs(module, descriptor, describe_entry):
                                                      if key != 'counter_epoch_plan'})
     manifest = dict(schema=PROGRAM_SCHEMA, entries=entries, invocations=invocations,
                     program_execution=descriptor.get('program_execution'), semantic_hash=execution_module.semantic_hash)
-    manifest['plan_sha256'] = identity(manifest)
     package = {**descriptor, 'schema': 'flagmega.cpp-package-descriptor/v1', 'launch_abi_version': 3,
         'launch_admission': 'cuda-program-resources/v3', 'cpp_programs': manifest,
         'native_program_contexts': contexts, 'block_threads': contexts[0]['block_threads'],
         'argument_types': root_types, 'kernel_templates': (), 'entry_template': '', 'launch_scratch': None}
+    if descriptor.get('platform') == 'amd':
+        from flagmega.codegen.cpp.platforms.amd import configure_amd_package
+        amd_package_plan = configure_amd_package(package)
+        if amd_package_plan:
+            manifest['amd_package_plan'] = amd_package_plan
+    manifest['plan_sha256'] = identity(manifest)
     if 'counter_epoch_plan' in module.metadata:
         package = configure_counter_epoch_descriptor(package, module.metadata['counter_epoch_plan'])
     return package
@@ -152,14 +167,19 @@ def _project_native_program_entry(
     buffer_plan,
     bindings,
     contexts,
+    runtime_bindings,
 ):
     entry_id = len(entries)
     symbols[symbol] = entry_id
     dynamic = launch.get("execution_mesh", {}).get("kind") == "dynamic"
     sync = bool(launch["requires_grid_wide_sync"])
     kind = launch.get("program_kind", "persistent" if sync else "ordinary")
+    independent = kind == "ordinary" and program.get("render_calls") and all(
+        c.get("cpp_task_mapping") == "independent-cta" for c in program["render_calls"]
+    )
     ordinary = not sync and (
         dynamic
+        or independent
         or not program.get("mesh_context", {}).get("distributed_entry", descriptor.get("distributed_entry"))
     )
     _check_controls(program, ordinary)
@@ -175,29 +195,34 @@ def _project_native_program_entry(
             )
         if tuple(launch["grid"]) != typed.grid_upper_bound:
             raise CodegenError("Native entry grid disagrees with its task recipe.")
-    context = deepcopy(
-        {
-            **descriptor,
-            **program,
-            **program.get("mesh_context", {}),
-            "grid": launch["grid"],
-            "programs": [],
-            "signature_arguments": names,
-            "native_argument_types": native_types,
-            "cpp_program_entry": True,
-        }
-    )
+    merged = {
+        **descriptor,
+        **program,
+        **program.get("mesh_context", {}),
+        "grid": launch["grid"],
+        "programs": [],
+        "signature_arguments": names,
+        "native_argument_types": native_types,
+        "cpp_program_entry": True,
+    }
+    shared = {key: merged.pop(key) for key in _READONLY_TABLES
+              if key in merged and merged[key] is descriptor.get(key)}
+    context = deepcopy(merged)
+    context.update(shared)
     # Only reachable families contribute templates or shared resources.
     used = {(c["family"], c["variant"]) for c in context["render_calls"]}
     context["kernel_template_specs"] = [
         s for s in descriptor["kernel_template_specs"] if (s["kernel"], s["variant"]) in used
     ]
     # Addressing remains distributed; barrier ABI is a separate fact.
-    if dynamic and any(c['family'] != 'elementwise' and c.get('cpp_task_mapping') != 'independent-cta'
-                       for c in context['render_calls']):
+    if dynamic and any(
+        c["family"] not in _TASK_LOOP_FAMILIES and c["family"] not in _INDEPENDENT_TASK_FAMILIES
+        and c.get("cpp_task_mapping") != "independent-cta"
+        for c in context["render_calls"]
+    ):
         raise CodegenError('Native dynamic family must declare an independent CTA task mapping.')
     context['native_task_recipe'] = recipe
-    context['cpp_task_loop'] = dynamic and all(c['family'] == 'elementwise' for c in context['render_calls'])
+    context['cpp_task_loop'] = dynamic and all(c['family'] in _TASK_LOOP_FAMILIES for c in context['render_calls'])
     context['requires_grid_wide_sync'] = sync
     context['barrier_abi'] = not ordinary
     context = describe_entry(module, context)
@@ -206,7 +231,9 @@ def _project_native_program_entry(
     if ordinary:
         context.update(launch_scratch=None, grid_barrier_counter_slots=0, grid_barrier_group_bases={},
                        grid_barrier_axis_groups=[])
-    bounds = _native_pointer_bounds(program, module, buffer_plan, names, bindings, describe_function_runtime_binding)
+    bounds = _native_pointer_bounds(
+        program, module, buffer_plan, names, bindings, describe_function_runtime_binding, runtime_bindings
+    )
     signature = []
     root_runtime = descriptor["runtime_binding"]
     root_dimensions = {name: sym for sym, name in runtime_dimension_arguments(root_runtime).items()}
@@ -260,6 +287,8 @@ def _project_native_program_entry(
         definition_sha256=identity(program),
         calls=launch["calls"],
     )
+    if context.get("amd_plan") is not None:
+        entry["amd_plan"] = context["amd_plan"]
     if runtime_dimension_arguments(descriptor["runtime_binding"]):
         _project_runtime_dimensions(context, entry, signature, launch)
     context["native_signature"] = signature
@@ -267,11 +296,16 @@ def _project_native_program_entry(
     contexts.append(context)
 
 
-def _native_pointer_bounds(program, module, buffer_plan, names, bindings, describe_function_runtime_binding):
+def _native_pointer_bounds(
+    program, module, buffer_plan, names, bindings, describe_function_runtime_binding, runtime_bindings,
+):
     owner = program.get('owning_function')
     bounds = {}
     if owner is not None or not program.get('scoped_entry_arguments'):
-        runtime = describe_function_runtime_binding(module, function_name=owner or module.entry)
+        function = owner or module.entry
+        if function not in runtime_bindings:
+            runtime_bindings[function] = describe_function_runtime_binding(module, function_name=function)
+        runtime = runtime_bindings[function]
         external = {edge["name"]: edge for edge in runtime.get("external_dim_bindings", ())}
         for arg in runtime["arguments"]:
             buffer = buffer_plan.buffer_map[arg["buffer"]]
@@ -321,11 +355,18 @@ def _project_runtime_dimensions(context, entry, signature, launch):
 
 
 def _render_device_programs(descriptor):
+    from flagmega.codegen.cpp.platforms.amd import share_kernel_bodies
+
     from .renderer import CppTemplateRegistry
     registry = CppTemplateRegistry()
     includes, parts = [], []
     for context in descriptor['native_program_contexts']:
+        kernels = []
         parts.append('namespace flagmega_entry_'+str(context['entry_id'])+' {')
+        if context.get('cpp_prefetch_code'):
+            parts.append(
+                'static __device__ __attribute__((noinline, used)) void ftt_code_begin() { __asm__ __volatile__(""); }'
+            )
         for template in context['kernel_templates']:
             source = registry.render(template, context)
             lines = []
@@ -335,7 +376,11 @@ def _render_device_programs(descriptor):
                         includes.append(line)
                 else:
                     lines.append(line)
-            parts.append('\n'.join(lines))
+            kernels.append('\n'.join(lines))
+        body = '\n'.join(kernels)
+        amd = descriptor['platform'] == 'amd'
+        body += '\n' if amd else ''
+        parts.append(share_kernel_bodies(body) if amd and context.get('launch_scratch') is not None else body)
         parts.append(registry.render('entrypoints/call_graph.cpp.jinja', context))
         parts.append('}')
     return includes, parts
@@ -384,6 +429,9 @@ def render_program_package(descriptor, renderer_version):
         )
     if runtime_dimension_arguments(descriptor["runtime_binding"]):
         result.extend(["#include <algorithm>", "#include <cstdlib>"])
+    if descriptor.get("platform") == "amd":
+        from flagmega.codegen.cpp.platforms.amd import LDS_ARENA_DECLARATION
+        result.append(LDS_ARENA_DECLARATION)
     result += includes + parts
     result.append(registry.render('entrypoints/program_launch.cpp.jinja', context))
     return '\n'.join(result)+'\n'

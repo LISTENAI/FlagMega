@@ -92,7 +92,6 @@ class CompilerHost:
     def create_session(self, options: CompileOptions, module: IRModule | None = None) -> CompileSession:
         if options.effective_dump_flags and options.work_dir is None:
             raise StageError("Dump flags require CompileOptions.work_dir (CLI: --work-dir).")
-        backend = self.codegen_backends.resolve_optional(options.codegen_backend)
         topology = options.topology
         if topology is not None and topology != "auto":
             try:
@@ -109,9 +108,15 @@ class CompilerHost:
             bufferize_opt_level=options.bufferize_opt_level, heterogeneous_protocol=options.heterogeneous_protocol,
             codegen_backend=options.codegen_backend, catalog_provider=self.catalog_provider,
             module_profile=None if module is None else ModuleProfile.from_module(module),
+            execution_policy=options.execution_policy, worker_count=options.worker_count,
+            weight_quantization=options.weight_quantization,
+        )
+        target = registration.factory(context)
+        backend = self.codegen_backends.resolve_optional(
+            options.codegen_backend or getattr(target, "codegen_backend", None)
         )
         return CompileSession(
-            self, options, registration.factory(context),
+            self, options, target,
             backend, DiagnosticSession(options.work_dir, dump_flags=options.effective_dump_flags),
         )
 
@@ -134,12 +139,30 @@ def _build_registered_target(context: TargetBuildContext) -> Target:
         raise StageError(f"Target {base.name!r} does not support explicit placements.")
     if context.heterogeneous_protocol is not None:
         raise StageError(f"Target {base.name!r} has no heterogeneous planning contract.")
+    if context.execution_policy is not None or context.worker_count is not None:
+        configure = getattr(base, "with_execution_policy", None)
+        if configure is None:
+            raise StageError(f"Target {base.name!r} does not support explicit execution policies.")
+        base = configure(context.execution_policy or base.default_execution_policy,
+                         worker_count=context.worker_count)
+    if context.weight_quantization is not None:
+        configure = getattr(base, "with_weight_quantization", None)
+        if configure is None:
+            raise StageError(f"Target {base.name!r} does not support weight quantization.")
+        base = configure(context.weight_quantization)
 
     options = None
     if context.placement is not None:
         options = replace(base.options, placements=(context.placement,))
     parameters = dict(options=options, codegen_backend=context.codegen_backend,
                       bufferize_opt_level=context.bufferize_opt_level)
+    # Carry the execution policy resolved above through the rebuild: a PyFtt
+    # target without for_profile (CPU) would otherwise reset to its default.
+    if hasattr(base, "execution_policy"):
+        parameters["execution_policy"] = base.execution_policy
+        parameters["worker_count"] = base.worker_count
+    if hasattr(base, "weight_quantization"):
+        parameters["weight_quantization"] = base.weight_quantization
     if topology is not None:
         parameters["topology"] = topology
     if hasattr(base, "for_profile"):

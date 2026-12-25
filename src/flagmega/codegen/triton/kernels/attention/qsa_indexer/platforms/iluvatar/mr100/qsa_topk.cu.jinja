@@ -1,0 +1,401 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+// FlagMega Decode #95_qsa_0 (qsa_topk) C++ / CoreX ivcore11 (wave64) Operator Template
+// Target: MR-V100 (CoreX 5.0.0 ivcore11, wave64)
+// Build:
+//   clang++ -x ivcore --cuda-gpu-arch=ivcore11 -O3 -ffp-contract=off -shared -fPIC qsa_topk.cu -o libq4_idx.so
+//
+// Jinja Renderer Parameters (defaults match verified MR-V100 production decode):
+//   num_rank_keys     (int, default=2048)   : number of rank keys sorted in-place
+//   top_groups        (int, default=512)    : number of top-ranked groups emitted
+//   num_out           (int, default=2051)   : number of output int32 token indices
+//   threads           (int, default=256)    : CTA thread count (4 wave64s)
+//   topk_offset_bytes (int, default=722432) : byte offset of output indices in local QSA workspace (180608 * 4)
+//
+// C ABI:
+//   extern "C" int q4_idx(
+//       const void *sequence_lengths, // device int64_t* (raw pos before +1)
+//       void *rank_keys,              // device int64_t[num_rank_keys] (in-place top_groups written when long)
+//       void *workspace,              // device uint8_t* at local QSA workspace beginning
+//       void *stream                  // cudaStream_t (nullable = default stream)
+//   );
+
+#include <cuda_runtime.h>
+#include <stddef.h>
+#include <stdint.h>
+
+namespace q4_idx_impl {
+
+// Decode artifact max context 5120, four tokens per stored key.
+constexpr int kStoredKeys = 5120 / 4;
+constexpr int kNumRankKeys = {{ num_rank_keys | default(2048) }};
+constexpr int kTopGroups = {{ top_groups | default(512) }};
+constexpr int kNumOut = {{ num_out | default(2051) }};
+constexpr int kNumTail = kNumOut - kTopGroups * 4;
+constexpr int64_t kTopkOffsetBytes = {{ topk_offset_bytes | default(722432) }}LL;
+constexpr int kThreads = {{ threads | default(256) }};
+
+static_assert(kThreads == 256, "qsa_topk requires 256 threads (4 wave64s)");
+static_assert(kNumRankKeys == 2048, "qsa_topk requires 2048 rank keys (256 threads x 8 elems)");
+static_assert(kTopGroups == 512, "qsa_topk requires 512 top groups (1 wave64 x 8 elems)");
+static_assert(
+    kNumTail >= 0 && kNumTail <= kThreads,
+    "qsa_topk requires top_groups * 4 <= num_out <= top_groups * 4 + threads"
+);
+
+// CoreX ivcore11 shfl mask is 32-bit 0xffffffffu while hardware warpSize is 64 (wave64)
+constexpr unsigned int kShflMask = 0xffffffffu;
+
+__device__ __forceinline__ int64_t shfl_xor_i64(int64_t v, int lane_mask) {
+    const uint64_t u = static_cast<uint64_t>(v);
+    unsigned int lo = static_cast<unsigned int>(u);
+    unsigned int hi = static_cast<unsigned int>(u >> 32);
+    lo = __shfl_xor_sync(kShflMask, lo, lane_mask);
+    hi = __shfl_xor_sync(kShflMask, hi, lane_mask);
+    return static_cast<int64_t>(
+        (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo)
+    );
+}
+
+__device__ __forceinline__ void cas_i64(int64_t &a, int64_t &b, bool asc) {
+    const int64_t lo = (a < b) ? a : b;
+    const int64_t hi = (a < b) ? b : a;
+    a = asc ? lo : hi;
+    b = asc ? hi : lo;
+}
+
+// Optimal 19-CAS Batcher odd-even mergesort for 8 signed int64 elements in registers
+__device__ __forceinline__ void sort8_reg(int64_t r[8], bool asc) {
+    // n = 2
+    cas_i64(r[0], r[1], asc);
+    cas_i64(r[2], r[3], asc);
+    cas_i64(r[4], r[5], asc);
+    cas_i64(r[6], r[7], asc);
+    // n = 4 odd-even merge
+    cas_i64(r[0], r[2], asc);
+    cas_i64(r[1], r[3], asc);
+    cas_i64(r[4], r[6], asc);
+    cas_i64(r[5], r[7], asc);
+    cas_i64(r[1], r[2], asc);
+    cas_i64(r[5], r[6], asc);
+    // n = 8 odd-even merge
+    cas_i64(r[0], r[4], asc);
+    cas_i64(r[2], r[6], asc);
+    cas_i64(r[1], r[5], asc);
+    cas_i64(r[3], r[7], asc);
+    cas_i64(r[2], r[4], asc);
+    cas_i64(r[3], r[5], asc);
+    cas_i64(r[1], r[2], asc);
+    cas_i64(r[3], r[4], asc);
+    cas_i64(r[5], r[6], asc);
+}
+
+// In-register bitonic merge for 8 signed int64 elements
+__device__ __forceinline__ void bitonic_merge8_reg(int64_t r[8], bool asc) {
+    cas_i64(r[0], r[4], asc);
+    cas_i64(r[1], r[5], asc);
+    cas_i64(r[2], r[6], asc);
+    cas_i64(r[3], r[7], asc);
+
+    cas_i64(r[0], r[2], asc);
+    cas_i64(r[1], r[3], asc);
+    cas_i64(r[4], r[6], asc);
+    cas_i64(r[5], r[7], asc);
+
+    cas_i64(r[0], r[1], asc);
+    cas_i64(r[2], r[3], asc);
+    cas_i64(r[4], r[5], asc);
+    cas_i64(r[6], r[7], asc);
+}
+
+// Wave64 cross-lane bitonic compare-exchange across 8 register elements per lane
+template <int kLaneMask>
+__device__ __forceinline__ void shfl_cas8(int64_t r[8], bool dir_asc, int lane) {
+    const bool take_min = (dir_asc != ((lane & kLaneMask) != 0));
+    int64_t p[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        p[m] = shfl_xor_i64(r[m], kLaneMask);
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const int64_t a = r[m];
+        const int64_t b = p[m];
+        r[m] = take_min ? ((a < b) ? a : b) : ((a > b) ? a : b);
+    }
+}
+
+// Bitonic merge of a 512-element bitonic sequence distributed across 1 wave64 (8 elems/lane)
+__device__ __forceinline__ void bitonic_merge512_wave(int64_t r[8], bool asc, int lane) {
+    shfl_cas8<32>(r, asc, lane);
+    shfl_cas8<16>(r, asc, lane);
+    shfl_cas8<8>(r, asc, lane);
+    shfl_cas8<4>(r, asc, lane);
+    shfl_cas8<2>(r, asc, lane);
+    shfl_cas8<1>(r, asc, lane);
+    bitonic_merge8_reg(r, asc);
+}
+
+// Full 512-element bitonic sort within a single wave64 (zero smem, zero barriers)
+__device__ __forceinline__ void sort512_wave(int64_t r[8], bool final_asc, int lane) {
+    // k = 8 (1 lane/block)
+    sort8_reg(r, (lane & 1) == 0);
+
+    // k = 16 (2 lanes/block)
+    {
+        const bool dir = (lane & 2) == 0;
+        shfl_cas8<1>(r, dir, lane);
+        bitonic_merge8_reg(r, dir);
+    }
+    // k = 32 (4 lanes/block)
+    {
+        const bool dir = (lane & 4) == 0;
+        shfl_cas8<2>(r, dir, lane);
+        shfl_cas8<1>(r, dir, lane);
+        bitonic_merge8_reg(r, dir);
+    }
+    // k = 64 (8 lanes/block)
+    {
+        const bool dir = (lane & 8) == 0;
+        shfl_cas8<4>(r, dir, lane);
+        shfl_cas8<2>(r, dir, lane);
+        shfl_cas8<1>(r, dir, lane);
+        bitonic_merge8_reg(r, dir);
+    }
+    // k = 128 (16 lanes/block)
+    {
+        const bool dir = (lane & 16) == 0;
+        shfl_cas8<8>(r, dir, lane);
+        shfl_cas8<4>(r, dir, lane);
+        shfl_cas8<2>(r, dir, lane);
+        shfl_cas8<1>(r, dir, lane);
+        bitonic_merge8_reg(r, dir);
+    }
+    // k = 256 (32 lanes/block)
+    {
+        const bool dir = (lane & 32) == 0;
+        shfl_cas8<16>(r, dir, lane);
+        shfl_cas8<8>(r, dir, lane);
+        shfl_cas8<4>(r, dir, lane);
+        shfl_cas8<2>(r, dir, lane);
+        shfl_cas8<1>(r, dir, lane);
+        bitonic_merge8_reg(r, dir);
+    }
+    // k = 512 (64 lanes -> final_asc)
+    bitonic_merge512_wave(r, final_asc, lane);
+}
+
+__device__ __forceinline__ void store4_i32(
+    int32_t *__restrict__ base_ptr, int idx4, int4 v, bool aligned16
+) {
+    if (aligned16) {
+        reinterpret_cast<int4 *>(base_ptr)[idx4] = v;
+    } else {
+        int32_t *p = base_ptr + (idx4 << 2);
+        p[0] = v.x;
+        p[1] = v.y;
+        p[2] = v.z;
+        p[3] = v.w;
+    }
+}
+
+__device__ __forceinline__ void emit_group(
+    int idx,
+    const uint32_t *__restrict__ smem_lo,
+    const uint32_t *__restrict__ smem_hi,
+    int64_t *__restrict__ rank_keys,
+    int32_t *__restrict__ result,
+    bool result_aligned16
+) {
+    const int lane_src = idx >> 3;
+    const int m_src = idx & 7;
+    const int sidx = (lane_src << 3) | ((m_src + (lane_src >> 2)) & 7);
+    const uint32_t lo = smem_lo[sidx];
+    const uint32_t hi = smem_hi[sidx];
+
+    rank_keys[idx] = static_cast<int64_t>(
+        (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo)
+    );
+
+    const uint32_t base = (static_cast<uint32_t>(kNumRankKeys) - lo) << 2;
+    int4 out4;
+    out4.x = static_cast<int32_t>(base + 0u);
+    out4.y = static_cast<int32_t>(base + 1u);
+    out4.z = static_cast<int32_t>(base + 2u);
+    out4.w = static_cast<int32_t>(base + 3u);
+    store4_i32(result, idx, out4, result_aligned16);
+}
+
+// Single-CTA exact signed int64 top-512 bitonic sort + index emit / short fallback
+__global__ __launch_bounds__(kThreads) void q4_idx_kernel(
+    const int64_t *__restrict__ sequence_lengths,
+    int64_t *__restrict__ rank_keys,
+    uint8_t *__restrict__ workspace
+) {
+    // Bank-conflict-free inter-wave exchange and swizzled final-emit buffers (12 KiB total)
+    __shared__ int64_t smem_xfer[2][8][64];
+    __shared__ uint32_t smem_lo[kTopGroups];
+    __shared__ uint32_t smem_hi[kTopGroups];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 6; // 0..3
+    const int lane = tid & 63; // 0..63
+
+    // Exact ref_95_qsa_0.py arithmetic:
+    //   length = tl.load(index_state).to(tl.int32) + 1
+    //   n_groups = length // 4  (floor division)
+    const int32_t raw_pos = static_cast<int32_t>(sequence_lengths[0]);
+    const int32_t length = static_cast<int32_t>(static_cast<uint32_t>(raw_pos) + 1u);
+    const int64_t len64 = static_cast<int64_t>(length);
+    const int32_t n_groups =
+        static_cast<int32_t>((len64 >= 0) ? (len64 / 4) : ((len64 - 3) / 4));
+
+    int32_t *__restrict__ result =
+        reinterpret_cast<int32_t *>(workspace + kTopkOffsetBytes);
+    const bool result_aligned16 =
+        (reinterpret_cast<uintptr_t>(result) & 15u) == 0u;
+
+    // Short fallback: n_groups <= kTopGroups -> rank_keys untouched, output[0..kNumOut-1] = i < length ? i : -1
+    if (n_groups <= kTopGroups) {
+        const int base0 = tid << 2;
+        int4 v0;
+        v0.x = (base0 + 0 < length) ? (base0 + 0) : -1;
+        v0.y = (base0 + 1 < length) ? (base0 + 1) : -1;
+        v0.z = (base0 + 2 < length) ? (base0 + 2) : -1;
+        v0.w = (base0 + 3 < length) ? (base0 + 3) : -1;
+        store4_i32(result, tid, v0, result_aligned16);
+
+        const int base1 = (kThreads << 2) + (tid << 2);
+        int4 v1;
+        v1.x = (base1 + 0 < length) ? (base1 + 0) : -1;
+        v1.y = (base1 + 1 < length) ? (base1 + 1) : -1;
+        v1.z = (base1 + 2 < length) ? (base1 + 2) : -1;
+        v1.w = (base1 + 3 < length) ? (base1 + 3) : -1;
+        store4_i32(result, kThreads + tid, v1, result_aligned16);
+
+        if (tid < kNumTail) {
+            const int idx = kTopGroups * 4 + tid;
+            result[idx] = (idx < length) ? idx : -1;
+        }
+        return;
+    }
+
+    // Long path (n_groups > kTopGroups):
+    // Coalesced load of all kNumRankKeys rank keys (padded with signed int64 0 for idx >= n_groups).
+    // Multiset order does not affect descending sort result.
+    int64_t r[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const int idx = m * kThreads + tid;
+        r[m] = (idx < n_groups && idx < kStoredKeys) ? rank_keys[idx] : 0LL;
+    }
+
+    // Phase 1: Each wave64 sorts its 512 elements in registers + wave64 shuffles.
+    // Waves 0, 2 -> DESCENDING; Waves 1, 3 -> ASCENDING.
+    sort512_wave(r, /*final_asc=*/((warp & 1) != 0), lane);
+
+    // Phase 2: Bitonic top-512 halving of (Wave 0 DESC, Wave 1 ASC) -> Wave 0 DESC
+    //          and (Wave 2 DESC, Wave 3 ASC) -> Wave 2 ASC.
+    if (warp == 1) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            smem_xfer[0][m][lane] = r[m];
+        }
+    } else if (warp == 3) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            smem_xfer[1][m][lane] = r[m];
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int64_t other = smem_xfer[0][m][lane];
+            if (other > r[m]) {
+                r[m] = other;
+            }
+        }
+        bitonic_merge512_wave(r, /*asc=*/false, lane);
+    } else if (warp == 2) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int64_t other = smem_xfer[1][m][lane];
+            if (other > r[m]) {
+                r[m] = other;
+            }
+        }
+        bitonic_merge512_wave(r, /*asc=*/true, lane);
+        // Safe to reuse smem_xfer[1]: only Wave 2 reads/writes slot 1 between barriers 1 and 2
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            smem_xfer[1][m][lane] = r[m];
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: Final bitonic top-512 halving of (Wave 0 DESC, Wave 2 ASC) -> Wave 0 DESC
+    if (warp == 0) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int64_t other = smem_xfer[1][m][lane];
+            if (other > r[m]) {
+                r[m] = other;
+            }
+        }
+        bitonic_merge512_wave(r, /*asc=*/false, lane);
+
+        // Bank-conflict-free swizzled store to shared memory for all-CTA coalesced emit
+        const int rot = lane >> 2;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const uint64_t u = static_cast<uint64_t>(r[m]);
+            const int sidx = (lane << 3) | ((m + rot) & 7);
+            smem_lo[sidx] = static_cast<uint32_t>(u);
+            smem_hi[sidx] = static_cast<uint32_t>(u >> 32);
+        }
+    }
+    __syncthreads();
+
+    // Phase 4: All 256 threads write rank_keys[0..511] (coalesced 8B) and result[0..2047] (coalesced 16B)
+    emit_group(tid, smem_lo, smem_hi, rank_keys, result, result_aligned16);
+    emit_group(tid + kThreads, smem_lo, smem_hi, rank_keys, result, result_aligned16);
+
+    if (tid < kNumTail) {
+        const int32_t tail = static_cast<int32_t>(
+            (static_cast<uint32_t>(n_groups) << 2) + static_cast<uint32_t>(tid)
+        );
+        result[kTopGroups * 4 + tid] = (tail < length) ? tail : -1;
+    }
+}
+
+} // namespace q4_idx_impl
+
+extern "C" {
+
+int q4_idx_rank_bytes() { return q4_idx_impl::kStoredKeys * sizeof(int64_t); }
+
+int q4_idx(
+    const void *sequence_lengths,
+    void *rank_keys,
+    void *workspace,
+    void *stream
+) {
+    if (!sequence_lengths || !rank_keys || !workspace) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    dim3 grid(1, 1, 1);
+    dim3 block(static_cast<unsigned int>(q4_idx_impl::kThreads), 1, 1);
+
+    q4_idx_impl::q4_idx_kernel<<<grid, block, 0, cu_stream>>>(
+        static_cast<const int64_t *>(sequence_lengths),
+        static_cast<int64_t *>(rank_keys),
+        static_cast<uint8_t *>(workspace)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+} // extern "C"

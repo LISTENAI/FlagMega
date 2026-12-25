@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_local_scalar_offset
 from flagmega.codegen.triton.renderers.common import (
+    _active_prefix_size,
     _buffer,
     _next_power_of_two,
     _pointer,
@@ -117,7 +118,8 @@ def _cache_update_call(raw) -> dict[str, object]:
         "active": domain["active"],
         "writer_active": "True" if local else _chip_local_unique_writer_active(slots_abi),
         "metadata_writer_active": "True" if local else f"({_chip_local_owner_group(slots_abi, 1)[0]} == 0)",
-        "num_tokens": shape[seq_axis],
+        "num_tokens": (_active_prefix_size(slots_abi, 1) if raw.get("corex_dynamic") and seq_axis == 0
+                       else shape[seq_axis]),
         "token_row": token_row,
         "logical_token": domain["logical_coordinates"][seq_axis],
         "logical_head": domain["logical_coordinates"][head_axis],

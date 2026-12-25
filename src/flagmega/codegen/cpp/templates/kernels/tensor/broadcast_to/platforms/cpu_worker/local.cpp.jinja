@@ -1,0 +1,3 @@
+// flagmega-kernel: broadcast_to/local platform=cpu_worker
+{% set broadcast_worker = true %}
+{% include "kernels/tensor/broadcast_to/local.cpp.jinja" %}

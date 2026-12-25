@@ -25,10 +25,29 @@ from flagmega.runtime.backends.triton.precompiled_cubins import (
 )
 from flagmega.runtime.core.prepared import PreparedKernel, _validate_resources
 from flagmega.runtime.hal.nvidia.direct_cubin import (
+    DirectCudaCompiledKernel,
     DirectCudaDriver,
     _CULaunchAttribute,
     _CULaunchConfig,
 )
+
+
+def test_direct_cubin_handles_belong_to_the_live_driver(monkeypatch):
+    from flagmega.runtime.hal.nvidia import direct_cubin
+
+    # Simulate reuse of a Python address by two successive driver objects.
+    monkeypatch.setattr(direct_cubin, "id", lambda driver: 0, raising=False)
+    binary = b"\x7fELF-driver-cache-fixture"
+    kwargs = {
+        "cubin_bytes": binary, "cubin_sha256": hashlib.sha256(binary).hexdigest(),
+        "metadata": {"name": "cache_fixture"}, "params": (), "pointer_alignments": {},
+    }
+    for _ in range(2):
+        library = _FakeCudaLib()
+        driver = DirectCudaDriver(library)
+        for _ in range(2):
+            assert DirectCudaCompiledKernel(driver=driver, **kwargs).run.function
+        assert len(library.loaded_functions) == 1
 
 
 class _BlockTritonImports:
@@ -228,7 +247,8 @@ def test_cuda_launch_struct_abi_sizes():
     assert ctypes.sizeof(_CULaunchConfig) == 56
 
 
-def test_direct_cubin_loads_validates_and_launches_without_triton(tmp_path):
+@pytest.mark.parametrize("target, threads", [(None, 128), ({"backend": "corex", "arch": 71, "warp_size": 64}, 256)])
+def test_direct_cubin_loads_validates_and_launches_without_triton(tmp_path, target, threads):
     root_hash = "a" * 64
     bucket_hash = "b" * 64
     symbol = "flagmega_main_program_0"
@@ -251,6 +271,8 @@ def test_direct_cubin_loads_validates_and_launches_without_triton(tmp_path):
         "ptxas_spill_store_bytes": 0,
         "ptxas_spill_load_bytes": 0,
     }
+    if target is not None:
+        metadata["target"] = target
     _write_direct_bundle(
         tmp_path,
         root_hash=root_hash,
@@ -316,7 +338,7 @@ def test_direct_cubin_loads_validates_and_launches_without_triton(tmp_path):
             assert len(fake_lib.launches) == 1
             rec = fake_lib.launches[0]
             assert rec["grid"] == (4, 1, 1)
-            assert rec["block"] == (128, 1, 1)
+            assert rec["block"] == (threads, 1, 1)
             assert rec["shared"] == 65536
             assert rec["stream"] == 0x9990
             assert rec["attrs"] == [(6, 1)]  # PDL attribute

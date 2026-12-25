@@ -57,6 +57,7 @@ nav:
           - Serving text: guides/serving.md
           - Benchmarking: guides/benchmarking.md
           - Multi-GPU distributed: guides/distributed.md
+          - Hexagon: guides/hexagon.md
       - Agent Optimization:
           - Agent guide: agents/README.md
           - Prompt library: agents/prompts.md
@@ -82,6 +83,7 @@ nav:
               - Pattern matching and contracts: atlas/subsystems/contracts.md
               - Core IR: atlas/subsystems/ir.md
               - ABI: atlas/subsystems/abi.md
+              - Weight quantization: atlas/subsystems/weight_quantization.md
               - Evaluation and rewrite engines: atlas/subsystems/engines.md
               - Passes and stages: atlas/subsystems/passes.md
               - Artifacts: atlas/subsystems/artifacts.md

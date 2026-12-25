@@ -1,5 +1,5 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
-# flagmega-kernel: ple_grouped_gate/prefill platform=nvidia architecture=sm120
+# flagmega-kernel: ple_grouped_gate/prefill
 {% from "kernels/recurrent/ple_grouped_gate/decode.py.jinja" import grouped_gate with context %}
 {% for call in render_calls if call.family == "ple_grouped_gate" and call.variant == "prefill" %}
 @triton.jit

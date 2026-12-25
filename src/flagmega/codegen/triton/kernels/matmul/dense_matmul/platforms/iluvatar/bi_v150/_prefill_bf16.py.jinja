@@ -1,0 +1,27 @@
+{# Keep the packed K-major weight and 32-row prompt tile used by CoreX. #}
+{% if call.corex_projection_n_tiles is defined %}
+    dense_pid = tl.program_id(0)
+    m0 = (dense_pid // {{ call.corex_projection_n_tiles }}) * 32
+    n0 = (dense_pid % {{ call.corex_projection_n_tiles }}) * 64
+    dense_local_m = (m0 + tl.arange(0, 32))[:, None]
+{% else %}
+    for m0 in tl.range(0, {{ call.active_m }}, 32):
+        dense_local_m = (m0 + tl.arange(0, 32))[:, None]
+        for n0 in tl.range(0, {{ call.local_n_capacity }}, 64):
+{% endif %}
+{% filter indent(0 if call.corex_projection_n_tiles is defined else 8, first=True) %}
+    dense_local_n_offsets = n0 + tl.arange(0, 64)
+    dense_global_n = {{ call.global_n }}
+    valid_n = (dense_local_n_offsets < {{ call.local_n_capacity }}) & ({{ call.result_active | replace("dense_local_m", "0") }})
+    acc = tl.zeros((32, 64), tl.float32)
+    for k0 in tl.range(0, {{ call.local_k_capacity }}, 32):
+        dense_local_k_offsets = k0 + tl.arange(0, 32)
+        dense_global_k = {{ call.global_k }}
+        x = tl.load({{ call.source }} + ({{ call.source_offset }}),
+                    mask=(dense_local_m < {{ call.active_m }}) & ({{ call.source_active }}), other=0.0)
+        w = tl.load({{ call.weight }} + ({{ call.weight_offset }}),
+                    mask=valid_n[:, None], other=0.0)
+        acc = tl.dot(x, tl.trans(w), acc)
+    tl.store({{ call.result }} + ({{ call.result_offset }}), acc.to(tl.bfloat16),
+             mask=(dense_local_m < {{ call.active_m }}) & valid_n[None, :] & ({{ call.result_active }}))
+{% endfilter %}

@@ -53,20 +53,64 @@ def routed_bank_schedule(raw, rows, width, routes, buffers, *, gate_up):
     return plan
 
 
-def routed_bank_gate_up_call(raw):
+def _q4_wmma_call(raw, names, *, gate_up):
+    """Prefill routes: dense one-owner rows, an [experts, rows, bytes] bank, one result row per route."""
     from flagmega.codegen.triton.renderers.common import _buffer, _pointer, _static_shape
+    from flagmega.ir.ops.nn.moe.group_routes import group_layout
 
-    names = ("value", "router_expert_ids", "gate_weight", "up_weight", "result")
     buffers = tuple(_buffer(raw, "outputs" if name == "result" else "inputs", name) for name in names)
     shapes = tuple(_static_shape(buffer["abi"], "logical_shape") for buffer in buffers)
     for name, shape, buffer in zip(names, shapes, buffers, strict=True):
         abi = buffer["abi"]
         strides = tuple(prod(shape[i + 1:]) for i in range(len(shape)))
         if (tuple(abi["local_capacity_shape"]) != shape or tuple(abi["scalar_storage_strides"]) != strides
-                or abi["scalar_lane_count"] != 1 or abi["owner_count"] != 1
+                or abi["scalar_lane_count"] != 1 or abi["owner_count"] != 1):
+            raise CodegenError(f"Routed WMMA {name!r} requires contiguous storage with one owner.")
+    routes, width = shapes[-1][0], shapes[0][1]
+    experts, rows = shapes[2][0], shapes[2][1]
+    tokens = int(raw.get("semantic_attrs", {}).get("tokens", 1))
+    parameters, group = raw["parameters"], int(raw.get("semantic_attrs", {}).get("group_rows", 0))
+    if group not in (64, 128):
+        raise CodegenError("Routed WMMA needs grouped routes.")
+    table, order, length, tiles = group_layout(routes, experts, group)
+    result_dtypes = ("float32",) if gate_up else ("float32", "float16")
+    if (shapes[-1] != (routes, rows) or shapes[1] != (1, length) or width % 64 or rows % 128
+            or buffers[-1]["abi"]["scalar_dtype"] not in result_dtypes
+            or (not gate_up and buffers[0]["abi"]["scalar_dtype"] != "float32")):
+        raise CodegenError(
+            "Routed WMMA needs one result row per route (FP32, or FP16 for down) and whole 128-column tiles."
+        )
+    splits = parameters.get("column_splits", 1)
+    return {
+        "pointers": [_pointer(buffer) for buffer in buffers],
+        "hidden_size": width, "expert_rows": rows, "routes": routes, "experts": experts,
+        "routes_per_token": routes // tokens,
+        "group_rows": group, "tile_table": table, "route_order": order,
+        "column_splits": splits,
+        "activation_quantization": raw.get("semantic_attrs", {}).get("activation_quantization"),
+        "wmma_tasks": tiles * (rows // parameters["tile_n"] if gate_up else splits),
+        "cpp_task_mapping": "independent-cta",
+    }
+
+
+def routed_bank_gate_up_call(raw):
+    from flagmega.codegen.triton.renderers.common import _buffer, _pointer, _static_shape
+
+    if raw.get("variant") == "q4_wmma":
+        return _q4_wmma_call(raw, ("value", "router_expert_ids", "gate_weight", "up_weight", "result"), gate_up=True)
+
+    names = ("value", "router_expert_ids", "gate_weight", "up_weight", "result")
+    buffers = tuple(_buffer(raw, "outputs" if name == "result" else "inputs", name) for name in names)
+    shapes = tuple(_static_shape(buffer["abi"], "logical_shape") for buffer in buffers)
+    parameters = raw["parameters"]
+    cooperative = "task_mapping" not in parameters
+    for name, shape, buffer in zip(names, shapes, buffers, strict=True):
+        abi = buffer["abi"]
+        strides = tuple(prod(shape[i + 1:]) for i in range(len(shape)))
+        if (tuple(abi["local_capacity_shape"]) != shape or tuple(abi["scalar_storage_strides"]) != strides
+                or abi["scalar_lane_count"] != 1 or (not cooperative and abi["owner_count"] != 1)
                 or abi["memory_sharing_scope"] != "chip"):
             raise CodegenError(f"Routed gate/up {name!r} requires contiguous chip storage with one owner.")
-    parameters = raw["parameters"]
     value_abi = buffers[0]["abi"]
     mapping = parameters.get("task_mapping")
     return {
@@ -75,6 +119,7 @@ def routed_bank_gate_up_call(raw):
         "hidden_size": shapes[0][1],
         "expert_rows": shapes[-1][1],
         "tile_n": parameters["tile_n"],
+        "cooperative": cooperative,
         "compute_num_warps": parameters["compute_num_warps"],
         "pair_unroll": parameters.get("pair_unroll"),
         "prefetch": parameters.get("prefetch"),
@@ -89,6 +134,7 @@ def routed_bank_gate_up_call(raw):
         "gate_aligned": buffers[2]["abi"]["alignment_bytes"] % 8 == 0,
         "up_aligned": buffers[3]["abi"]["alignment_bytes"] % 8 == 0,
         "routes": shapes[1][1],
+        "tokens": shapes[0][0],
         "blk_blocks": parameters.get("blk_blocks"),
         "num_stages": parameters.get("num_stages", 1),
         "hoist_x": parameters.get("hoist_x", False),

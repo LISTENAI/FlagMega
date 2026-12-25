@@ -12,6 +12,14 @@ from flagmega.ir.formats.quantized import block_elements
 
 INT8_BLOCK_K = 128
 
+#: Token rows from which a projection is a prefill GEMM rather than a GEMV per row.
+PREFILL_MIN_TOKENS = 16
+
+
+def _fixed_tokens(value) -> int | None:
+    dim = value.type.shape[0]
+    return dim.fixed_value if dim.is_fixed else None
+
 
 def int8_block_k(codes, scales):
     width = codes.type.shape[1].fixed_value
@@ -19,7 +27,8 @@ def int8_block_k(codes, scales):
     return width // groups if width % groups == 0 and width // groups in (32, 128) else INT8_BLOCK_K
 
 
-def linear(value, weight, *, name=None, output_dtype=None, paired_swiglu=False):
+def linear(value, weight, *, name=None, output_dtype=None, paired_swiglu=False, float_activation=False,
+           matrix_cores=True):
     if isinstance(weight, tuple):
         codes, scales = weight
         nvfp4 = scales.type.dtype == DType.UINT8
@@ -35,40 +44,180 @@ def linear(value, weight, *, name=None, output_dtype=None, paired_swiglu=False):
             return F.nn.fp32_router_logits(value, weight, name=name)
         if value.type.dtype != weight.type.dtype:
             weight = F.tensors.cast(weight, value.type.dtype)
-        if value.type.dtype == DType.FLOAT32 and value.type.shape[0].value == 1:
+        fixed = _fixed_tokens(value)
+        if value.type.dtype == DType.FLOAT32 and fixed is not None:
             rows, width = (dim.fixed_value for dim in weight.type.shape)
-            operands = F.tensors.broadcast_to(value, shape=(rows, width))
-            products = F.math.mul(operands, weight)
-            dots = F.math.reduce_sum(products, axes=(-1,), keep_dims=False)
-            return F.tensors.reshape(dots, (1, rows), name=name)
+            if fixed == 1:
+                operands = F.tensors.broadcast_to(value, shape=(rows, width))
+                products = F.math.mul(operands, weight)
+                dots = F.math.reduce_sum(products, axes=(-1,), keep_dims=False)
+                return F.tensors.reshape(dots, (1, rows), name=name)
+            if fixed >= PREFILL_MIN_TOKENS and rows == 1:
+                # A one-row weight over a prefill chunk: each token's dot product is a row reduction.
+                operands = F.tensors.broadcast_to(F.tensors.cast(weight, "float32"), shape=(fixed, width))
+                return F.math.reduce_sum(F.math.mul(value, operands), axes=(-1,), keep_dims=True, name=name)
+            if fixed >= PREFILL_MIN_TOKENS:
+                # A prefill chunk is one matrix product; short steps keep the per-row form decode uses.
+                return F.math.matmul(value, weight, transpose_b=True, output_data_type="float32", name=name)
+            operands = F.tensors.broadcast_to(F.tensors.reshape(value, (fixed, 1, width)), shape=(fixed, rows, width))
+            products = F.math.mul(operands, F.tensors.broadcast_to(weight, shape=(fixed, rows, width)))
+            return F.math.reduce_sum(products, axes=(-1,), keep_dims=False, name=name)
         return dense_linear(value, weight, name=name, output_dtype=output_dtype)
     n, k = weight.type.shape[0].fixed_value, value.type.shape[1].fixed_value
     block = block_elements(encoding)
     scale = F.builtin.splat_const(tensor_type("float32", (n, k // block)), 1.0)
-    quantization = "dynamic_fp8"
-    if encoding == "IQ4_XS":
-        quantization = "ggml_q8_1_fp32"
-    elif encoding == "Q5_K":
-        quantization = "ggml_q8_1_ds4"
-    elif encoding in GGML_Q8_1_WEIGHTS:
-        quantization = "ggml_q8_1"
+    fixed = _fixed_tokens(value)
+    if encoding == "Q4_0X8" and matrix_cores and fixed is not None and fixed >= PREFILL_MIN_TOKENS:
+        # A prefill chunk multiplies FP16 operands on the matrix cores (see FP16_OPERANDS); the
+        # activation is stored in FP16 once, which the FP16 operand rounding leaves unchanged.
+        quantization = "fp16_operands"
+        if value.type.dtype != DType.FLOAT16:
+            output_dtype = output_dtype or value.type.dtype.value
+            # A projection of one column tile reads each activation once and rounds it as it loads.
+            if not 256 < n <= 272:
+                value = F.tensors.cast(value, DType.FLOAT16)
+    elif float_activation:
+        quantization = "none"
+    else:
+        quantization = weight.metadata.get("gguf_activation_quantization", _gguf_activation_quantization(encoding))
     return F.math.block_scaled_matmul(value, weight, scale, weight_block_n=1, weight_block_k=block,
                                       weight_encoding=encoding, name=name, output_data_type=output_dtype,
                                       activation_quantization=quantization, paired_swiglu=paired_swiglu)
+
+
+def _gguf_activation_quantization(encoding, *, default="dynamic_fp8"):
+    if encoding == "IQ4_XS":
+        return "ggml_q8_1_fp32"
+    if encoding == "Q5_K":
+        return "ggml_q8_1_ds4"
+    return "ggml_q8_1" if encoding in GGML_Q8_1_WEIGHTS else default
 
 
 def feature_slice(value, start, stop, *, name=None):
     return F.tensors.slice(value, starts=(start,), ends=(stop,), axes=(-1,), name=name)
 
 
-def packed_moe(value, weights, config, *, prefix):
+def weight_rows(weight, start, stop):
+    """Rows ``start:stop`` of an encoded weight matrix, which each hold whole blocks."""
+    return F.tensors.slice(weight, starts=(start,), ends=(stop,), axes=(0,),
+                           metadata={"gguf_encoding": weight.metadata["gguf_encoding"]})
+
+
+def packed_moe(value, weights, config, *, prefix, routed_bank=False):
     """Select expert matrices by copying packed rows, then run native GEMVs."""
-    count = config.num_experts_per_tok
-    logits = linear(value, weights["mlp.gate.weight"], output_dtype="float32", name=f"{prefix}_router_logits")
+    if routed_bank:
+        logits = _router_logits(value, weights, prefix=prefix)
+        scores, ids = _routes(logits, config.num_experts_per_tok)
+        routed = _routed_bank_moe(value, weights, ids, scores)
+        shared = _shared_expert(value, weights, config, prefix=prefix)
+        return F.tensors.cast(F.math.add(routed, shared), value.type.dtype, name=f"{prefix}_moe_output")
+    tokens = _fixed_tokens(value)
+    if tokens is not None and tokens > 1:
+        logits = _router_logits(value, weights, prefix=prefix)
+        shared = _shared_expert(value, weights, config, prefix=prefix)
+
+        def row(tensor, t):
+            return F.tensors.slice(tensor, starts=(t,), ends=(t + 1,), axes=(0,))
+
+        routed = _routed_banks(value, weights, config, logits, prefix=prefix)
+        if routed is None:
+            routed = F.tensors.concat(*(
+                _packed_moe(row(value, t), weights, config, prefix=f"{prefix}_t{t}", logits=row(logits, t),
+                            shared=False)
+                for t in range(tokens)), axis=0, name=f"{prefix}_routed")
+        return F.tensors.cast(F.math.add(routed, shared), value.type.dtype, name=f"{prefix}_moe_output")
+    return _packed_moe(value, weights, config, prefix=prefix)
+
+
+def _routes(logits, count):
+    """Top-``count`` experts of each router row and their renormalized weights."""
+    rows = logits.type.shape[0]
     probabilities = F.nn.softmax(logits, axis=-1)
     scores, ids = F.tensors.get_items(F.tensors.top_k(probabilities, k=count), 0, 1)
     scores = F.math.div(scores, F.tensors.broadcast_to(F.math.reduce_sum(scores, axes=(-1,), keep_dims=True),
-                                                      shape=(1, count)))
+                                                      shape=(rows, count)))
+    return scores, ids
+
+
+def _routed_banks(value, weights, config, logits, *, prefix):
+    """Every token's routed experts as one gate/up and one down call, or None when the banks do not fit."""
+    from flagmega.ir.ops.nn.moe.group_routes import GroupRoutes
+    from flagmega.ir.ops.nn.moe.routed_bank_down import ACTIVATION_QUANTIZATION as DOWN_MODES
+    from flagmega.ir.ops.nn.moe.routed_bank_gate_up import ACTIVATION_QUANTIZATION as GATE_MODES
+
+    tokens, count = _fixed_tokens(value), config.num_experts_per_tok
+    gate, up, down = (weights[f"mlp.experts.{part}_proj"] for part in ("gate", "up", "down"))
+    encoding = gate.metadata.get("gguf_encoding")
+    if (tokens is None or value.type.dtype != DType.FLOAT32 or encoding not in GATE_MODES or encoding not in DOWN_MODES
+            or any(bank.metadata.get("gguf_encoding") != encoding or bank.type.rank != 3 for bank in (up, down))):
+        return None
+    scores, ids = _routes(logits, count)
+    scores = F.tensors.reshape(scores, (1, tokens * count), name=f"{prefix}_route_weights")
+    ids = F.tensors.reshape(ids, (1, tokens * count), name=f"{prefix}_route_ids")
+    if encoding == "Q4_0X8" and tokens >= PREFILL_MIN_TOKENS:
+        rows = 128 if tokens >= 2048 else 64
+        groups = GroupRoutes.construct(ids, experts=gate.type.shape[0].fixed_value, rows=rows,
+                                       name=f"{prefix}_route_groups")
+        hidden = F.nn.routed_bank_gate_up(F.tensors.cast(value, DType.FLOAT16), groups, gate, up,
+                                          weight_encoding=encoding, activation_quantization="fp16_operands",
+                                          tokens=tokens, group_rows=rows, name=f"{prefix}_routed_gate_up")
+        routed = F.nn.routed_bank_down(hidden, groups, down, scores, weight_encoding=encoding,
+                                       activation_quantization="fp16_operands", tokens=tokens, per_route=True,
+                                       group_rows=rows, name=f"{prefix}_routed_rows")
+        rows_tensor = F.tensors.reshape(routed, (tokens, count, routed.type.shape[-1].value))
+        return F.math.reduce_sum(rows_tensor, axes=(1,), keep_dims=False, name=f"{prefix}_routed")
+    hidden = F.nn.routed_bank_gate_up(value, ids, gate, up, weight_encoding=encoding,
+                                      activation_quantization=GATE_MODES[encoding], tokens=tokens,
+                                      name=f"{prefix}_routed_gate_up")
+    return F.nn.routed_bank_down(hidden, ids, down, scores, weight_encoding=encoding,
+                                 activation_quantization=DOWN_MODES[encoding], tokens=tokens,
+                                 name=f"{prefix}_routed")
+
+
+def _router_logits(value, weights, *, prefix):
+    return linear(value, weights["mlp.gate.weight"], output_dtype="float32", name=f"{prefix}_router_logits",
+                  float_activation=weights["mlp.gate.weight"].metadata.get("gguf_encoding") == "Q4_0X8")
+
+
+def _shared_expert(value, weights, config, *, prefix):
+    shared_gate_weight = weights["mlp.shared_expert_gate.weight"]
+    if shared_gate_weight.type.rank == 1:
+        shared_gate_weight = F.tensors.reshape(shared_gate_weight, (1, config.hidden_size))
+    shared_gate = F.math.sigmoid(linear(value, shared_gate_weight, output_dtype="float32"))
+    return dense_shared_expert(F.tensors.cast(value, "float32"), weights, shared_gate, prefix=prefix)
+
+
+def _packed_moe(value, weights, config, *, prefix, logits=None, shared=True):
+    if logits is None:
+        logits = _router_logits(value, weights, prefix=prefix)
+    scores, ids = _routes(logits, config.num_experts_per_tok)
+    result = _gathered_expert_moe(value, weights, ids, scores, config)
+    if not shared:
+        return result
+    shared_output = _shared_expert(value, weights, config, prefix=prefix)
+    return F.tensors.cast(F.math.add(result, shared_output), value.type.dtype, name=f"{prefix}_moe_output")
+
+
+def _routed_bank_moe(value, weights, ids, scores):
+    gate, up, down = (weights[f"mlp.experts.{part}_proj"] for part in ("gate", "up", "down"))
+    encoding = gate.metadata["gguf_encoding"]
+    if up.metadata["gguf_encoding"] != encoding:
+        from flagmega.errors import ImporterError
+
+        raise ImporterError("Qwen4 routed gate and up banks must share a GGUF encoding.")
+    gate_mode = gate.metadata.get("gguf_activation_quantization",
+                                  _gguf_activation_quantization(encoding, default="none"))
+    hidden = F.nn.routed_bank_gate_up(value, ids, gate, up, weight_encoding=encoding,
+                                      activation_quantization=gate_mode)
+    encoding = down.metadata["gguf_encoding"]
+    down_mode = down.metadata.get("gguf_activation_quantization",
+                                  _gguf_activation_quantization(encoding, default="none"))
+    return F.nn.routed_bank_down(hidden, ids, down, scores, weight_encoding=encoding,
+                                 activation_quantization=down_mode)
+
+
+def _gathered_expert_moe(value, weights, ids, scores, config):
+    count = config.num_experts_per_tok
     banks = {}
     for part in ("gate", "up", "down"):
         weight = weights[f"mlp.experts.{part}_proj"]
@@ -92,9 +241,7 @@ def packed_moe(value, weights, config, *, prefix):
     result = routed[0]
     for contribution in routed[1:]:
         result = F.math.add(result, contribution)
-    shared_gate = F.math.sigmoid(linear(value, weights["mlp.shared_expert_gate.weight"], output_dtype="float32"))
-    shared = dense_shared_expert(F.tensors.cast(value, "float32"), weights, shared_gate, prefix=prefix)
-    return F.tensors.cast(F.math.add(result, shared), value.type.dtype, name=f"{prefix}_moe_output")
+    return result
 
 
 def nvfp4_route_plan(value, router, config, bank, roots, layer, *, fp32_router=False):
@@ -258,10 +405,16 @@ def hyper_inject(streams, output, injection, config):
 
 
 def linear_attention(value, state, layer_id, weights, config, *, prefix, value_head_order="grouped",
-                     packed_projection_q8_1=False):
+                     packed_projection_q8_1=False, token_states=(), updates=None, kept=None):
+    """In a verify step, ``token_states`` receive the convolution state after each token but the last and
+    ``updates`` the recurrent updates, which the next step applies. A prefill chunk may end in padding:
+    ``kept`` is the last rows of real tokens and a gate offset that keeps padding out of the state."""
     def w(key):
         return weights[f"linear_attn.{key}"]
+    fixed = _fixed_tokens(value)
     view = F.nn.gated_delta_net_state_slice(state, layer_id, name=f"{prefix}_state_view")
+    token_views = tuple(F.nn.gated_delta_net_state_slice(item, layer_id, name=f"{prefix}_token_state_{t}_view")
+                        for t, item in enumerate(token_states))
     fused_gates = "linear_attn.in_proj_qkvzba.weight" in weights
     if fused_gates:
         qkvzba = linear(value, w("in_proj_qkvzba.weight"), name=f"{prefix}_qkvzba")
@@ -270,6 +423,11 @@ def linear_attention(value, state, layer_id, weights, config, *, prefix, value_h
         qkv = feature_slice(qkvzba, 0, config.conv_dim)
         z = feature_slice(qkvzba, config.conv_dim, z_end)
         b_gate, a_gate = feature_slice(qkvzba, z_end, b_end), feature_slice(qkvzba, b_end, None)
+    elif ("linear_attn.in_proj_qkvz.weight" in weights and fixed is not None and fixed > 1
+          and w("in_proj_qkvz.weight").metadata.get("gguf_encoding")):
+        joint = w("in_proj_qkvz.weight")
+        qkv = linear(value, weight_rows(joint, 0, config.conv_dim), name=f"{prefix}_qkv")
+        z = linear(value, weight_rows(joint, config.conv_dim, joint.type.shape[0].fixed_value), name=f"{prefix}_z")
     elif "linear_attn.in_proj_qkvz.weight" in weights:
         qkvz = linear(value, w("in_proj_qkvz.weight"), name=f"{prefix}_qkvz")
         qkv, z = feature_slice(qkvz, 0, config.conv_dim), feature_slice(qkvz, config.conv_dim, None)
@@ -277,10 +435,20 @@ def linear_attention(value, state, layer_id, weights, config, *, prefix, value_h
         qkv = linear(value, w("in_proj_qkv.weight"), name=f"{prefix}_qkv")
         z = linear(value, w("in_proj_z.weight"), name=f"{prefix}_z")
     convolution = F.nn.gated_delta_net_convolution(
-        qkv, view, F.tensors.cast(w("conv1d.weight"), qkv.type.dtype), conv_kernel_size=config.conv_kernel_size,
+        qkv, view, F.tensors.cast(w("conv1d.weight"), qkv.type.dtype), token_states=token_views,
+        conv_kernel_size=config.conv_kernel_size,
         round_products=False, round_before_activation=False, name=f"{prefix}_convolution",
         accumulation_order="chronological" if packed_projection_q8_1 else "current_first")
     convolved, view = F.tensors.get_items(convolution, 0, 1, name_prefix=f"{prefix}_conv")
+    if kept is not None:
+        last = kept[0].type.shape[0].fixed_value
+        rows = F.tensors.slice(kept[0], starts=(last - config.conv_kernel_size + 1,), ends=(last,), axes=(0,))
+        tail = F.nn.gated_delta_net_convolution(
+            F.nn.embedding(rows, qkv, name=f"{prefix}_kept_qkv"), view,
+            F.tensors.cast(w("conv1d.weight"), qkv.type.dtype), conv_kernel_size=config.conv_kernel_size,
+            round_products=False, round_before_activation=False, name=f"{prefix}_kept_convolution",
+            accumulation_order="chronological" if packed_projection_q8_1 else "current_first")
+        view = F.tensors.get_item(tail, 1, name=f"{prefix}_kept_state")
     preprojected = fused_gates
     if "linear_attn.in_proj_ba.weight" in weights:
         ba = linear(value, w("in_proj_ba.weight"), name=f"{prefix}_gate_projection")
@@ -290,11 +458,19 @@ def linear_attention(value, state, layer_id, weights, config, *, prefix, value_h
     elif not fused_gates:
         b_weight, a_weight = w("in_proj_b.weight"), w("in_proj_a.weight")
         preprojected = isinstance(b_weight, tuple) or b_weight.metadata.get("bf16_weight_fp32_gemv", False)
+        if (packed_projection_q8_1 and not preprojected and value.type.dtype == DType.FLOAT32
+                and fixed is not None and fixed >= PREFILL_MIN_TOKENS
+                and all(item.type.dtype == DType.FLOAT32 and not item.metadata.get("gguf_encoding")
+                        for item in (b_weight, a_weight))):
+            preprojected = True
+        preprojected = preprojected or kept is not None
         if preprojected:
             b_gate = linear(value, b_weight, name=f"{prefix}_beta_projection")
             a_gate = linear(value, a_weight, name=f"{prefix}_decay_projection")
         else:
             b_gate, a_gate = b_weight, a_weight
+    if kept is not None:
+        b_gate, a_gate = (F.math.add(gate, F.tensors.cast(kept[1], gate.type.dtype)) for gate in (b_gate, a_gate))
     a_log, dt_bias, norm_weight = (w("A_log"), w("dt_bias"), w("norm.weight"))
     if value.type.dtype == DType.FLOAT32:
         a_log, dt_bias, norm_weight = (
@@ -302,10 +478,13 @@ def linear_attention(value, state, layer_id, weights, config, *, prefix, value_h
         )
     recurrent = F.nn.gated_delta_net_recurrent_core(
         view, convolved, z, value, b_gate, a_gate,
-        a_log, dt_bias, norm_weight, num_key_heads=config.num_key_heads,
+        a_log, dt_bias, norm_weight,
+        state_out=None if updates is None else F.nn.gated_delta_net_state_slice(
+            updates, layer_id, name=f"{prefix}_updates_view"),
+        deferred_updates=updates is not None, num_key_heads=config.num_key_heads,
         num_value_heads=config.num_value_heads, key_head_dim=config.key_head_dim,
         value_head_dim=config.value_head_dim, epsilon=config.epsilon, qk_norm_mode="add",
-        packed_projection_q8_1=packed_projection_q8_1, round_beta=not packed_projection_q8_1,
+        packed_projection_q8_1=packed_projection_q8_1 and not preprojected, round_beta=not packed_projection_q8_1,
         qk_norm_epsilon=1e-6, output_gate="sigmoid", norm_math_mode="accurate", value_head_order=value_head_order,
         b_weight_encoding=None if preprojected else b_gate.metadata.get("gguf_encoding"),
         a_weight_encoding=None if preprojected else a_gate.metadata.get("gguf_encoding"),
@@ -314,7 +493,8 @@ def linear_attention(value, state, layer_id, weights, config, *, prefix, value_h
 
 
 def full_attention(value, paged, index_cache, layer_id, advance, cosine, sine, weights, config, *, prefix,
-                   cache_dtype=DType.BFLOAT16, contiguous_query_gate=False, bf16_norm_boundaries=False):
+                   cache_dtype=DType.BFLOAT16, contiguous_query_gate=False, bf16_norm_boundaries=False,
+                   qsa_query_block=1):
     def w(key):
         return weights[f"self_attn.{key}"]
     tokens = value.type.shape[0]
@@ -377,7 +557,8 @@ def full_attention(value, paged, index_cache, layer_id, advance, cosine, sine, w
         norm_rotate(index_query, "indexer.q_layernorm.weight", DType.BFLOAT16),
         index_cache, layer_id, as_bf16(w("indexer.k_layernorm.weight")),
         compress_ratio=config.indexer_compress_ratio, token_budget=config.indexer_budget,
-        rotary_dim=config.rotary_dim, theta=config.rope_theta, epsilon=config.epsilon, name=f"{prefix}_qsa_indices")
+        rotary_dim=config.rotary_dim, theta=config.rope_theta, epsilon=config.epsilon,
+        **({"query_block": qsa_query_block} if qsa_query_block != 1 else {}), name=f"{prefix}_qsa_indices")
 
     query = norm_rotate(query, "q_norm.weight", value.type.dtype, lanes=(8,))
     key_dtype = DType.BFLOAT16 if cache_dtype == DType.UINT8 else cache_dtype
@@ -387,7 +568,8 @@ def full_attention(value, paged, index_cache, layer_id, advance, cosine, sine, w
     paged = F.nn.update_paged_attention_kv_cache(key, paged, layer_id, no_advance, cache_kind="key", layout=layout)
     paged = F.nn.update_paged_attention_kv_cache(val, paged, layer_id, advance, cache_kind="value", layout=layout)
     attention_attrs = dict(scale=d**-0.5, layout=layout, hidden_size=config.query_size, name=f"{prefix}_attention")
-    if tokens.value != 1 and value.type.dtype == DType.FLOAT32:
+    fixed = _fixed_tokens(value)
+    if fixed is None and value.type.dtype == DType.FLOAT32:
         gated = F.nn.dsa_paged_attention_gated(query, indices, paged, layer_id, gate,
                                                prefix_topk=True, **attention_attrs)
     else:
@@ -398,7 +580,7 @@ def full_attention(value, paged, index_cache, layer_id, advance, cosine, sine, w
     return output, paged, index_cache
 
 
-def ple(streams, embedding, history, weights, config, *, prefix):
+def ple(streams, embedding, history, weights, config, *, prefix, kept_rows=None, return_steps=False):
     def w(key):
         return weights[f"ple.{key}.weight"]
     tokens = streams.type.shape[0]
@@ -419,7 +601,21 @@ def ple(streams, embedding, history, weights, config, *, prefix):
                                      dilation=config.ngram_size,
                                      name=f"{prefix}_short_conv")
     convolved, updated = F.tensors.get_items(convolution, 0, 1, name_prefix=f"{prefix}_conv")
-    return F.math.add(streams, F.math.add(raw, convolved), name=f"{prefix}_injected"), updated
+    injected = F.math.add(streams, F.math.add(raw, convolved), name=f"{prefix}_injected")
+    if kept_rows is not None:
+        rows, last = history.type.shape[0].fixed_value, kept_rows.type.shape[0].fixed_value
+        kept_rows = F.tensors.slice(kept_rows, starts=(last - rows,), ends=(last,), axes=(0,))
+        updated = F.nn.embedding(kept_rows, normalized, name=f"{prefix}_kept_history")
+    if not return_steps:
+        return injected, updated
+    fixed = _fixed_tokens(streams)
+    if fixed is None or fixed == 1 or fixed >= PREFILL_MIN_TOKENS:
+        return injected, updated, None
+    rows = history.type.shape[0].fixed_value
+    window = F.tensors.concat(history, normalized, axis=0)
+    steps = F.tensors.concat(*(F.tensors.slice(window, starts=(t + 1,), ends=(t + 1 + rows,), axes=(0,))
+                               for t in range(fixed - 1)), axis=0, name=f"{prefix}_history_steps")
+    return injected, updated, steps
 
 
 def as_bf16(value):

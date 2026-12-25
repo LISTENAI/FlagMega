@@ -21,6 +21,7 @@ from typing import Any
 from flagmega._version import __version__
 from flagmega.errors import FlagMegaError
 from flagmega.serving.hardware import resolve_hardware
+from flagmega.serving.hub import parse_model_ref
 from flagmega.serving.manager import (
     CompletionOutput,
     ContextLengthExceededError,
@@ -944,7 +945,7 @@ def add_serve_subparser(subparsers: Any) -> argparse.ArgumentParser:
     serve.add_argument(
         "--hardware", default="auto",
         help="Exact hardware card model (auto, nvidia-rtx5060ti, nvidia-rtx5090, nvidia-h800-sxm, "
-        "amd-r9700, amd-w7900, ascend-910b-24aic, iluvatar-bi-v150, ...)",
+        "amd-r9700, amd-w7900, ascend-910b-24aic, iluvatar-mr100, ...)",
     )
     serve.add_argument("--device", default="auto", help="Execution device (auto, cuda:0, npu:0, cpu)")
     serve.add_argument(
@@ -1016,7 +1017,7 @@ def run_serve_command(
             )
             return 0
 
-        model_store = store or ModelStore(args.models_dir)
+        model_store = store or ModelStore(args.models_dir, strict_full_verify=not bool(args.fast_load))
         if args.list_models:
             models = [item.to_ollama_tag() for item in model_store.list_models()]
             _emit_cli_payload(
@@ -1078,7 +1079,8 @@ def run_serve_command(
         default_model: str | None = None
         if args.model:
             existing = model_store.get_model(args.name or args.model) or model_store.get_model(args.model)
-            if existing is not None and existing.artifact_dir.is_dir():
+            ref = parse_model_ref(args.model, hub=args.hub, revision=args.revision)
+            if ref.kind != "local" and existing is not None and existing.artifact_dir.is_dir():
                 record = existing
             else:
                 record = manager.pull(

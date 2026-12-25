@@ -1,5 +1,5 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
-# flagmega-kernel: ple_gate/prefill platform=nvidia architecture=sm120
+# flagmega-kernel: ple_gate/prefill
 {% for call in render_calls if call.family == "ple_gate" and call.variant == "prefill" %}
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):

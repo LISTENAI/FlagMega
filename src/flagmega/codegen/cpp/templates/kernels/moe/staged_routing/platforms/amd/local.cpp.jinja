@@ -1,0 +1,147 @@
+// flagmega-kernel: staged_routing/local platform=amd
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "staged_routing" and call.variant == "local" %}
+// One thread per candidate. Each finds its own rank by counting the candidates
+// ahead of it in the stable order (descending score, then lower index). A warp
+// first ranks its own candidates; only its best k meet the other warps'.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_values = {{ call.values_pointer | cppexpr }};
+    auto *const ftt_indices = {{ call.indices_pointer | cppexpr }};
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% set owner = "((shard_y == 0LL) && (shard_x == 0LL))" %}
+{# One owner writes replicated rows: any CTA may stand in for it, so every row gets its own. #}
+{% set spread = call.rows > 1 and not (cpp_task_loop | default(false)) and call.rows <= grid_total_blocks
+    and call.values_active | cppexpr | string | trim == owner and call.indices_active | cppexpr | string | trim == owner %}
+{% set pruned = call.capacity % 32 == 0 and call.k % 4 == 0 and call.k < 32 %}
+{% if spread %}
+    if ((int)block_index >= {{ call.rows }}) return;
+{% else %}
+    if (!(({{ call.values_active | cppexpr }}) || ({{ call.indices_active | cppexpr }}))) return;
+{% endif %}
+    typedef float vec4 __attribute__((ext_vector_type(4)));
+    __shared__ __attribute__((aligned(16))) float ftt_scores[{{ call.capacity }}];
+    __shared__ float ftt_partial[{{ warps }}];
+    __shared__ float ftt_selected[{{ call.k }}];
+    __shared__ int ftt_selected_index[{{ call.k }}];
+{% if pruned %}
+    typedef int int4v __attribute__((ext_vector_type(4)));
+    __shared__ __attribute__((aligned(16))) float ftt_best[{{ call.capacity // 32 * call.k }}];
+    __shared__ __attribute__((aligned(16))) int ftt_best_index[{{ call.capacity // 32 * call.k }}];
+{% endif %}
+    const int ftt_lane = (int)ftt_thread & 31, ftt_warp = (int)ftt_thread >> 5;
+{% if cpp_task_loop | default(false) %}
+    // Dynamic task: this CTA routes rows [block * tile, (block + 1) * tile).
+    for (ftt::dim_t _fm_row = ftt::arch::block_id() * {{ native_task_recipe.tile_size }}LL;
+         _fm_row < {{ call.rows }}LL && _fm_row < (ftt::arch::block_id() + 1) * {{ native_task_recipe.tile_size }}LL; ++_fm_row) {
+{% elif spread %}
+    for (ftt::dim_t _fm_row = block_index; _fm_row <= block_index; ++_fm_row) {
+{% else %}
+    for (ftt::dim_t _fm_row = 0; _fm_row < {{ call.rows }}LL; ++_fm_row) {
+{% endif %}
+        const ftt::dim_t _fm_offsets = ftt_thread;
+        float score = ({{ call.active | cppexpr }}) ? ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]) : -__builtin_inff();
+{% set relative = call.scoring == "softmax" and call.normalize %}
+{% if relative %}
+        // The softmax denominator cancels in the normalized selection, and the
+        // order of the scores is the order of the logits.
+{% elif call.scoring == "softmax" %}
+        const float ftt_warp_maximum = ftt::arch::warp_reduce_max(score);
+        ftt::arch::cta_sync();
+        if (ftt_lane == 0) ftt_partial[ftt_warp] = ftt_warp_maximum;
+        ftt::arch::cta_sync();
+        float ftt_maximum = ftt_partial[0];
+        FTT_UNROLL
+        for (int warp = 1; warp < {{ warps }}; ++warp) ftt_maximum = ftt::max(ftt_maximum, ftt_partial[warp]);
+        score = ftt::exp(score - ftt_maximum);
+        const float ftt_warp_total = ftt::arch::warp_reduce_sum(score);
+        ftt::arch::cta_sync();
+        if (ftt_lane == 0) ftt_partial[ftt_warp] = ftt_warp_total;
+        ftt::arch::cta_sync();
+        float ftt_total = 0.0f;
+        FTT_UNROLL
+        for (int warp = 0; warp < {{ warps }}; ++warp) ftt_total += ftt_partial[warp];
+        score /= ftt_total;
+{% else %}
+        score = ftt::sigmoid(score);
+{% endif %}
+        ftt_scores[ftt_thread] = score;
+        ftt::arch::cta_sync();
+{% if pruned %}
+        int rank = 0;
+        const vec4 *const ftt_packed = reinterpret_cast<const vec4 *>(ftt_scores) + ftt_warp * 8;
+        FTT_UNROLL
+        for (int index = 0; index < 8; ++index) {
+            const vec4 other = ftt_packed[index];
+            FTT_UNROLL
+            for (int part = 0; part < 4; ++part)
+                rank += (other[part] > score || (other[part] == score && index * 4 + part < ftt_lane)) ? 1 : 0;
+        }
+        const bool ftt_candidate = rank < {{ call.k }} && (int)ftt_thread < {{ call.capacity }};
+        if (ftt_candidate) {
+            ftt_best[ftt_warp * {{ call.k }} + rank] = score;
+            ftt_best_index[ftt_warp * {{ call.k }} + rank] = (int)ftt_thread;
+        }
+        ftt::arch::cta_sync();
+        rank = {{ call.k }};
+        if (ftt_candidate) {
+            rank = 0;
+            FTT_UNROLL
+            for (int index = 0; index < {{ call.capacity // 32 * call.k // 4 }}; ++index) {
+                const vec4 other = reinterpret_cast<const vec4 *>(ftt_best)[index];
+                const int4v place = reinterpret_cast<const int4v *>(ftt_best_index)[index];
+                FTT_UNROLL
+                for (int part = 0; part < 4; ++part)
+                    rank += (other[part] > score || (other[part] == score && place[part] < (int)ftt_thread)) ? 1 : 0;
+            }
+        }
+{% else %}
+        int rank = 0;
+        const vec4 *const ftt_packed = reinterpret_cast<const vec4 *>(ftt_scores);
+        for (int index = 0; index < {{ call.capacity // 4 }}; ++index) {
+            const vec4 other = ftt_packed[index];
+            FTT_UNROLL
+            for (int part = 0; part < 4; ++part)
+                rank += (other[part] > score || (other[part] == score && index * 4 + part < (int)ftt_thread)) ? 1 : 0;
+        }
+{% endif %}
+        if (rank < {{ call.k }}) {
+            ftt_selected[rank] = score;
+            ftt_selected_index[rank] = (int)ftt_thread;
+        }
+        ftt::arch::cta_sync();
+        if ((int)ftt_thread < {{ call.k }} && ({{ call.outer_active | cppexpr }})) {
+            const ftt::dim_t _fm_selected_offsets = ftt_thread;
+{% if relative %}
+            float ftt_value = ftt::exp(ftt_selected[ftt_thread] - ftt_selected[0]);
+            float ftt_selected_sum = 0.0f;
+            FTT_UNROLL
+            for (int offset = 0; offset < {{ call.k }}; ++offset) ftt_selected_sum += ftt::arch::shuffle(ftt_value, offset);
+            ftt_value /= ftt_selected_sum;
+{% else %}
+            float ftt_value = ftt_selected[ftt_thread];
+{% endif %}
+{% if call.normalize and not relative %}
+            float ftt_selected_sum = 0.0f;
+            FTT_UNROLL
+            for (int index = 0; index < {{ call.k }}; ++index) ftt_selected_sum += ftt_selected[index];
+            ftt_value /= ftt_selected_sum;
+{% endif %}
+            ftt_value *= {{ call.scaling | cppfloat }};
+{% if not spread %}
+            if ({{ call.values_active | cppexpr }})
+{% endif %}
+                ftt_values[{{ call.values_offset | cppexpr }}] = ftt::store_as(ftt_values, ftt_value);
+{% if not spread %}
+            if ({{ call.indices_active | cppexpr }})
+{% endif %}
+                ftt_indices[{{ call.indices_offset | cppexpr }}] = ftt::store_index(ftt_indices, ftt_selected_index[ftt_thread]);
+        }
+        ftt::arch::cta_sync();
+    }
+}
+{% endif %}
+{% endfor %}

@@ -37,6 +37,10 @@ per-operator SOTA also has to cite a job dispatched in the loop that proves it.
 A number typed from memory, estimated, or copied from another run is not a
 measurement.
 
+For backend comparisons across prefill and decode, record matched per-run
+scenarios in the timing job. The primary scenario must reproduce the
+verified `runs_ms` in order. See [the timing JSON format](figures.md#record-prefill-and-decode-scenarios).
+
 A candidate can only be recorded at `VERIFY_MEASURE` and is bound to the
 artifact this loop registered and verified. A kernel result needs an open
 attempt (`opt loop attempt --kernel X`) in the current loop; the state stamps

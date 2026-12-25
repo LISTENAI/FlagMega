@@ -21,6 +21,9 @@ from flagmega.runtime.entries.entry_adapters import (
 from flagmega.runtime.entries.entry_adapters import (
     GeneratedTirPagedAttentionModelModule as GeneratedTirPagedAttentionModelModule,
 )
+from flagmega.runtime.entries.entry_adapters import (
+    GeneratedTirPagedAttentionPrefillModule as GeneratedTirPagedAttentionPrefillModule,
+)
 from flagmega.runtime.entries.entry_adapters import GeneratedTirSingleTensorModule as GeneratedTirSingleTensorModule
 from flagmega.runtime.entries.entry_adapters import _is_host_staged_decode_entry as _is_host_staged_decode_entry
 from flagmega.runtime.entries.entry_adapters import entry_interface as entry_interface

@@ -67,6 +67,35 @@ def test_detect_amd_rocm_iluvatar_ascend_and_cpu():
     assert amd.target == "amd-gfx1201"
     assert amd.hardware == "amd-r9700"
 
+    torch_395 = _fake_cuda_torch(
+        name="Radeon 8060S Graphics", major=11, minor=5, sm_count=20,
+        total_memory=96 * 1024**3, hip="7.2.0", gcn_arch="gfx1151",
+    )
+    amd_395 = detect_hardware(torch_module=torch_395)
+    assert amd_395.vendor == "amd"
+    assert amd_395.target == "amd-gfx1151"
+    assert amd_395.hardware == "amd-ryzen-ai-max-395"
+    assert parse_hardware_spec("8060s") == ("amd", "amd-gfx1151", "gfx1151", "amd-ryzen-ai-max-395")
+    assert parse_hardware_spec("ryzen-ai-max-395") == ("amd", "amd-gfx1151", "gfx1151", "amd-ryzen-ai-max-395")
+
+    # Other gfx1151 SKUs (e.g. 32-CU Radeon 8050S) and ambiguous gfx1151 names must NOT map to 395.
+    torch_8050s = _fake_cuda_torch(
+        name="Radeon 8050S Graphics", major=11, minor=5, sm_count=16,
+        total_memory=64 * 1024**3, hip="7.2.0", gcn_arch="gfx1151",
+    )
+    amd_8050s = detect_hardware(torch_module=torch_8050s)
+    assert amd_8050s.target == "amd-gfx1151"
+    assert amd_8050s.hardware == "amd-radeon-8050s-graphics"
+    assert amd_8050s.hardware != "amd-ryzen-ai-max-395"
+
+    torch_generic_gfx1151 = _fake_cuda_torch(
+        name="AMD Radeon Graphics", major=11, minor=5, sm_count=16,
+        total_memory=64 * 1024**3, hip="7.2.0", gcn_arch="gfx1151",
+    )
+    amd_generic = detect_hardware(torch_module=torch_generic_gfx1151)
+    assert amd_generic.target == "amd-gfx1151"
+    assert amd_generic.hardware == "amd-radeon-graphics"
+
     torch_corex = _fake_cuda_torch(name="Iluvatar BI-V150", major=7, minor=1, sm_count=32, corex=True)
     corex = detect_hardware(torch_module=torch_corex)
     assert corex.vendor == "iluvatar"
@@ -152,3 +181,57 @@ def test_variant_selection_requires_exact_card_model_without_arch_fallback():
     cpu_profile = HardwareProfile("cpu", "cpu", "cpu", "cpu", "cpu", detected=True)
     with pytest.raises(ArtifactError, match="Pass --hardware"):
         select_matching_variant(variants, cpu_profile)
+
+
+def test_qualcomm_x2_elite_extreme_resolution_and_matching():
+    assert parse_hardware_spec("x2ee") == ("qualcomm", "hexagon-v81", "v81", "qualcomm-x2-elite-extreme")
+    assert parse_hardware_spec("x2e94100") == ("qualcomm", "hexagon-v81", "v81", "qualcomm-x2-elite-extreme")
+    assert parse_hardware_spec("x2-elite") == ("qualcomm", "hexagon-v81", "v81", "qualcomm-x2-elite")
+
+    resolved = resolve_hardware(hardware="qualcomm-x2-elite-extreme")
+    assert resolved.vendor == "qualcomm"
+    assert resolved.target == "hexagon-v81"
+    assert resolved.arch == "v81"
+    assert resolved.device == "hexagon:0"
+    assert "hexagon-v81" not in resolved.match_keys()
+
+    with pytest.raises(ArtifactError, match="architecture target, not a specific hardware card model"):
+        resolve_hardware(hardware="hexagon-v81")
+
+    x2ee_profile = HardwareProfile(
+        vendor="qualcomm",
+        target="hexagon-v81",
+        hardware="qualcomm-x2-elite-extreme",
+        arch="v81",
+        device="hexagon:0",
+        vram_bytes=48 * 1024**3,
+        detected=True,
+    )
+    variants = [
+        {"id": "nvidia-rtx5060ti-nvfp4", "target": "nvidia-sm120", "hardware": ["nvidia-rtx5060ti"], "quantization": "nvfp4"},
+        {
+            "id": "qualcomm-x2-elite-extreme-q4_k_m",
+            "target": "hexagon-v81",
+            "hardware": ["qualcomm-x2-elite-extreme"],
+            "quantization": "q4_k_m",
+            "min_vram_gb": 48,
+            "backend": "hexagon-ggml",
+        },
+    ]
+    assert select_matching_variant(variants, x2ee_profile)["id"] == "qualcomm-x2-elite-extreme-q4_k_m"
+    assert select_matching_variant(variants, x2ee_profile, variant_hint="q4_k_m")["id"] == "qualcomm-x2-elite-extreme-q4_k_m"
+
+
+@pytest.mark.parametrize("name", ["Iluvatar MR-V100", "MR100", "Iluvatar MR100"])
+def test_corex_mr100_card_selection(name):
+    torch = _fake_cuda_torch(name=name, major=7, minor=1, sm_count=16, corex=True)
+    profile = detect_hardware(torch_module=torch)
+    assert profile.hardware == "iluvatar-mr100"
+    assert profile.target == "iluvatar-mr100"
+    assert profile.arch == "ivcore11"
+    assert "iluvatar-bi-v150" not in profile.match_keys()
+    assert resolve_hardware(hardware=name).hardware == profile.hardware
+    variant = {"id": "mr100-w4a16", "hardware": ["iluvatar-mr100"], "target": "iluvatar-mr100"}
+    assert select_matching_variant([variant], profile) == variant
+    with pytest.raises(ArtifactError):
+        select_matching_variant([variant], resolve_hardware(hardware="bi-v150"))

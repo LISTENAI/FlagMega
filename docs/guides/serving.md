@@ -110,6 +110,24 @@ branch-per-variant layout:
       "revision": "nvidia-h800-sxm-bf16",
       "min_vram_gb": 80,
       "backend": "triton"
+    },
+    {
+      "id": "amd-ryzen-ai-max-395-int4-gs32",
+      "hardware": ["amd-ryzen-ai-max-395"],
+      "target": "amd-gfx1151",
+      "quantization": "int4-gs32",
+      "revision": "amd-ryzen-ai-max-395-int4-gs32",
+      "min_vram_gb": 48,
+      "backend": "cpp"
+    },
+    {
+      "id": "qualcomm-x2-elite-extreme-q4_k_m",
+      "hardware": ["qualcomm-x2-elite-extreme"],
+      "target": "hexagon-v81",
+      "quantization": "q4_k_m",
+      "revision": "qualcomm-x2-elite-extreme-q4_k_m",
+      "min_vram_gb": 48,
+      "backend": "hexagon-ggml"
     }
   ]
 }
@@ -139,6 +157,49 @@ flagmega artifact publish /path/to/compiled-artifact \
   --quantization nvfp4 \
   --checkpoint /path/to/tokenizer-checkpoint \
   --private
+```
+
+Publication checks declared quantization against `--quantization` before staging
+the export. The MR100 G32 example uses W4A16 weights, including when its routed
+outputs use BF16. Publish the default direct-cubin bundle through the serving
+export. The optional MMA libraries are local to the example.
+
+For AMD Ryzen AI Max+ 395 (`amd-gfx1151`, C++ HIP backend), deduplicate fixed-token prefill
+chunks with the decode program into one multi-program `flagmega.serve-artifact/v1` bundle
+sharing `assets/rdata_leading.bin`, then publish to `amd-ryzen-ai-max-395-int4-gs32`:
+
+```sh
+flagmega artifact export-serve /path/to/s1 \
+  --prefill-artifact /path/to/s256 \
+  --prefill-artifact /path/to/s1024 \
+  --prefill-artifact /path/to/s4096 \
+  --output /path/to/serve-bundle
+
+flagmega artifact publish /path/to/serve-bundle \
+  --repo FlagRelease/Qwen4-35B-A3B-FlagMega \
+  --hardware amd-ryzen-ai-max-395 \
+  --quantization int4-gs32 \
+  --checkpoint /path/to/amd-qwen4-onnx-checkpoint \
+  --min-vram-gb 48
+```
+
+For Qualcomm Snapdragon X2 Elite Extreme (Hexagon v81, Windows 11 ARM64), export an unpacked
+`ggml-flagos` Hexagon runtime bundle into a `flagmega.hexagon-ggml-serve/v1` artifact and
+publish it to the matching variant branch (`qualcomm-x2-elite-extreme-q4_k_m`):
+
+```sh
+flagmega artifact export-serve /path/to/unpacked-hexagon-runtime \
+  --output /path/to/hexagon-serve-artifact \
+  --hardware qualcomm-x2-elite-extreme \
+  --quantization q4_k_m \
+  --gguf /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
+
+flagmega artifact publish /path/to/hexagon-serve-artifact \
+  --repo FlagRelease/Qwen4-35B-A3B-FlagMega \
+  --hardware qualcomm-x2-elite-extreme \
+  --quantization q4_k_m \
+  --branch qualcomm-x2-elite-extreme-q4_k_m \
+  --min-vram-gb 48
 ```
 
 ## Interactive chat CLI

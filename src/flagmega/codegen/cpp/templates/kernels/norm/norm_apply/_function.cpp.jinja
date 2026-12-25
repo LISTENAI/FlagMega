@@ -5,7 +5,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
     const float norm_apply_inner_count = {{ call.normalization_size }}.0f;
-{{ entry.strided_loop("norm_apply_local_offsets", call.active_elements | default(call.local_capacity)) }} {
+{{ entry.parallel_loop("norm_apply_local_offsets", call.active_elements | default(call.local_capacity)) }} {
         if (!({{ call.active | cppexpr }})) {
             continue;
         }
@@ -29,8 +29,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         auto *const ftt_source = {{ call.source | cppexpr }};
         auto *const ftt_scale = {{ call.scale | cppexpr }};
         auto *const ftt_bias = {{ call.bias | cppexpr }};
-        const float norm_apply_value =
+        float norm_apply_value =
             ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+{% if call.input_conversion_type == "tl.bfloat16" %}
+        norm_apply_value = ftt::to_float(ftt::to_bfloat16(norm_apply_value));
+{% elif call.input_conversion_type == "tl.float16" %}
+        norm_apply_value = ftt::round_float16(norm_apply_value);
+{% endif %}
         const float norm_apply_scale =
             ftt::to_float(ftt_scale[{{ call.scale_offset | cppexpr }}]);
         const float norm_apply_bias =
@@ -38,23 +43,42 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         float norm_apply_normalized =
             (norm_apply_value - norm_apply_mean) * norm_apply_inverse_std;
 {% if call.round_before_scale %}
-{# The Triton form round-trips through the input dtype before scaling, which
-   is a numerically visible step, not a formality: it is how this kernel
-   matches the reference implementation's rounding. #}
+{# The Triton form round-trips through the effective input dtype before scaling,
+   which is a numerically visible step, not a formality. #}
+{% if call.input_type == "tl.bfloat16" %}
+        norm_apply_normalized = ftt::to_float(ftt::to_bfloat16(norm_apply_normalized));
+{% elif call.input_type == "tl.float16" %}
+        norm_apply_normalized = ftt::round_float16(norm_apply_normalized);
+{% elif call.input_type != "tl.float32" %}
         norm_apply_normalized = ftt::to_float(
             ftt::store_as(ftt_source, norm_apply_normalized));
+{% endif %}
 {% endif %}
         const float norm_apply_output =
             norm_apply_normalized * norm_apply_scale + norm_apply_bias;
         if ({{ call.writer_active | cppexpr }}) {
             auto *const ftt_result = {{ call.result | cppexpr }};
-{# Two conversions, as in the Triton form: the computation is rounded to the
-   input dtype first, then stored in the output dtype. #}
+{# Two conversions, as in the Triton form: round to the effective input dtype
+   first (respecting input_dtype when specified), then store in the output dtype. #}
+            float norm_apply_rounded = norm_apply_output;
+{% if call.input_type == "tl.bfloat16" %}
+            norm_apply_rounded = ftt::to_float(ftt::to_bfloat16(norm_apply_rounded));
+{% elif call.input_type == "tl.float16" %}
+            norm_apply_rounded = ftt::round_float16(norm_apply_rounded);
+{% elif call.input_type != "tl.float32" %}
+            norm_apply_rounded = ftt::to_float(ftt::store_as(ftt_source, norm_apply_rounded));
+{% endif %}
             ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(
-                ftt_result,
-                ftt::to_float(ftt::store_as(ftt_source, norm_apply_output)));
+                ftt_result, norm_apply_rounded);
+{% if cpu_attention_diagnostic and call.call == cpu_attention_diagnostic.post_norm_call %}
+            if (_ftt_attention_diagnostic_active && shard_index == 0) {
+                _ftt_post_norm_diagnostic[{{ call.result_offset | cppexpr }}] =
+                    ftt_result[{{ call.result_offset | cppexpr }}];
+            }
+{% endif %}
         }
     }
+{{ entry.parallel_loop_end() }}
 }
 
 

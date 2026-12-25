@@ -6,43 +6,43 @@ tle.gpu.set_layout({{ value }}, {{ call.symbol }}__{{ axis }}_layout)
 {%- endif %}
 {%- endmacro %}
 {% macro position_tile(call) %}
-            token_slot = token_start + topk_offsets
-            logical_token = {{ bind(call, "tl.load(" ~ call.topk ~ " + token_slot * " ~ call.topk_stride ~
-                ", mask=token_slot < " ~ call.topk_width ~ ", other=-1)", "tok") }}.to(tl.int32)
-            valid_token = (token_slot < {{ call.topk_width }}) & (logical_token >= 0) & (logical_token <= query_position)
-            logical_block = logical_token // {{ call.block_size }}
-            block_offset = logical_token % {{ call.block_size }}
-            physical_block = {{ bind(call, "tl.load(" ~ call.block_table ~
-                " + logical_block, mask=valid_token, other=0)", "tok") }}.to(tl.int32)
-            cache_base = (
-                physical_block * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
-                + block_offset * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }}
-            )
+        token_slot = token_start + topk_offsets
+        logical_token = {{ bind(call, "tl.load(" ~ call.topk ~ " + token_slot * " ~ call.topk_stride ~
+            ", mask=token_slot < " ~ call.topk_width ~ ", other=-1)", "tok") }}.to(tl.int32)
+        valid_token = (token_slot < {{ call.topk_width }}) & (logical_token >= 0) & (logical_token <= query_position)
+        logical_block = logical_token // {{ call.block_size }}
+        block_offset = logical_token % {{ call.block_size }}
+        physical_block = {{ bind(call, "tl.load(" ~ call.block_table ~
+            " + logical_block, mask=valid_token, other=0)", "tok") }}.to(tl.int32)
+        cache_base = (
+            physical_block * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+            + block_offset * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }}
+        )
 {% endmacro %}
 {% macro score_tile(call) %}
 {{ position_tile(call) }}
 {% set key_load %}
 tl.load(
-                {{ call.kv_cache }} + cache_base[:, None] + query_dim[None, :],
-                mask=valid_token[:, None], other=0.0,
-            )
+            {{ call.kv_cache }} + cache_base[:, None] + query_dim[None, :],
+            mask=valid_token[:, None], other=0.0,
+        )
 {% endset %}
-            key = {{ bind(call, key_load | trim, "tile") }}.to(tl.float32)
-            score = tl.sum(key * query_value[None, :], axis=1) * {{ call.scale }}
-            score = tl.where(valid_token, score, -float("inf"))
+        key = {{ bind(call, key_load | trim, "tile") }}.to(tl.float32)
+        score = tl.sum(key * query_value[None, :], axis=1) * {{ call.scale }}
+        score = tl.where(valid_token, score, -float("inf"))
 {% endmacro %}
 {% macro value_tile(call) -%}
 {% set value_load -%}
 tl.load(
-                {{ call.kv_cache }} + cache_base[:, None] + {{ call.cache_strides[2] }} + query_dim[None, :],
-                mask=valid_token[:, None], other=0.0,
-            )
+            {{ call.kv_cache }} + cache_base[:, None] + {{ call.cache_strides[2] }} + query_dim[None, :],
+            mask=valid_token[:, None], other=0.0,
+        )
 {%- endset %}
 {{- bind(call, value_load, "tile") }}.to(tl.float32)
 {%- endmacro %}
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
-{% if call.family == "dsa_paged_attention" and call.variant == "decode" %}
+{% if call.family == "dsa_paged_attention" and call.variant in ("decode", "bi_v150_prefill") %}
 {% if call.decode_schedule == "bf16_mma" %}
 {% include "kernels/attention/dsa_paged_attention/platforms/nvidia/sm90/online_mma.py.jinja" %}
 {% else %}
@@ -69,7 +69,13 @@ def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     query_dim = {{ bind(call, "tl.arange(0, " ~ call.head_dim ~ ")", "dim") }}
     topk_offsets = {{ bind(call, "tl.arange(0, " ~ call.token_tile ~ ")", "tok") }}
+{% if call.variant == "bi_v150_prefill" %}
+    query_row = tl.program_id(0) // {{ call.num_query_heads }}
+    query_head = tl.program_id(0) % {{ call.num_query_heads }}
+    query_position = tl.load({{ call.slot_mapping }}).to(tl.int32) + query_row
+{% else %}
     query_position = tl.load({{ call.slot_mapping }}).to(tl.int32)
+{% endif %}
 {% if canonical_heads %}
     active_heads = tl.where({{ call.writer_active }}, {{ call.num_query_heads }}, 0)
 {% endif %}
@@ -87,90 +93,99 @@ def {{ call.symbol }}({{ call.signature }}):
     score_cache = tle.gpu.alloc(({{ call.compact_topk_capacity }},), tl.float32,
                                 nv_mma_shared_layout=False, alignment_bytes=16)
 {% endif %}
-    for head in tl.range(0, {{ "active_heads" if canonical_heads else call.num_query_heads }}):
-{% if call.head_sharded %}
-        query_offset = {{ call.simt_query_offset }}
-        query_value = {{ bind(call, "tl.load(" ~ call.query ~ " + query_offset, mask=head < (" ~
-            call.head_active ~ "), other=0.)", "dim") }}.to(tl.float32)
-        kv_head = ({{ call.global_head }}) // ({{ call.global_query_heads }} // {{ call.num_kv_heads }})
+{% if call.corex_decode_heads | default(false) %}
+    head = tl.program_id(0)
+{% elif call.variant == "bi_v150_prefill" %}
+    for head in tl.range(query_head, query_head + 1):
 {% else %}
-        query_offset = head * {{ call.query_head_stride }} + (query_dim // {{ call.query_dim_stride }}) * {{ call.query_dim_stride }} + query_dim % {{ call.query_dim_stride }}
-        query_value = {{ bind(call, "tl.load(" ~ call.query ~ " + query_offset)", "dim") }}.to(tl.float32)
-        kv_head = head // ({{ call.num_query_heads }} // {{ call.num_kv_heads }})
+    for head in tl.range(0, {{ "active_heads" if canonical_heads else call.num_query_heads }}):
+{% endif %}
+{% set head_body %}
+{% if call.head_sharded %}
+    query_offset = {{ call.simt_query_offset }}
+    query_value = {{ bind(call, "tl.load(" ~ call.query ~ " + query_offset, mask=head < (" ~
+        call.head_active ~ "), other=0.)", "dim") }}.to(tl.float32)
+    kv_head = ({{ call.global_head }}) // ({{ call.global_query_heads }} // {{ call.num_kv_heads }})
+{% else %}
+    query_offset = head * {{ call.query_head_stride }} + (query_dim // {{ call.query_dim_stride }}) * {{ call.query_dim_stride }} + query_dim % {{ call.query_dim_stride }}
+    query_value = {{ bind(call, "tl.load(" ~ call.query ~ " + query_offset)", "dim") }}.to(tl.float32)
+    kv_head = head // ({{ call.num_query_heads }} // {{ call.num_kv_heads }})
 {% endif %}
 {% if call.probability_rounding == "online_bf16" %}
-        running_max = -float("inf")
-        running_sum = 0.0
-        accumulator = {{ bind(call, "tl.zeros((" ~ call.head_dim ~ ",), tl.float32)", "dim") }}
-        for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
+    running_max = -float("inf")
+    running_sum = 0.0
+    accumulator = {{ bind(call, "tl.zeros((" ~ call.head_dim ~ ",), tl.float32)", "dim") }}
+    for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
 {{ score_tile(call) }}
-            updated_max = tl.maximum(running_max, tl.max(score, axis=0))
-            origin = tl.where(updated_max == -float("inf"), 0.0, updated_max)
-            previous_scale = tl.where(running_sum > 0.0, tl.exp2((running_max - origin) * 1.4426950408889634), 0.0)
-            probability = tl.where(valid_token, tl.exp2(score * 1.4426950408889634 - origin * 1.4426950408889634), 0.0)
-            running_sum = running_sum * previous_scale + tl.sum(probability, axis=0)
-            rounded_probability = probability.to(tl.bfloat16).to(tl.float32)
-            value = {{ value_tile(call) }}
-            accumulator = accumulator * previous_scale + tl.sum(rounded_probability[:, None] * value, axis=0)
-            running_max = updated_max
+        updated_max = tl.maximum(running_max, tl.max(score, axis=0))
+        origin = tl.where(updated_max == -float("inf"), 0.0, updated_max)
+        previous_scale = tl.where(running_sum > 0.0, tl.exp2((running_max - origin) * 1.4426950408889634), 0.0)
+        probability = tl.where(valid_token, tl.exp2(score * 1.4426950408889634 - origin * 1.4426950408889634), 0.0)
+        running_sum = running_sum * previous_scale + tl.sum(probability, axis=0)
+        rounded_probability = probability.to(tl.bfloat16).to(tl.float32)
+        value = {{ value_tile(call) }}
+        accumulator = accumulator * previous_scale + tl.sum(rounded_probability[:, None] * value, axis=0)
+        running_max = updated_max
 {% if call.head_sharded %}
-        result_offset = {{ call.simt_result_offset }}
+    result_offset = {{ call.simt_result_offset }}
 {% else %}
-        result_offset = head * {{ call.result_head_stride }} + (query_dim // {{ call.result_dim_stride }}) * {{ call.result_dim_stride }} + query_dim % {{ call.result_dim_stride }}
+    result_offset = head * {{ call.result_head_stride }} + (query_dim // {{ call.result_dim_stride }}) * {{ call.result_dim_stride }} + query_dim % {{ call.result_dim_stride }}
 {% endif %}
 {% if call.head_sharded %}
-        tl.store({{ call.result }} + result_offset, accumulator / tl.maximum(running_sum, 1e-20), mask=({{ call.writer_active }}) & (head < ({{ call.head_active }})))
+    tl.store({{ call.result }} + result_offset, accumulator / tl.maximum(running_sum, 1e-20), mask=({{ call.writer_active }}) & (head < ({{ call.head_active }})))
 {% else %}
-        tl.store({{ call.result }} + result_offset, accumulator / tl.maximum(running_sum, 1e-20), mask={{ call.writer_active }})
+    tl.store({{ call.result }} + result_offset, accumulator / tl.maximum(running_sum, 1e-20), mask={{ call.writer_active }})
 {% endif %}
 {% else %}
-        running_max = -float("inf")
-        running_sum = 0.0
-        for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
+    running_max = -float("inf")
+    running_sum = 0.0
+    for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
 {{ score_tile(call) }}
 {% if cache_scores %}
-            score_pointer = tle.gpu.local_ptr(score_cache, (token_slot,), shape=({{ call.token_tile }},))
-            tl.store({{ bind(call, "score_pointer", "tok") }}, score, token_slot < {{ call.topk_width }})
+        score_pointer = tle.gpu.local_ptr(score_cache, (token_slot,), shape=({{ call.token_tile }},))
+        tl.store({{ bind(call, "score_pointer", "tok") }}, score, token_slot < {{ call.topk_width }})
 {% endif %}
-            tile_max = tl.max(score, axis=0)
-            updated_max = tl.maximum(running_max, tile_max)
-            # Empty leading tiles have no normalization origin yet.
-            origin = tl.where(updated_max == -float("inf"), 0.0, updated_max)
-            previous_scale = tl.where(running_sum > 0.0, tl.exp(running_max - origin), 0.0)
-            probability = tl.where(valid_token, tl.exp(score - origin), 0.0)
-            running_sum = running_sum * previous_scale + tl.sum(probability, axis=0)
-            running_max = updated_max
-        # Round the normalized probabilities before multiplying by values.
+        tile_max = tl.max(score, axis=0)
+        updated_max = tl.maximum(running_max, tile_max)
+        # Empty leading tiles have no normalization origin yet.
+        origin = tl.where(updated_max == -float("inf"), 0.0, updated_max)
+        previous_scale = tl.where(running_sum > 0.0, tl.exp(running_max - origin), 0.0)
+        probability = tl.where(valid_token, tl.exp(score - origin), 0.0)
+        running_sum = running_sum * previous_scale + tl.sum(probability, axis=0)
+        running_max = updated_max
+    # Round the normalized probabilities before multiplying by values.
 {% if cache_scores %}
-        tl.debug_barrier()
+    tl.debug_barrier()
 {% endif %}
-        accumulator = {{ bind(call, "tl.zeros((" ~ call.head_dim ~ ",), tl.float32)", "dim") }}
-        for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
+    accumulator = {{ bind(call, "tl.zeros((" ~ call.head_dim ~ ",), tl.float32)", "dim") }}
+    for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
 {% if cache_scores %}
 {{ position_tile(call) }}
-            score_pointer = tle.gpu.local_ptr(score_cache, (token_slot,), shape=({{ call.token_tile }},))
-            score = tl.load({{ bind(call, "score_pointer", "tok") }}, valid_token, -float("inf"))
+        score_pointer = tle.gpu.local_ptr(score_cache, (token_slot,), shape=({{ call.token_tile }},))
+        score = tl.load({{ bind(call, "score_pointer", "tok") }}, valid_token, -float("inf"))
 {% else %}
 {{ score_tile(call) }}
 {% endif %}
-            probability = tl.where(valid_token, tl.exp(score - running_max) / tl.maximum(running_sum, 1e-20), 0.0)
-            rounded_probability = probability.to({{ call.query_value_type }}).to(tl.float32)
-            value = {{ value_tile(call) }}
-            accumulator += tl.sum(rounded_probability[:, None] * value, axis=0)
+        probability = tl.where(valid_token, tl.exp(score - running_max) / tl.maximum(running_sum, 1e-20), 0.0)
+        rounded_probability = probability.to({{ call.query_value_type }}).to(tl.float32)
+        value = {{ value_tile(call) }}
+        accumulator += tl.sum(rounded_probability[:, None] * value, axis=0)
 {% if cache_scores %}
-        tl.debug_barrier()
+    tl.debug_barrier()
 {% endif %}
 {% if call.head_sharded %}
-        result_offset = {{ call.simt_result_offset }}
+    result_offset = {{ call.simt_result_offset }}
 {% else %}
-        result_offset = head * {{ call.result_head_stride }} + (query_dim // {{ call.result_dim_stride }}) * {{ call.result_dim_stride }} + query_dim % {{ call.result_dim_stride }}
+    result_offset = head * {{ call.result_head_stride }} + (query_dim // {{ call.result_dim_stride }}) * {{ call.result_dim_stride }} + query_dim % {{ call.result_dim_stride }}
 {% endif %}
 {% if call.head_sharded %}
-        tl.store({{ call.result }} + result_offset, accumulator, mask=({{ call.writer_active }}) & (head < ({{ call.head_active }})))
+    tl.store({{ call.result }} + result_offset, accumulator, mask=({{ call.writer_active }}) & (head < ({{ call.head_active }})))
 {% else %}
-        tl.store({{ call.result }} + result_offset, accumulator)
+    tl.store({{ call.result }} + result_offset, accumulator)
 {% endif %}
 {% endif %}
+{% endset %}
+{{ head_body if call.corex_decode_heads | default(false) else head_body | indent(4, true) }}
 {% endif %}
 {% endif %}
 {% endfor %}

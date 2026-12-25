@@ -96,8 +96,14 @@ class BufferizationOptions:
     # not yet been finalized.
     rdata_chip_sharding: bool = False
     pinned_readonly_plan: PinnedReadonlyPlan | None = None
+    # Constants of at least this many bytes lead the readonly pool, largest first.
+    rdata_leading_bytes: int = 0
 
     def __post_init__(self):
+        if (isinstance(self.rdata_leading_bytes, bool)
+                or not isinstance(self.rdata_leading_bytes, int)
+                or self.rdata_leading_bytes < 0):
+            raise ValueError("Bufferization rdata_leading_bytes must be a non-negative integer.")
         if self.optimization_level not in {"fast", "optimized"}:
             raise ValueError("Bufferization optimization_level must be 'fast' or 'optimized'.")
         if not isfinite(self.solver_time_seconds) or self.solver_time_seconds <= 0:
@@ -354,6 +360,14 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
             distributed_storage_kind=storage_kind,
         )
 
+    def _order_leading_ungrouped(self, ungrouped: list[object]) -> None:
+        if not self.options.rdata_leading_bytes:
+            return
+        sizes = {node.id: self._rdata_node_nbytes(node) for node in ungrouped}
+        ungrouped.sort(
+            key=lambda node: -sizes[node.id] if sizes[node.id] >= self.options.rdata_leading_bytes else 0,
+        )
+
     def _plan_rdata(self) -> None:
         pinned = self.options.pinned_readonly_plan
         self.pinned_readonly_allocations = None if pinned is None else pinned.physical_by_owner
@@ -391,6 +405,8 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
                 grouped[name] = []
                 group_order.append(name)
             grouped[name].append((node, hint))
+
+        self._order_leading_ungrouped(ungrouped)
 
         # Identical ungrouped WeightRefs share one immutable physical range.
         deduplicated: dict[tuple[object, ...], str] = {}
@@ -2047,6 +2063,22 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
             int(node.attrs["index"])
             for node in self.module.nodes
             if node.op == "builtin.get_item" and node.inputs and node.inputs[0] in rows
+        )
+
+    def _rdata_node_nbytes(self, node) -> int:
+        return sum(
+            _physical_nbytes(
+                value_type,
+                _maximum_shape(value_type, self.module.stage, node.id),
+                "rdata",
+                "readonly_data",
+                storage_kind=DistributedBufferStorageKind.CANONICAL_GLOBAL
+                if self._requires_canonical_global(node, value_type)
+                else _distributed_storage_kind(
+                    value_type, "rdata", "readonly_data", rdata_chip_sharding=self.rdata_chip_sharding
+                ),
+            )
+            for _, value_type, _ in _leaf_types(node.id, node.type)
         )
 
     @staticmethod

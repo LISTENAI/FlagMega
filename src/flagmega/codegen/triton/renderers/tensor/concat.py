@@ -57,6 +57,7 @@ def concat_call(raw):
         output_start += extent
     return {
         **({"tile_task": True} if "task_mapping" in raw["parameters"] else {}),
+        **({"requires_task_launch": True} if raw["parameters"].get("corex_tensor_tiles") is True else {}),
         "entries": entries, "result": _pointer(result), "tile": tile, "total_tiles": running_tiles,
         "writer_active": _canonical_writer_active(result["abi"])
     }

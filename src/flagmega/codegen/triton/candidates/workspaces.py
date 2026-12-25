@@ -240,6 +240,21 @@ def _reserve_attention_workspaces(family, variant, module, node, topology, candi
         workspace("partial_sum", DType.FLOAT32, stats)
         workspace("partial_acc", DType.FLOAT32, (*stats, extents["head_dim"]))
 
+    if family == "dsa_paged_attention" and variant == "bi_v150_decode_phased":
+        query = tensor_of(module.node_map[node.inputs[0]].type)
+        topk = tensor_of(module.node_map[node.inputs[1]].type)
+        layout = tuple(node.attrs["layout"])
+        heads = query.shape[layout.index("head")].fixed_value
+        lanes = getattr(query.dtype, "lane_count", 1)
+        head_dim = query.shape[layout.index("dim")].fixed_value * lanes
+        topk_width = topk.shape[-1].fixed_value
+        token_tile = int(candidate.parameters["token_tile"])
+        num_tiles = (topk_width + token_tile - 1) // token_tile
+        workspace("scores", DType.FLOAT32, (heads, topk_width))
+        workspace("slot_base", DType.INT64, (topk_width,))
+        workspace("softmax_stats", DType.FLOAT32, (heads, 2))
+        workspace("tile_acc", DType.FLOAT32, (heads, num_tiles, head_dim))
+
     if family == "dsa_paged_attention" and variant == "sm120_paged_flash":
         from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
 

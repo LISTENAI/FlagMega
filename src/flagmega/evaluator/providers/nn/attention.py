@@ -182,6 +182,31 @@ def paged_attention_scalar_value(
     return from_seq_head_dim(result, layout).contiguous()
 
 
+def _online_fp16_row(torch, query, keys, values, length, scale, block):
+    """One query row's attention with the online softmax in FP16 (llama.cpp's flash-attention form)."""
+    half = torch.float16
+    scale2 = (
+        torch.tensor(scale, dtype=torch.float32) * torch.tensor(1.4426950408889634, dtype=torch.float32)
+    ).to(half).float()
+    heads = query.shape[0]
+    maximum = torch.full((heads, 1), -float("inf"), device=query.device, dtype=torch.float32)
+    denominator = torch.zeros_like(maximum)
+    accumulator = torch.zeros(query.shape, device=query.device, dtype=torch.float32)
+    for start in range(0, length, block):
+        stop = min(start + block, length)
+        score = torch.einsum("hd,hsd->hs", query.to(half).float(), keys[:, start:stop].float())
+        score = (score.to(half).float() * scale2).to(half).float()
+        updated = torch.maximum(maximum, score.max(-1, keepdim=True).values)
+        probability = torch.exp2((score - updated).to(half).float()).to(half).float()
+        correction = torch.exp2(maximum - updated)
+        denominator = denominator * correction + probability.sum(-1, keepdim=True)
+        accumulator = accumulator * correction + torch.einsum(
+            "hs,hsd->hd", probability, values[:, start:stop].float(),
+        ).to(half).float()
+        maximum = updated
+    return (accumulator / denominator).to(query.dtype)
+
+
 def _attend_query_chunk(query_value, key_history, value_history, *, scale, context,
                         probability_rounding, softmax_block_size, softmax_traversal):
     tokens, query_heads, head_dim = query_value.shape
@@ -196,6 +221,10 @@ def _attend_query_chunk(query_value, key_history, value_history, *, scale, conte
     results = []
     for row, query in enumerate(query_value):
         length = base_position + row + 1
+        if probability_rounding == "online_fp16":
+            results.append(_online_fp16_row(context.torch, query, expanded_key, expanded_value, length, scale,
+                                            softmax_block_size))
+            continue
         if probability_rounding == "online_bf16":
             torch = context.torch
             maximum = torch.full((query_heads, 1), -float("inf"), device=query.device, dtype=torch.float32)
@@ -412,13 +441,22 @@ def evaluate_qsa_indexer(cls, node, arguments, context):
     torch = context.torch
     query, state, layer, norm = arguments
     base = int(state.slot_mapping[0].item())
-    return torch.cat([
-        _evaluate_qsa_row(torch, row, state, layer, norm, node.attrs, base + i + 1)
-        for i, row in enumerate(query)
-    ], dim=0)
+    block = int(node.attrs.get("query_block", 1))
+    rows = []
+    for start in range(0, query.shape[0], block):
+        end = min(start + block, query.shape[0])
+        if block == 1:
+            rows.append(_evaluate_qsa_row(torch, query[start], state, layer, norm, node.attrs, base + start + 1))
+            continue
+        mean = query[start:end].float().mean(dim=0)
+        rank_length = base + end
+        for i in range(start, end):
+            rows.append(_evaluate_qsa_row(torch, mean, state, layer, norm, node.attrs, base + i + 1,
+                                          rank_length=rank_length))
+    return torch.cat(rows, dim=0)
 
 
-def _evaluate_qsa_row(torch, query, state, layer, norm, attrs, length):
+def _evaluate_qsa_row(torch, query, state, layer, norm, attrs, length, *, rank_length=None):
     ratio = attrs["compress_ratio"]
     budget = attrs["token_budget"]
     complete, tail = divmod(length, ratio)
@@ -426,6 +464,8 @@ def _evaluate_qsa_row(torch, query, state, layer, norm, attrs, length):
     if complete * ratio <= budget:
         output[0, :length] = torch.arange(length, device=query.device, dtype=torch.int32)
         return output
+    own = complete
+    complete = complete if rank_length is None else rank_length // ratio
 
     keys, _ = state.gather(layer_id=_scalar_int(layer), length=complete * ratio)
     dim = keys.shape[-1]
@@ -444,6 +484,7 @@ def _evaluate_qsa_row(torch, query, state, layer, norm, attrs, length):
     if attrs.get("selection_order") == "index":
         selected = selected.sort().values
     tokens = selected[:, None] * ratio + torch.arange(ratio, device=query.device)[None, :]
+    tokens = torch.where(selected[:, None] < own, tokens, torch.full_like(tokens, -1))
     output[0, :budget] = tokens.flatten()
     output[0, budget:budget + tail] = torch.arange(length - tail, length, device=query.device)
     return output

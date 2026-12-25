@@ -1,0 +1,296 @@
+// Bit-exact R39 SIMT C++ port for MR-V100 / MR100 (ivcore11, wave64, CoreX 5.0.0)
+// grouped routed W4A16 G32 GEMM. Standalone alternative to q4_grouped.cu with identical
+// C ABI (fm_group, fm_gate, fm_down) and direct GGUF Q4_0 18-byte weight reads.
+// Reuses the proven R41 group_kernel and scratch layout from q4_grouped.cu.
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef FM_ROWS
+#define FM_ROWS 4
+#endif
+
+#ifndef FM_GATE_COLS
+#define FM_GATE_COLS ((FM_ROWS <= 2) ? 4 : ((FM_ROWS <= 4) ? 2 : 1))
+#endif
+
+// R43 MR100 2048 tokens x top8 sweep: FM_ROWS=4, FM_GATE_COLS=2, FM_DOWN_COLS=2 (50.54 ms gate+down).
+#ifndef FM_DOWN_COLS
+#define FM_DOWN_COLS 2
+#endif
+
+namespace fm_q4_grouped_exact {
+
+constexpr int NUM_EXPERTS = 256;
+constexpr int VALID = 16384;
+constexpr int BLOCK_M = 32;
+constexpr int MAX_BLOCKS = 760;
+constexpr int Q4_0_BYTES = 18;
+constexpr int WAVES_PER_CTA = 4;
+
+// R41 scratch layout inside caller-provided contiguous int32_t[1 << 20]:
+// [0..31]: padded[0], [32..1023]: block_experts[760], [1024..25343]: slots[760*32].
+constexpr int OFF_PADDED = 0;
+constexpr int OFF_BLOCK_EXPERTS = 32;
+constexpr int OFF_SLOTS = 1024;
+constexpr int SCRATCH_REQUIRED_INTS = OFF_SLOTS + MAX_BLOCKS * BLOCK_M;
+
+static_assert(OFF_BLOCK_EXPERTS + MAX_BLOCKS <= OFF_SLOTS, "block_experts overlaps slots");
+static_assert(SCRATCH_REQUIRED_INTS <= (1 << 20), "scratch layout exceeds 1<<20 int32");
+static_assert(FM_ROWS >= 1 && FM_ROWS <= BLOCK_M && (BLOCK_M % FM_ROWS) == 0, "invalid FM_ROWS");
+static_assert(FM_GATE_COLS == 1 || FM_GATE_COLS == 2 || FM_GATE_COLS == 4, "invalid FM_GATE_COLS");
+static_assert(FM_DOWN_COLS == 1 || FM_DOWN_COLS == 2 || FM_DOWN_COLS == 4, "invalid FM_DOWN_COLS");
+
+struct alignas(4) Bf16x2 {
+    __bf16 lo;
+    __bf16 hi;
+};
+static_assert(sizeof(Bf16x2) == 4, "Bf16x2 must be 4 bytes");
+
+struct F4Bins {
+    float v0;
+    float v16;
+    float v1;
+    float v17;
+};
+
+// Decode 4 Q4_0 nibbles for k = k0 + {0, 16, 1, 17} in FP32 without BF16 weight rounding.
+__device__ __forceinline__ F4Bins decode_q4_bins(const uint8_t *blk, int q_off) {
+    const float scale = __half2float(*reinterpret_cast<const __half *>(blk));
+    const unsigned q = static_cast<unsigned>(*reinterpret_cast<const uint16_t *>(blk + q_off));
+    F4Bins w;
+    w.v0 = scale * static_cast<float>(static_cast<int>(q & 15u) - 8);
+    w.v16 = scale * static_cast<float>(static_cast<int>((q >> 4) & 15u) - 8);
+    w.v1 = scale * static_cast<float>(static_cast<int>((q >> 8) & 15u) - 8);
+    w.v17 = scale * static_cast<float>(static_cast<int>((q >> 12) & 15u) - 8);
+    return w;
+}
+
+__device__ __forceinline__ void fma_bins(
+    F4Bins &acc, float x0, float x16, float x1, float x17, const F4Bins &w
+) {
+    acc.v0 = __builtin_fmaf(x0, w.v0, acc.v0);
+    acc.v16 = __builtin_fmaf(x16, w.v16, acc.v16);
+    acc.v1 = __builtin_fmaf(x1, w.v1, acc.v1);
+    acc.v17 = __builtin_fmaf(x17, w.v17, acc.v17);
+}
+// Exact R39 local and half-wave reduction tree: (((a0+a16)+a1)+a17), then xor 4,2,1,16,8.
+__device__ __forceinline__ float reduce_bins(const F4Bins &acc) {
+    float sum = acc.v0 + acc.v16;
+    sum = sum + acc.v1;
+    sum = sum + acc.v17;
+    sum = sum + __shfl_xor(sum, 4, 64);
+    sum = sum + __shfl_xor(sum, 2, 64);
+    sum = sum + __shfl_xor(sum, 1, 64);
+    sum = sum + __shfl_xor(sum, 16, 64);
+    sum = sum + __shfl_xor(sum, 8, 64);
+    return sum;
+}
+// Exact R39 BF16-rounded gate/up SiLU epilogue matching Triton llvm.exp2.f32 lowering.
+__device__ __forceinline__ __bf16 silu_mul_bf16(float acc_g, float acc_u) {
+    const float g = static_cast<float>(__bf16(acc_g));
+    const float u = static_cast<float>(__bf16(acc_u));
+    const float sig = 1.0f / (1.0f + __builtin_exp2f(-g * 1.4426950408889634f));
+    const float s = static_cast<float>(__bf16(g * sig));
+    return __bf16(s * u);
+}
+
+// Proven R41 expert/slot grouping kernel from q4_grouped.cu.
+__global__ void group_kernel(const int64_t *ids, int32_t *scratch) {
+    __shared__ int s_counts[NUM_EXPERTS];
+    __shared__ int s_scan[NUM_EXPERTS];
+    __shared__ int s_cursor[NUM_EXPERTS];
+    const int tid = static_cast<int>(threadIdx.x);
+    int32_t *slots = scratch + OFF_SLOTS;
+    s_counts[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < VALID; i += NUM_EXPERTS) {
+        const int64_t e = ids[i];
+        if (e >= 0 && e < NUM_EXPERTS) {
+            atomicAdd(&s_counts[static_cast<int>(e)], 1);
+        }
+    }
+    __syncthreads();
+    const int count_e = s_counts[tid];
+    const int blocks_e = (count_e + BLOCK_M - 1) / BLOCK_M;
+    s_scan[tid] = blocks_e;
+    __syncthreads();
+    for (int offset = 1; offset < NUM_EXPERTS; offset <<= 1) {
+        int val = s_scan[tid];
+        if (tid >= offset) {
+            val += s_scan[tid - offset];
+        }
+        __syncthreads();
+        s_scan[tid] = val;
+        __syncthreads();
+    }
+    const int block_start = (tid == 0) ? 0 : s_scan[tid - 1];
+    if (tid == 0) {
+        scratch[OFF_PADDED] = s_scan[NUM_EXPERTS - 1] * BLOCK_M;
+    }
+    const int slot_start = block_start * BLOCK_M;
+    s_cursor[tid] = slot_start;
+    for (int b = 0; b < blocks_e; ++b) {
+        scratch[OFF_BLOCK_EXPERTS + block_start + b] = tid;
+    }
+    for (int t = count_e; t < blocks_e * BLOCK_M; ++t) {
+        slots[slot_start + t] = VALID;
+    }
+    __syncthreads();
+    for (int i = tid; i < VALID; i += NUM_EXPERTS) {
+        const int64_t e = ids[i];
+        if (e >= 0 && e < NUM_EXPERTS) {
+            const int pos = atomicAdd(&s_cursor[static_cast<int>(e)], 1);
+            slots[pos] = i;
+        }
+    }
+}
+
+template <bool IsGate, int K, int N, int M, int C, int W, int U>
+__global__ void grouped_q4_kernel(
+    const void *xp, const void *w0_p, const void *w1_p, const int32_t *scratch, void *yp
+) {
+    static_assert(K % 128 == 0, "K must be divisible by 128");
+    static_assert(C == 1 || C == 2 || C == 4, "C must be 1, 2, or 4");
+    static_assert(C > 0 && (N % (W * 2 * C)) == 0, "N must be divisible by CTA columns");
+    static_assert(VALID * (K / 2) <= (1 << 30), "row_off must fit in int32");
+    constexpr int SUB_M = BLOCK_M / M;
+    constexpr size_t COL_BYTES = static_cast<size_t>(K / 32) * static_cast<size_t>(Q4_0_BYTES);
+    constexpr size_t CHUNK_BYTES = 4u * static_cast<size_t>(Q4_0_BYTES);
+    const int32_t *slots = scratch + OFF_SLOTS;
+    const int blk_idx = static_cast<int>(blockIdx.y) / SUB_M;
+    const int blk_start = blk_idx * BLOCK_M;
+    if (blk_start >= scratch[OFF_PADDED]) {
+        return;
+    }
+    const int m_start = blk_start + (static_cast<int>(blockIdx.y) % SUB_M) * M;
+    if (static_cast<unsigned>(slots[m_start]) >= static_cast<unsigned>(VALID)) {
+        return;
+    }
+    const int e = scratch[OFF_BLOCK_EXPERTS + blk_idx];
+    if (static_cast<unsigned>(e) >= static_cast<unsigned>(NUM_EXPERTS)) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int l = tid & 31;
+    const int blk_in_chunk = l >> 3;
+    const int pair_in_blk = l & 7;
+    const int k0_2 = blk_in_chunk * 16 + pair_in_blk;
+    const int q_off = 2 + 2 * pair_in_blk;
+    const int col0 = (static_cast<int>(blockIdx.x) * (W * 2) + (tid >> 5)) * C;
+    int slot[M];
+    int row_off[M];
+    #pragma unroll
+    for (int r = 0; r < M; ++r) {
+        const int idx = slots[m_start + r];
+        slot[r] = idx;
+        const int safe_idx = (static_cast<unsigned>(idx) < static_cast<unsigned>(VALID)) ? idx : 0;
+        row_off[r] = safe_idx * (K / 2) + k0_2;
+    }
+    const Bf16x2 *x2 = reinterpret_cast<const Bf16x2 *>(xp);
+    const size_t base_off =
+        (static_cast<size_t>(e) * static_cast<size_t>(N) + static_cast<size_t>(col0)) * COL_BYTES
+        + static_cast<size_t>(blk_in_chunk) * static_cast<size_t>(Q4_0_BYTES);
+    const uint8_t *w0_ptr = reinterpret_cast<const uint8_t *>(w0_p) + base_off;
+    const uint8_t *w1_ptr = IsGate ? (reinterpret_cast<const uint8_t *>(w1_p) + base_off) : nullptr;
+    F4Bins acc0[M][C] = {};
+    F4Bins acc1[M][C] = {};
+    #pragma unroll U
+    for (int c = 0; c < K / 128; ++c) {
+        F4Bins wb0[C];
+        F4Bins wb1[C];
+        #pragma unroll
+        for (int j = 0; j < C; ++j) {
+            const size_t col_off = static_cast<size_t>(j) * COL_BYTES + static_cast<size_t>(c) * CHUNK_BYTES;
+            wb0[j] = decode_q4_bins(w0_ptr + col_off, q_off);
+            if (IsGate) {
+                wb1[j] = decode_q4_bins(w1_ptr + col_off, q_off);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < M; ++r) {
+            const int x_idx = row_off[r] + c * 64;
+            const Bf16x2 p0 = x2[x_idx];
+            const Bf16x2 p1 = x2[x_idx + 8];
+            const float x0 = static_cast<float>(p0.lo);
+            const float x16 = static_cast<float>(p1.lo);
+            const float x1 = static_cast<float>(p0.hi);
+            const float x17 = static_cast<float>(p1.hi);
+            #pragma unroll
+            for (int j = 0; j < C; ++j) {
+                fma_bins(acc0[r][j], x0, x16, x1, x17, wb0[j]);
+                if (IsGate) {
+                    fma_bins(acc1[r][j], x0, x16, x1, x17, wb1[j]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < M; ++r) {
+        const int idx = slot[r];
+        const bool valid = (l == 0) && (static_cast<unsigned>(idx) < static_cast<unsigned>(VALID));
+        const size_t out_base = static_cast<size_t>(idx) * static_cast<size_t>(N) + static_cast<size_t>(col0);
+        #pragma unroll
+        for (int j = 0; j < C; ++j) {
+            const float sum0 = reduce_bins(acc0[r][j]);
+            const size_t out_idx = out_base + static_cast<size_t>(j);
+            if (IsGate) {
+                const float sum1 = reduce_bins(acc1[r][j]);
+                if (valid) {
+                    reinterpret_cast<__bf16 *>(yp)[out_idx] = silu_mul_bf16(sum0, sum1);
+                }
+            } else if (valid) {
+                const __bf16 rounded = __bf16(sum0);
+                reinterpret_cast<float *>(yp)[out_idx] = static_cast<float>(rounded);
+            }
+        }
+    }
+}
+
+template <bool IsGate, int K, int N, int C, int U>
+int launch_grouped_q4(
+    const void *x, const void *w0, const void *w1, const int32_t *scratch, void *y, cudaStream_t st
+) {
+    constexpr int M = FM_ROWS;
+    constexpr int W = WAVES_PER_CTA;
+    constexpr int SUB_M = BLOCK_M / M;
+    static_assert(C == 1 || C == 2 || C == 4, "C must be 1, 2, or 4");
+    static_assert(C > 0 && (N % (W * 2 * C)) == 0, "N must be divisible by CTA columns");
+    const dim3 grid(N / (W * 2 * C), MAX_BLOCKS * SUB_M);
+    const dim3 block(W * 64);
+    grouped_q4_kernel<IsGate, K, N, M, C, W, U><<<grid, block, 0, st>>>(x, w0, w1, scratch, y);
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // namespace fm_q4_grouped_exact
+
+extern "C" int fm_group(const int64_t *ids, int32_t *scratch, cudaStream_t st) {
+    if (!ids || !scratch) {
+        return -1;
+    }
+    fm_q4_grouped_exact::group_kernel<<<1, fm_q4_grouped_exact::NUM_EXPERTS, 0, st>>>(ids, scratch);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fm_gate(
+    const void *x, const void *gate, const void *up, const int32_t *scratch, void *y, cudaStream_t st
+) {
+    if (!x || !gate || !up || !scratch || !y) {
+        return -1;
+    }
+    constexpr int C = FM_GATE_COLS;
+    return fm_q4_grouped_exact::launch_grouped_q4<true, 2048, 512, C, 2>(x, gate, up, scratch, y, st);
+}
+
+extern "C" int fm_down(
+    const void *x, const void *down, const int32_t *scratch, void *y, cudaStream_t st
+) {
+    if (!x || !down || !scratch || !y) {
+        return -1;
+    }
+    constexpr int C = FM_DOWN_COLS;
+    return fm_q4_grouped_exact::launch_grouped_q4<false, 512, 2048, C, 4>(x, down, nullptr, scratch, y, st);
+}

@@ -1,0 +1,41 @@
+// flagmega-kernel: broadcast_to/local platform=generic
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "broadcast_to" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{% if broadcast_worker | default(false) %}
+{{ entry.mesh_coordinates(worker=true) }}
+{{ entry.worker_identity() }}
+{% else %}
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% endif %}
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.source is not none %}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+{% endif %}
+{{ entry.parallel_loop("_fm_offsets", call.capacity) }} {
+        if (!({{ call.active | cppexpr }}) || !({{ call.writer_active | cppexpr }})) {
+            continue;
+        }
+{% if call.source is not none %}
+        const float lhs_value = ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+{% else %}
+        const float lhs_value = ftt::to_float({{ call.scalar_value | cppexpr }});
+{% endif %}
+{% if call.fusion_lines | default(()) %}
+{% set program = call | cppfusion %}
+{% for line in program.lines %}
+        {{ line }}
+{% endfor %}
+        ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, {{ program.value }});
+{% else %}
+        ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, lhs_value);
+{% endif %}
+    }
+{{ entry.parallel_loop_end() }}
+}
+{% endif %}
+{% endfor %}
+{% endif %}

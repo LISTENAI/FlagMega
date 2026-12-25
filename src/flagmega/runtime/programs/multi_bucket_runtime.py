@@ -20,6 +20,14 @@ from flagmega.runtime.entries.tensor_abi import _resolve_runtime_device, _torch
 from flagmega.runtime.memory.shared_readonly import SharedReadonlyPool
 
 
+def _allocate_aligned_bytes(torch, nbytes: int, device: str, alignment: int):
+    if alignment <= 1 or nbytes <= 0 or torch.device(device).type != "cpu":
+        return torch.empty(nbytes, dtype=torch.uint8, device=device)
+    raw = torch.empty(nbytes + alignment, dtype=torch.uint8, device=device)
+    pad = (-raw.data_ptr()) % alignment
+    return raw.narrow(0, pad, nbytes)
+
+
 class MultiBucketCallGraphRuntime(RuntimeModule):
     """Own and serialize execution of bucket runtimes on a common device arena."""
 
@@ -96,7 +104,15 @@ class MultiBucketCallGraphRuntime(RuntimeModule):
                     if borrow_prefill_ws
                     else self.shared_workspace_nbytes
                 )
-                self._workspace = torch.empty(ws_nbytes, dtype=torch.uint8, device=device)
+                ws_align = max(
+                    (
+                        int(layout["alignment"])
+                        for desc in self._descriptors.values()
+                        for layout in desc["workspace_pools"].values()
+                    ),
+                    default=1,
+                )
+                self._workspace = _allocate_aligned_bytes(torch, ws_nbytes, device, ws_align)
                 if torch.device(device).type == "cuda":
                     self._cuda_stream = torch.cuda.Stream(device=device)
                     self._cuda_stream.wait_stream(torch.cuda.current_stream(device))
@@ -131,7 +147,7 @@ class MultiBucketCallGraphRuntime(RuntimeModule):
                         else:
                             ws_need = plan["ws_nbytes"]
                             if self._prefill_workspace is None or self._prefill_workspace.numel() < ws_need:
-                                self._prefill_workspace = torch.empty(ws_need, dtype=torch.uint8, device=device)
+                                self._prefill_workspace = _allocate_aligned_bytes(torch, ws_need, device, ws_align)
                             slab = self._prefill_workspace.narrow(0, 0, ws_need)
                     views = self._workspace_pool_views(bucket_id, slab)
                     graph_stream = (self._cuda_stream if self._descriptors[bucket_id]["execution_mode"] == "cuda_graph"
@@ -394,7 +410,7 @@ class HostStagedMultiBucketRuntime(MultiBucketCallGraphRuntime):
         if ("decode" not in self._descriptors
                 or len(self.bucket_ids) < 2
                 or self._descriptors["decode"]["ranges"] != {"tokens": [1, 1]}
-                or self._descriptors["decode"]["execution_mode"] != "cuda_graph"):
+                or self._descriptors["decode"]["execution_mode"] not in {"cuda_graph", "eager_static"}):
             raise RuntimeContractError("Host staging requires a decode point and a contiguous prefill interval.")
         prefill_ids = sorted(
             (bucket for bucket in self.bucket_ids if bucket != "decode"),
@@ -472,6 +488,18 @@ class HostStagedMultiBucketRuntime(MultiBucketCallGraphRuntime):
             self.last_bucket_id = "decode"
             self._mark_prepared()
 
+    def _prefill_chunks(self, tokens):
+        chunks = list(tokens.split(self.max_prefill_tokens))
+        # A backend sharing repacked weights may only implement full prefill
+        # chunks. Replay a partial tail through its compatible decode bucket.
+        required = getattr(self._decode, "required_prefill_chunk_size", None)
+        if required is not None:
+            if required != self.max_prefill_tokens:
+                raise RuntimeContractError("Native prefill chunk size differs from the artifact limit.")
+            if chunks[-1].numel() != required:
+                chunks[-1:] = chunks[-1].split(1)
+        return chunks
+
     def prefill_into(self, logits, next_token, prompt_tokens, state):
         torch = _torch()
         with self._host_submission():
@@ -483,7 +511,7 @@ class HostStagedMultiBucketRuntime(MultiBucketCallGraphRuntime):
             if state.length + tokens.numel() > self._decode._capacity:
                 raise RuntimeContractError("Host prefill exceeds artifact cache capacity.")
             self._decode.ensure_kv_capacity(state, state.length + tokens.numel())
-            chunks = list(tokens.to(dtype=torch.int64).split(self.max_prefill_tokens))
+            chunks = self._prefill_chunks(tokens.to(dtype=torch.int64))
             peak_chunk = max(chunk.numel() for chunk in chunks)
             tail_borrow = getattr(self._decode, "_tail_borrow", None) if self._borrowed_prefill_workspace else None
             staging_slab = None

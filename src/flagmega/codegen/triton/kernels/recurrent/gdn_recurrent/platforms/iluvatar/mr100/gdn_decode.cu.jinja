@@ -1,0 +1,1403 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// TianShu CoreX 5.0.0 MR100 (ivcore11, wave64) W4A16 GDN single-token decode kernel.
+// Reference: ref_15.py (flagmega_main_program_15, grid=[32,1,1], num_warps=4, 30 calls/step).
+//
+// Recommended compile command (MR100 / CoreX 5.0.0, bitwise-exact default):
+//   clang++ -x ivcore --cuda-gpu-arch=ivcore11 -O3 -ffp-contract=off \
+//       -DQ4_GDN_RSQRT_MODE=1 -shared -fPIC q4_decgdn.cu -o libq4_decgdn.so
+//   (Note: Q4_DECGDN_RSQRT_MODE defaults to 1 on ivcore11, matching llvm.bi.rsq.f32
+//    proven bitwise-exact in q4_gdn.cu; passing -DQ4_GDN_RSQRT_MODE=1 is also honored.)
+//
+// ============================================================================
+// Self-Contained Memory Layout & ABI Specification for Adapter Developers
+// ============================================================================
+// Target invocation in ref_15.py (flagmega_main_program_15):
+//   Triton signature:
+//     flagmega_main_program_15(
+//       state_0,                 // arg0: bf16* (unused by recurrent op)
+//       state_1,                 // arg1: fp32* recurrent state pool [L, 32, 128, 128]
+//       layer_id,                // arg2: int32 GDN layer index (0..29)
+//       _flagmega_function_offsets, // arg3: int64* device offset table
+//       _flagmega_call_pool_rdata,  // arg4: uint8* rdata pool base
+//       _flagmega_call_pool_workspace, // arg5: uint8* workspace pool base
+//       _flagmega_call_offsets,  // arg6: int64 index into function_offsets (0, 4, ..., 116)
+//       dim_tokens               // arg7: int32 token count (1 for decode; 0 is no-op)
+//     )
+//
+// Function offset table indexing (4 int64 entries per GDN layer):
+//   rdata_base_offset = _flagmega_function_offsets[call_offsets + 1]
+//   workspace_offset  = _flagmega_function_offsets[call_offsets + 3]
+//   (NOTE: Decode #15 uses +3 for workspace_offset, unlike prefill #22 which used +4.)
+//
+// Recurrent state layout (state_1, FP32, read-modify-write in place):
+//   layer_base = state_1 + (int64_t)layer_id * 524288    // 524288 fp32 = 2,097,152 B = 2 MiB
+//   shape      = [32 value_heads, 128 value_dim, 128 key_dim] contiguous row-major FP32
+//
+// Rdata layout (relative to rdata_base + rdata_base_offset, read-only):
+//   +151003136 B : in_proj_b   BF16 [32, 2048]  (131,072 B)
+//   +151134208 B : in_proj_a   BF16 [32, 2048]  (131,072 B)
+//   +151265280 B : a_log       FP32 [32]        (    128 B)
+//   +151265536 B : dt_bias     FP32 [32]        (    128 B)
+//   +151265792 B : norm_weight FP32 [128]       (    512 B)
+//   Minimum span from (rdata_base + rdata_base_offset): 151,266,304 B (~144.26 MiB)
+//
+// Workspace layout (relative to workspace_base + workspace_offset, dim_tokens == 1):
+//   +    256 B (bf16 +  128) : x            BF16 [1, 2048] ( 4,096 B, read-only)
+//   +  20736 B (bf16 +10368) : z            BF16 [1, 4096] ( 8,192 B, read-only)
+//   +  28928 B (fp32 + 7232) : core_scratch FP32 [4096]    (16,384 B, written/read internally)
+//   +  45824 B (bf16 +22912) : out          BF16 [1, 4096] ( 8,192 B, written)
+//   +  54016 B (bf16 +27008) : qkv          BF16 [1, 8192] (16,384 B, read-only)
+//     q = qkv[0..2047] (16x128), k = qkv[2048..4095] (16x128), v = qkv[4096..8191] (32x128)
+//     TILED_VALUE_HEADS=True => key_head = value_head % 16.
+//   Minimum span from (workspace_base + workspace_offset): 70,400 B (~68.75 KiB)
+//   Note: Because out ends at 54016 B where qkv starts, this fixed FlagMega decode workspace
+//         supports dim_tokens == 1 (and dim_tokens == 0 no-op). dim_tokens > 1 is rejected (-1).
+//
+// Kernel configurations (all bitwise-exact to ref_15.py, async stream launches only,
+// zero host sync, zero internal allocations, CUDA Graph capture safe):
+//   cfg=0: 2-kernel fused, R=4 (128 CTAs x 256 thr, 4 CTAs/head, 32 V-rows/CTA)  [0 B scratch]
+//   cfg=1: 2-kernel fused, R=2 (256 CTAs x 256 thr, 8 CTAs/head, 16 V-rows/CTA)  [0 B scratch]
+//   cfg=2: 2-kernel fused, R=1 (512 CTAs x 256 thr, 16 CTAs/head, 8 V-rows/CTA)  [0 B scratch]
+//   cfg=3: 3-kernel split, R=2 (34 CTAs prep + 256 CTAs recur + 16 CTAs norm)    [16896 B scratch]
+//   cfg=4: 3-kernel split, R=1 (34 CTAs prep + 512 CTAs recur + 16 CTAs norm)    [16896 B scratch]
+//   cfg=5: 1-kernel fused      (32 CTAs x 512 thr, 1 CTA/head, 16 sub-warps/CTA) [0 B scratch]
+//
+// Exported C ABI (no BF16 types on any global or extern "C" signature):
+//   uint64_t q4_decgdn_scratch_bytes(int64_t dim_tokens);
+//   uint64_t q4_decgdn_scratch_bytes_for_cfg(int cfg, int64_t dim_tokens);
+//   int q4_decgdn_decode(
+//       int cfg, void* state_1, int32_t layer_id, int64_t dim_tokens,
+//       const void* rdata_base, int64_t rdata_base_offset,
+//       void* workspace_base, int64_t workspace_offset,
+//       void* scratch, uint64_t scratch_bytes, void* stream);
+//   int q4_decgdn_decode_dev_offsets(
+//       int cfg, void* state_1, int32_t layer_id, int64_t dim_tokens,
+//       const void* d_function_offsets,
+//       const void* rdata_base, void* workspace_base,
+//       int64_t call_offsets,
+//       void* scratch, uint64_t scratch_bytes, void* stream);
+//
+// Return codes:
+//    0 : success (including dim_tokens == 0 no-op)
+//   -1 : invalid scalar parameter (dim_tokens not in {0,1}, layer_id < 0, negative offset/index)
+//   -2 : null required pointer
+//   -3 : scratch_bytes smaller than required for the chosen cfg
+//   -4 : invalid cfg (must be 0..5)
+//   -5 : pointer or host offset alignment violation (8B for pools/state/offsets, 16B for scratch)
+//   >0 : cudaError_t returned by cudaGetLastError()
+
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define Q4_DECGDN_EXPORT __attribute__((visibility("default")))
+#else
+#define Q4_DECGDN_EXPORT
+#endif
+
+// ---- Bitwise-exact math controls (compatible with Q4_GDN_* compile flags) ----
+#ifndef Q4_DECGDN_EXACT
+#ifdef Q4_GDN_EXACT
+#define Q4_DECGDN_EXACT Q4_GDN_EXACT
+#else
+#define Q4_DECGDN_EXACT 1
+#endif
+#endif
+
+#ifndef Q4_DECGDN_FMA_MODE
+#ifdef Q4_GDN_FMA_MODE
+#define Q4_DECGDN_FMA_MODE Q4_GDN_FMA_MODE
+#else
+#define Q4_DECGDN_FMA_MODE 1
+#endif
+#endif
+
+#ifndef Q4_DECGDN_SIGMOID_EXP_MODE
+#ifdef Q4_GDN_SIGMOID_EXP_MODE
+#define Q4_DECGDN_SIGMOID_EXP_MODE Q4_GDN_SIGMOID_EXP_MODE
+#else
+#define Q4_DECGDN_SIGMOID_EXP_MODE 0
+#endif
+#endif
+
+#ifndef Q4_DECGDN_SQRT_MODE
+#ifdef Q4_GDN_SQRT_MODE
+#define Q4_DECGDN_SQRT_MODE Q4_GDN_SQRT_MODE
+#else
+#define Q4_DECGDN_SQRT_MODE 0
+#endif
+#endif
+
+#ifndef Q4_DECGDN_RSQRT_MODE
+#define Q4_DECGDN_RSQRT_MODE {{ rsqrt_mode }}
+#endif
+
+namespace {
+
+// ---- Model / FlagMega IR constants aligned with ref_15.py ----
+constexpr int kHiddenDim = {{ hidden_dim }};
+constexpr int kProjTileK = 128;
+constexpr int kNumProjTiles = kHiddenDim / kProjTileK;
+constexpr int kKeyHeads = {{ key_heads }};
+constexpr int kValueHeads = {{ value_heads }};
+constexpr int kKeyDim = {{ key_dim }};
+constexpr int kValueDim = {{ value_dim }};
+static_assert(kHiddenDim == 2048, "gdn_decode requires hidden_dim == 2048");
+static_assert(kKeyHeads == 16 && kValueHeads == 32, "gdn_decode requires 16/32 heads");
+static_assert(kKeyDim == 128 && kValueDim == 128, "gdn_decode requires 128/128 head dims");
+constexpr int kKeyTotal = kKeyHeads * kKeyDim;       // 2048
+constexpr int kValueTotal = kValueHeads * kValueDim; // 4096
+
+constexpr int64_t kStateLayerFloats = 2097152LL / 4LL; // 524288 fp32 = 32 * 128 * 128
+
+// Function offset table indices relative to call_offsets in ref_15.py
+constexpr int64_t kFuncOffRdataIndex = 1LL;
+constexpr int64_t kFuncOffWorkspaceIndex = 3LL;
+
+// Workspace offsets relative to (workspace_base + workspace_offset) for ref_15.py
+constexpr int64_t kWsXOffBf16 = 128LL;      //   256 B
+constexpr int64_t kWsZOffBf16 = 10368LL;    // 20736 B
+constexpr int64_t kWsCoreOffF32 = 7232LL;   // 28928 B
+constexpr int64_t kWsOutOffBf16 = 22912LL;  // 45824 B
+constexpr int64_t kWsQkvOffBf16 = 27008LL;  // 54016 B
+
+// Rdata byte offsets relative to (rdata_base + rdata_base_offset)
+constexpr int64_t kRdataInProjBBytes = 151003136LL;    // bf16 [32, 2048]
+constexpr int64_t kRdataInProjABytes = 151134208LL;    // bf16 [32, 2048]
+constexpr int64_t kRdataALogBytes = 151265280LL;       // fp32 [32]
+constexpr int64_t kRdataDtBiasBytes = 151265536LL;     // fp32 [32]
+constexpr int64_t kRdataNormWeightBytes = 151265792LL; // fp32 [128]
+
+// Exact IEEE-754 hex float constants matching ref_15.py / ref.llir
+constexpr float kQkNormEps = 0x1.0c6f7ap-20f;   // 0x358637BD = 9.999999974752427e-07f
+constexpr float kRmsNormEps = 0x1.0c6f7ap-20f;  // 0x358637BD = 9.999999974752427e-07f
+constexpr float kQueryScale = 0x1.6a09e6p-4f;   // 0x3DB504F3 = 1.0 / sqrt(128.0) in f32
+constexpr float kLog2E = 0x1.715476p+0f;        // 0x3FB8AA3B = log2(e) in tl.sigmoid
+constexpr float kInvValueDim = 0.0078125f;      // 1.0f / 128.0f (exact 2^-7)
+
+constexpr int kBlockThreads = 256; // 4 wave64 warps = 8 sub-warps of 32 lanes
+constexpr int kSubwarpSize = 32;
+constexpr int kSubwarpsPerBlock = kBlockThreads / kSubwarpSize; // 8
+
+constexpr int kNormBlockThreads = 64; // 1 wave64 warp = 2 sub-warps of 32 lanes
+constexpr int kNormSubwarpsPerBlock = kNormBlockThreads / kSubwarpSize; // 2
+
+constexpr int kSingleBlockThreads = 512; // 8 wave64 warps = 16 sub-warps of 32 lanes
+constexpr int kSingleSubwarpsPerBlock = kSingleBlockThreads / kSubwarpSize; // 16
+
+constexpr int kMaxCfg = 5;
+
+// ---- Scratch layout for 3-kernel split path (cfg 3, 4) ----
+struct ScratchLayout {
+    uint64_t beta_off;
+    uint64_t decay_off;
+    uint64_t norm_k_off;
+    uint64_t norm_q_off;
+    uint64_t total_bytes;
+};
+
+__host__ __device__ __forceinline__ uint64_t align256(uint64_t n) {
+    return (n + 255ULL) & ~255ULL;
+}
+
+__host__ __device__ __forceinline__ ScratchLayout compute_scratch_layout(int64_t dim_tokens) {
+    ScratchLayout lay{};
+    if (dim_tokens != 1LL) {
+        return lay;
+    }
+    const uint64_t beta_bytes = align256(static_cast<uint64_t>(kValueHeads) * sizeof(float));  // 256 B
+    const uint64_t decay_bytes = align256(static_cast<uint64_t>(kValueHeads) * sizeof(float)); // 256 B
+    const uint64_t nk_bytes = align256(static_cast<uint64_t>(kKeyTotal) * sizeof(float));      // 8192 B
+    const uint64_t nq_bytes = align256(static_cast<uint64_t>(kKeyTotal) * sizeof(float));      // 8192 B
+
+    lay.beta_off = 0ULL;
+    lay.decay_off = lay.beta_off + beta_bytes;
+    lay.norm_k_off = lay.decay_off + decay_bytes;
+    lay.norm_q_off = lay.norm_k_off + nk_bytes;
+    lay.total_bytes = lay.norm_q_off + nq_bytes; // 16896 B
+    return lay;
+}
+
+__host__ __forceinline__ bool cfg_requires_scratch(int cfg) {
+    return (cfg == 3 || cfg == 4);
+}
+
+// ---- Exact IEEE-754 BF16 <-> FP32 bit conversions (no cuda_bf16.h needed) ----
+__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
+    uint32_t u;
+    __builtin_memcpy(&u, &x, sizeof(uint32_t));
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        if ((u & 0x007FFFFFu) != 0u) {
+            return static_cast<uint16_t>((u >> 16) | 0x0040u);
+        }
+        return static_cast<uint16_t>(u >> 16);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    const uint32_t rounding_bias = 0x7FFFu + lsb;
+    u += rounding_bias;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ void load_bf16x2(const uint16_t* ptr, float& f0, float& f1) {
+    const uint32_t packed = *reinterpret_cast<const uint32_t*>(ptr);
+    f0 = bf16_to_f32(static_cast<uint16_t>(packed & 0xFFFFu));
+    f1 = bf16_to_f32(static_cast<uint16_t>(packed >> 16));
+}
+
+__device__ __forceinline__ void store_bf16x2(uint16_t* ptr, float f0, float f1) {
+    const uint32_t lo = static_cast<uint32_t>(f32_to_bf16_rn(f0));
+    const uint32_t hi = static_cast<uint32_t>(f32_to_bf16_rn(f1));
+    *reinterpret_cast<uint32_t*>(ptr) = lo | (hi << 16);
+}
+
+// ---- Wave64-safe & Wave32-safe 32-lane sub-warp butterfly reduction ----
+// XOR deltas {16, 8, 4, 2, 1} never flip bit 5 (32), keeping lanes [0..31] and
+// [32..63] independent on ivcore11 wave64. Caller must keep all wave lanes uniform.
+__device__ __forceinline__ float subwarp32_sum(float val) {
+    constexpr unsigned int kMask = 0xffffffffu;
+    val += __shfl_xor_sync(kMask, val, 16);
+    val += __shfl_xor_sync(kMask, val, 8);
+    val += __shfl_xor_sync(kMask, val, 4);
+    val += __shfl_xor_sync(kMask, val, 2);
+    val += __shfl_xor_sync(kMask, val, 1);
+    return val;
+}
+
+#if Q4_DECGDN_EXACT && (Q4_DECGDN_SQRT_MODE == 2)
+extern "C" __device__ float __q4_decgdn_nvvm_sqrt_approx_ftz_f(float)
+    __asm__("llvm.nvvm.sqrt.approx.ftz.f");
+#endif
+
+#if Q4_DECGDN_EXACT && (Q4_DECGDN_RSQRT_MODE == 1)
+extern "C" __device__ float __q4_decgdn_bi_rsq_f32(float)
+    __asm__("llvm.bi.rsq.f32");
+#endif
+
+// ---- Exact math helpers matching ref_15.py / ref.llir ----
+__device__ __forceinline__ float gdn_fmaf(float a, float b, float c) {
+#if Q4_DECGDN_EXACT && (Q4_DECGDN_FMA_MODE != 0)
+    return fmaf(a, b, c);
+#else
+    return (a * b) + c;
+#endif
+}
+
+__device__ __forceinline__ float pair_mul_add(float a0, float b0, float a1, float b1) {
+#if Q4_DECGDN_EXACT
+#if Q4_DECGDN_FMA_MODE == 0
+    return (a0 * b0) + (a1 * b1);
+#elif Q4_DECGDN_FMA_MODE == 2
+    return fmaf(a1, b1, a0 * b0);
+#else
+    return fmaf(a0, b0, a1 * b1);
+#endif
+#else
+    return (a0 * b0) + (a1 * b1);
+#endif
+}
+
+__device__ __forceinline__ float gdn_sigmoidf(float x) {
+#if Q4_DECGDN_EXACT
+    const float neg_x = 0.0f - x;
+#if Q4_DECGDN_SIGMOID_EXP_MODE == 1
+    const float e = __expf(neg_x);
+#elif Q4_DECGDN_SIGMOID_EXP_MODE == 2
+    const float e = expf(neg_x);
+#else
+    const float e = __builtin_exp2f(neg_x * kLog2E);
+#endif
+    return 1.0f / (e + 1.0f);
+#else
+    return 1.0f / (1.0f + expf(-x));
+#endif
+}
+
+__device__ __forceinline__ float gdn_sqrtf(float x) {
+#if Q4_DECGDN_EXACT
+#if Q4_DECGDN_SQRT_MODE == 1
+    return __fsqrt_rn(x);
+#elif Q4_DECGDN_SQRT_MODE == 2
+    return __q4_decgdn_nvvm_sqrt_approx_ftz_f(x);
+#else
+    return sqrtf(x);
+#endif
+#else
+    return sqrtf(x);
+#endif
+}
+
+__device__ __forceinline__ float gdn_rsqrtf(float x) {
+#if Q4_DECGDN_EXACT && (Q4_DECGDN_RSQRT_MODE == 1)
+    return __q4_decgdn_bi_rsq_f32(x);
+#else
+    return rsqrtf(x);
+#endif
+}
+
+__device__ __forceinline__ int64_t resolve_offset(
+    const int64_t* d_function_offsets,
+    int64_t table_index,
+    int64_t host_offset) {
+    return (d_function_offsets != nullptr) ? d_function_offsets[table_index] : host_offset;
+}
+
+// Exact 16-tile Kahan summation + BF16 rounding + accurate head gate math.
+__device__ __forceinline__ void compute_head_gate_from_partials(
+    const float* smem_pb,
+    const float* smem_pa,
+    float a_log_h,
+    float dt_bias_h,
+    float& out_beta,
+    float& out_decay) {
+    float acc_b = 0.0f;
+    float comp_b = 0.0f;
+    float acc_a = 0.0f;
+    float comp_a = 0.0f;
+
+#pragma unroll
+    for (int tile = 0; tile < kNumProjTiles; ++tile) {
+        const float corr_b = smem_pb[tile] - comp_b;
+        const float upd_b = acc_b + corr_b;
+        comp_b = (upd_b - acc_b) - corr_b;
+        acc_b = upd_b;
+
+        const float corr_a = smem_pa[tile] - comp_a;
+        const float upd_a = acc_a + corr_a;
+        comp_a = (upd_a - acc_a) - corr_a;
+        acc_a = upd_a;
+    }
+
+    // _flagmega_dense_rows rounds projection output to BF16->FP32.
+    const float beta_proj = bf16_to_f32(f32_to_bf16_rn(acc_b));
+    const float a_proj = bf16_to_f32(f32_to_bf16_rn(acc_a));
+
+    // _flagmega_gdn_head_gates: ROUND_BETA=True, GATE_MATH_MODE="accurate".
+    float beta = gdn_sigmoidf(beta_proj);
+    beta = bf16_to_f32(f32_to_bf16_rn(beta));
+
+    const float decay_input = dt_bias_h + a_proj;
+    const float softplus = (decay_input > 20.0f) ? decay_input : log1pf(expf(decay_input));
+    const float decay_log = (0.0f - expf(a_log_h)) * softplus;
+    const float decay = expf(decay_log);
+
+    out_beta = beta;
+    out_decay = decay;
+}
+
+// Compute one 128-element projection tile (in_proj_b and in_proj_a) using exact
+// ref.llir #blocked2 wave64 reduction tree (XOR 32, then XOR 16,8,4,2,1, then warp0+warp1).
+__device__ __forceinline__ void compute_proj_tile_128(
+    const uint16_t* x_row,
+    const uint16_t* wb_row,
+    const uint16_t* wa_row,
+    int k_start,
+    int lane,
+    float& partial_b,
+    float& partial_a) {
+    const int k0 = k_start + lane;
+    const int k1 = k0 + 32;
+    const int k2 = k0 + 64;
+    const int k3 = k0 + 96;
+
+    const float x0 = bf16_to_f32(x_row[k0]);
+    const float x1 = bf16_to_f32(x_row[k1]);
+    const float x2 = bf16_to_f32(x_row[k2]);
+    const float x3 = bf16_to_f32(x_row[k3]);
+
+    const float wb0 = bf16_to_f32(wb_row[k0]);
+    const float wb1 = bf16_to_f32(wb_row[k1]);
+    const float wb2 = bf16_to_f32(wb_row[k2]);
+    const float wb3 = bf16_to_f32(wb_row[k3]);
+
+    const float wa0 = bf16_to_f32(wa_row[k0]);
+    const float wa1 = bf16_to_f32(wa_row[k1]);
+    const float wa2 = bf16_to_f32(wa_row[k2]);
+    const float wa3 = bf16_to_f32(wa_row[k3]);
+
+    const float pb_lo = (wb0 * x0) + (wb1 * x1);
+    const float pb_hi = (wb2 * x2) + (wb3 * x3);
+    partial_b = subwarp32_sum(pb_lo) + subwarp32_sum(pb_hi);
+
+    const float pa_lo = (wa0 * x0) + (wa1 * x1);
+    const float pa_hi = (wa2 * x2) + (wa3 * x3);
+    partial_a = subwarp32_sum(pa_lo) + subwarp32_sum(pa_hi);
+}
+
+// Compute L2-normalized key and L2-normalized scaled query for one key head in registers.
+// Matches ref_15.py #blocked wave64 layout: lane (0..31) owns ref lanes L=lane and L=lane+32.
+__device__ __forceinline__ void compute_qk_norm_regs(
+    const uint16_t* qkv_base,
+    int kh,
+    int lane,
+    float& nk0, float& nk1, float& nk2, float& nk3,
+    float& nq0, float& nq1, float& nq2, float& nq3) {
+    const int qk0 = lane << 1;
+    const int qk2 = qk0 + 64;
+    const uint16_t* q_ptr = qkv_base + static_cast<int64_t>(kh) * kKeyDim;
+    const uint16_t* k_ptr = qkv_base + kKeyTotal + static_cast<int64_t>(kh) * kKeyDim;
+
+    float q0, q1, q2, q3;
+    float k0_val, k1_val, k2_val, k3_val;
+    load_bf16x2(q_ptr + qk0, q0, q1);
+    load_bf16x2(q_ptr + qk2, q2, q3);
+    load_bf16x2(k_ptr + qk0, k0_val, k1_val);
+    load_bf16x2(k_ptr + qk2, k2_val, k3_val);
+
+    const float q_ss = subwarp32_sum(pair_mul_add(q0, q0, q1, q1) +
+                                     pair_mul_add(q2, q2, q3, q3));
+    const float k_ss = subwarp32_sum(pair_mul_add(k0_val, k0_val, k1_val, k1_val) +
+                                     pair_mul_add(k2_val, k2_val, k3_val, k3_val));
+
+    // QK_NORM_ADD=True, QK_NORM_EPS=1e-6, ROUND_NORMALIZED_QK=False
+    const float q_norm = gdn_sqrtf(q_ss + kQkNormEps);
+    const float k_norm = gdn_sqrtf(k_ss + kQkNormEps);
+
+    nk0 = k0_val / k_norm;
+    nk1 = k1_val / k_norm;
+    nk2 = k2_val / k_norm;
+    nk3 = k3_val / k_norm;
+
+    // Exact order: (query_raw / query_norm) * (1 / sqrt(128))
+    nq0 = (q0 / q_norm) * kQueryScale;
+    nq1 = (q1 / q_norm) * kQueryScale;
+    nq2 = (q2 / q_norm) * kQueryScale;
+    nq3 = (q3 / q_norm) * kQueryScale;
+}
+
+// ============================================================================
+// Path A (cfg=0,1,2): 2-Kernel Fused Decode (Zero external scratch)
+// Kernel 1: Fused Gates + QK Norm + V-row-split Recurrent State Update
+//   Grid : (32 * (128 / (8 * R)), 1, 1) -> 128 (R=4), 256 (R=2), 512 (R=1) CTAs
+//   Block: (256, 1, 1) -> 4 wave64 warps = 8 sub-warps of 32 lanes
+//   Shared memory: 136 bytes
+// ============================================================================
+template <int R>
+__global__ __launch_bounds__(kBlockThreads) void decgdn_fused_recurrent_kernel(
+    float* __restrict__ state_1,
+    int32_t layer_id,
+    const uint8_t* __restrict__ rdata_base,
+    int64_t rdata_host_offset,
+    uint8_t* __restrict__ workspace_base,
+    int64_t workspace_host_offset,
+    const int64_t* __restrict__ d_function_offsets,
+    int64_t call_offsets) {
+    constexpr int kRowsPerCta = kSubwarpsPerBlock * R; // 8, 16, or 32
+    constexpr int kVTilesPerHead = kValueDim / kRowsPerCta;
+
+    const int bid = static_cast<int>(blockIdx.x);
+    const int h = bid / kVTilesPerHead;
+    if (h >= kValueHeads) {
+        return;
+    }
+    const int v_tile = bid % kVTilesPerHead;
+    const int v_base = v_tile * kRowsPerCta;
+    const int kh = h & (kKeyHeads - 1); // TILED_VALUE_HEADS=True: h % 16
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;   // 0..7
+    const int lane = tid & 31; // 0..31
+
+    const int64_t rdata_off = resolve_offset(d_function_offsets, call_offsets + kFuncOffRdataIndex, rdata_host_offset);
+    const int64_t ws_off = resolve_offset(d_function_offsets, call_offsets + kFuncOffWorkspaceIndex, workspace_host_offset);
+
+    const uint8_t* rdata_ptr = rdata_base + rdata_off;
+    const uint16_t* wb_row = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjBBytes) +
+                             static_cast<int64_t>(h) * kHiddenDim;
+    const uint16_t* wa_row = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjABytes) +
+                             static_cast<int64_t>(h) * kHiddenDim;
+    const float* a_log = reinterpret_cast<const float*>(rdata_ptr + kRdataALogBytes);
+    const float* dt_bias = reinterpret_cast<const float*>(rdata_ptr + kRdataDtBiasBytes);
+
+    uint8_t* ws_ptr = workspace_base + ws_off;
+    const uint16_t* ws_bf16 = reinterpret_cast<const uint16_t*>(ws_ptr);
+    const uint16_t* x_row = ws_bf16 + kWsXOffBf16;
+    const uint16_t* qkv_base = ws_bf16 + kWsQkvOffBf16;
+    float* core_scratch = reinterpret_cast<float*>(ws_ptr) + kWsCoreOffF32;
+
+    __shared__ float smem_pb[kNumProjTiles];
+    __shared__ float smem_pa[kNumProjTiles];
+    __shared__ float smem_beta;
+    __shared__ float smem_decay;
+
+    // 1) Parallel 16-tile gate projection across 8 sub-warps (2 tiles per sub-warp).
+#pragma unroll
+    for (int iter = 0; iter < 2; ++iter) {
+        const int tile = sw + iter * kSubwarpsPerBlock;
+        float partial_b = 0.0f;
+        float partial_a = 0.0f;
+        compute_proj_tile_128(x_row, wb_row, wa_row, tile * kProjTileK, lane, partial_b, partial_a);
+        if (lane == 0) {
+            smem_pb[tile] = partial_b;
+            smem_pa[tile] = partial_a;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float beta = 0.0f;
+        float decay = 0.0f;
+        compute_head_gate_from_partials(smem_pb, smem_pa, a_log[h], dt_bias[h], beta, decay);
+        smem_beta = beta;
+        smem_decay = decay;
+    }
+    __syncthreads();
+
+    const float beta = smem_beta;
+    const float decay = smem_decay;
+
+    // 2) QK L2 normalization & query scaling in registers (512 B per key head, L1/L2 hit).
+    float nk0, nk1, nk2, nk3;
+    float nq0, nq1, nq2, nq3;
+    compute_qk_norm_regs(qkv_base, kh, lane, nk0, nk1, nk2, nk3, nq0, nq1, nq2, nq3);
+
+    // 3) Vectorized float2 state update across R V-rows per sub-warp.
+    const int qk0 = lane << 1;
+    const int qk2 = qk0 + 64;
+    float* state_layer = state_1 + static_cast<int64_t>(layer_id) * kStateLayerFloats;
+    const uint16_t* v_head_ptr = qkv_base + (2LL * kKeyTotal) + static_cast<int64_t>(h) * kValueDim;
+    float* core_head_ptr = core_scratch + static_cast<int64_t>(h) * kValueDim;
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int v = v_base + r * kSubwarpsPerBlock + sw;
+        float* state_row = state_layer + (static_cast<int64_t>(h) * kValueDim + v) * kKeyDim;
+
+        const float2 st_lo = *reinterpret_cast<const float2*>(state_row + qk0);
+        const float2 st_hi = *reinterpret_cast<const float2*>(state_row + qk2);
+
+        const float d0 = st_lo.x * decay;
+        const float d1 = st_lo.y * decay;
+        const float d2 = st_hi.x * decay;
+        const float d3 = st_hi.y * decay;
+
+        const float p_rec = pair_mul_add(nk0, d0, nk1, d1) + pair_mul_add(nk2, d2, nk3, d3);
+        const float recalled = subwarp32_sum(p_rec);
+
+        const float target = bf16_to_f32(v_head_ptr[v]);
+        const float delta = (target - recalled) * beta;
+
+        const float ns0 = gdn_fmaf(nk0, delta, d0);
+        const float ns1 = gdn_fmaf(nk1, delta, d1);
+        const float ns2 = gdn_fmaf(nk2, delta, d2);
+        const float ns3 = gdn_fmaf(nk3, delta, d3);
+
+        *reinterpret_cast<float2*>(state_row + qk0) = make_float2(ns0, ns1);
+        *reinterpret_cast<float2*>(state_row + qk2) = make_float2(ns2, ns3);
+
+        const float p_core = pair_mul_add(nq0, ns0, nq1, ns1) + pair_mul_add(nq2, ns2, nq3, ns3);
+        const float core_val = subwarp32_sum(p_core);
+        if (lane == 0) {
+            core_head_ptr[v] = core_val;
+        }
+    }
+}
+
+// ============================================================================
+// Path B (cfg=3,4): 3-Kernel Split Decode (16.5 KiB scratch, zero weight re-read)
+// Kernel 1 (Prep): 32 CTAs for Gates + 2 CTAs for QK Norm = 34 CTAs x 256 thr
+// ============================================================================
+__global__ __launch_bounds__(kBlockThreads) void decgdn_prep_kernel(
+    const uint8_t* __restrict__ rdata_base,
+    int64_t rdata_host_offset,
+    const uint8_t* __restrict__ workspace_base,
+    int64_t workspace_host_offset,
+    const int64_t* __restrict__ d_function_offsets,
+    int64_t call_offsets,
+    float* __restrict__ beta_buf,   // [32]
+    float* __restrict__ decay_buf,  // [32]
+    float* __restrict__ norm_k_buf, // [16, 128]
+    float* __restrict__ norm_q_buf  // [16, 128]
+) {
+    const int bid = static_cast<int>(blockIdx.x);
+    if (bid >= kValueHeads + 2) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;   // 0..7
+    const int lane = tid & 31; // 0..31
+
+    const int64_t rdata_off = resolve_offset(d_function_offsets, call_offsets + kFuncOffRdataIndex, rdata_host_offset);
+    const int64_t ws_off = resolve_offset(d_function_offsets, call_offsets + kFuncOffWorkspaceIndex, workspace_host_offset);
+    const uint16_t* ws_bf16 = reinterpret_cast<const uint16_t*>(workspace_base + ws_off);
+
+    __shared__ float smem_pb[kNumProjTiles];
+    __shared__ float smem_pa[kNumProjTiles];
+
+    if (bid < kValueHeads) {
+        const int h = bid;
+        const uint8_t* rdata_ptr = rdata_base + rdata_off;
+        const uint16_t* wb_row = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjBBytes) +
+                                 static_cast<int64_t>(h) * kHiddenDim;
+        const uint16_t* wa_row = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjABytes) +
+                                 static_cast<int64_t>(h) * kHiddenDim;
+        const float* a_log = reinterpret_cast<const float*>(rdata_ptr + kRdataALogBytes);
+        const float* dt_bias = reinterpret_cast<const float*>(rdata_ptr + kRdataDtBiasBytes);
+        const uint16_t* x_row = ws_bf16 + kWsXOffBf16;
+
+#pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int tile = sw + iter * kSubwarpsPerBlock;
+            float partial_b = 0.0f;
+            float partial_a = 0.0f;
+            compute_proj_tile_128(x_row, wb_row, wa_row, tile * kProjTileK, lane, partial_b, partial_a);
+            if (lane == 0) {
+                smem_pb[tile] = partial_b;
+                smem_pa[tile] = partial_a;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float beta = 0.0f;
+            float decay = 0.0f;
+            compute_head_gate_from_partials(smem_pb, smem_pa, a_log[h], dt_bias[h], beta, decay);
+            beta_buf[h] = beta;
+            decay_buf[h] = decay;
+        }
+    } else {
+        const int kh = (bid - kValueHeads) * kSubwarpsPerBlock + sw;
+        if (kh >= kKeyHeads) {
+            return;
+        }
+        const uint16_t* qkv_base = ws_bf16 + kWsQkvOffBf16;
+
+        float nk0, nk1, nk2, nk3;
+        float nq0, nq1, nq2, nq3;
+        compute_qk_norm_regs(qkv_base, kh, lane, nk0, nk1, nk2, nk3, nq0, nq1, nq2, nq3);
+
+        const int qk0 = lane << 1;
+        const int qk2 = qk0 + 64;
+        const int64_t dst_off = static_cast<int64_t>(kh) * kKeyDim;
+        *reinterpret_cast<float2*>(norm_k_buf + dst_off + qk0) = make_float2(nk0, nk1);
+        *reinterpret_cast<float2*>(norm_k_buf + dst_off + qk2) = make_float2(nk2, nk3);
+        *reinterpret_cast<float2*>(norm_q_buf + dst_off + qk0) = make_float2(nq0, nq1);
+        *reinterpret_cast<float2*>(norm_q_buf + dst_off + qk2) = make_float2(nq2, nq3);
+    }
+}
+
+// Path B Kernel 2: Pure V-row-split Recurrent State Update (zero smem, zero syncthreads)
+template <int R>
+__global__ __launch_bounds__(kBlockThreads) void decgdn_recurrent_from_scratch_kernel(
+    float* __restrict__ state_1,
+    int32_t layer_id,
+    uint8_t* __restrict__ workspace_base,
+    int64_t workspace_host_offset,
+    const int64_t* __restrict__ d_function_offsets,
+    int64_t call_offsets,
+    const float* __restrict__ beta_buf,   // [32]
+    const float* __restrict__ decay_buf,  // [32]
+    const float* __restrict__ norm_k_buf, // [16, 128]
+    const float* __restrict__ norm_q_buf  // [16, 128]
+) {
+    constexpr int kRowsPerCta = kSubwarpsPerBlock * R;
+    constexpr int kVTilesPerHead = kValueDim / kRowsPerCta;
+
+    const int bid = static_cast<int>(blockIdx.x);
+    const int h = bid / kVTilesPerHead;
+    if (h >= kValueHeads) {
+        return;
+    }
+    const int v_tile = bid % kVTilesPerHead;
+    const int v_base = v_tile * kRowsPerCta;
+    const int kh = h & (kKeyHeads - 1);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;
+    const int lane = tid & 31;
+    const int qk0 = lane << 1;
+    const int qk2 = qk0 + 64;
+
+    const int64_t ws_off = resolve_offset(d_function_offsets, call_offsets + kFuncOffWorkspaceIndex, workspace_host_offset);
+    uint8_t* ws_ptr = workspace_base + ws_off;
+    const uint16_t* qkv_base = reinterpret_cast<const uint16_t*>(ws_ptr) + kWsQkvOffBf16;
+    float* core_head_ptr = reinterpret_cast<float*>(ws_ptr) + kWsCoreOffF32 + static_cast<int64_t>(h) * kValueDim;
+    const uint16_t* v_head_ptr = qkv_base + (2LL * kKeyTotal) + static_cast<int64_t>(h) * kValueDim;
+
+    const float beta = beta_buf[h];
+    const float decay = decay_buf[h];
+
+    const int64_t qk_base = static_cast<int64_t>(kh) * kKeyDim;
+    const float2 nk_lo = *reinterpret_cast<const float2*>(norm_k_buf + qk_base + qk0);
+    const float2 nk_hi = *reinterpret_cast<const float2*>(norm_k_buf + qk_base + qk2);
+    const float2 nq_lo = *reinterpret_cast<const float2*>(norm_q_buf + qk_base + qk0);
+    const float2 nq_hi = *reinterpret_cast<const float2*>(norm_q_buf + qk_base + qk2);
+
+    float* state_layer = state_1 + static_cast<int64_t>(layer_id) * kStateLayerFloats;
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int v = v_base + r * kSubwarpsPerBlock + sw;
+        float* state_row = state_layer + (static_cast<int64_t>(h) * kValueDim + v) * kKeyDim;
+
+        const float2 st_lo = *reinterpret_cast<const float2*>(state_row + qk0);
+        const float2 st_hi = *reinterpret_cast<const float2*>(state_row + qk2);
+
+        const float d0 = st_lo.x * decay;
+        const float d1 = st_lo.y * decay;
+        const float d2 = st_hi.x * decay;
+        const float d3 = st_hi.y * decay;
+
+        const float p_rec = pair_mul_add(nk_lo.x, d0, nk_lo.y, d1) +
+                            pair_mul_add(nk_hi.x, d2, nk_hi.y, d3);
+        const float recalled = subwarp32_sum(p_rec);
+
+        const float target = bf16_to_f32(v_head_ptr[v]);
+        const float delta = (target - recalled) * beta;
+
+        const float ns0 = gdn_fmaf(nk_lo.x, delta, d0);
+        const float ns1 = gdn_fmaf(nk_lo.y, delta, d1);
+        const float ns2 = gdn_fmaf(nk_hi.x, delta, d2);
+        const float ns3 = gdn_fmaf(nk_hi.y, delta, d3);
+
+        *reinterpret_cast<float2*>(state_row + qk0) = make_float2(ns0, ns1);
+        *reinterpret_cast<float2*>(state_row + qk2) = make_float2(ns2, ns3);
+
+        const float p_core = pair_mul_add(nq_lo.x, ns0, nq_lo.y, ns1) +
+                             pair_mul_add(nq_hi.x, ns2, nq_hi.y, ns3);
+        const float core_val = subwarp32_sum(p_core);
+        if (lane == 0) {
+            core_head_ptr[v] = core_val;
+        }
+    }
+}
+
+// ============================================================================
+// Tail Kernel (used by cfg=0,1,2,3,4): Per-head RMSNorm + sigmoid(z) -> BF16
+//   Grid : (16, 1, 1) -> 16 CTAs x 2 sub-warps = 32 heads (1 wave64 per CTA)
+//   Block: (64, 1, 1)
+// ============================================================================
+__global__ __launch_bounds__(kNormBlockThreads) void decgdn_rmsnorm_gate_kernel(
+    const uint8_t* __restrict__ rdata_base,
+    int64_t rdata_host_offset,
+    uint8_t* __restrict__ workspace_base,
+    int64_t workspace_host_offset,
+    const int64_t* __restrict__ d_function_offsets,
+    int64_t call_offsets) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;   // 0..1
+    const int lane = tid & 31; // 0..31
+
+    const int h = static_cast<int>(blockIdx.x) * kNormSubwarpsPerBlock + sw;
+    if (h >= kValueHeads) {
+        return;
+    }
+
+    const int64_t rdata_off = resolve_offset(d_function_offsets, call_offsets + kFuncOffRdataIndex, rdata_host_offset);
+    const int64_t ws_off = resolve_offset(d_function_offsets, call_offsets + kFuncOffWorkspaceIndex, workspace_host_offset);
+
+    const float* norm_weight = reinterpret_cast<const float*>(rdata_base + rdata_off + kRdataNormWeightBytes);
+    uint8_t* ws_ptr = workspace_base + ws_off;
+    uint16_t* ws_bf16 = reinterpret_cast<uint16_t*>(ws_ptr);
+    const float* core_head = reinterpret_cast<const float*>(ws_ptr) + kWsCoreOffF32 + static_cast<int64_t>(h) * kValueDim;
+    const uint16_t* z_head = ws_bf16 + kWsZOffBf16 + static_cast<int64_t>(h) * kValueDim;
+    uint16_t* out_head = ws_bf16 + kWsOutOffBf16 + static_cast<int64_t>(h) * kValueDim;
+
+    const int v0 = lane << 1;
+    const int v2 = v0 + 64;
+
+    const float2 c_lo = *reinterpret_cast<const float2*>(core_head + v0);
+    const float2 c_hi = *reinterpret_cast<const float2*>(core_head + v2);
+
+    const float head_ss = subwarp32_sum(pair_mul_add(c_lo.x, c_lo.x, c_lo.y, c_lo.y) +
+                                        pair_mul_add(c_hi.x, c_hi.x, c_hi.y, c_hi.y));
+    const float inv_rms = gdn_rsqrtf(gdn_fmaf(head_ss, kInvValueDim, kRmsNormEps));
+
+    const float2 nw_lo = *reinterpret_cast<const float2*>(norm_weight + v0);
+    const float2 nw_hi = *reinterpret_cast<const float2*>(norm_weight + v2);
+
+    float g0, g1, g2, g3;
+    load_bf16x2(z_head + v0, g0, g1);
+    load_bf16x2(z_head + v2, g2, g3);
+
+    // OUTPUT_GATE="sigmoid", strict left-to-right order: ((core * inv_rms) * norm) * sigmoid(z)
+    const float r0 = ((c_lo.x * inv_rms) * nw_lo.x) * gdn_sigmoidf(g0);
+    const float r1 = ((c_lo.y * inv_rms) * nw_lo.y) * gdn_sigmoidf(g1);
+    const float r2 = ((c_hi.x * inv_rms) * nw_hi.x) * gdn_sigmoidf(g2);
+    const float r3 = ((c_hi.y * inv_rms) * nw_hi.y) * gdn_sigmoidf(g3);
+
+    store_bf16x2(out_head + v0, r0, r1);
+    store_bf16x2(out_head + v2, r2, r3);
+}
+
+// ============================================================================
+// Path C (cfg=5): Single-Kernel Fully-Fused Decode (1 launch, 0 scratch)
+//   Grid : (32, 1, 1) -> 1 CTA per value head
+//   Block: (512, 1, 1) -> 8 wave64 warps = 16 sub-warps of 32 lanes
+//   Shared memory: 648 bytes
+// ============================================================================
+__global__ __launch_bounds__(kSingleBlockThreads) void decgdn_fused_single_kernel(
+    float* __restrict__ state_1,
+    int32_t layer_id,
+    const uint8_t* __restrict__ rdata_base,
+    int64_t rdata_host_offset,
+    uint8_t* __restrict__ workspace_base,
+    int64_t workspace_host_offset,
+    const int64_t* __restrict__ d_function_offsets,
+    int64_t call_offsets) {
+    const int h = static_cast<int>(blockIdx.x);
+    if (h >= kValueHeads) {
+        return;
+    }
+    const int kh = h & (kKeyHeads - 1);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;   // 0..15
+    const int lane = tid & 31; // 0..31
+
+    const int64_t rdata_off = resolve_offset(d_function_offsets, call_offsets + kFuncOffRdataIndex, rdata_host_offset);
+    const int64_t ws_off = resolve_offset(d_function_offsets, call_offsets + kFuncOffWorkspaceIndex, workspace_host_offset);
+
+    const uint8_t* rdata_ptr = rdata_base + rdata_off;
+    const uint16_t* wb_row = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjBBytes) +
+                             static_cast<int64_t>(h) * kHiddenDim;
+    const uint16_t* wa_row = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjABytes) +
+                             static_cast<int64_t>(h) * kHiddenDim;
+    const float* a_log = reinterpret_cast<const float*>(rdata_ptr + kRdataALogBytes);
+    const float* dt_bias = reinterpret_cast<const float*>(rdata_ptr + kRdataDtBiasBytes);
+    const float* norm_weight = reinterpret_cast<const float*>(rdata_ptr + kRdataNormWeightBytes);
+
+    uint8_t* ws_ptr = workspace_base + ws_off;
+    uint16_t* ws_bf16 = reinterpret_cast<uint16_t*>(ws_ptr);
+    const uint16_t* x_row = ws_bf16 + kWsXOffBf16;
+    const uint16_t* qkv_base = ws_bf16 + kWsQkvOffBf16;
+    const uint16_t* z_head = ws_bf16 + kWsZOffBf16 + static_cast<int64_t>(h) * kValueDim;
+    uint16_t* out_head = ws_bf16 + kWsOutOffBf16 + static_cast<int64_t>(h) * kValueDim;
+    float* core_head_ptr = reinterpret_cast<float*>(ws_ptr) + kWsCoreOffF32 + static_cast<int64_t>(h) * kValueDim;
+
+    __shared__ float smem_pb[kNumProjTiles];
+    __shared__ float smem_pa[kNumProjTiles];
+    __shared__ float smem_beta;
+    __shared__ float smem_decay;
+    __shared__ float smem_core[kValueDim];
+
+    // 1) Each of 16 sub-warps computes exactly 1 K-tile of 128.
+    {
+        float partial_b = 0.0f;
+        float partial_a = 0.0f;
+        compute_proj_tile_128(x_row, wb_row, wa_row, sw * kProjTileK, lane, partial_b, partial_a);
+        if (lane == 0) {
+            smem_pb[sw] = partial_b;
+            smem_pa[sw] = partial_a;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float beta = 0.0f;
+        float decay = 0.0f;
+        compute_head_gate_from_partials(smem_pb, smem_pa, a_log[h], dt_bias[h], beta, decay);
+        smem_beta = beta;
+        smem_decay = decay;
+    }
+    __syncthreads();
+
+    const float beta = smem_beta;
+    const float decay = smem_decay;
+
+    // 2) QK normalization in registers across all 16 sub-warps.
+    float nk0, nk1, nk2, nk3;
+    float nq0, nq1, nq2, nq3;
+    compute_qk_norm_regs(qkv_base, kh, lane, nk0, nk1, nk2, nk3, nq0, nq1, nq2, nq3);
+
+    // 3) Update all 128 V-rows of this head (8 rows per sub-warp).
+    const int qk0 = lane << 1;
+    const int qk2 = qk0 + 64;
+    float* state_layer = state_1 + static_cast<int64_t>(layer_id) * kStateLayerFloats;
+    const uint16_t* v_head_ptr = qkv_base + (2LL * kKeyTotal) + static_cast<int64_t>(h) * kValueDim;
+
+    constexpr int kRowsPerSubwarp = kValueDim / kSingleSubwarpsPerBlock; // 8
+#pragma unroll
+    for (int r = 0; r < kRowsPerSubwarp; ++r) {
+        const int v = r * kSingleSubwarpsPerBlock + sw;
+        float* state_row = state_layer + (static_cast<int64_t>(h) * kValueDim + v) * kKeyDim;
+
+        const float2 st_lo = *reinterpret_cast<const float2*>(state_row + qk0);
+        const float2 st_hi = *reinterpret_cast<const float2*>(state_row + qk2);
+
+        const float d0 = st_lo.x * decay;
+        const float d1 = st_lo.y * decay;
+        const float d2 = st_hi.x * decay;
+        const float d3 = st_hi.y * decay;
+
+        const float p_rec = pair_mul_add(nk0, d0, nk1, d1) + pair_mul_add(nk2, d2, nk3, d3);
+        const float recalled = subwarp32_sum(p_rec);
+
+        const float target = bf16_to_f32(v_head_ptr[v]);
+        const float delta = (target - recalled) * beta;
+
+        const float ns0 = gdn_fmaf(nk0, delta, d0);
+        const float ns1 = gdn_fmaf(nk1, delta, d1);
+        const float ns2 = gdn_fmaf(nk2, delta, d2);
+        const float ns3 = gdn_fmaf(nk3, delta, d3);
+
+        *reinterpret_cast<float2*>(state_row + qk0) = make_float2(ns0, ns1);
+        *reinterpret_cast<float2*>(state_row + qk2) = make_float2(ns2, ns3);
+
+        const float p_core = pair_mul_add(nq0, ns0, nq1, ns1) + pair_mul_add(nq2, ns2, nq3, ns3);
+        const float core_val = subwarp32_sum(p_core);
+        if (lane == 0) {
+            smem_core[v] = core_val;
+            core_head_ptr[v] = core_val;
+        }
+    }
+    __syncthreads();
+
+    // 4) Per-head RMSNorm + sigmoid(z) -> BF16 using full wave64 warp 0 (tid < 64).
+    if (tid < 64) {
+        const int v0 = lane << 1;
+        const int v2 = v0 + 64;
+
+        const float c0 = smem_core[v0];
+        const float c1 = smem_core[v0 + 1];
+        const float c2 = smem_core[v2];
+        const float c3 = smem_core[v2 + 1];
+
+        const float head_ss = subwarp32_sum(pair_mul_add(c0, c0, c1, c1) +
+                                            pair_mul_add(c2, c2, c3, c3));
+        const float inv_rms = gdn_rsqrtf(gdn_fmaf(head_ss, kInvValueDim, kRmsNormEps));
+
+        if (sw == 0) {
+            const float2 nw_lo = *reinterpret_cast<const float2*>(norm_weight + v0);
+            const float2 nw_hi = *reinterpret_cast<const float2*>(norm_weight + v2);
+
+            float g0, g1, g2, g3;
+            load_bf16x2(z_head + v0, g0, g1);
+            load_bf16x2(z_head + v2, g2, g3);
+
+            const float r0 = ((c0 * inv_rms) * nw_lo.x) * gdn_sigmoidf(g0);
+            const float r1 = ((c1 * inv_rms) * nw_lo.y) * gdn_sigmoidf(g1);
+            const float r2 = ((c2 * inv_rms) * nw_hi.x) * gdn_sigmoidf(g2);
+            const float r3 = ((c3 * inv_rms) * nw_hi.y) * gdn_sigmoidf(g3);
+
+            store_bf16x2(out_head + v0, r0, r1);
+            store_bf16x2(out_head + v2, r2, r3);
+        }
+    }
+}
+
+
+__global__ __launch_bounds__(kSingleBlockThreads) void decgdn_fused_single_b2_kernel(
+    float* __restrict__ state0_1,
+    float* __restrict__ state1_1,
+    int32_t layer_id,
+    const uint8_t* __restrict__ rdata_base,
+    int64_t rdata_host_offset,
+    uint8_t* __restrict__ ws0_base,
+    uint8_t* __restrict__ ws1_base,
+    int64_t workspace_host_offset) {
+    const int h = static_cast<int>(blockIdx.x);
+    if (h >= kValueHeads) {
+        return;
+    }
+    const bool s1 = (blockIdx.y != 0);
+    float* state_1 = s1 ? state1_1 : state0_1;
+    uint8_t* workspace_base = s1 ? ws1_base : ws0_base;
+    const int kh = h & (kKeyHeads - 1);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint8_t* rdata_ptr = rdata_base + rdata_host_offset;
+    const uint16_t* wb_row = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjBBytes) +
+                             static_cast<int64_t>(h) * kHiddenDim;
+    const uint16_t* wa_row = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjABytes) +
+                             static_cast<int64_t>(h) * kHiddenDim;
+    const float* a_log = reinterpret_cast<const float*>(rdata_ptr + kRdataALogBytes);
+    const float* dt_bias = reinterpret_cast<const float*>(rdata_ptr + kRdataDtBiasBytes);
+    const float* norm_weight = reinterpret_cast<const float*>(rdata_ptr + kRdataNormWeightBytes);
+
+    uint8_t* ws_ptr = workspace_base + workspace_host_offset;
+    uint16_t* ws_bf16 = reinterpret_cast<uint16_t*>(ws_ptr);
+    const uint16_t* x_row = ws_bf16 + kWsXOffBf16;
+    const uint16_t* qkv_base = ws_bf16 + kWsQkvOffBf16;
+    const uint16_t* z_head = ws_bf16 + kWsZOffBf16 + static_cast<int64_t>(h) * kValueDim;
+    uint16_t* out_head = ws_bf16 + kWsOutOffBf16 + static_cast<int64_t>(h) * kValueDim;
+    float* core_head_ptr = reinterpret_cast<float*>(ws_ptr) + kWsCoreOffF32 + static_cast<int64_t>(h) * kValueDim;
+
+    __shared__ float smem_pb[kNumProjTiles];
+    __shared__ float smem_pa[kNumProjTiles];
+    __shared__ float smem_beta;
+    __shared__ float smem_decay;
+    __shared__ float smem_core[kValueDim];
+
+    {
+        float partial_b = 0.0f;
+        float partial_a = 0.0f;
+        compute_proj_tile_128(x_row, wb_row, wa_row, sw * kProjTileK, lane, partial_b, partial_a);
+        if (lane == 0) {
+            smem_pb[sw] = partial_b;
+            smem_pa[sw] = partial_a;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float beta = 0.0f;
+        float decay = 0.0f;
+        compute_head_gate_from_partials(smem_pb, smem_pa, a_log[h], dt_bias[h], beta, decay);
+        smem_beta = beta;
+        smem_decay = decay;
+    }
+    __syncthreads();
+
+    const float beta = smem_beta;
+    const float decay = smem_decay;
+
+    float nk0, nk1, nk2, nk3;
+    float nq0, nq1, nq2, nq3;
+    compute_qk_norm_regs(qkv_base, kh, lane, nk0, nk1, nk2, nk3, nq0, nq1, nq2, nq3);
+
+    const int qk0 = lane << 1;
+    const int qk2 = qk0 + 64;
+    float* state_layer = state_1 + static_cast<int64_t>(layer_id) * kStateLayerFloats;
+    const uint16_t* v_head_ptr = qkv_base + (2LL * kKeyTotal) + static_cast<int64_t>(h) * kValueDim;
+
+    constexpr int kRowsPerSubwarp = kValueDim / kSingleSubwarpsPerBlock;
+#pragma unroll
+    for (int r = 0; r < kRowsPerSubwarp; ++r) {
+        const int v = r * kSingleSubwarpsPerBlock + sw;
+        float* state_row = state_layer + (static_cast<int64_t>(h) * kValueDim + v) * kKeyDim;
+        const float2 st_lo = *reinterpret_cast<const float2*>(state_row + qk0);
+        const float2 st_hi = *reinterpret_cast<const float2*>(state_row + qk2);
+        const float d0 = st_lo.x * decay, d1 = st_lo.y * decay;
+        const float d2 = st_hi.x * decay, d3 = st_hi.y * decay;
+        const float p_rec = pair_mul_add(nk0, d0, nk1, d1) + pair_mul_add(nk2, d2, nk3, d3);
+        const float recalled = subwarp32_sum(p_rec);
+        const float target = bf16_to_f32(v_head_ptr[v]);
+        const float delta = (target - recalled) * beta;
+        const float ns0 = gdn_fmaf(nk0, delta, d0), ns1 = gdn_fmaf(nk1, delta, d1);
+        const float ns2 = gdn_fmaf(nk2, delta, d2), ns3 = gdn_fmaf(nk3, delta, d3);
+        *reinterpret_cast<float2*>(state_row + qk0) = make_float2(ns0, ns1);
+        *reinterpret_cast<float2*>(state_row + qk2) = make_float2(ns2, ns3);
+        const float p_core = pair_mul_add(nq0, ns0, nq1, ns1) + pair_mul_add(nq2, ns2, nq3, ns3);
+        const float core_val = subwarp32_sum(p_core);
+        if (lane == 0) {
+            smem_core[v] = core_val;
+            core_head_ptr[v] = core_val;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        const int v0 = lane << 1;
+        const int v2 = v0 + 64;
+        const float c0 = smem_core[v0], c1 = smem_core[v0 + 1];
+        const float c2 = smem_core[v2], c3 = smem_core[v2 + 1];
+        const float head_ss = subwarp32_sum(pair_mul_add(c0, c0, c1, c1) +
+                                            pair_mul_add(c2, c2, c3, c3));
+        const float inv_rms = gdn_rsqrtf(gdn_fmaf(head_ss, kInvValueDim, kRmsNormEps));
+        if (sw == 0) {
+            const float2 nw_lo = *reinterpret_cast<const float2*>(norm_weight + v0);
+            const float2 nw_hi = *reinterpret_cast<const float2*>(norm_weight + v2);
+            float g0, g1, g2, g3;
+            load_bf16x2(z_head + v0, g0, g1);
+            load_bf16x2(z_head + v2, g2, g3);
+            store_bf16x2(out_head + v0, ((c0 * inv_rms) * nw_lo.x) * gdn_sigmoidf(g0), ((c1 * inv_rms) * nw_lo.y) * gdn_sigmoidf(g1));
+            store_bf16x2(out_head + v2, ((c2 * inv_rms) * nw_hi.x) * gdn_sigmoidf(g2), ((c3 * inv_rms) * nw_hi.y) * gdn_sigmoidf(g3));
+        }
+    }
+}
+
+int launch_q4_decgdn_impl(
+    int cfg,
+    void* state_1,
+    int32_t layer_id,
+    int64_t dim_tokens,
+    const int64_t* d_function_offsets,
+    int64_t call_offsets,
+    const void* rdata_base,
+    int64_t rdata_host_offset,
+    void* workspace_base,
+    int64_t workspace_host_offset,
+    void* scratch,
+    uint64_t scratch_bytes,
+    void* stream_raw) {
+    if (dim_tokens < 0LL || dim_tokens > 1LL || layer_id < 0 || layer_id >= 30) {
+        return -1;
+    }
+    if (d_function_offsets != nullptr) {
+        if (call_offsets < 0LL) {
+            return -1;
+        }
+    } else {
+        if (rdata_host_offset < 0LL || workspace_host_offset < 0LL) {
+            return -1;
+        }
+    }
+    if (cfg < 0 || cfg > kMaxCfg) {
+        return -4;
+    }
+    if (dim_tokens == 0LL) {
+        return 0;
+    }
+    if (state_1 == nullptr || rdata_base == nullptr || workspace_base == nullptr) {
+        return -2;
+    }
+
+    const bool needs_scratch = cfg_requires_scratch(cfg);
+    const ScratchLayout lay = compute_scratch_layout(dim_tokens);
+    if (needs_scratch) {
+        if (scratch == nullptr) {
+            return -2;
+        }
+        if (scratch_bytes < lay.total_bytes) {
+            return -3;
+        }
+        if ((reinterpret_cast<uintptr_t>(scratch) & 15ULL) != 0ULL) {
+            return -5;
+        }
+    }
+
+    // Validate 8-byte alignment for vectorized float2 / uint32_t accesses.
+    if (((reinterpret_cast<uintptr_t>(state_1) & 7ULL) != 0ULL) ||
+        ((reinterpret_cast<uintptr_t>(rdata_base) & 7ULL) != 0ULL) ||
+        ((reinterpret_cast<uintptr_t>(workspace_base) & 7ULL) != 0ULL)) {
+        return -5;
+    }
+    if (d_function_offsets != nullptr) {
+        if ((reinterpret_cast<uintptr_t>(d_function_offsets) & 7ULL) != 0ULL) {
+            return -5;
+        }
+    } else {
+        if (((rdata_host_offset & 7LL) != 0LL) || ((workspace_host_offset & 7LL) != 0LL)) {
+            return -5;
+        }
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    const uint8_t* rdata_u8 = static_cast<const uint8_t*>(rdata_base);
+    uint8_t* ws_u8 = static_cast<uint8_t*>(workspace_base);
+    float* state_f32 = static_cast<float*>(state_1);
+
+    if (cfg == 5) {
+        const dim3 grid(static_cast<unsigned int>(kValueHeads), 1, 1);
+        const dim3 block(kSingleBlockThreads, 1, 1);
+        decgdn_fused_single_kernel<<<grid, block, 0, stream>>>(
+            state_f32, layer_id,
+            rdata_u8, rdata_host_offset,
+            ws_u8, workspace_host_offset,
+            d_function_offsets, call_offsets);
+        cudaError_t err = cudaGetLastError();
+        return (err == cudaSuccess) ? 0 : static_cast<int>(err);
+    }
+
+    const dim3 block256(kBlockThreads, 1, 1);
+
+    if (cfg <= 2) {
+        if (cfg == 0) {
+            constexpr int kR = 4; // 32 rows/CTA -> 128 CTAs
+            const dim3 grid(static_cast<unsigned int>(kValueHeads * (kValueDim / (kSubwarpsPerBlock * kR))), 1, 1);
+            decgdn_fused_recurrent_kernel<kR><<<grid, block256, 0, stream>>>(
+                state_f32, layer_id,
+                rdata_u8, rdata_host_offset,
+                ws_u8, workspace_host_offset,
+                d_function_offsets, call_offsets);
+        } else if (cfg == 1) {
+            constexpr int kR = 2; // 16 rows/CTA -> 256 CTAs
+            const dim3 grid(static_cast<unsigned int>(kValueHeads * (kValueDim / (kSubwarpsPerBlock * kR))), 1, 1);
+            decgdn_fused_recurrent_kernel<kR><<<grid, block256, 0, stream>>>(
+                state_f32, layer_id,
+                rdata_u8, rdata_host_offset,
+                ws_u8, workspace_host_offset,
+                d_function_offsets, call_offsets);
+        } else {
+            constexpr int kR = 1; // 8 rows/CTA -> 512 CTAs
+            const dim3 grid(static_cast<unsigned int>(kValueHeads * (kValueDim / (kSubwarpsPerBlock * kR))), 1, 1);
+            decgdn_fused_recurrent_kernel<kR><<<grid, block256, 0, stream>>>(
+                state_f32, layer_id,
+                rdata_u8, rdata_host_offset,
+                ws_u8, workspace_host_offset,
+                d_function_offsets, call_offsets);
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return static_cast<int>(err);
+        }
+    } else {
+        uint8_t* scratch_u8 = static_cast<uint8_t*>(scratch);
+        float* beta_buf = reinterpret_cast<float*>(scratch_u8 + lay.beta_off);
+        float* decay_buf = reinterpret_cast<float*>(scratch_u8 + lay.decay_off);
+        float* norm_k_buf = reinterpret_cast<float*>(scratch_u8 + lay.norm_k_off);
+        float* norm_q_buf = reinterpret_cast<float*>(scratch_u8 + lay.norm_q_off);
+
+        // Stage 1: Fused Gates (32 CTAs) + QK Norm (2 CTAs) = 34 CTAs
+        {
+            const dim3 grid(static_cast<unsigned int>(kValueHeads + 2), 1, 1);
+            decgdn_prep_kernel<<<grid, block256, 0, stream>>>(
+                rdata_u8, rdata_host_offset,
+                ws_u8, workspace_host_offset,
+                d_function_offsets, call_offsets,
+                beta_buf, decay_buf, norm_k_buf, norm_q_buf);
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) {
+                return static_cast<int>(err);
+            }
+        }
+
+        // Stage 2: V-row-split recurrent state update
+        {
+            if (cfg == 3) {
+                constexpr int kR = 2; // 16 rows/CTA -> 256 CTAs
+                const dim3 grid(static_cast<unsigned int>(kValueHeads * (kValueDim / (kSubwarpsPerBlock * kR))), 1, 1);
+                decgdn_recurrent_from_scratch_kernel<kR><<<grid, block256, 0, stream>>>(
+                    state_f32, layer_id,
+                    ws_u8, workspace_host_offset,
+                    d_function_offsets, call_offsets,
+                    beta_buf, decay_buf, norm_k_buf, norm_q_buf);
+            } else {
+                constexpr int kR = 1; // 8 rows/CTA -> 512 CTAs
+                const dim3 grid(static_cast<unsigned int>(kValueHeads * (kValueDim / (kSubwarpsPerBlock * kR))), 1, 1);
+                decgdn_recurrent_from_scratch_kernel<kR><<<grid, block256, 0, stream>>>(
+                    state_f32, layer_id,
+                    ws_u8, workspace_host_offset,
+                    d_function_offsets, call_offsets,
+                    beta_buf, decay_buf, norm_k_buf, norm_q_buf);
+            }
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) {
+                return static_cast<int>(err);
+            }
+        }
+    }
+
+    // Tail stage (cfg 0..4): Per-head RMSNorm + sigmoid(z) -> BF16 (16 CTAs x 64 thr)
+    {
+        const dim3 grid(static_cast<unsigned int>(kValueHeads / kNormSubwarpsPerBlock), 1, 1);
+        const dim3 block(kNormBlockThreads, 1, 1);
+        decgdn_rmsnorm_gate_kernel<<<grid, block, 0, stream>>>(
+            rdata_u8, rdata_host_offset,
+            ws_u8, workspace_host_offset,
+            d_function_offsets, call_offsets);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return static_cast<int>(err);
+        }
+    }
+
+    return 0;
+}
+
+} // namespace
+
+extern "C" Q4_DECGDN_EXPORT uint64_t q4_decgdn_scratch_bytes(int64_t dim_tokens) {
+    if (dim_tokens != 1LL) {
+        return 0ULL;
+    }
+    return compute_scratch_layout(dim_tokens).total_bytes;
+}
+
+extern "C" Q4_DECGDN_EXPORT uint64_t q4_decgdn_scratch_bytes_for_cfg(int cfg, int64_t dim_tokens) {
+    if (cfg < 0 || cfg > kMaxCfg || dim_tokens != 1LL) {
+        return 0ULL;
+    }
+    return cfg_requires_scratch(cfg) ? compute_scratch_layout(dim_tokens).total_bytes : 0ULL;
+}
+
+extern "C" Q4_DECGDN_EXPORT int q4_decgdn_decode(
+    int cfg,
+    void* state_1,
+    int32_t layer_id,
+    int64_t dim_tokens,
+    const void* rdata_base,
+    int64_t rdata_base_offset,
+    void* workspace_base,
+    int64_t workspace_offset,
+    void* scratch,
+    uint64_t scratch_bytes,
+    void* stream) {
+    return launch_q4_decgdn_impl(
+        cfg,
+        state_1,
+        layer_id,
+        dim_tokens,
+        nullptr,
+        0LL,
+        rdata_base,
+        rdata_base_offset,
+        workspace_base,
+        workspace_offset,
+        scratch,
+        scratch_bytes,
+        stream);
+}
+
+extern "C" Q4_DECGDN_EXPORT int q4_decgdn_decode_dev_offsets(
+    int cfg,
+    void* state_1,
+    int32_t layer_id,
+    int64_t dim_tokens,
+    const void* d_function_offsets,
+    const void* rdata_base,
+    void* workspace_base,
+    int64_t call_offsets,
+    void* scratch,
+    uint64_t scratch_bytes,
+    void* stream) {
+    if (d_function_offsets == nullptr) {
+        return -2;
+    }
+    return launch_q4_decgdn_impl(
+        cfg,
+        state_1,
+        layer_id,
+        dim_tokens,
+        static_cast<const int64_t*>(d_function_offsets),
+        call_offsets,
+        rdata_base,
+        0LL,
+        workspace_base,
+        0LL,
+        scratch,
+        scratch_bytes,
+        stream);
+}
+
+extern "C" Q4_DECGDN_EXPORT int q4_decgdn_decode_b2(
+    void* state0_1,
+    void* state1_1,
+    int32_t layer_id,
+    const void* rdata_base,
+    int64_t rdata_base_offset,
+    void* ws0_base,
+    void* ws1_base,
+    int64_t workspace_offset,
+    void* stream_raw) {
+    if (layer_id < 0 || layer_id >= 30 || rdata_base_offset < 0LL || workspace_offset < 0LL) {
+        return -1;
+    }
+    if (!state0_1 || !state1_1 || !rdata_base || !ws0_base || !ws1_base) {
+        return -2;
+    }
+    if (((reinterpret_cast<uintptr_t>(state0_1) | reinterpret_cast<uintptr_t>(state1_1)
+          | reinterpret_cast<uintptr_t>(rdata_base) | reinterpret_cast<uintptr_t>(ws0_base)
+          | reinterpret_cast<uintptr_t>(ws1_base)) & 7ULL) != 0ULL
+        || ((rdata_base_offset | workspace_offset) & 7LL) != 0LL) {
+        return -5;
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    const dim3 grid(static_cast<unsigned int>(kValueHeads), 2U, 1U);
+    const dim3 block(kSingleBlockThreads, 1U, 1U);
+    decgdn_fused_single_b2_kernel<<<grid, block, 0, stream>>>(
+        static_cast<float*>(state0_1),
+        static_cast<float*>(state1_1),
+        layer_id,
+        static_cast<const uint8_t*>(rdata_base),
+        rdata_base_offset,
+        static_cast<uint8_t*>(ws0_base),
+        static_cast<uint8_t*>(ws1_base),
+        workspace_offset);
+    cudaError_t err = cudaGetLastError();
+    return (err == cudaSuccess) ? 0 : static_cast<int>(err);
+}

@@ -12,7 +12,14 @@ from flagmega.ir.ops.tensors.concat import Concat
 from flagmega.ir.ops.tensors.slice import Slice
 from flagmega.rules.rewriter import DataflowRewriter
 
-_SOURCE_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q5_K": "ggml_q8_1_ds4", "Q4_0": "dynamic_fp8"}
+_SOURCE_QUANTIZATION = {
+    "IQ4_XS": "ggml_q8_1_fp32",
+    "Q5_K": "ggml_q8_1_ds4",
+    "Q4_0": "dynamic_fp8",
+    "Q4_0X8": "ggml_q8_1",
+    "Q4_K": "ggml_q8_1",
+    "Q6_K": "ggml_q8_1",
+}
 
 
 def _unwrap(node, op, nodes):
@@ -110,7 +117,7 @@ def _call(definition, id, inputs, attrs, metadata):
                 call.result_type, effect=call.effect, attrs=call.attrs, metadata=metadata)
 
 
-def fuse_routed_bank_down(module: IRModule, *, admit=None) -> IRModule:
+def fuse_routed_bank_down(module: IRModule, *, admit=None, cooperative: bool = False) -> IRModule:
     """Reuse a common routed activation or concatenate the independent routes."""
     nodes = module.node_map
     replacements = {}
@@ -131,10 +138,15 @@ def fuse_routed_bank_down(module: IRModule, *, admit=None) -> IRModule:
             else:
                 value = _call(Concat, f"{node.id}.routed_activations", values, {"axis": 0}, {})
                 inserted = (value,)
+            meta = (
+                dict(node.metadata)
+                if cooperative
+                else {**node.metadata, "execution_mesh": "*", "kernel_program_kind": "ordinary"}
+            )
             down = _call(
                 RoutedBankDown, node.id, (value, ids, bank, scores),
                 {"weight_encoding": encoding, "activation_quantization": ACTIVATION_QUANTIZATION[encoding]},
-                {**node.metadata, "execution_mesh": "*", "kernel_program_kind": "ordinary"},
+                meta,
             )
             replacements[node.id] = (*inserted, down)
     if not replacements:

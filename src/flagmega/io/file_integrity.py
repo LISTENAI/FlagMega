@@ -87,19 +87,37 @@ def clone_file_range(
         if require_reflink or error.errno not in {errno.EOPNOTSUPP, errno.ENOTTY, errno.EXDEV}:
             raise
     remaining = nbytes
-    while remaining:
-        chunk = os.pread(src_fd, min(remaining, _HASH_CHUNK_BYTES), src_offset)
-        if not chunk:
-            raise OSError(errno.EIO, "Source ended during range copy")
-        view = memoryview(chunk)
-        while view:
-            written = os.pwrite(dst_fd, view, dst_offset)
-            if written <= 0:
-                raise OSError(errno.EIO, "Short write during range copy")
-            dst_offset += written
-            view = view[written:]
-        src_offset += len(chunk)
-        remaining -= len(chunk)
+    use_pread = hasattr(os, "pread") and hasattr(os, "pwrite")
+    saved_src = None if use_pread else os.lseek(src_fd, 0, os.SEEK_CUR)
+    saved_dst = None if use_pread else os.lseek(dst_fd, 0, os.SEEK_CUR)
+    try:
+        while remaining:
+            size = min(remaining, _HASH_CHUNK_BYTES)
+            if use_pread:
+                chunk = os.pread(src_fd, size, src_offset)
+            else:
+                os.lseek(src_fd, src_offset, os.SEEK_SET)
+                chunk = os.read(src_fd, size)
+            if not chunk:
+                raise OSError(errno.EIO, "Source ended during range copy")
+            view = memoryview(chunk)
+            while view:
+                if use_pread:
+                    written = os.pwrite(dst_fd, view, dst_offset)
+                else:
+                    os.lseek(dst_fd, dst_offset, os.SEEK_SET)
+                    written = os.write(dst_fd, view)
+                if written <= 0:
+                    raise OSError(errno.EIO, "Short write during range copy")
+                dst_offset += written
+                view = view[written:]
+            src_offset += len(chunk)
+            remaining -= len(chunk)
+    finally:
+        if saved_src is not None:
+            os.lseek(src_fd, saved_src, os.SEEK_SET)
+        if saved_dst is not None:
+            os.lseek(dst_fd, saved_dst, os.SEEK_SET)
     return False
 
 

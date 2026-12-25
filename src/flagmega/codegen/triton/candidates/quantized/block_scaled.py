@@ -21,7 +21,7 @@ from flagmega.ir.formats.block_scaled import (
 )
 from flagmega.ir.formats.quantized import supports_batched_q6_k
 from flagmega.ir.ops.math.block_scaled_matmul import is_batched_hc8_projection
-from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, ExecutionMeshKind, effective_execution_mesh
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.types.dim_expr import ceil_div
 from flagmega.ir.types.distributed_inference import all_broadcast, tensor_of
@@ -44,6 +44,8 @@ def _matches_block_scaled_storage(implementation, gguf, target, attrs):
         return storage != "gguf"
     if storage == "int8":
         return False
+    if implementation.variant == "q4_wmma":
+        return bool(implementation.parameters.get("amd_q4_0x8_wmma")) and attrs.get("weight_encoding") == "Q4_0X8"
     if implementation.variant != "simt":
         return False
     # Preserve explicit NVIDIA plans written against the former shared SIMT
@@ -113,6 +115,7 @@ class BlockFp8CandidateProvider:
             context.configure_implementation(
                 implementation,
                 semantic_parameters=(
+                    _wmma_task_mapping(node, implementation) if implementation.parameters.get("amd_q4_0x8_wmma") else
                     wide_parameters if implementation.parameters.get("wide_schedule") == "proj" else
                     {"planar_q4_0_layout": planar_layout} if implementation.parameters.get("planar_q4_0") else None
                 ),
@@ -166,6 +169,12 @@ class BlockFp8CandidateProvider:
                  or _supports_q5_k_dp4a_v3(node, context, implementation.parameters["dp4a_tile_n"]))
             and (not implementation.parameters.get("q5_k_dp4a_v4")
                  or _supports_q5_k_dp4a_v4(node, context, implementation.parameters))
+            and (not (implementation.parameters.get("amd_q4_k_dp4a") or implementation.parameters.get("amd_q6_k_dp4a"))
+                 or _supports_amd_dp4a(node, context, implementation))
+            and (bool(implementation.parameters.get("amd_q4_0x8_wmma")) == _supports_amd_wmma(node, context)
+                 or not _supports_amd_wmma(node, context) and not implementation.parameters.get("amd_q4_0x8_wmma"))
+            and (not implementation.parameters.get("amd_q4_0x8_wmma")
+                 or (implementation.parameters["tile_n"] == 272) == (width is not None and 256 < width <= 272))
             and (not implementation.contract.get("requires_chip_projection_blocks", False)
                  or _supports_chip_projection_blocks(node, context)))
         if not candidates:
@@ -260,6 +269,63 @@ def _supports_iq4_xs_dp4a(node, context, parameters):
     if parameters.get("iq4_schedule") and isinstance(dtype, VectorType):
         dtype = dtype.elem_type
     return len(result.shape) == 2 and all(d.is_fixed for d in result.shape) and dtype == DType.FLOAT32
+
+
+def _supports_amd_wmma(node, context):
+    """FP16-operand Q4_0X8 rows of a prefill chunk, one ordinary CTA per 128x128 output tile."""
+    if (node.attrs.get("weight_encoding") != "Q4_0X8" or node.attrs.get("activation_quantization") != "fp16_operands"
+            or node.attrs.get("weight_block_k") != 256 or node.attrs.get("paired_swiglu", False)
+            or node.metadata.get("kernel_program_kind") not in (None, "ordinary")):
+        return False
+    mesh = effective_execution_mesh(context.module, node)
+    if mesh is None or mesh.kind is not ExecutionMeshKind.DYNAMIC:
+        return False
+    value = tensor_of(context.module.node_map[node.inputs[0]].type)
+    result = tensor_of(node.type)
+    if any(len(t.shape) != 2 or not all(d.is_fixed for d in t.shape) for t in (value, result)):
+        return False
+    return value.shape[1].fixed_value % 64 == 0 and value.shape[0].fixed_value == result.shape[0].fixed_value
+
+
+def _wmma_task_mapping(node, implementation):
+    """One ordinary task per tile of the [M, N] result."""
+    result = tensor_of(node.type)
+    rows, width = (dim.fixed_value for dim in result.shape)
+    if isinstance(result.dtype, VectorType):
+        width *= prod(result.dtype.lanes)
+    tile = implementation.parameters
+    return {"task_mapping": TaskLaunchRecipe(
+        -(-rows // tile["tile_m"]) * -(-width // tile["tile_n"]), 1, "ordinary").to_data()}
+
+
+def _supports_amd_dp4a(node, context, implementation):
+    params = implementation.parameters
+    expected = implementation.contract["weight_encoding"]
+    if (node.attrs.get("weight_encoding") != expected
+            or node.attrs.get("activation_quantization") not in (
+                ("ggml_q8_1", "none") if expected == "Q4_0X8" else ("ggml_q8_1",)
+            )
+            or node.attrs.get("weight_block_k") != 256
+            or node.metadata.get("kernel_program_kind") not in (None, "ordinary")):
+        return False
+    mesh = effective_execution_mesh(context.module, node)
+    if mesh is None or mesh.fixed_size != 1 or mesh.mapping != "row_major":
+        return False
+    value = tensor_of(context.module.node_map[node.inputs[0]].type)
+    result = tensor_of(node.type)
+    if any(len(t.shape) != 2 or not all(d.is_fixed for d in t.shape) for t in (value, result)):
+        return False
+    rows, width = (d.fixed_value for d in result.shape)
+    k = value.shape[1].fixed_value
+    tile = params["dp4a_tile_n"]
+    min_n = implementation.contract.get("min_n")
+    max_n = implementation.contract.get("max_n")
+    if min_n is not None and width < min_n:
+        return False
+    if max_n is not None and width > max_n:
+        return False
+    return (rows == value.shape[0].fixed_value == 1 and width > tile and width % tile == 0
+            and k in (256, 512, 1024, 2048, 4096, 8192))
 
 
 def _supports_q6_k_dp4a(node, context):

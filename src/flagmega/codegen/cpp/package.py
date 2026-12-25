@@ -16,9 +16,20 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from flagmega.codegen.cpp.build import build_cpp_package, validate_cpp_max_registers
+from flagmega.abi.native.cpu_policy import (
+    codegen_content_sha256,
+    verify_cpp_codegen_content,
+)
+from flagmega.codegen.cpp.build import (
+    build_cpp_package,
+    cpu_execution_contract,
+    resolve_toolchain,
+    validate_cpp_max_registers,
+)
 from flagmega.codegen.cpp.platforms.espressif.esp32p4.package import RUNNER_NAME, TARGET
+from flagmega.codegen.cpp.platforms.spacemit.k3.package import TARGET as K3_TARGET
 from flagmega.codegen.cpp.renderer import render_cpp_source_package
+from flagmega.errors import CodegenError
 
 if TYPE_CHECKING:
     from flagmega.codegen.cpp.renderer import CppCodegenConfig
@@ -39,8 +50,10 @@ def cpp_runtime_metadata(package: Mapping[str, object]) -> dict[str, object]:
     Full contexts remain available from ``render_cpp_source_package`` and its
     CODEGEN dump, and can be reconstructed from that TIR by the normal renderer.
     """
-    return {key: value for key, value in package.items()
-            if key not in {"programs", "native_program_contexts"}}
+    excluded = {"programs", "native_program_contexts"}
+    if package.get("platform") == "spacemit":
+        excluded.update({"device_functions", "operators", "constant_recipes"})
+    return {key: value for key, value in package.items() if key not in excluded}
 
 
 def render_cpp_package_artifact(
@@ -53,7 +66,9 @@ def render_cpp_package_artifact(
     dumper: Dumper | None = None,
     config: CppCodegenConfig | None = None,
     capability_snapshot: Mapping[str, object] | None = None,
+    build_library: bool = True,
 ) -> dict[str, object]:
+    """``build_library=False`` writes the source only, for a caller that links several programs into one library."""
     validate_cpp_max_registers(cpp_max_registers, target=target)
     if cpp_operator_profile is not None:
         from .operator_profile import validate_option
@@ -63,6 +78,10 @@ def render_cpp_package_artifact(
         module, destination, dumper=dumper, cpp_operator_profile=cpp_operator_profile, config=config,
         capability_snapshot=capability_snapshot,
     )
+    if target == K3_TARGET and package.get("platform") != "spacemit":
+        raise CodegenError("SpacemiT K3 requires its native launch ABI.")
+    if not build_library:
+        return {**cpp_runtime_metadata(package), "library": None, "library_sha256": None}
     provenance: dict[str, object] = {}
     library = build_cpp_package(
         destination / str(package["source"]),
@@ -71,13 +90,24 @@ def render_cpp_package_artifact(
         max_registers_per_thread=cpp_max_registers,
         build_provenance=provenance,
     )
-    return {
+    descriptor = {
         **cpp_runtime_metadata(package),
         "library": library.name,
         "library_sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
         "build_options": {"max_registers_per_thread": cpp_max_registers},
         "build_provenance": provenance,
     }
+    if target == "cpu-aarch64":
+        descriptor["cpu_execution"] = cpu_execution_contract(resolve_toolchain(target), module)
+    return {
+        **descriptor,
+        "codegen_content_sha256": codegen_content_sha256(descriptor),
+    }
 
 
-__all__ = ["LIBRARY_NAME", "cpp_runtime_metadata", "render_cpp_package_artifact"]
+__all__ = [
+    "LIBRARY_NAME",
+    "cpp_runtime_metadata",
+    "render_cpp_package_artifact",
+    "verify_cpp_codegen_content",
+]

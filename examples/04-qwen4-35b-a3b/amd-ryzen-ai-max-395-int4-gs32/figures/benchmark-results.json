@@ -1,0 +1,154 @@
+{
+  "schema": "flagmega.example-benchmark/v1",
+  "measured_at_utc": "2026-12-24T07:56:26Z",
+  "compiled_flagmega_revision": "471fdba5",
+  "runtime_flagmega_revision": "471fdba5",
+  "artifact_semantic_hash": "511710c108f2ad88575122d3d8b3f31171fc60425157cc4facef03edad6342d6",
+  "programs": [
+    "s1",
+    "s256",
+    "s1024",
+    "s4096"
+  ],
+  "command": "python3 examples/04-qwen4-35b-a3b/amd-ryzen-ai-max-395-int4-gs32/benchmark/benchmark.py \"$OUT_ROOT/serve-bundle\" --device cuda:0 --runs 3 --output examples/04-qwen4-35b-a3b/amd-ryzen-ai-max-395-int4-gs32/figures/benchmark-results.json --svg examples/04-qwen4-35b-a3b/amd-ryzen-ai-max-395-int4-gs32/figures/comparison.svg",
+  "checkpoint": {
+    "repo": "amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32",
+    "hf_revision": "ddd740721c058a6cb261f39b37251c7f224fc874",
+    "genai_config_sha256": "a095e872ca5f5191d1da0269c89846e214cc27af9bcf21682eaf03527cfc4ab8"
+  },
+  "hardware": {
+    "device": "AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151)",
+    "target": "amd-gfx1151",
+    "compute_units": 40,
+    "workgroup_processors": 20,
+    "memory": "96.0 GiB HIP pool on 128 GiB unified LPDDR5X"
+  },
+  "software": {
+    "os": "Linux 7.0.0-48-generic",
+    "rocm_hip": "7.2.53211",
+    "pytorch": "2.13.0+git733fca1",
+    "python": "3.12.12"
+  },
+  "measurement_boundary": "Host-visible batch-1 greedy timing on the compiled 4-bucket pure-FlagMega C++ HIP serve-bundle (s1, s256, s1024, s4096 sharing 19.035 GiB leading weights via MappedReadonlyPool, exact per-row QSA, no MTP/DFlash, zero env vars) on Linux ROCm 7.2, excluding model load and warmup.",
+  "flagmega": {
+    "decode_128": {
+      "prompt_tokens": 16,
+      "decode_tokens": 128,
+      "runs": [
+        {
+          "run": 1,
+          "elapsed_s": 1.5662,
+          "ms_per_tok": 12.24,
+          "p50_ms_per_tok": 12.23,
+          "p95_ms_per_tok": 12.3,
+          "tok_per_s": 81.73
+        },
+        {
+          "run": 2,
+          "elapsed_s": 1.5683,
+          "ms_per_tok": 12.25,
+          "p50_ms_per_tok": 12.25,
+          "p95_ms_per_tok": 12.32,
+          "tok_per_s": 81.61
+        },
+        {
+          "run": 3,
+          "elapsed_s": 1.5672,
+          "ms_per_tok": 12.24,
+          "p50_ms_per_tok": 12.25,
+          "p95_ms_per_tok": 12.3,
+          "tok_per_s": 81.67
+        }
+      ],
+      "median_tok_per_s": 81.67,
+      "median_ms_per_tok": 12.24
+    },
+    "wmma_smoke_300": {
+      "prompt_tokens": 300,
+      "decode_tokens": 127,
+      "ttft_ms": 425.3,
+      "decode_tok_per_s": 81.31,
+      "decode_ms_per_tok": 12.3,
+      "finite_logits": true,
+      "first_tokens": [
+        151644,
+        872,
+        198,
+        151644,
+        872,
+        198,
+        151644,
+        872
+      ]
+    },
+    "ttft_16k": {
+      "prompt_tokens": 16384,
+      "runs": [
+        {
+          "run": 1,
+          "prompt_tokens": 16384,
+          "ttft_s": 6.548,
+          "tok_per_s": 2502.1,
+          "first_token": 9707,
+          "finite_logits": true
+        },
+        {
+          "run": 2,
+          "prompt_tokens": 16384,
+          "ttft_s": 6.417,
+          "tok_per_s": 2553.0,
+          "first_token": 9707,
+          "finite_logits": true
+        },
+        {
+          "run": 3,
+          "prompt_tokens": 16384,
+          "ttft_s": 6.452,
+          "tok_per_s": 2539.4,
+          "first_token": 9707,
+          "finite_logits": true
+        }
+      ],
+      "median_ttft_s": 6.452,
+      "median_tok_per_s": 2539.4
+    },
+    "ttft_32k": {
+      "prompt_tokens": 32768,
+      "runs": [
+        {
+          "run": 1,
+          "prompt_tokens": 32768,
+          "ttft_s": 13.339,
+          "tok_per_s": 2456.5,
+          "first_token": 9707,
+          "finite_logits": true
+        },
+        {
+          "run": 2,
+          "prompt_tokens": 32768,
+          "ttft_s": 13.321,
+          "tok_per_s": 2459.9,
+          "first_token": 9707,
+          "finite_logits": true
+        },
+        {
+          "run": 3,
+          "prompt_tokens": 32768,
+          "ttft_s": 13.403,
+          "tok_per_s": 2444.9,
+          "first_token": 9707,
+          "finite_logits": true
+        }
+      ],
+      "median_ttft_s": 13.339,
+      "median_tok_per_s": 2456.5
+    }
+  },
+  "published_reference": {
+    "name": "AMD HIP EP v0.5.4 (Windows Day-0 blog reference)",
+    "source_url": "https://www.amd.com/en/developer/resources/technical-articles/2026/day-0-qwen4-35b-a3b-on-amd-ryzen-ai-max.html",
+    "boundary": "Separate OS/runtime boundary: Windows ONNX Runtime HIP EP v0.5.4 (cross-OS speedup omitted)",
+    "decode_tok_per_s": 63.8,
+    "ttft_32k_s": 14.54
+  }
+}

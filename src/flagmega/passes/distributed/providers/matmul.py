@@ -684,7 +684,11 @@ def _operand_layouts(
                 owners = prod(context.placement.hierarchy[a] for a in axes)
                 if dimension.is_fixed and dimension.fixed_value < owners:
                     continue
-                policies.extend(context.split_candidates(tensor, axis, axes))
+                policies.extend(
+                    context.split_candidates(
+                        tensor, axis, axes, is_weight=(input_index > 0),
+                    )
+                )
         by_axis.append(tuple(dict.fromkeys(policies)))
     for policies in product(*by_axis):
         if is_distributable(tensor, policies, context.placement):

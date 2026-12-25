@@ -128,13 +128,17 @@ def builtin_tir_backend_services():
     from flagmega.codegen.triton.candidates.quantized.iq4_xs_q8_1_warp_row import launch_geometries
     from flagmega.codegen.triton.candidates.workspaces import attach_workspace_requirements
     from flagmega.codegen.triton.catalogs.core import portable_triton_implementation_model
+    from flagmega.codegen.triton.catalogs.platforms.amd.gfx1151 import gfx1151_catalog
     from flagmega.codegen.triton.catalogs.platforms.ascend.c220 import ascend_triton_implementation_model
+    from flagmega.codegen.triton.catalogs.platforms.enflame.gcu400 import enflame_triton_implementation_model
     from flagmega.codegen.triton.catalogs.platforms.espressif.esp32p4 import scalar_catalog
+    from flagmega.codegen.triton.catalogs.platforms.hexagon.common import hexagon_implementation_model
     from flagmega.codegen.triton.catalogs.platforms.iluvatar.bi_v150 import iluvatar_triton_implementation_model
     from flagmega.codegen.triton.catalogs.platforms.listenai.nebula import listenai_triton_implementation_model
     from flagmega.codegen.triton.catalogs.platforms.nvidia.common import _ordinary_portable_model
     from flagmega.codegen.triton.catalogs.platforms.nvidia.sm90 import _sm90_implementation_model
     from flagmega.codegen.triton.catalogs.platforms.nvidia.sm120 import sm120_catalog
+    from flagmega.codegen.triton.catalogs.platforms.spacemit.k3 import K3BufferPlanningSelection, bootstrap_catalog
     from flagmega.codegen.triton.layout.fusion import fusion_rules
     from flagmega.codegen.triton.lowering import TritonTirLoweringPolicy
     from flagmega.codegen.triton.microkernels import (
@@ -148,10 +152,14 @@ def builtin_tir_backend_services():
         portable_catalog=portable_triton_implementation_model,
         ordinary_catalog=_ordinary_portable_model,
         catalogs={
+            "amd-gfx1151": gfx1151_catalog,
             "nvidia-sm90": _sm90_implementation_model,
             "nvidia-sm120": sm120_catalog,
             "ascend": ascend_triton_implementation_model,
+            "enflame": enflame_triton_implementation_model,
             "espressif-esp32p4": scalar_catalog,
+            "hexagon": hexagon_implementation_model,
+            "spacemit-k3": bootstrap_catalog,
             "iluvatar": iluvatar_triton_implementation_model,
             "listenai": listenai_triton_implementation_model,
         },
@@ -160,6 +168,7 @@ def builtin_tir_backend_services():
         microkernel_selection=lambda: TritonMicroKernelSelectionPolicy(default_triton_microkernel_registry()),
         rebind_selection=rebind_selection_policy,
         selection_policies={
+            "spacemit-k3": K3BufferPlanningSelection,
             "nvidia-sm90-pdl": sm90_pdl_selection_policy,
             "nvidia-sm120": sm120_selection_policy,
         },

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from flagmega.abi.formats.q8_0.schedule import verify_q8_schedule
 from flagmega.abi.memory.readonly_layout import validate_layout_section
+from flagmega.abi.native.cpu_policy import verify_cpp_codegen_content
 from flagmega.abi.native.program_validation import verify_native_programs
 from flagmega.abi.package.launch_attestation import (
     DIGEST_FIELD,
@@ -48,7 +49,10 @@ from flagmega.artifacts.multi_bucket import (
     verify_shared_staging_requests,
 )
 from flagmega.artifacts.program_sources import verify_program_source_sections
-from flagmega.artifacts.rdata import RDATA_COMPOSITE_DIGEST_KINDS, verify_rdata
+from flagmega.artifacts.rdata import (
+    RDATA_COMPOSITE_DIGEST_KINDS,
+    verify_rdata,
+)
 from flagmega.artifacts.source_layout import SOURCE_LAYOUT_DIGEST, strict_json_loads, verify_expert_bank_assets
 from flagmega.artifacts.triton_source import verify_triton_source
 from flagmega.contracts.codegen import CodegenBackend
@@ -103,6 +107,10 @@ def _verify_launch_section(artifact, manifest, module, sections, records, *, req
     if section.kind != SECTION_KIND:
         raise ArtifactError(message)
     verify_launch_identity(codegen, module, message=message)
+    if "sequence_launch_plan" in codegen:
+        from flagmega.abi.programs.sequence_launch import SequenceLaunchPlan
+
+        SequenceLaunchPlan.verified(codegen)
     try:
         payload = resolve_artifact_path(artifact, section.path).read_bytes()
         if hashlib.sha256(payload).hexdigest() != section.sha256:
@@ -143,10 +151,14 @@ def _verify_codegen_artifact(artifact, manifest, module, backend_name, sections)
         raise ArtifactError("Readonly layout section requires the Triton codegen backend.")
     records = verify_program_source_sections(codegen, sections, supported=backend_name == "triton")
     if backend_name == "cpp":
-        require_sections(sections, {"codegen.library": "codegen.cpp-library/v1"})
-        library = sections["codegen.library"]
-        if codegen.get("library") != library.path or codegen.get("library_sha256") != library.sha256:
-            raise ArtifactError("Artifact codegen descriptor does not match its built library section.")
+        if codegen.get("library") is None:
+            if "codegen.library" in sections or codegen.get("library_sha256") is not None:
+                raise ArtifactError("Source-only C++ artifact must not carry a library section.")
+        else:
+            require_sections(sections, {"codegen.library": "codegen.cpp-library/v1"})
+            library = sections["codegen.library"]
+            if codegen.get("library") != library.path or codegen.get("library_sha256") != library.sha256:
+                raise ArtifactError("Artifact codegen descriptor does not match its built library section.")
     if any("q8_schedule" in scope for scope in (manifest.get("metadata", {}), module.metadata, codegen)):
         schedule = plain_package_value(module.metadata.get("q8_schedule"))
         if backend_name != "triton" or schedule is None or schedule != codegen.get("q8_schedule") or (
@@ -179,6 +191,8 @@ def _verify_executable_abi(artifact, manifest, module, backend_name, sections, r
             _verify_launch_section(artifact, manifest, module, sections, records, required=False)
         return None
     try:
+        if backend_name == "cpp":
+            verify_cpp_codegen_content(codegen, target=str(manifest.get("target", "")))
         if section.kind != "abi.package/v1":
             raise ArtifactError("Invalid execution package ABI section kind.")
         raw_data = strict_json_loads(resolve_artifact_path(artifact, section.path).read_bytes())
@@ -328,9 +342,8 @@ def _read_artifact(
     final_text = resolve_artifact_path(artifact, by_name["ir.text"].path)
     if not trust_verified and final_text.read_text(encoding="utf-8") != text_source(module):
         raise ArtifactError("FlagMega artifact compact IL/script dump is stale.")
-    rdata = rdata_descriptor
     _verify_readonly_artifact_sections(
-        rdata, by_name, artifact, module, verify_rdata_payload and not trust_verified,
+        rdata_descriptor, by_name, artifact, module, verify_rdata_payload and not trust_verified,
     )
     return manifest, module, package
 
@@ -347,6 +360,20 @@ class VerifiedBucket:
 class VerifiedMultiBucketPackage:
     abi: dict
     buckets: tuple[VerifiedBucket, ...]
+
+
+@dataclass(frozen=True)
+class VerifiedCppProgram:
+    id: str
+    tokens: int
+    manifest: dict
+    module: object
+
+
+@dataclass(frozen=True)
+class VerifiedCppProgramBundle:
+    decode_id: str
+    programs: tuple[VerifiedCppProgram, ...]
 
 
 def verify_artifact(path, *, backend=None):
@@ -531,8 +558,7 @@ def _verify_artifact_section_contract(rdata_descriptor, manifest, backend, by_na
     if rdata_descriptor is not None:
         if not isinstance(rdata_descriptor, Mapping):
             raise ArtifactError("Artifact rdata descriptor must be an object or null.")
-        image_kind = _image_kind(rdata_descriptor.get("digest_kind"))
-        required.update({"rdata.index": "rdata.index/v1", "rdata.image": image_kind})
+        required.update(_readonly_required_sections(rdata_descriptor))
     codegen_backend = manifest.get("codegen_backend")
     if not isinstance(codegen_backend, str) or not codegen_backend:
         raise ArtifactError("Artifact manifest must declare a non-empty codegen_backend.")
@@ -565,6 +591,10 @@ def _verify_artifact_section_contract(rdata_descriptor, manifest, backend, by_na
     return status, codegen_backend
 
 
+def _readonly_required_sections(descriptor):
+    return {"rdata.index": "rdata.index/v1", "rdata.image": _image_kind(descriptor.get("digest_kind"))}
+
+
 def _verify_readonly_artifact_sections(rdata, by_name, artifact, module, verify_rdata_payload):
     if rdata is not None:
         if not isinstance(rdata, Mapping):
@@ -575,10 +605,6 @@ def _verify_readonly_artifact_sections(rdata, by_name, artifact, module, verify_
             raise ArtifactError("Artifact rdata image path does not match its section.")
         # The payload digest is deferred to the component that maps the bytes, the
         # same delegation ``defer_hashes`` already applies to the image section.
-        # Loading inspects metadata; it never reads the payload, and for a
-        # chip-sharded image it cannot know which segment this rank will map.
-        # Hashing here would cost a full pass over the image that the runtime
-        # then repeats, scoped correctly, moments later.
         index = verify_rdata(
             resolve_artifact_path(artifact, by_name["rdata.index"].path).parent,
             module=module,
@@ -595,7 +621,11 @@ def _verify_readonly_artifact_sections(rdata, by_name, artifact, module, verify_
         if index["sha256"] != image_section.sha256 or index["nbytes"] != image_section.nbytes:
             raise ArtifactError("FlagMega artifact rdata image section does not match its verified index.")
         source_sections = {name: section for name, section in by_name.items() if section.kind == "rdata.source/v1"}
-        expected_sources = {f"rdata.source.{i}": source for i, source in enumerate(index.get("sources", []))}
+        expected_sources = {
+            f"rdata.source.{i}": source
+            for i, source in enumerate(index.get("sources", []))
+            if "external" not in source
+        }
         if set(source_sections) != set(expected_sources):
             raise ArtifactError("FlagMega artifact source sections do not cover its rdata snapshots.")
         for name, source in expected_sources.items():
@@ -631,5 +661,27 @@ def _verify_manifest_module_contract(
     target = manifest.get("target")
     if not isinstance(target, str) or not target:
         raise ArtifactError("Artifact target must be a non-empty string.")
+    if target == "cpu-aarch64":
+        metadata = manifest.get("metadata")
+        if not isinstance(metadata, Mapping):
+            raise ArtifactError("CPU Artifact requires final IR metadata.")
+        for key in ("execution_policy", "worker_count"):
+            if key in module.metadata and metadata.get(key) != module.metadata.get(key):
+                raise ArtifactError(f"CPU Artifact metadata {key} does not match final IR.")
+        codegen = manifest.get("codegen")
+        contract = codegen.get("cpu_execution") if isinstance(codegen, Mapping) else None
+        if isinstance(contract, Mapping):
+            policy = contract.get("execution_policy")
+            # Legacy modules predate the worker default.
+            expected_policy = module.metadata.get("execution_policy", "emulated-grid/v1")
+            if policy != expected_policy:
+                raise ArtifactError("CPU Artifact execution policy does not match final IR.")
+            worker_count = contract.get("worker_count", 0)
+            if worker_count != module.metadata.get("worker_count", 0):
+                raise ArtifactError("CPU Artifact worker_count does not match final IR.")
+            if contract.get("weight_quantization") != module.metadata.get("weight_quantization"):
+                raise ArtifactError(
+                    "CPU Artifact weight quantization does not match final IR."
+                )
     if not trust_verified and manifest.get("abi") != module_abi(module):
         raise ArtifactError("Artifact runtime ABI does not match final IR functions and types.")

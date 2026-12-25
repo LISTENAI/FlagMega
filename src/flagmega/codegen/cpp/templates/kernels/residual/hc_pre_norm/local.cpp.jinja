@@ -1,0 +1,76 @@
+// flagmega-kernel: hc_pre_norm/local platform=generic
+{% if platform | default("") == "amd" %}
+#include <ftt/kernels/q4_0x8.h>
+{% endif %}
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "hc_pre_norm" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_streams = {{ call.streams | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{# The result is replicated chip memory: when the mesh has room, tokens need not take turns on the stream's CTA. #}
+{% set spread = call.dynamic_grid or (platform | default("") == "amd" and call.tokens > 1
+                                      and call.hc_count * call.tokens <= grid_total_blocks) %}
+{% if spread %}
+    // One CTA per (token, stream).
+    const ftt::dim_t ftt_stream = ftt::arch::block_id() % {{ call.hc_count }}LL;
+    const ftt::dim_t token = ftt::arch::block_id() / {{ call.hc_count }}LL;
+    if (token >= {{ call.tokens }}LL) return;
+{% else %}
+    const ftt::dim_t ftt_stream = shard_index;
+    if (ftt_stream >= {{ call.hc_count }}LL) return;
+{% endif %}
+    __shared__ float ftt_hc_partial[{{ warps }}];
+{% set columns = (call.width + block_threads - 1) // block_threads %}
+{% if spread %}
+    {
+{% else %}
+    for (ftt::dim_t token = 0; token < {{ call.tokens }}LL; ++token) {
+{% endif %}
+        const ftt::dim_t base = token * {{ call.packed }}LL + ftt_stream * {{ call.width }}LL;
+        float ftt_value[{{ columns }}], ftt_affine[{{ columns }}];
+        float ftt_sum = 0.0f;
+        FTT_UNROLL
+        for (int index = 0; index < {{ columns }}; ++index) {
+            const ftt::dim_t column = index * {{ block_threads }}LL + ftt_thread;
+            if (column < {{ call.width }}LL) {
+                ftt_value[index] = ftt::to_float(ftt_streams[base + column]);
+                ftt_affine[index] = ftt::to_float(ftt_weight[token * {{ call.weight_stride }}LL + ftt_stream * {{ call.width }}LL + column])
+                    + {{ call.weight_bias | cppfloat }};
+            } else {
+                ftt_value[index] = 0.0f;
+                ftt_affine[index] = 0.0f;
+            }
+        }
+        FTT_UNROLL
+        for (int index = 0; index < {{ columns }}; ++index) ftt_sum += ftt_value[index] * ftt_value[index];
+        ftt_sum = ftt::arch::warp_reduce_sum(ftt_sum);
+        if (ftt_thread % {{ warp_size }}LL == 0)
+            ftt_hc_partial[ftt_thread / {{ warp_size }}LL] = ftt_sum;
+        ftt::arch::cta_sync();
+        ftt_sum = 0.0f;
+        FTT_UNROLL
+        for (int warp = 0; warp < {{ warps }}; ++warp)
+            ftt_sum += ftt_hc_partial[warp];
+        const float inverse = ftt::rsqrt(ftt_sum * {{ (1.0 / call.width) | cppfloat }} + {{ call.epsilon | cppfloat }});
+        FTT_NO_UNROLL
+        for (int index = 0; index < {{ columns }}; ++index) {
+            const ftt::dim_t column = index * {{ block_threads }}LL + ftt_thread;
+            if (column >= {{ call.width }}LL) continue;
+            const float normalized = (ftt_value[index] * inverse) * ftt_affine[index];
+            ftt_result[base + column] = ftt::store_as(ftt_result, normalized);
+{% if call.cpp_q8_target is defined %}
+            ftt::q4_0x8::publish_group<{{ call.packed }}>(normalized,
+                reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ call.cpp_q8_target }}LL + token * {{ call.packed * 5 // 4 }}LL,
+                (ftt_stream * {{ call.width }}LL + column) / 32);
+{% endif %}
+        }
+        ftt::arch::cta_sync();
+    }
+}
+{% endif %}
+{% endfor %}

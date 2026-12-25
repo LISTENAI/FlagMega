@@ -32,7 +32,7 @@ def write_shard(path, tensors, *, number=None, total=None, metadata=None):
 
 
 def build_split_checkpoint(
-    tmp_path, *, finite_weights=False, random_seed=None, stem=STEM, mixed_k32=False, ple_quant=None,
+    tmp_path, *, finite_weights=False, random_seed=None, stem=STEM, mixed_k32=False, ple_quant=None, w4a16=False,
 ):
     rng = None if random_seed is None else np.random.default_rng(random_seed)
     experts = 2 if rng is None else 4
@@ -64,7 +64,7 @@ def build_split_checkpoint(
         if finite_weights or rng is not None:
             # Encode bounded finite scales in the GGML block headers.
             blocks = values.reshape(-1, size)
-            scale = np.array([2**-16], dtype="<f2").view(np.uint8)
+            scale = np.array([2**(-7 if w4a16 else -16)], dtype="<f2").view(np.uint8)
             if encoding.name == "Q6_K":
                 blocks[:, -2:] = scale
             else:
@@ -116,10 +116,25 @@ def build_split_checkpoint(
                         bf16("indexer.q_proj.weight", 128, 256), bf16("indexer.k_proj.weight", 64, 256),
                         dense("indexer.q_norm.weight", 64), dense("indexer.k_norm.weight", 64)]
         layers.append([(prefix + key, values, encoding) for key, values, encoding in tensors])
+    if w4a16:
+        def native(row):
+            name, values, codec = row
+            if codec is None or codec.name == "BF16":
+                return row
+            block, size = gguf.GGML_QUANT_SIZES[codec]
+            shape = (*values.shape[:-1], values.shape[-1] // size * block)
+            if "_exps." in name or "_shexp." in name:
+                return packed(name, *shape, encoding=gguf.GGMLQuantizationType.Q4_0)
+            return bf16(name, *shape)
+        first = list(map(native, first))
+        layers = [list(map(native, layer)) for layer in layers]
+        first.append(bf16("per_layer_token_embd.weight", 8, 128))
     shards = [tmp_path / f"{stem}-{i:05d}-of-00003.gguf" for i in range(1, 4)]
     total = len(first) + sum(map(len, layers))
     for number, tensors in enumerate([first, *layers]):
         write_shard(shards[number], tensors, number=number, total=total, metadata=metadata if number == 0 else None)
+    if w4a16:
+        return shards, None, total
     sidecar = tmp_path / f"ple-Qwen4-fixture-{ple_encoding.name}.gguf"
     write_shard(sidecar, [packed("per_layer_token_embd.weight", 8, 128, encoding=ple_encoding)])
     return shards, sidecar, total

@@ -1,0 +1,363 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+// FlagMega Decode #108_pv (qsa_pv) C++ / CoreX ivcore11 (wave64) Operator Template
+// Target: MR-V100 (CoreX 5.0.0 ivcore11, wave64)
+// Production kernel: variant 1 (w8_u16, 512 threads / 8 wave64s), exp mode 0 (__expf).
+// Build:
+//   clang++ -x ivcore --cuda-gpu-arch=ivcore11 -O3 -ffp-contract=off -shared -fPIC qsa_pv.cu -o libq4_pv.so
+//
+// Jinja Renderer Parameters (defaults match verified MR-V100 production decode):
+//   num_q_heads             (int, default=16)     : number of query heads
+//   num_kv_heads            (int, default=2)      : number of KV heads (GQA group = num_q_heads / num_kv_heads = 8)
+//   head_dim                (int, default=256)    : attention head dimension
+//   num_slots               (int, default=2051)   : number of selected QSA token slots
+//   tile_k                  (int, default=64)     : tokens per tile (wave64 width)
+//   threads                 (int, default=512)    : CTA thread count (8 wave64s)
+//   slot_base_offset_bytes  (int, default=0)      : byte offset of int64[num_slots] slot_base in local QSA workspace
+//   partial_pv_offset_bytes (int, default=16640)  : byte offset of float32[num_q_heads, num_tiles, head_dim] partial_pv
+//   scores_offset_bytes     (int, default=590080) : byte offset of float32[num_q_heads, num_slots] scores
+//   stats_offset_bytes      (int, default=722176) : byte offset of float32[num_q_heads, 2] row stats (max, sum)
+//   kv_value_offset         (int, default=131072) : V plane offset in bf16 elements within a paged KV block
+//   kv_head_stride          (int, default=256)    : KV head stride in bf16 elements
+//
+// Exported C ABI (only):
+//   extern "C" int q4_pv(void *workspace, const void *kv, void *stream);
+//   extern "C" int q4_pv_variant(void);  // always returns 1 (w8_u16)
+//   extern "C" int q4_pv_exp_mode(void); // always returns 0 (__expf)
+
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+
+namespace q4_pv_impl {
+
+constexpr int kPvVariant = 1;
+constexpr int kPvExpMode = 0;
+
+constexpr int kNumQHeads = {{ num_q_heads | default(16) }};
+constexpr int kNumKVHeads = {{ num_kv_heads | default(2) }};
+constexpr int kGqaGroup = kNumQHeads / kNumKVHeads;
+constexpr int kHalfGqaGroup = kGqaGroup / 2;
+constexpr int kHeadDim = {{ head_dim | default(256) }};
+constexpr int kNumSlots = {{ num_slots | default(2051) }};
+constexpr int kTileK = {{ tile_k | default(64) }};
+constexpr int kNumTiles = (kNumSlots + kTileK - 1) / kTileK;
+constexpr int kThreads = {{ threads | default(512) }};
+
+// Exact byte offsets relative to already-offset local QSA workspace
+constexpr int64_t kSlotBaseOffsetBytes = {{ slot_base_offset_bytes | default(0) }}LL;
+constexpr int64_t kPartialPvOffsetBytes = {{ partial_pv_offset_bytes | default(16640) }}LL;
+constexpr int64_t kScoresOffsetBytes = {{ scores_offset_bytes | default(590080) }}LL;
+constexpr int64_t kStatsOffsetBytes = {{ stats_offset_bytes | default(722176) }}LL;
+
+// Paged KV cache V offset and head stride in bf16 elements
+constexpr int64_t kKvValueOffset = {{ kv_value_offset | default(131072) }}LL;
+constexpr int64_t kKvHeadStride = {{ kv_head_stride | default(256) }}LL;
+
+static_assert(
+    kNumQHeads > 0 && kNumKVHeads > 0 && (kNumQHeads % kNumKVHeads) == 0,
+    "qsa_pv requires num_q_heads divisible by num_kv_heads"
+);
+static_assert(kGqaGroup == 8, "qsa_pv w8_u16 requires GQA group size 8 (8 warps = 8 heads)");
+static_assert(kHeadDim == 256, "qsa_pv w8_u16 requires head_dim == 256 (4 d-chunks x 64 lanes)");
+static_assert(kTileK == 64, "qsa_pv w8_u16 requires tile_k == 64 (wave64)");
+static_assert(kThreads == 512, "qsa_pv w8_u16 requires 512 threads (8 wave64s)");
+static_assert(kNumSlots > 0, "qsa_pv requires num_slots > 0");
+
+// CoreX ivcore11 shfl mask is 32-bit 0xffffffffu while hardware warpSize is 64 (wave64)
+constexpr unsigned int kShflMask = 0xffffffffu;
+
+// Exact IEEE-754 RNE float32 -> bfloat16 -> float32 matching pv.llir:
+//   fptrunc float to bfloat -> bitcast i16 -> zext i32 -> shl 16 -> bitcast float
+__device__ __forceinline__ float round_f32_to_bf16_to_f32(float x) {
+    const uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return __uint_as_float(0x7fc00000u);
+    }
+    const uint32_t rounding_bias = 0x7fffu + ((u >> 16) & 1u);
+    return __uint_as_float((u + rounding_bias) & 0xffff0000u);
+}
+
+// Full wave64 integer sum reduction (width = warpSize == 64 on ivcore11)
+__device__ __forceinline__ int wave64_reduce_sum(int v) {
+    v += __shfl_xor_sync(kShflMask, v, 32);
+    v += __shfl_xor_sync(kShflMask, v, 16);
+    v += __shfl_xor_sync(kShflMask, v, 8);
+    v += __shfl_xor_sync(kShflMask, v, 4);
+    v += __shfl_xor_sync(kShflMask, v, 2);
+    v += __shfl_xor_sync(kShflMask, v, 1);
+    return v;
+}
+
+// Variant 1 (w8_u16): kNumTiles x kNumKVHeads CTAs, 512 threads (8 wave64s/CTA).
+// - 1 d-element per thread (8 acc regs/thread), 128B/warp coalesced uint16_t V loads.
+// - 1 probability (__expf + fdiv) per thread in prologue (8 warps = 8 heads x 64 tokens).
+__global__ __launch_bounds__(kThreads) void q4_pv_w8_u16_kernel(
+    uint8_t* __restrict__ workspace,
+    const uint16_t* __restrict__ kv
+) {
+    __shared__ int64_t smem_v_base[kTileK];
+    __shared__ float smem_prob[kGqaGroup][kTileK];
+    __shared__ float smem_combine[kGqaGroup][kHeadDim];
+
+    const int tile_idx = static_cast<int>(blockIdx.x); // 0..kNumTiles-1
+    const int kv_head = static_cast<int>(blockIdx.y);  // 0..kNumKVHeads-1
+    const int head_base = kv_head * kGqaGroup;
+    const int token_start = tile_idx * kTileK;
+
+    const int tid = static_cast<int>(threadIdx.x);     // 0..511
+    const int warp_id = tid >> 6;                      // 0..7
+    const int lane = tid & 63;                         // 0..63
+    const int parity = warp_id >> 2;                   // 0 = even (w 0..3), 1 = odd (w 4..7)
+    const int d_chunk = warp_id & 3;                   // 0..3
+    const int d = (d_chunk << 6) + lane;               // 0..255
+
+    const int token_slot = token_start + lane;
+    const bool in_bounds = (token_slot < kNumSlots);
+    const int64_t* slot_base_ptr =
+        reinterpret_cast<const int64_t*>(workspace + kSlotBaseOffsetBytes);
+    const int64_t sb = in_bounds ? slot_base_ptr[token_slot] : -1LL;
+    const bool valid = in_bounds && (sb >= 0);
+
+    const int valid_count = wave64_reduce_sum(valid ? 1 : 0);
+
+    // Empty tile fast path: zero barriers, zero stats/scores/V loads
+    if (valid_count == 0) {
+        float* partial_pv = reinterpret_cast<float*>(workspace + kPartialPvOffsetBytes);
+        const int h_start = parity * kHalfGqaGroup;
+        #pragma unroll
+        for (int i = 0; i < kHalfGqaGroup; ++i) {
+            const int h = h_start + i;
+            float* out = partial_pv +
+                (static_cast<int64_t>(head_base + h) * kNumTiles + tile_idx) * kHeadDim;
+            out[d] = 0.0f;
+        }
+        return;
+    }
+
+    const int64_t kv_head_v_offset =
+        static_cast<int64_t>(kv_head) * kKvHeadStride + kKvValueOffset;
+    if (warp_id == 0) {
+        smem_v_base[lane] = valid ? (sb + kv_head_v_offset) : -1LL;
+    }
+
+    // 8 warps = 8 heads, 64 lanes = 64 tokens -> exactly 1 prob/thread
+    const float* stats_ptr = reinterpret_cast<const float*>(workspace + kStatsOffsetBytes);
+    const float* scores_ptr = reinterpret_cast<const float*>(workspace + kScoresOffsetBytes);
+    const float kMinDenom = __uint_as_float(0x1e3ce508u); // exact 1e-20f from pv.llir
+
+    {
+        const int h = warp_id;
+        const int head = head_base + h;
+        const float rmax = stats_ptr[head * 2];
+        const float rsum = stats_ptr[head * 2 + 1];
+        const float denom = fmaxf(rsum, kMinDenom);
+        float rp = 0.0f;
+        if (valid) {
+            const float sc =
+                scores_ptr[static_cast<int64_t>(head) * kNumSlots + token_slot];
+            const float prob = __expf(sc - rmax) / denom;
+            rp = round_f32_to_bf16_to_f32(prob);
+        }
+        smem_prob[h][lane] = rp;
+    }
+    __syncthreads();
+
+    float acc[kGqaGroup];
+    const uint16_t* kv_d = kv + d;
+
+    if (valid_count == kTileK) {
+        // Branchless 4-way software-pipelined fast path (all 64 tokens valid)
+        uint16_t raw0 = kv_d[smem_v_base[parity + 0]];
+        uint16_t raw1 = kv_d[smem_v_base[parity + 2]];
+        uint16_t raw2 = kv_d[smem_v_base[parity + 4]];
+        uint16_t raw3 = kv_d[smem_v_base[parity + 6]];
+
+        uint16_t nxt0 = kv_d[smem_v_base[parity + 8]];
+        uint16_t nxt1 = kv_d[smem_v_base[parity + 10]];
+        uint16_t nxt2 = kv_d[smem_v_base[parity + 12]];
+        uint16_t nxt3 = kv_d[smem_v_base[parity + 14]];
+
+        {
+            const float v0 = __uint_as_float(static_cast<uint32_t>(raw0) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = smem_prob[h][parity + 0] * v0;
+            }
+            const float v1 = __uint_as_float(static_cast<uint32_t>(raw1) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][parity + 2] * v1);
+            }
+            const float v2 = __uint_as_float(static_cast<uint32_t>(raw2) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][parity + 4] * v2);
+            }
+            const float v3 = __uint_as_float(static_cast<uint32_t>(raw3) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][parity + 6] * v3);
+            }
+        }
+        raw0 = nxt0;
+        raw1 = nxt1;
+        raw2 = nxt2;
+        raw3 = nxt3;
+
+        #pragma unroll 1
+        for (int base = 8; base < 56; base += 8) {
+            nxt0 = kv_d[smem_v_base[base + parity + 8]];
+            nxt1 = kv_d[smem_v_base[base + parity + 10]];
+            nxt2 = kv_d[smem_v_base[base + parity + 12]];
+            nxt3 = kv_d[smem_v_base[base + parity + 14]];
+
+            const float v0 = __uint_as_float(static_cast<uint32_t>(raw0) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][base + parity + 0] * v0);
+            }
+            const float v1 = __uint_as_float(static_cast<uint32_t>(raw1) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][base + parity + 2] * v1);
+            }
+            const float v2 = __uint_as_float(static_cast<uint32_t>(raw2) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][base + parity + 4] * v2);
+            }
+            const float v3 = __uint_as_float(static_cast<uint32_t>(raw3) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][base + parity + 6] * v3);
+            }
+            raw0 = nxt0;
+            raw1 = nxt1;
+            raw2 = nxt2;
+            raw3 = nxt3;
+        }
+
+        {
+            const float v0 = __uint_as_float(static_cast<uint32_t>(raw0) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][56 + parity + 0] * v0);
+            }
+            const float v1 = __uint_as_float(static_cast<uint32_t>(raw1) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][56 + parity + 2] * v1);
+            }
+            const float v2 = __uint_as_float(static_cast<uint32_t>(raw2) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][56 + parity + 4] * v2);
+            }
+            const float v3 = __uint_as_float(static_cast<uint32_t>(raw3) << 16);
+            #pragma unroll
+            for (int h = 0; h < kGqaGroup; ++h) {
+                acc[h] = acc[h] + (smem_prob[h][56 + parity + 6] * v3);
+            }
+        }
+    } else {
+        const int t_limit =
+            (token_start + kTileK <= kNumSlots) ? kTileK : (kNumSlots - token_start);
+        #pragma unroll
+        for (int h = 0; h < kGqaGroup; ++h) {
+            acc[h] = 0.0f;
+        }
+        for (int t = parity; t < t_limit; t += 2) {
+            const int64_t vb = smem_v_base[t];
+            if (vb >= 0) {
+                const float v = __uint_as_float(static_cast<uint32_t>(kv_d[vb]) << 16);
+                #pragma unroll
+                for (int h = 0; h < kGqaGroup; ++h) {
+                    acc[h] = acc[h] + (smem_prob[h][t] * v);
+                }
+            }
+        }
+    }
+
+    if (parity == 0) {
+        #pragma unroll
+        for (int h = kHalfGqaGroup; h < kGqaGroup; ++h) {
+            smem_combine[h][d] = acc[h];
+        }
+    } else {
+        #pragma unroll
+        for (int h = 0; h < kHalfGqaGroup; ++h) {
+            smem_combine[h][d] = acc[h];
+        }
+    }
+    __syncthreads();
+
+    float* partial_pv = reinterpret_cast<float*>(workspace + kPartialPvOffsetBytes);
+    if (parity == 0) {
+        #pragma unroll
+        for (int h = 0; h < kHalfGqaGroup; ++h) {
+            float* out = partial_pv +
+                (static_cast<int64_t>(head_base + h) * kNumTiles + tile_idx) * kHeadDim;
+            out[d] = acc[h] + smem_combine[h][d];
+        }
+    } else {
+        #pragma unroll
+        for (int h = kHalfGqaGroup; h < kGqaGroup; ++h) {
+            float* out = partial_pv +
+                (static_cast<int64_t>(head_base + h) * kNumTiles + tile_idx) * kHeadDim;
+            out[d] = smem_combine[h][d] + acc[h];
+        }
+    }
+}
+
+inline int validate_args(const void* workspace, const void* kv) {
+    if (!workspace || !kv) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    // workspace holds int64 slot_base at offset 0 and float-aligned partial_pv at kPartialPvOffsetBytes
+    if ((reinterpret_cast<uintptr_t>(workspace) & 7u) != 0u) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    // kv holds bf16 (uint16_t) elements
+    if ((reinterpret_cast<uintptr_t>(kv) & 1u) != 0u) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    return static_cast<int>(cudaSuccess);
+}
+
+} // namespace q4_pv_impl
+
+extern "C" {
+
+int q4_pv_exp_mode(void) {
+    return q4_pv_impl::kPvExpMode;
+}
+
+int q4_pv_variant(void) {
+    return q4_pv_impl::kPvVariant;
+}
+
+int q4_pv(
+    void *workspace,
+    const void *kv,
+    void *stream
+) {
+    const int rc = q4_pv_impl::validate_args(workspace, kv);
+    if (rc != static_cast<int>(cudaSuccess)) {
+        return rc;
+    }
+
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    dim3 grid(static_cast<unsigned int>(q4_pv_impl::kNumTiles),
+              static_cast<unsigned int>(q4_pv_impl::kNumKVHeads), 1);
+    dim3 block(static_cast<unsigned int>(q4_pv_impl::kThreads), 1, 1);
+
+    q4_pv_impl::q4_pv_w8_u16_kernel<<<grid, block, 0, cu_stream>>>(
+        static_cast<uint8_t *>(workspace),
+        static_cast<const uint16_t *>(kv)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+} // extern "C"
