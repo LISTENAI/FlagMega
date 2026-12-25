@@ -25,6 +25,131 @@ from flagmega.codegen.triton.renderers.matmul.weight_access import (
 )
 from flagmega.errors import CodegenError
 
+# GCU400 2D matrix (CAPS 9.13) tile atoms: (K atom, N atom).  M is a
+# power-of-two in [8, 256]; the compiler pads accumulators to GEMM_MIN_M=32
+# rows and OACC_F32_LENGTH=128 columns (512B OACC slot).
+_GCU_DSM_DTYPE_ATOMS = {
+    "bfloat16": (32, 64),
+    "float16": (32, 64),
+    "float32": (16, 32),
+    "int8": (64, 64),
+    "uint8": (64, 64),
+    "float8_e4m3fn": (64, 64),
+    "float8_e5m2": (64, 64),
+}
+_GCU_DSM_DTYPE_ITEMSIZE = {
+    "bfloat16": 2,
+    "float16": 2,
+    "float32": 4,
+    "float64": 8,
+    "int8": 1,
+    "uint8": 1,
+    "int32": 4,
+    "float8_e4m3fn": 1,
+    "float8_e5m2": 1,
+}
+_GCU_DSM_M_LADDER = (256, 128, 64, 32, 16, 8)
+_GCU_DSM_MAX_TILE = 256
+_GCU_DSM_M_PAD = 32
+_GCU_DSM_MIN_N = 16
+_GCU_DSM_MIN_K = 16
+
+
+def _gcu_dsm_tile_upper(value, *, name: str) -> int:
+    if isinstance(value, bool):
+        raise CodegenError(f"DenseMatMul mma {name} must be a positive power of two.")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as error:
+        raise CodegenError(f"DenseMatMul mma {name} must be an integer.") from error
+    if parsed <= 0 or parsed & (parsed - 1):
+        raise CodegenError(f"DenseMatMul mma {name} must be a positive power of two.")
+    return parsed
+
+
+def _gcu_dsm_positive_int(value, *, name: str) -> int:
+    if isinstance(value, bool):
+        raise CodegenError(f"DenseMatMul mma {name} must be a positive integer.")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as error:
+        raise CodegenError(f"DenseMatMul mma {name} must be an integer.") from error
+    if parsed <= 0:
+        raise CodegenError(f"DenseMatMul mma {name} must be a positive integer.")
+    return parsed
+
+
+def _gcu_dsm_ladder(atom: int, upper: int, cap: int, *, floor: int) -> tuple[int, ...]:
+    values = []
+    value = upper
+    while value >= atom and value >= floor:
+        if value <= cap:
+            values.append(value)
+        value //= 2
+    if not values:
+        # Small input extent: honor its (power-of-two) shape directly.
+        values.append(cap)
+    elif cap < values[-1]:
+        values.append(cap)
+    return tuple(values)
+
+
+def _select_gcu_dsm_tiles(local_m: int, local_n: int, local_k: int, *,
+                          parameters, scalar_dtype: str,
+                          scalar_itemsize: int | None) -> tuple[int, int, int, int]:
+    """Choose GCU400 bf16/f16 GEMM tiles from 9.13 atoms under a DSM budget.
+
+    The compiler's emitted DSM for the two staged operands is
+    ``(max(block_m, GEMM_MIN_M) + tile_n) * block_k * input_bpe`` (the
+    compiler pads M to 32).  Legal tiles are powers of two on the 9.13
+    per-dtype atoms; each dimension is capped by the owner-local shape rounded
+    up to a power of two (a small power-of-two shape is used directly).
+    Among legal tiles within the budget, prefer the largest M*N output tile
+    and then the largest K tile.
+    """
+    atom = _GCU_DSM_DTYPE_ATOMS.get(str(scalar_dtype))
+    if atom is None:
+        raise CodegenError(
+            f"DenseMatMul mma GCU DSM tile selection does not support dtype {scalar_dtype!r}.")
+    k_atom, n_atom = atom
+    bpe = scalar_itemsize if scalar_itemsize is not None else _GCU_DSM_DTYPE_ITEMSIZE.get(str(scalar_dtype))
+    if bpe is None or bpe <= 0:
+        raise CodegenError(
+            f"DenseMatMul mma GCU DSM tile selection requires itemsize for dtype {scalar_dtype!r}.")
+    budget = _gcu_dsm_positive_int(parameters.get("dsm_budget_bytes", 256 * 1024),
+                                   name="dsm_budget_bytes")
+    max_m = min(_GCU_DSM_MAX_TILE,
+                _gcu_dsm_tile_upper(parameters.get("tile_m", _GCU_DSM_MAX_TILE), name="tile_m"))
+    max_n = min(_GCU_DSM_MAX_TILE,
+                _gcu_dsm_tile_upper(parameters.get("tile_n", _GCU_DSM_MAX_TILE), name="tile_n"))
+    max_k = min(_GCU_DSM_MAX_TILE,
+                _gcu_dsm_tile_upper(parameters.get("block_k", _GCU_DSM_MAX_TILE), name="block_k"))
+    if local_m <= 0 or local_n <= 0 or local_k <= 0:
+        raise CodegenError("DenseMatMul mma requires positive owner-local M/N/K extents.")
+    m_cap = min(max_m, max(8, _next_power_of_two(local_m)))
+    n_cap = min(max_n, max(_GCU_DSM_MIN_N, _next_power_of_two(local_n)))
+    k_cap = min(max_k, max(_GCU_DSM_MIN_K, _next_power_of_two(local_k)))
+    m_values = tuple(value for value in _GCU_DSM_M_LADDER if value <= m_cap)
+    if not m_values:
+        m_values = (8, )
+    n_values = _gcu_dsm_ladder(n_atom, max_n, n_cap, floor=_GCU_DSM_MIN_N)
+    k_values = _gcu_dsm_ladder(k_atom, max_k, k_cap, floor=_GCU_DSM_MIN_K)
+    candidates = []
+    for tile_m in m_values:
+        for tile_n in n_values:
+            for block_k in k_values:
+                dsm = (max(tile_m, _GCU_DSM_M_PAD) + tile_n) * block_k * bpe
+                candidates.append((dsm, tile_m, tile_n, block_k))
+    fitting = [item for item in candidates if item[0] <= budget]
+    if not fitting:
+        # No legal tile fits; keep the smallest footprint so codegen proceeds
+        # and the compiler reports the actual limit.
+        best = min(candidates, key=lambda item: (item[0], -(item[1] * item[2]), -item[3]))
+    else:
+        best = max(fitting, key=lambda item: (item[1] * item[2], item[3], item[2], item[1]))
+    dsm, tile_m, tile_n, block_k = best
+    return tile_m, tile_n, block_k, dsm
+
 
 def _dense_matmul_mma_call(raw) -> dict[str, object]:
     """Render a bf16 WMMA GEMM (M>1) dense_matmul: M is a tile, not a row loop,
@@ -77,8 +202,26 @@ def _dense_matmul_mma_call(raw) -> dict[str, object]:
         global_n="dense_global_n[:, None]",
         global_k="dense_global_k[None, :]",
     )
-    block_k = max(16, _bounded_vector_tile(raw["parameters"]["block_k"], local_k, name="mma K tile"))
-    tile_n = max(16, _bounded_vector_tile(raw["parameters"]["tile_n"], local_n, name="mma N tile"))
+    if raw["parameters"].get("dsm_budget_bytes") is not None:
+        block_m, tile_n, block_k, _ = _select_gcu_dsm_tiles(
+            local_m, local_n, local_k,
+            parameters=raw["parameters"],
+            scalar_dtype=str(source_abi.get("scalar_dtype", "")),
+            scalar_itemsize=source_abi.get("scalar_itemsize"),
+        )
+        local_m_padded = block_m
+    else:
+        block_k = max(16, _bounded_vector_tile(raw["parameters"]["block_k"], local_k, name="mma K tile"))
+        tile_n = max(16, _bounded_vector_tile(raw["parameters"]["tile_n"], local_n, name="mma N tile"))
+        tile_m = raw["parameters"].get("tile_m")
+        if tile_m is None:
+            block_m = min(64, max(16, 1 << (local_m - 1).bit_length()))
+            local_m_padded = 1 << (local_m - 1).bit_length()
+        else:
+            if (isinstance(tile_m, bool) or not isinstance(tile_m, int)
+                    or tile_m <= 0 or tile_m & (tile_m - 1) or tile_m % 8):
+                raise CodegenError("DenseMatMul mma tile_m must be a power-of-two multiple of 8.")
+            block_m = local_m_padded = tile_m
     return {
         "source": _pointer(source),
         "weight": weight_pointer,
@@ -89,8 +232,8 @@ def _dense_matmul_mma_call(raw) -> dict[str, object]:
         # token rows, or a standalone matmul's M=3/M=17) need not be. Round the M
         # tile up to the next power of two; m_mask (< m_active_extent) drops the
         # padding rows on load and store, so results are unaffected.
-        "local_m_padded": 1 << (local_m - 1).bit_length(),
-        "block_m": min(64, max(16, 1 << (local_m - 1).bit_length())),
+        "local_m_padded": local_m_padded,
+        "block_m": block_m,
         "local_k_capacity": local_k,
         "local_n_capacity": local_n,
         "tile_n": tile_n,

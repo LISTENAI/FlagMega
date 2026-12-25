@@ -35,7 +35,7 @@ from typing import Any
 
 from flagmega.optimize.errors import StateError
 from flagmega.optimize.task import atomic_write_text
-from flagmega.runtime.core.device_backend import device_namespace, torch_stream
+from flagmega.runtime.core.device_backend import device_namespace, prepare_device_io, torch_stream
 
 PROFILE_SCHEMA = "flagmega.profile/v1"
 PROFILE_FILENAME = "profile.json"
@@ -904,10 +904,12 @@ class _TorchBackend:
         try:
             self.namespace = device_namespace(torch, device)
         except ImportError as error:
-            raise StateError("NPU profile capture requires torch_npu") from error
+            kind = str(device).partition(":")[0]
+            extension = {"npu": "torch_npu", "gcu": "torch_gcu"}.get(kind, "the accelerator extension")
+            raise StateError(f"profile capture requires {extension}") from error
         self.device = torch.device(device)
         if self.namespace is None:
-            raise StateError(f"profile capture needs a CUDA or NPU device, got {device!r}")
+            raise StateError(f"profile capture needs a CUDA, NPU, or GCU device, got {device!r}")
         if not self.namespace.is_available():
             raise StateError(
                 f"profile capture needs a visible {self.device.type.upper()} device; "
@@ -1174,6 +1176,10 @@ class _ArtifactRunner:
 
         self.torch = torch
         self.device = device
+        # Inputs are deserialized before load_runtime reaches the HAL, so the
+        # accelerator extension must be initialized here first (e.g. torch_gcu
+        # registers the torch.load hooks for map_location="gcu:N").
+        prepare_device_io(torch, device)
         self.inputs = [torch.load(path, map_location=device, weights_only=True) for path in inputs]
         self.runtime = load_runtime(str(artifact), device=device)
         self.stateful = hasattr(self.runtime, "create_state")

@@ -1078,6 +1078,23 @@ def _run_raw_tir_artifact(runtime, inputs, torch):
                  if argument.get("role") == "result")
 
 
+def _initialize_gcu_device(torch):
+    """Import torch_gcu before ``artifact run`` deserializes inputs to GCU.
+
+    The runtime HAL runs ``prepare_process_environment`` after the artifact is
+    loaded, while the CLI loads its ``--input`` tensors first.  Import the
+    extension here so ``torch.load(map_location="gcu:N")`` has the GCU device
+    registration/serialization hooks, and apply the same int64 default the
+    HAL uses before the import.
+    """
+    from flagmega.runtime.core.device_backend import initialize_gcu_runtime
+
+    try:
+        return initialize_gcu_runtime(torch)
+    except ImportError as error:
+        raise RuntimeContractError("Running a GCU artifact requires torch_gcu.") from error
+
+
 def _artifact_run_device(requested: str, torch) -> str:
     """Resolve the default accelerator device to each torchrun worker's local rank."""
     import os
@@ -1090,6 +1107,8 @@ def _artifact_run_device(requested: str, torch) -> str:
             namespace = device_namespace(torch, requested)
         except ImportError as error:
             raise RuntimeContractError("Running an NPU artifact requires torch_npu.") from error
+    elif kind == "gcu":
+        namespace = _initialize_gcu_device(torch)
     elif kind == "cuda":
         namespace = torch.cuda
     else:
@@ -1105,6 +1124,10 @@ def _artifact_run_device(requested: str, torch) -> str:
         raise RuntimeContractError(
             f"LOCAL_RANK must be an integer, got {local_rank!r}."
         ) from error
+    if namespace is None:
+        raise RuntimeContractError(
+            f"Running a {kind.upper()} artifact requires torch_{kind}."
+        )
     count = int(namespace.device_count())
     if index < 0 or index >= count:
         raise RuntimeContractError(

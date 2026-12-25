@@ -258,6 +258,7 @@ def _create_runtime(artifact, manifest, module, package, packages, resolve_hal, 
     if adapter.configure_host:
         hal = resolve_hal(target)
         hal.prepare_process_environment(target)
+        hal.validate_artifact_storage(manifest, target)
         options = {"hal": hal, "package_descriptor": package}
         if trust_verified:
             options["trust_verified"] = True
