@@ -204,3 +204,58 @@ measurement at the supported capacity.
   external repositories.
 - Results are specific to the 8 Cortex-A720 big cores of the CIX CD8180. A different
   aarch64 core count or microarchitecture is a different result.
+
+## CIX P1 Experimental External GGML Serving
+
+This experimental setup serves Qwen4-35B-A3B on ARMv9 CIX P1 CPUs using an external `llama.cpp` server (`d3178706c44cca43ac5f4c37b60715f9aa254938`), an external GGML provider (`libggml-flagos.so` from `ggml-flagos-aarch64` `ed34d338dd37c5b82deb2cd56dd40ae1dc8c8310`), and `libflagmega_rt.so`.
+
+### 1. Download Artifacts
+
+The `armv9-cix-p1-q4-0` branch provides one decode program and four prefill programs for 8, 32, 128 and 512 tokens. They share packed weights. The provider reads PLE rows from the original GGUF.
+
+```bash
+IMAGE="$PWD/cix-p1-image"
+GGUF="$PWD/weights/Qwen4-35B-A3B-Q4_0.gguf"
+hf download FlagRelease/Qwen4-35B-A3B-FlagMega \
+  --revision f71d9994f3ab12e3763d71a8a1b97f36aea2d8b3 \
+  --local-dir "$IMAGE"
+
+hf download bartowski/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-Q4_0.gguf \
+  --local-dir "$PWD/weights" --revision beca70cfdea28322e3ed11e224848936fb0ccfc6
+```
+
+### 2. Configure and Launch
+
+Ensure `IMAGE`, `B` (directory containing `llama-server`), `PROVIDER` (`libggml-flagos.so`), `RT_LIB` (`libflagmega_rt.so`), and `GGUF` (`Qwen4-35B-A3B-Q4_0.gguf`) all use absolute paths, then export the variables and start serving pinned to cores `0,1,6-11`.
+
+```bash
+export FLAGMEGA_ARM_SERVER="$B/llama-server"
+export GGML_BACKEND_PATH="$PROVIDER"
+export FLAGMEGA_RT_LIBRARY="$RT_LIB"
+export FLAGMEGA_ARM_GGUF="$GGUF"
+export FLAGMEGA_ARM_MANIFEST_SHA256=16693fcf81993ac6edc62c3b20ee50ab575f44092a6b1aa5e73fee39d2a9f0a2
+
+python -m flagmega artifact verify "$IMAGE" --json
+
+taskset -c 0,1,6-11 python -m flagmega serve "$IMAGE" \
+  --name armv9-cix-p1-q4-0 \
+  --hardware armv9-cix-p1 \
+  --device cpu \
+  --preload \
+  -c 2048
+```
+
+The compiled context holds up to 2048 tokens. `-c` can request a smaller context, and
+omitting it selects the compiled capacity.
+
+Verify inference against `/api/generate` on default port `11434`.
+
+```bash
+curl http://127.0.0.1:11434/api/generate \
+  -H "Content-Type: application/json" \
+  -d '{"model":"armv9-cix-p1-q4-0","prompt":"Hello","stream":false}'
+```
+
+### Limitations
+
+Use trusted binaries and keep the manifest digest pinned. FlagMega checks the original GGUF, the shared image and the program files before starting the provider. Serving by repository ID alone is still unsupported. Numerical parity across backends remains under evaluation.

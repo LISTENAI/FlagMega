@@ -1093,19 +1093,19 @@ def run_serve_command(
                     progress=progress_fn,
                 )
             default_model = record.name
-            if args.preload:
-                print(f"[flagmega serve] loading {record.name} on {profile.device}...", file=sys.stderr, flush=True)
-                manager.ensure_loaded(record.name)
 
         server = OllamaServer((args.host, int(args.port)), manager, default_model=default_model)
-        host, port = server.server_address[:2]
-        print(
-            f"FlagMega Ollama-compatible server listening on http://{host}:{port} "
-            f"(hardware={profile.hardware}, target={profile.target}, device={profile.device})",
-            file=sys.stderr,
-            flush=True,
-        )
         try:
+            if args.preload and default_model is not None:
+                print(f"[flagmega serve] loading {default_model} on {profile.device}...", file=sys.stderr, flush=True)
+                manager.ensure_loaded(default_model)
+            host, port = server.server_address[:2]
+            print(
+                f"FlagMega Ollama-compatible server listening on http://{host}:{port} "
+                f"(hardware={profile.hardware}, target={profile.target}, device={profile.device})",
+                file=sys.stderr,
+                flush=True,
+            )
             server.serve_forever()
         except KeyboardInterrupt:
             pass

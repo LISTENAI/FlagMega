@@ -271,21 +271,38 @@ class ModelStore:
         profile: HardwareProfile | None = None,
     ) -> InstalledModel:
         """Verify and register an existing local FlagMega artifact directory."""
+        from flagmega.serving.arm_ggml import (
+            ARM_GGML_BACKEND,
+            ARM_GGML_HARDWARE,
+            has_arm_ggml,
+            verify_configured_arm_ggml,
+        )
+
         artifact_dir = Path(path).expanduser().resolve()
         if not artifact_dir.exists():
             raise ArtifactError(f"Local artifact path does not exist: {artifact_dir}")
         if not (artifact_dir / "artifact.json").is_file():
             raise ArtifactError(f"Directory {artifact_dir} does not contain artifact.json.")
 
-        manifest = verify_artifact_directory(
-            artifact_dir,
-            expected_profile=profile,
-            strict_full_verify=self.strict_full_verify,
-        )
-        details = _extract_manifest_details(manifest)
+        if has_arm_ggml(artifact_dir):
+            if profile is not None and (profile.hardware != ARM_GGML_HARDWARE or profile.device != "cpu"):
+                raise ArtifactError(f"ARM ggml bundle requires {ARM_GGML_HARDWARE} with device cpu.")
+            bundle = verify_configured_arm_ggml(artifact_dir)
+            details = _extract_manifest_details(bundle.artifact)
+            details.update(
+                backend=ARM_GGML_BACKEND, quantization=bundle.provider["quantization"], digest=f"sha256:{bundle.pin}",
+            )
+            hardware_id = ARM_GGML_HARDWARE
+        else:
+            manifest = verify_artifact_directory(
+                artifact_dir,
+                expected_profile=profile,
+                strict_full_verify=self.strict_full_verify,
+            )
+            details = _extract_manifest_details(manifest)
+            hardware_id = (profile.hardware if profile is not None else "") or details["target"]
         tok_dir = _find_local_tokenizer(artifact_dir, checkpoint)
         model_name = name or artifact_dir.name
-        hardware_id = (profile.hardware if profile is not None else "") or details["target"]
         record = InstalledModel(
             name=model_name,
             artifact_dir=artifact_dir,

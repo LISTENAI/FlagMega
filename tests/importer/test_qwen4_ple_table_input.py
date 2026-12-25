@@ -111,3 +111,26 @@ def test_ple_table_input_leaves_every_other_weight_unchanged():
     without_table, _ = _module(True)
     assert _weight_keys(with_table) - _weight_keys(without_table) == {'per_layer_token_embd.weight'}
     assert _weight_keys(without_table) <= _weight_keys(with_table)
+
+
+@pytest.mark.parametrize('phase,tokens', [('decode', 1), ('prefill', 8)])
+def test_linear_attn_a_log_replaces_ssm_a_weight_key(phase, tokens):
+    module, _ = _module(True, phase=phase, tokens=tokens)
+    keys = _weight_keys(module)
+    assert 'model.language_model.layers.0.linear_attn.A_log' in keys
+    assert 'blk.0.ssm_a' not in keys
+
+
+def test_gguf_checkpoint_a_log_alias_matches_ssm_a(tmp_path):
+    pytest.importorskip("gguf")
+    import torch
+    from flagmega.importer import GGUFCheckpoint
+    from tests.integration.qwen4.gguf_fixture import build_split_checkpoint
+
+    shards, _, _ = build_split_checkpoint(tmp_path, finite_weights=True)
+    checkpoint = GGUFCheckpoint(shards[0])
+    alias_tensor = torch.as_tensor(
+        checkpoint.load_tensor('model.language_model.layers.0.linear_attn.A_log')
+    )
+    raw_tensor = torch.as_tensor(checkpoint.load_tensor('blk.0.ssm_a'))
+    torch.testing.assert_close(-torch.exp(alias_tensor), raw_tensor)

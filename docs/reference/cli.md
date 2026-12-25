@@ -253,6 +253,11 @@ flagmega artifact verify PATH [--json]
 Loads the manifest and final IR, checks the artifact/schema version, and verifies recorded
 sections. It does not re-run codegen.
 
+For a CIX P1 bundle with `arm-ggml.json`, set `FLAGMEGA_ARM_MANIFEST_SHA256` to the trusted
+manifest digest and `FLAGMEGA_ARM_GGUF` to the absolute path of the original GGUF.
+Verification checks the C++ serve descriptor, all five program libraries, the shared image,
+the provider templates, and the external GGUF.
+
 ## artifact precompile-cubins
 
 ```sh

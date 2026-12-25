@@ -9,17 +9,13 @@ import hashlib
 import json
 import os
 import shutil
-import socket
 import struct
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.request
 import uuid
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,9 +24,8 @@ from flagmega.artifacts.manifest import resolve_artifact_path
 from flagmega.artifacts.serve_package import ServeExportResult, verify_serve_file_entries
 from flagmega.errors import ArtifactError
 from flagmega.io.file_integrity import hash_file, write_json_atomic
-from flagmega.serving.engine import GenerationResult
+from flagmega.serving.ggml import LlamaServerSession, pick_free_port
 from flagmega.serving.hardware import normalize_token
-from flagmega.serving.metrics import GenerationMetrics
 
 HEXAGON_GGML_SERVE_SCHEMA = "flagmega.hexagon-ggml-serve/v1"
 HEXAGON_GGML_BACKEND = "hexagon-ggml"
@@ -921,12 +916,6 @@ def export_hexagon_ggml_artifact(
     )
 
 
-def _pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _find_hexagon_driver_dir() -> Path:
     repo = Path(r"C:\Windows\System32\DriverStore\FileRepository")
     if repo.is_dir():
@@ -1016,44 +1005,8 @@ def _resolve_gguf_path(artifact_dir: Path, runtime: Mapping[str, Any], override:
     )
 
 
-def _metrics_from_llama_timings(
-    timings: Mapping[str, Any] | None,
-    *,
-    prompt_tokens: int,
-    output_tokens: int,
-    wall_ms: float,
-    ttft_ms: float,
-) -> GenerationMetrics:
-    data = timings if isinstance(timings, Mapping) else {}
-    prefill_n = int(data.get("prompt_n") or prompt_tokens)
-    cached_n = int(data.get("cache_n") or 0)
-    prefill_ms = float(data.get("prompt_ms") or 0.0)
-    predicted_n = int(data.get("predicted_n") or output_tokens)
-    predicted_ms = float(data.get("predicted_ms") or 0.0)
-    per_tok = (predicted_ms / predicted_n) if predicted_n > 0 and predicted_ms > 0 else 0.0
-    decode_steps = (per_tok,) * max(0, predicted_n) if per_tok > 0 else ()
-    return GenerationMetrics(
-        prompt_tokens=prefill_n + cached_n,
-        cached_tokens=cached_n,
-        prefill_tokens=prefill_n,
-        output_tokens=predicted_n,
-        prefill_ms=prefill_ms,
-        ttft_ms=ttft_ms if ttft_ms > 0 else prefill_ms,
-        decode_step_ms=decode_steps,
-        total_ms=max(wall_ms, prefill_ms + predicted_ms),
-        tokenization_ms=0.0,
-    )
-
-
-@dataclass
-class _ManagedEngineView:
-    capacity: int
-
-
-class HexagonGgmlServerSession:
+class HexagonGgmlServerSession(LlamaServerSession):
     """Managed ``llama-server`` subprocess backing ``flagmega serve`` for Hexagon v81 ``ggml-flagos`` artifacts."""
-
-    is_text_bridge = True
 
     def __init__(
         self,
@@ -1076,17 +1029,22 @@ class HexagonGgmlServerSession:
                     f"Requested ctx_size ({requested_context}) does not match compiled Hexagon artifact context "
                     f"({compiled_context})."
                 )
-        self.capacity = compiled_context
-        self.vocab_size = int(self.runtime.get("vocab_size") or 0) or None
-        self.num_layers = int(self.runtime.get("num_layers") or 0) or None
-        self.engine_view = _ManagedEngineView(capacity=self.capacity)
-        self._proc: subprocess.Popen[bytes] | None = None
+        super().__init__(
+            backend=HEXAGON_GGML_BACKEND,
+            target=manifest.get("target"),
+            capacity=compiled_context,
+            vocab_size=int(self.runtime.get("vocab_size") or 0) or None,
+            num_layers=int(self.runtime.get("num_layers") or 0) or None,
+            allocated_bytes=int((self.runtime.get("gguf") or {}).get("bytes") or 0),
+            base_url=base_url or "",
+        )
         self._parts_file: Path | None = None
-        self._base_url: str = base_url or ""
-        self._allocated_bytes = int((self.runtime.get("gguf") or {}).get("bytes") or 0)
-
         if not self._base_url:
-            self._start_process(gguf_override=gguf_override, startup_timeout_s=startup_timeout_s)
+            try:
+                self._start_process(gguf_override=gguf_override, startup_timeout_s=startup_timeout_s)
+            except BaseException:
+                self.close()
+                raise
 
     @classmethod
     def load(
@@ -1133,7 +1091,7 @@ class HexagonGgmlServerSession:
             encoding="utf-8",
         )
 
-        port = _pick_free_port()
+        port = pick_free_port()
         self._base_url = f"http://127.0.0.1:{port}"
         env = os.environ.copy()
         env["PATH"] = f"{bin_dir};{driver_dir};{env.get('PATH', '')}"
@@ -1183,266 +1141,14 @@ class HexagonGgmlServerSession:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
-        self._wait_ready(startup_timeout_s)
-
-    def _wait_ready(self, timeout_s: float) -> None:
-        deadline = time.monotonic() + max(5.0, timeout_s)
-        health_url = f"{self._base_url}/health"
-        while time.monotonic() < deadline:
-            if self._proc is not None and self._proc.poll() is not None:
-                stderr = ""
-                if self._proc.stderr is not None:
-                    stderr = self._proc.stderr.read().decode("utf-8", errors="replace")[-1200:]
-                self.close()
-                raise ArtifactError(
-                    f"Hexagon llama-server exited during startup (code {self._proc.returncode}): {stderr}"
-                )
-            try:
-                with urllib.request.urlopen(health_url, timeout=2.0) as resp:
-                    if resp.status == 200:
-                        return
-            except (urllib.error.URLError, TimeoutError, OSError):
-                time.sleep(0.5)
-        self.close()
-        raise ArtifactError(f"Hexagon llama-server did not become healthy within {timeout_s:.0f}s.")
-
-    def info(self) -> dict[str, Any]:
-        return {
-            "backend": HEXAGON_GGML_BACKEND,
-            "target": self.manifest.get("target"),
-            "allocated_bytes": self._allocated_bytes,
-            "base_url": self._base_url,
-        }
+        self._wait_ready(max(5.0, startup_timeout_s))
 
     def close(self) -> None:
-        proc = self._proc
-        self._proc = None
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=15)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
-            if proc.stderr is not None:
-                with contextlib.suppress(OSError):
-                    proc.stderr.close()
+        super().close()
         if self._parts_file is not None:
             with contextlib.suppress(OSError):
                 self._parts_file.unlink(missing_ok=True)
             self._parts_file = None
-
-    def _stream_sse_post(
-        self,
-        path: str,
-        payload: Mapping[str, Any],
-        *,
-        on_event: Callable[[dict[str, Any]], None],
-    ) -> None:
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self._base_url}{path}",
-            data=body,
-            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=600.0) as resp:
-                for raw_line in resp:
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        event = json.loads(data_str)
-                    except ValueError:
-                        continue
-                    if isinstance(event, dict):
-                        on_event(event)
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")
-            if "exceed_context_size" in detail or "context size" in detail.casefold():
-                raise ValueError(f"Prompt exceeds context capacity ({self.capacity}): {detail}") from error
-            raise ArtifactError(f"Hexagon llama-server HTTP {error.code}: {detail}") from error
-
-    def generate_text(
-        self,
-        prompt: str,
-        *,
-        system: str | None = None,
-        raw: bool = False,
-        options: Mapping[str, Any] | None = None,
-        on_chunk: Callable[[str], None] = lambda text: None,
-    ) -> tuple[str, str, GenerationResult]:
-        opts = options or {}
-        full_prompt = f"{system}\n\n{prompt}" if (system and not raw) else prompt
-        n_predict = int(opts.get("num_predict", 128))
-        req_payload: dict[str, Any] = {
-            "prompt": full_prompt,
-            "stream": True,
-            "n_predict": -1 if n_predict <= 0 else n_predict,
-            "temperature": float(opts.get("temperature", 0.0)),
-            "top_k": int(opts.get("top_k", 0)) or 40,
-            "top_p": float(opts.get("top_p", 1.0)),
-            "seed": int(opts.get("seed", 0)),
-        }
-        stops = opts.get("stop")
-        if isinstance(stops, str) and stops:
-            req_payload["stop"] = [stops]
-        elif isinstance(stops, Sequence):
-            req_payload["stop"] = [str(s) for s in stops if s]
-
-        started = time.perf_counter()
-        first_chunk_ms = 0.0
-        parts: list[str] = []
-        done_reason = "stop"
-        timings: Mapping[str, Any] | None = None
-        prompt_tokens = 0
-        output_tokens = 0
-
-        def on_event(event: dict[str, Any]) -> None:
-            nonlocal first_chunk_ms, done_reason, timings, prompt_tokens, output_tokens
-            chunk = str(event.get("content") or "")
-            if chunk:
-                if first_chunk_ms == 0.0:
-                    first_chunk_ms = (time.perf_counter() - started) * 1000.0
-                parts.append(chunk)
-                on_chunk(chunk)
-            if event.get("stop"):
-                if event.get("stopped_limit"):
-                    done_reason = "length"
-                elif event.get("stopped_eos") or event.get("stopped_word"):
-                    done_reason = "stop"
-                if isinstance(event.get("timings"), Mapping):
-                    timings = event["timings"]
-                prompt_tokens = int(event.get("tokens_evaluated") or prompt_tokens)
-                output_tokens = int(event.get("tokens_predicted") or output_tokens)
-
-        self._stream_sse_post("/completion", req_payload, on_event=on_event)
-        wall_ms = (time.perf_counter() - started) * 1000.0
-        metrics = _metrics_from_llama_timings(
-            timings,
-            prompt_tokens=prompt_tokens,
-            output_tokens=output_tokens or len(parts),
-            wall_ms=wall_ms,
-            ttft_ms=first_chunk_ms,
-        )
-        return "".join(parts), done_reason, GenerationResult((), (), done_reason, metrics)
-
-    def count_chat_tokens(
-        self,
-        messages: Sequence[Mapping[str, Any]],
-        *,
-        tools: Sequence[Mapping[str, Any]] | None = None,
-    ) -> int:
-        parts = [f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages]
-        if tools:
-            parts.append(json.dumps(list(tools)))
-        text = "\n".join(parts)
-        req = urllib.request.Request(
-            f"{self._base_url}/tokenize",
-            data=json.dumps({"content": text}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                tokens = data.get("tokens")
-                if isinstance(tokens, list):
-                    return len(tokens)
-        except (urllib.error.URLError, ValueError, OSError):
-            pass
-        return max(1, len(text) // 4)
-
-    def chat_text(
-        self,
-        messages: Sequence[Mapping[str, Any]],
-        *,
-        tools: Sequence[Mapping[str, Any]] | None = None,
-        options: Mapping[str, Any] | None = None,
-        on_chunk: Callable[[str], None] = lambda text: None,
-        on_delta: Callable[[str, str], None] | None = None,
-    ) -> tuple[str, str, str, GenerationResult]:
-        opts = options or {}
-        n_predict = int(opts.get("num_predict", 128))
-        req_payload: dict[str, Any] = {
-            "messages": [dict(msg) for msg in messages],
-            "stream": True,
-            "temperature": float(opts.get("temperature", 0.0)),
-            "top_p": float(opts.get("top_p", 1.0)),
-            "seed": int(opts.get("seed", 0)),
-        }
-        if tools:
-            req_payload["tools"] = [dict(t) for t in tools]
-        if n_predict > 0:
-            req_payload["max_tokens"] = n_predict
-        stops = opts.get("stop")
-        if isinstance(stops, str) and stops:
-            req_payload["stop"] = [stops]
-        elif isinstance(stops, Sequence):
-            req_payload["stop"] = [str(s) for s in stops if s]
-
-        started = time.perf_counter()
-        first_chunk_ms = 0.0
-        parts: list[str] = []
-        thinking_parts: list[str] = []
-        done_reason = "stop"
-        timings: Mapping[str, Any] | None = None
-        prompt_tokens = 0
-        output_tokens = 0
-
-        def on_event(event: dict[str, Any]) -> None:
-            nonlocal first_chunk_ms, done_reason, timings, prompt_tokens, output_tokens
-            if isinstance(event.get("timings"), Mapping):
-                timings = event["timings"]
-            usage = event.get("usage")
-            if isinstance(usage, Mapping):
-                prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
-                output_tokens = int(usage.get("completion_tokens") or output_tokens)
-            choices = event.get("choices")
-            if not isinstance(choices, list) or not choices:
-                return
-            choice = choices[0]
-            if not isinstance(choice, Mapping):
-                return
-            delta = choice.get("delta")
-            if isinstance(delta, Mapping):
-                reasoning = str(delta.get("reasoning_content") or "")
-                if reasoning:
-                    if first_chunk_ms == 0.0:
-                        first_chunk_ms = (time.perf_counter() - started) * 1000.0
-                    thinking_parts.append(reasoning)
-                    if on_delta is not None:
-                        on_delta("thinking", reasoning)
-                chunk = str(delta.get("content") or "")
-                if chunk:
-                    if first_chunk_ms == 0.0:
-                        first_chunk_ms = (time.perf_counter() - started) * 1000.0
-                    parts.append(chunk)
-                    if on_delta is not None:
-                        on_delta("text", chunk)
-                    else:
-                        on_chunk(chunk)
-            finish = choice.get("finish_reason")
-            if isinstance(finish, str) and finish:
-                done_reason = finish
-
-        self._stream_sse_post("/v1/chat/completions", req_payload, on_event=on_event)
-        wall_ms = (time.perf_counter() - started) * 1000.0
-        metrics = _metrics_from_llama_timings(
-            timings,
-            prompt_tokens=prompt_tokens,
-            output_tokens=output_tokens or (len(parts) + len(thinking_parts)),
-            wall_ms=wall_ms,
-            ttft_ms=first_chunk_ms,
-        )
-        return "".join(parts), "".join(thinking_parts), done_reason, GenerationResult((), (), done_reason, metrics)
 
 
 __all__ = [
