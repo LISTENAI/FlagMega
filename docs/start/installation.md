@@ -16,7 +16,7 @@ console script may resolve to a bundled copy instead of this checkout's package.
 | Requirement | Notes |
 | --- | --- |
 | Linux | x86-64 for the NVIDIA and AMD examples. The Ascend example also supports aarch64. |
-| Python 3.10–3.12 | `requires-python = ">=3.10,<3.13"`. |
+| Python 3.10+ | The package declares `requires-python = ">=3.10"`. Installation skips the compiler's pinned `ortools` dependency on Python 3.13+, `riscv64`, and Windows ARM64. |
 | PyTorch | A build matching your GPU and FlagTree backend. Install it separately. |
 | FlagTree | A build with TLE at the pinned revision (below). |
 | GPU | Needed for compilation to device code and for execution. IR authoring and `verify` do not need one, but the package still imports FlagTree's Triton. |
