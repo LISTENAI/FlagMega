@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -77,6 +80,53 @@ def test_listenai_typed_pool_views_are_zero_copy_and_dtype_specific():
     assert [value.data_ptr() for value in aliases] == [pools[view["storage"]].data_ptr() for view in views]
     aliases[2][1] = 3.5
     assert pools["workspace"].view(torch.float32)[1].item() == 3.5
+
+
+def test_listenai_rdata_device_allocation_is_reused_for_program_source_roots(monkeypatch):
+    class DeviceBuffer:
+        def __init__(self, runtime, address):
+            self.runtime = runtime
+            self.address = address
+
+    class Runtime:
+        def __init__(self):
+            self._buffers = {}
+            self.from_torch_calls = 0
+
+        def from_torch(self, pool):
+            self.from_torch_calls += 1
+            buffer = DeviceBuffer(self, self.from_torch_calls)
+            self._buffers[buffer.address] = buffer
+            return buffer
+
+        @staticmethod
+        def alias_view(buffer, dtype):
+            return buffer, dtype
+
+    runtime_module = SimpleNamespace(DeviceBuffer=DeviceBuffer)
+    monkeypatch.setitem(sys.modules, "third_party.listenai.runtime", runtime_module)
+    pool = torch.empty(64, dtype=torch.uint8)
+    pools = {"rdata_pool": pool}
+    views = [{"storage": "rdata", "pool_name": "rdata_pool", "dtype": "float16", "nbytes": 16}]
+    runtime = Runtime()
+    allocations = {}
+    stats = {}
+
+    first = materialize_source_roots(
+        torch, pools, views, device_runtime=runtime,
+        device_allocations=allocations, device_storages=frozenset({"rdata"}),
+        device_stats=stats,
+    )
+    second = materialize_source_roots(
+        torch, pools, views, device_runtime=runtime,
+        device_allocations=allocations, device_storages=frozenset({"rdata"}),
+        device_stats=stats,
+    )
+
+    assert runtime.from_torch_calls == 1
+    assert first[0][0] is second[0][0]
+    assert first[0][0].address == second[0][0].address
+    assert stats == {"h2d_calls": 1, "h2d_bytes": pool.numel(), "cache_hits": 1}
 
 
 def test_listenai_nested_typed_view_uses_element_offsets():
@@ -190,9 +240,9 @@ def test_hal_declares_source_root_dtypes_and_runtime_uses_them():
     from flagmega.runtime.hal import builtin_device_hal
 
     listenai = builtin_device_hal("listenai-nebula")
-    assert listenai.source_root_dtypes == {"bfloat16": 2, "float32": 4, "int32": 4}
+    assert listenai.source_root_dtypes == {"float16": 2, "bfloat16": 2, "float32": 4, "int32": 4}
     assert listenai.source_root_dtype_itemsize("float32") == 4
-    assert listenai.source_root_dtype_itemsize("float16") is None
+    assert listenai.source_root_dtype_itemsize("float16") == 2
 
     # A HAL that declares nothing rejects every derived root.
     nvidia = builtin_device_hal("nvidia-sm90")

@@ -87,3 +87,53 @@ def test_listenai_machine_attaches_workspace_abi_for_greedy_sampling():
         "partial_max",
         "partial_index",
     )
+
+
+def test_listenai_target_pins_only_unannotated_greedy_sample_to_single_core():
+    target = get_target("listenai-nebula")
+    logits = fm.Node("logits", "builtin.var", (), fm.tensor_type("float32", (1, 151936)))
+    sample = fm.Node("next_token", "nn.greedy_sample", (logits.id,), fm.tensor_type("int32", (1,)))
+    module = fm.IRModule("semantic_tir", "target_proposed", (logits, sample), (), "main")
+
+    prepared = target.prepare_distribution_domains(module)
+
+    assert dict(prepared.node_map["next_token"].metadata["execution_mesh"]) == {
+        "schema": "flagmega.execution-mesh/v1",
+        "kind": "fixed",
+        "scope": "device",
+        "shape": (1,),
+        "axes": ("b",),
+        "mapping": "row_major",
+    }
+    assert "execution_mesh" not in prepared.node_map["logits"].metadata
+    assert "execution_mesh" not in module.node_map["next_token"].metadata
+
+
+def test_listenai_target_preserves_explicit_greedy_execution_mesh():
+    target = get_target("listenai-nebula")
+    logits = fm.Node("logits", "builtin.var", (), fm.tensor_type("float32", (1, 151936)))
+    explicit = fm.ExecutionMesh.fixed((2,), axes=("b",)).to_data()
+    sample = fm.Node(
+        "next_token", "nn.greedy_sample", (logits.id,), fm.tensor_type("int32", (1,)),
+        metadata={"execution_mesh": explicit},
+    )
+    module = fm.IRModule("semantic_tir", "target_proposed", (logits, sample), (), "main")
+
+    prepared = target.prepare_distribution_domains(module)
+
+    assert dict(prepared.node_map["next_token"].metadata["execution_mesh"]) == {
+        **explicit,
+        "shape": (2,),
+        "axes": ("b",),
+    }
+
+
+def test_listenai_single_core_pin_does_not_change_unannotated_greedy_on_nvidia():
+    target = get_target("nvidia-sm90")
+    logits = fm.Node("logits", "builtin.var", (), fm.tensor_type("float32", (1, 151936)))
+    sample = fm.Node("next_token", "nn.greedy_sample", (logits.id,), fm.tensor_type("int32", (1,)))
+    module = fm.IRModule("semantic_tir", "target_proposed", (logits, sample), (), "main")
+
+    prepared = target.prepare_distribution_domains(module)
+
+    assert "execution_mesh" not in prepared.node_map["next_token"].metadata

@@ -1478,6 +1478,9 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._step_graph_compatible = False
         self._step_graph_stream = None
         self._fixed_graph_stream = None
+        release_source_roots = getattr(self._device_hal, "release_source_roots", None)
+        if release_source_roots is not None:
+            release_source_roots()
         if getattr(self, "_expert_bank", None) is not None:
             if self._device is not None:
                 _torch().cuda.synchronize(self._device)

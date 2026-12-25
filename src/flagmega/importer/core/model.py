@@ -23,7 +23,7 @@ from flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3, VLLM_INDUCTOR_
 from flagmega.importer.numerics.llama3 import apply_llama3_vllm_profile
 from flagmega.importer.numerics.qwen3 import apply_qwen3_vllm_profile
 from flagmega.importer.numerics.qwen3_5_moe import apply_qwen35_moe_vllm_profile
-from flagmega.ir import IRModule, verify_module
+from flagmega.ir import DType, IRModule, verify_module
 from flagmega.ir.schemas.shape_bucket import DECLARATION_SCHEMA_V2, parse_shape_bucket
 
 importer_registry = ModelImporterRegistry()
@@ -230,11 +230,13 @@ def import_model_layer(
     num_tokens: int = 1,
     qsa_query_block: int = 1,
     in_place_gguf: bool = False,
+    qwen3_compute_dtype: DType | str | None = None,
 ) -> IRModule:
     """Import one layer after resolving the architecture from the checkpoint."""
     return _import(checkpoint, layer, revision, numerical_profile, max_batched_tokens, max_num_seqs,
                    shape_bucket, buckets, enable_shape_bucket, entry, True, in_place_gguf,
-                   context_tokens=context_tokens, num_tokens=num_tokens, qsa_query_block=qsa_query_block)
+                   context_tokens=context_tokens, num_tokens=num_tokens, qsa_query_block=qsa_query_block,
+                   qwen3_compute_dtype=qwen3_compute_dtype)
 
 
 def import_model(
@@ -253,16 +255,19 @@ def import_model(
     qsa_query_block: int = 1,
     cuda_graph_decode: bool = True,
     in_place_gguf: bool = False,
+    qwen3_compute_dtype: DType | str | None = None,
 ) -> IRModule:
     """Import a complete supported model after architecture dispatch."""
     return _import(checkpoint, None, revision, numerical_profile, max_batched_tokens, max_num_seqs,
                    shape_bucket, buckets, enable_shape_bucket, entry, cuda_graph_decode, in_place_gguf,
-                   context_tokens=context_tokens, num_tokens=num_tokens, qsa_query_block=qsa_query_block)
+                   context_tokens=context_tokens, num_tokens=num_tokens, qsa_query_block=qsa_query_block,
+                   qwen3_compute_dtype=qwen3_compute_dtype)
 
 
 def _import(
     checkpoint, layer, revision, profile, token_limit, seq_limit, shape_bucket, buckets, enable, entry,
     cuda_graph_decode=True, in_place_gguf=False, *, context_tokens=None, num_tokens=1, qsa_query_block=1,
+    qwen3_compute_dtype=None,
 ):
     source = (
         checkpoint_from_path(checkpoint, in_place_gguf=in_place_gguf)
@@ -289,15 +294,19 @@ def _import(
         raise ImporterError(f"Importer {spec.name!r} does not accept context_tokens, num_tokens, or qsa_query_block.")
     extra = ({"context_tokens": context_tokens, "num_tokens": num_tokens, "qsa_query_block": qsa_query_block}
              if spec.name == "qwen4_moe" else {})
+    qwen3_extra = (
+        {"compute_dtype": qwen3_compute_dtype}
+        if spec.name == "qwen3" and qwen3_compute_dtype is not None else {}
+    )
     if layer is None:
         assert spec.import_model is not None
         options = (
             {"buckets": buckets, "cuda_graph_decode": cuda_graph_decode, **extra}
-            if spec.name == "qwen4_moe" else {}
+            if spec.name == "qwen4_moe" else qwen3_extra
         )
         module = spec.import_model(source, revision, batch=batch, **options)
     else:
-        module = spec.import_layer(source, layer, revision, batch=batch, **extra)
+        module = spec.import_layer(source, layer, revision, batch=batch, **extra, **qwen3_extra)
     module = select_entry(module, entry)
     declaration = module.metadata.get("shape_bucket")
     if declaration is None and (token_limit is not None or seq_limit is not None or shape_bucket is not None):

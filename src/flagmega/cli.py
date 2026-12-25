@@ -413,6 +413,11 @@ def _import_options(parser: argparse.ArgumentParser) -> None:
                         help="Opt-in QSA query block size for shared sparse-attention selection")
     parser.add_argument("--entry", help="Select a named function from the imported module")
     parser.add_argument(
+        "--qwen3-compute-dtype",
+        choices=("bfloat16", "float16"),
+        help="Explicit Qwen3 compute/cache dtype. Defaults to the existing BF16 contract.",
+    )
+    parser.add_argument(
         "--in-place-gguf",
         action="store_true",
         help="Open GGUF checkpoints with the in-place source-referenced loader used by ggml/Hexagon builds",
@@ -650,6 +655,7 @@ def _import_from_args(args: argparse.Namespace) -> IRModule:
     options = dict(revision=args.revision, numerical_profile=args.numerical_profile or "nncase",
                    max_num_seqs=args.max_num_seqs, max_batched_tokens=args.max_batched_tokens,
                    enable_shape_bucket=not args.no_shape_bucket, entry=args.entry,
+                   qwen3_compute_dtype=args.qwen3_compute_dtype,
                    **_read_import_buckets(args.buckets))
     if args.fixed_tokens is not None:
         options["num_tokens"] = args.fixed_tokens

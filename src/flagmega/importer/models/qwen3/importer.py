@@ -188,6 +188,7 @@ def _build_attention_dataflow(
     advance_sequence=None,
     inverse_frequencies=(),
     encodings: Mapping[str, str | None] | None = None,
+    compute_dtype: DType = DType.BFLOAT16,
 ):
     """Build nncase's QKV/RoPE/cache/PagedAttention/O-projection boundaries.
 
@@ -207,10 +208,12 @@ def _build_attention_dataflow(
 
     if encodings is None:
         def transpose_weight(role: str, weight, output_size: int):
+            # A permute preserves the source weight's element type, which is the
+            # compute dtype for dense imports (weights are materialized in it).
             return builder.call(
                 "tensors.permute",
                 [weight],
-                tensor_type(DType.BFLOAT16, (config.hidden_size, output_size)),
+                tensor_type(weight.type.dtype, (config.hidden_size, output_size)),
                 id=node_id(f"{role}_weight_kn"),
                 attrs={"axes": (1, 0)},
             )
@@ -220,9 +223,9 @@ def _build_attention_dataflow(
         v_weight_kn = transpose_weight("v", v_weight, config.kv_size)
         none = builder.call("builtin.none", [], NoneType(), id=node_id("qkv_none"))
         projected_type = TupleType((
-            tensor_type(DType.BFLOAT16, (tokens, config.query_size)),
-            tensor_type(DType.BFLOAT16, (tokens, config.kv_size)),
-            tensor_type(DType.BFLOAT16, (tokens, config.kv_size)),
+            tensor_type(compute_dtype, (tokens, config.query_size)),
+            tensor_type(compute_dtype, (tokens, config.kv_size)),
+            tensor_type(compute_dtype, (tokens, config.kv_size)),
         ))
         projected = builder.call(
             "nn.qkv_parallel_linear",
@@ -246,7 +249,7 @@ def _build_attention_dataflow(
             attrs={
                 "num_heads": config.num_attention_heads,
                 "num_kv_heads": config.num_key_value_heads,
-                "output_data_type": DType.BFLOAT16.value,
+                "output_data_type": compute_dtype.value,
             },
         )
 
@@ -261,7 +264,7 @@ def _build_attention_dataflow(
             return builder.call(
                 "tensors.reshape",
                 [flat],
-                tensor_type(DType.BFLOAT16, (tokens, heads, config.head_dim)),
+                tensor_type(compute_dtype, (tokens, heads, config.head_dim)),
                 id=node_id(role),
                 attrs={"shape": (tokens, heads, config.head_dim)},
             )
@@ -278,12 +281,12 @@ def _build_attention_dataflow(
                 weight,
                 encodings[role],
                 node_id=node_id(f"{role}_flat"),
-                output_type=tensor_type(DType.BFLOAT16, (tokens, heads * config.head_dim)),
+                output_type=tensor_type(compute_dtype, (tokens, heads * config.head_dim)),
             )
             return builder.call(
                 "tensors.reshape",
                 [flat],
-                tensor_type(DType.BFLOAT16, (tokens, heads, config.head_dim)),
+                tensor_type(compute_dtype, (tokens, heads, config.head_dim)),
                 id=node_id(role),
                 attrs={"shape": (tokens, heads, config.head_dim)},
             )
@@ -383,7 +386,7 @@ def _build_attention_dataflow(
     merged = builder.call(
         "tensors.reshape",
         [attended],
-        tensor_type(DType.BFLOAT16, (tokens, config.query_size)),
+        tensor_type(compute_dtype, (tokens, config.query_size)),
         id=node_id("attention_merged"),
         attrs={"shape": (tokens, config.query_size)},
     )
@@ -393,7 +396,7 @@ def _build_attention_dataflow(
         output_weight,
         None if encodings is None else encodings["output"],
         node_id=output_id or node_id("attention_output"),
-        output_type=tensor_type(DType.BFLOAT16, (tokens, config.hidden_size)),
+        output_type=tensor_type(compute_dtype, (tokens, config.hidden_size)),
     )
     return output, updated_state
 
@@ -421,10 +424,12 @@ class Qwen3LayerImporter:
         revision: str | None = None,
         batch: RaggedBatch = DEFAULT_RAGGED_BATCH,
         native_compute_profile: str | None = None,
+        compute_dtype: DType | str = DType.BFLOAT16,
     ) -> None:
         if layer != 0:
             raise ImporterError("Qwen3 single-layer P0 currently imports exactly layer 0.")
         self.native_compute_profile = _reject_native_profile(native_compute_profile)
+        self.compute_dtype = _normalize_compute_dtype(compute_dtype)
         self.batch = batch
         self.checkpoint = DirectoryCheckpoint(checkpoint) if isinstance(checkpoint, str) else checkpoint
         self.layer = layer
@@ -441,7 +446,7 @@ class Qwen3LayerImporter:
             block_size=block_size,
             num_blocks=num_blocks,
             **batch.paged_options,
-            cache_dtype=DType.BFLOAT16,
+            cache_dtype=self.compute_dtype,
         )
 
     def import_module(self) -> IRModule:
@@ -456,6 +461,7 @@ class Qwen3LayerImporter:
                 "num_layers": 1,
                 "shape_bucket": self.batch.declaration(logits=False),
                 "output_boundary": "final_norm_hidden_fp32",
+                "compute_dtype": self.compute_dtype.value,
                 "revision": self.revision,
                 "layer_prefix": self.layer_prefix,
                 "model_prefix": self.model_prefix,
@@ -481,8 +487,8 @@ class Qwen3LayerImporter:
             },
         )
         tokens = self.batch.tokens
-        hidden_type = tensor_type(DType.BFLOAT16, [tokens, config.hidden_size])
-        intermediate_type = tensor_type(DType.BFLOAT16, [tokens, config.intermediate_size])
+        hidden_type = tensor_type(self.compute_dtype, [tokens, config.hidden_size])
+        intermediate_type = tensor_type(self.compute_dtype, [tokens, config.intermediate_size])
         output_type = tensor_type(DType.FLOAT32, [tokens, config.hidden_size])
         state_type = self.state_config.ref_type
         input_ids = builder.var("input_ids", tensor_type(DType.INT32, [tokens]), id="input_ids")
@@ -490,7 +496,7 @@ class Qwen3LayerImporter:
         state = builder.var("paged_attention_kv_cache", state_type, id="paged_attention_kv_cache")
 
         def weight_at(name: str, key: str, shape: tuple[int, ...]):
-            info = self._require_tensor(key, shape, DType.BFLOAT16)
+            info = self._require_tensor(key, shape, self.compute_dtype)
             return builder.weight(
                 name, tensor_type(info.dtype, info.shape), source=info.source, key=key,
                 id="w_" + name.replace(".", "_"))
@@ -534,6 +540,7 @@ class Qwen3LayerImporter:
             layer_id=layer_id,
             positions=positions,
             config=config,
+            compute_dtype=self.compute_dtype,
             output_id="attention_output",
             updated_state_id="updated_state",
         )
@@ -575,6 +582,11 @@ class Qwen3LayerImporter:
         info = self.checkpoint.tensor_info(key)
         if info.shape != shape:
             raise ImporterError(f"Tensor {key!r} must have shape {shape}, got {info.shape}.")
+        if info.quant_type == "LISTENAI_W4A16":
+            raise ImporterError(
+                f"Tensor {key!r} uses ListenAI W4A16 storage. Native dot_quant projection wiring is required; "
+                "the importer will not silently treat packed codes as FP16 weights."
+            )
         if info.dtype != dtype:
             raise ImporterError(f"Tensor {key!r} must use {dtype.value}, got {info.dtype.value}.")
         return info
@@ -638,6 +650,7 @@ class Qwen3ModelImporter:
         native_compute_profile: str | None = None,
         execution_phase: str = "ragged",
         num_tokens: int = 1,
+        compute_dtype: DType | str = DType.BFLOAT16,
     ) -> None:
         if execution_phase not in ("ragged", "decode-1", "prefill"):
             raise ImporterError("Qwen3 import supports execution_phase 'ragged', 'decode-1', or 'prefill'.")
@@ -646,6 +659,7 @@ class Qwen3ModelImporter:
         if num_tokens > block_size * num_blocks:
             raise ImporterError("Qwen3 fixed step exceeds the KV cache capacity.")
         self.native_compute_profile = _reject_native_profile(native_compute_profile)
+        self.compute_dtype = _normalize_compute_dtype(compute_dtype)
         self.execution_phase = execution_phase
         self.batch = batch if execution_phase == "ragged" else _FixedTokenBatch(tokens=num_tokens)
         self.checkpoint = (
@@ -675,7 +689,7 @@ class Qwen3ModelImporter:
             block_size=block_size,
             num_blocks=num_blocks,
             **self.batch.paged_options,
-            cache_dtype=DType.BFLOAT16,
+            cache_dtype=self.compute_dtype,
         )
 
     def import_module(self) -> IRModule:
@@ -691,6 +705,7 @@ class Qwen3ModelImporter:
                 "shape_bucket": self.batch.declaration(),
                 "num_layers": config.num_hidden_layers,
                 "output_boundary": "logits_fp32_and_greedy_token",
+                "compute_dtype": self.compute_dtype.value,
                 "revision": self.revision,
                 "layer_prefixes": self.layer_prefixes,
                 "model_prefix": self.model_prefix,
@@ -718,10 +733,10 @@ class Qwen3ModelImporter:
         )
         fixed_step = self.execution_phase != "ragged"
         tokens = self.batch.tokens
-        hidden_type = tensor_type(DType.BFLOAT16, [tokens, config.hidden_size])
-        intermediate_type = tensor_type(DType.BFLOAT16, [tokens, config.intermediate_size])
+        hidden_type = tensor_type(self.compute_dtype, [tokens, config.hidden_size])
+        intermediate_type = tensor_type(self.compute_dtype, [tokens, config.intermediate_size])
         rows = self.batch.logits_rows
-        head_logits_bf16_type = tensor_type(DType.BFLOAT16, [rows, config.vocab_size])
+        head_logits_bf16_type = tensor_type(self.compute_dtype, [rows, config.vocab_size])
         head_logits_type = tensor_type(DType.FLOAT32, [rows, config.vocab_size])
         token_type = tensor_type(DType.INT32, [rows])
         logits_indices = None if fixed_step else builder.var("logits_indices", token_type, id="logits_indices")
@@ -759,9 +774,9 @@ class Qwen3ModelImporter:
                 weight = builder.call(
                     "tensors.cast",
                     [weight],
-                    tensor_type(DType.BFLOAT16, shape),
-                    id=node_id + "_bf16",
-                    attrs={"dtype": DType.BFLOAT16.value},
+                    tensor_type(self.compute_dtype, shape),
+                    id=node_id + "_compute",
+                    attrs={"dtype": self.compute_dtype.value},
                 )
             return weight, info
 
@@ -841,20 +856,20 @@ class Qwen3ModelImporter:
             decode_hidden = decode_parameter("hidden", hidden_type)
             decode_state = decode_parameter("state", state_type)
             decode_input_norm_weight = decode_parameter(
-                "input_norm_weight", tensor_type(DType.BFLOAT16, [config.hidden_size])
+                "input_norm_weight", tensor_type(self.compute_dtype, [config.hidden_size])
             )
             decode_q_weight = decode_parameter("q_weight", storage["self_attn.q_proj.weight"])
             decode_k_weight = decode_parameter("k_weight", storage["self_attn.k_proj.weight"])
             decode_v_weight = decode_parameter("v_weight", storage["self_attn.v_proj.weight"])
             decode_q_norm_weight = decode_parameter(
-                "q_norm_weight", tensor_type(DType.BFLOAT16, [config.head_dim])
+                "q_norm_weight", tensor_type(self.compute_dtype, [config.head_dim])
             )
             decode_k_norm_weight = decode_parameter(
-                "k_norm_weight", tensor_type(DType.BFLOAT16, [config.head_dim])
+                "k_norm_weight", tensor_type(self.compute_dtype, [config.head_dim])
             )
             decode_o_weight = decode_parameter("o_weight", storage["self_attn.o_proj.weight"])
             decode_post_norm_weight = decode_parameter(
-                "post_norm_weight", tensor_type(DType.BFLOAT16, [config.hidden_size])
+                "post_norm_weight", tensor_type(self.compute_dtype, [config.hidden_size])
             )
             decode_gate_weight = decode_parameter("gate_weight", storage["mlp.gate_proj.weight"])
             decode_up_weight = decode_parameter("up_weight", storage["mlp.up_proj.weight"])
@@ -916,6 +931,7 @@ class Qwen3ModelImporter:
                 output_weight=decode_o_weight,
                 layer_id=decode_layer_id,
                 config=config,
+                compute_dtype=self.compute_dtype,
                 output_id=f"{name}_attention_output",
                 updated_state_id=f"{name}_updated_state",
                 position_embeddings=(decode_cos, decode_sin),
@@ -1087,7 +1103,7 @@ class Qwen3ModelImporter:
             (config.hidden_size,),
             node_id="w_norm_weight",
         )[0]
-        head_hidden_type = tensor_type(DType.BFLOAT16, [rows, config.hidden_size])
+        head_hidden_type = tensor_type(self.compute_dtype, [rows, config.hidden_size])
         head_input = self._lm_head_input(builder, hidden, head_hidden_type, logits_indices)
         final_hidden = builder.call(
             "nn.rms_norm",
@@ -1150,6 +1166,11 @@ class Qwen3ModelImporter:
         info = self.checkpoint.tensor_info(key)
         if info.shape != shape:
             raise ImporterError(f"Tensor {key!r} must have shape {shape}, got {info.shape}.")
+        if info.quant_type == "LISTENAI_W4A16":
+            raise ImporterError(
+                f"Tensor {key!r} uses ListenAI W4A16 storage. Native dot_quant projection wiring is required; "
+                "the importer will not silently treat packed codes as FP16 weights."
+            )
         if info.dtype != dtype:
             raise ImporterError(f"Tensor {key!r} must use {dtype.value}, got {info.dtype.value}.")
         return info
@@ -1181,14 +1202,19 @@ class Qwen3ModelImporter:
         info = self.checkpoint.tensor_info(key)
         if info.shape != shape:
             raise ImporterError(f"Tensor {key!r} must have shape {shape}, got {info.shape}.")
+        if info.quant_type == "LISTENAI_W4A16":
+            raise ImporterError(
+                f"Tensor {key!r} uses ListenAI W4A16 storage. Native dot_quant projection wiring is required; "
+                "the importer will not silently treat packed codes as FP16 weights."
+            )
         if info.quant_type is not None:
             if info.quant_type not in NATIVE_ENCODINGS:
                 raise ImporterError(f"Tensor {key!r} uses unsupported GGUF encoding {info.quant_type!r}; "
                                     f"FlagMega natively decodes {list(NATIVE_ENCODINGS)}.")
             return info
-        dense = info.dtype == DType.BFLOAT16 or (len(shape) == 1 and info.dtype == DType.FLOAT32)
+        dense = info.dtype == self.compute_dtype or (len(shape) == 1 and info.dtype == DType.FLOAT32)
         if not dense:
-            raise ImporterError(f"Tensor {key!r} must use {DType.BFLOAT16.value}, got {info.dtype.value}.")
+            raise ImporterError(f"Tensor {key!r} must use {self.compute_dtype.value}, got {info.dtype.value}.")
         return info
 
 
@@ -1200,10 +1226,11 @@ def import_qwen3_layer(
     num_blocks: int = 16,
     revision: str | None = None,
     native_compute_profile: str | None = None,
+    compute_dtype: DType | str = DType.BFLOAT16,
 ) -> IRModule:
     return Qwen3LayerImporter(
         checkpoint, layer=layer, block_size=block_size, num_blocks=num_blocks, revision=revision,
-        native_compute_profile=native_compute_profile).import_module()
+        native_compute_profile=native_compute_profile, compute_dtype=compute_dtype).import_module()
 
 
 def import_qwen3_model(
@@ -1216,6 +1243,7 @@ def import_qwen3_model(
     native_compute_profile: str | None = None,
     execution_phase: str = "ragged",
     num_tokens: int = 1,
+    compute_dtype: DType | str = DType.BFLOAT16,
 ) -> IRModule:
     return Qwen3ModelImporter(
         checkpoint,
@@ -1226,6 +1254,7 @@ def import_qwen3_model(
         native_compute_profile=native_compute_profile,
         execution_phase=execution_phase,
         num_tokens=num_tokens,
+        compute_dtype=compute_dtype,
     ).import_module()
 
 
@@ -1237,6 +1266,20 @@ def _positive_int(config: Mapping[str, Any], key: str) -> int:
     if value <= 0:
         raise ImporterError(f"Qwen3 config field {key!r} must be positive.")
     return value
+
+
+def _normalize_compute_dtype(value: DType | str) -> DType:
+    """Normalize an explicit Qwen3 compute/cache dtype to the IR dtype enum."""
+    if isinstance(value, DType):
+        dtype = value
+    else:
+        try:
+            dtype = DType(str(value))
+        except ValueError as error:
+            raise ImporterError(f"Qwen3 compute dtype must be an IR dtype, got {value!r}.") from error
+    if dtype not in {DType.FLOAT16, DType.BFLOAT16}:
+        raise ImporterError(f"Qwen3 compute dtype must be float16 or bfloat16, got {dtype.value}.")
+    return dtype
 
 
 def _optional_int(value: object) -> int | None:

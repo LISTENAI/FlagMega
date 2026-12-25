@@ -38,8 +38,8 @@ class GreedySample(OpDefinition):
         del attrs
         value_type = cls.logits.type_of(inputs)
         logits = tensor_of(value_type)
-        if logits.dtype not in {DType.BFLOAT16, DType.FLOAT32}:
-            raise IRSchemaError("F.nn.greedy_sample requires BF16 or FP32 logits.")
+        if logits.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}:
+            raise IRSchemaError("F.nn.greedy_sample requires FP16, BF16 or FP32 logits.")
         if logits.shape[-1].is_fixed and logits.shape[-1].fixed_value == 0:
             raise IRSchemaError("F.nn.greedy_sample requires a non-empty vocabulary.")
         result = tensor_type(DType.INT32, logits.shape[:-1])

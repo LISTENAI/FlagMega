@@ -22,6 +22,54 @@ def project_arguments(bindings, roots):
                     offset += int(roots[binding["linear_source"]]) * int(binding["linear_stride_bytes"])
                 # Offset/scope units are bytes. The CTA displacement remains
                 # in the wrapper, so this is the unselected parent frame.
+                try:
+                    from third_party.listenai import runtime as listenai_runtime
+                except ImportError:
+                    device_buffer_type = ()
+                else:
+                    device_buffer_type = getattr(listenai_runtime, "DeviceBuffer", ())
+                if isinstance(value, device_buffer_type):
+                    itemsize = int(dtype.itemsize)
+                    remaining = value.nbytes - offset
+                    if offset < 0 or remaining < 0 or offset % itemsize:
+                        raise RuntimeContractError(
+                            "ListenAI device argument is outside its scalar-aligned root allocation."
+                        )
+                    nbytes = remaining // itemsize * itemsize
+                    address = value.address + offset
+                    if offset == 0 and value.nbytes == nbytes and value.dtype == dtype:
+                        result.append(value)
+                        continue
+                    # Current FlagTree ListenAI DeviceBuffer is an immutable
+                    # allocation descriptor and has no alias() method.  Its
+                    # simulator launch path validates descriptors by identity
+                    # against runtime._buffers, so register a non-owning
+                    # offset descriptor there.  The original pool allocation
+                    # remains the sole owner and is still the object freed by
+                    # the HAL.  Other runtimes keep their existing tensor-view
+                    # projection below.
+                    aliases = getattr(value.runtime, "_buffers", None)
+                    if not isinstance(aliases, dict):
+                        raise RuntimeContractError(
+                            "ListenAI runtime cannot register a typed pool pointer view."
+                        )
+                    alias = aliases.get(address)
+                    if alias is None:
+                        alias = device_buffer_type(
+                            value.runtime,
+                            address,
+                            nbytes,
+                            dtype=dtype,
+                            shape=(nbytes // itemsize,),
+                            strides=(1,),
+                        )
+                        aliases[address] = alias
+                    elif not isinstance(alias, device_buffer_type):
+                        raise RuntimeContractError(
+                            "ListenAI typed pool pointer collides with a non-ListenAI allocation."
+                        )
+                    result.append(alias)
+                    continue
                 byte_view = value.view(torch.uint8).reshape(-1)
                 remaining = byte_view.numel() - offset
                 if offset < 0 or remaining < 0 or offset % dtype.itemsize:

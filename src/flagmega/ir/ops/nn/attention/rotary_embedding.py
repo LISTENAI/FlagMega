@@ -111,9 +111,9 @@ class RotaryEmbedding(OpDefinition):
         try:
             output_dtype = DType(attrs["output_dtype"])
         except (ValueError, TypeError) as error:
-            raise IRSchemaError("RotaryEmbedding output_dtype must be BF16/FP32.") from error
-        if output_dtype not in {DType.BFLOAT16, DType.FLOAT32}:
-            raise IRSchemaError("RotaryEmbedding output_dtype must be BF16/FP32.")
+            raise IRSchemaError("RotaryEmbedding output_dtype must be FP16/BF16/FP32.") from error
+        if output_dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}:
+            raise IRSchemaError("RotaryEmbedding output_dtype must be FP16/BF16/FP32.")
         math_mode = attrs["math_mode"]
         if math_mode not in {"fast", "accurate", "ggml"}:
             raise IRSchemaError("RotaryEmbedding math_mode must be fast, accurate or ggml.")

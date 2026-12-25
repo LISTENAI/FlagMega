@@ -47,8 +47,10 @@ class Gather(OpDefinition):
         source = cls.value.type_of(inputs)
         index_source = cls.indices.type_of(inputs)
         value, indices = tensor_of(source), tensor_of(index_source)
-        if value.dtype not in {DType.BFLOAT16, DType.FLOAT32} or indices.dtype not in {DType.INT32, DType.INT64}:
-            raise IRSchemaError("Gather requires floating values and int32/int64 indices.")
+        if value.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32} or indices.dtype not in {
+            DType.INT32, DType.INT64,
+        }:
+            raise IRSchemaError("Gather requires FP16/BF16/FP32 values and int32/int64 indices.")
         axis = normalize_axis(attrs["axis"], value.rank)
         row_selection = axis == 0 and value.rank > 1 and indices.rank == 1
         result_shape = (*indices.shape, *value.shape[1:]) if row_selection else indices.shape

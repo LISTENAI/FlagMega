@@ -5,9 +5,9 @@ import torch
 
 from flagmega.evaluator import TorchEvaluator, create_paged_attention_state
 from flagmega.evaluator import CheckpointWeightResolver
-from flagmega.importer import Qwen3ModelImporter, import_model
+from flagmega.importer import MemoryCheckpoint, Qwen3ModelImporter, TensorInfo, import_model
 from flagmega.diagnostics import DumpFlags, DumpManager
-from flagmega.ir import emit_module, load_module
+from flagmega.ir import DType, emit_module, load_module
 
 from tests.integration.qwen3.helpers import full_checkpoint
 
@@ -53,6 +53,49 @@ def test_full_model_python_ir_round_trips_and_architecture_dispatches(tmp_path):
     assert "name='layer_1_decode_layer_call'" in source
     assert "'noinline': True" in source
     assert load_module(path).semantic_hash == module.semantic_hash
+
+
+def test_full_model_importer_fp16_is_explicit_and_matches_bf16_reference():
+    source = full_checkpoint(num_hidden_layers=1)
+    fp16 = MemoryCheckpoint(
+        source.config,
+        {
+            key: TensorInfo(key, DType.FLOAT16, info.shape, info.source)
+            for key in source.keys
+            for info in (source.tensor_info(key),)
+        },
+        {key: source.load_tensor(key).to(torch.float16) for key in source.keys},
+    )
+
+    def run(checkpoint, dtype):
+        importer = Qwen3ModelImporter(checkpoint, block_size=4, num_blocks=2, compute_dtype=dtype)
+        module = importer.import_module()
+        state = create_paged_attention_state(importer.state_config).bind_batch(
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            seq_lens=torch.tensor([1], dtype=torch.int32),
+            slot_mapping=torch.tensor([0], dtype=torch.int64),
+            block_table=torch.tensor([[0, 1]], dtype=torch.int32),
+        )
+        result = TorchEvaluator(CheckpointWeightResolver(checkpoint)).run(
+            module,
+            {
+                "input_ids": torch.tensor([3], dtype=torch.int32),
+                "positions": torch.tensor([0], dtype=torch.int32),
+                "logits_indices": torch.tensor([0], dtype=torch.int32),
+                "paged_attention_kv_cache": state,
+            },
+        )
+        return module, result, importer.state_config
+
+    bf16_module, (bf16_logits, bf16_token, _), _ = run(source, DType.BFLOAT16)
+    fp16_module, (fp16_logits, fp16_token, _), fp16_state_config = run(fp16, DType.FLOAT16)
+
+    assert bf16_module.metadata["compute_dtype"] == DType.BFLOAT16.value
+    assert fp16_module.metadata["compute_dtype"] == DType.FLOAT16.value
+    assert fp16_state_config.cache_dtype == DType.FLOAT16
+    assert fp16_logits.dtype == torch.float32
+    torch.testing.assert_close(fp16_logits, bf16_logits, rtol=5e-2, atol=5e-3)
+    torch.testing.assert_close(fp16_token, bf16_token)
 
 
 def test_full_model_evaluator_updates_all_layer_cache_and_samples_argmax():

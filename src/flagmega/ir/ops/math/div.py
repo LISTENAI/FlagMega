@@ -20,8 +20,8 @@ class Div(SameTypePointwiseOp):
     @classmethod
     def infer_type(cls, inputs, attrs):
         lhs, rhs = cls.lhs.type_of(inputs), cls.rhs.type_of(inputs)
-        if lhs != rhs or tensor_of(lhs).dtype not in {DType.BFLOAT16, DType.FLOAT32}:
-            raise IRSchemaError("Div requires identical BF16/FP32 tensor types; broadcast operands explicitly.")
+        if lhs != rhs or tensor_of(lhs).dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}:
+            raise IRSchemaError("Div requires identical FP16/BF16/FP32 tensor types; broadcast operands explicitly.")
         if isinstance(lhs, DistributedType) and lhs.partial is not None:
             raise IRSchemaError("Div requires materialized input.")
         return lhs

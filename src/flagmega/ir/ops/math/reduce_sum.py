@@ -62,8 +62,8 @@ class ReduceSum(OpDefinition):
         value = tensor_of(source)
         packed = isinstance(value.dtype, VectorType)
         scalar_dtype = value.dtype.elem_type if packed else value.dtype
-        if scalar_dtype not in {DType.BFLOAT16, DType.FLOAT32}:
-            raise IRSchemaError("ReduceSum requires BF16/FP32 scalar or vector elements.")
+        if scalar_dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}:
+            raise IRSchemaError("ReduceSum requires FP16/BF16/FP32 scalar or vector elements.")
         axes = tuple(normalize_axis(axis, value.rank) for axis in attrs["axes"])
         if len(set(axes)) != len(axes):
             raise IRSchemaError("ReduceSum axes must be distinct.")

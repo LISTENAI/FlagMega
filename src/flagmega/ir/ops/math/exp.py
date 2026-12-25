@@ -19,8 +19,8 @@ class Exp(SameTypePointwiseOp):
     @classmethod
     def infer_type(cls, inputs, attrs):
         value = cls.value.type_of(inputs)
-        if tensor_of(value).dtype not in {DType.BFLOAT16, DType.FLOAT32}:
-            raise IRSchemaError("Exp requires scalar BF16/FP32 elements.")
+        if tensor_of(value).dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}:
+            raise IRSchemaError("Exp requires scalar FP16/BF16/FP32 elements.")
         if isinstance(value, DistributedType) and value.partial is not None:
             raise IRSchemaError("Exp requires materialized input.")
         return value
