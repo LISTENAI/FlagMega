@@ -145,6 +145,9 @@ def _kernel_definition(
 
     def operand_effect(parameter, name, input_id):
         declared = definition.input_memory_effect(parameter, module.node_map[input_id].type)
+        if dict(node.attrs.get("semantic_attrs") or {}).get("deferred_updates") and name in ("state", "state_out"):
+            # The kept updates go into the state; this step's replace them.
+            return MemoryEffect.for_fields(recurrent=MemoryEffect.READ_WRITE)
         if has_state_out and name == "state":
             return MemoryEffect.for_fields(**{field: MemoryEffect.READ for field, _ in declared.field_effects})
         return declared

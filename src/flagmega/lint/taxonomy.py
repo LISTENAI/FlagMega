@@ -155,7 +155,7 @@ TRANSFORM_VERB_PREFIX = "taxonomy/transform-verb-prefix"
 
 _ALLOWED_VENDORS: Mapping[str, frozenset[str]] = {
     "nvidia": frozenset({"sm89", "sm90", "sm120", "common"}),
-    "amd": frozenset({"gfx1100", "gfx1201", "common"}),
+    "amd": frozenset({"gfx1100", "gfx1151", "gfx1201", "common"}),
     "ascend": frozenset({"c220", "common"}),
     "enflame": frozenset({"gcu400", "common"}),
     "iluvatar": frozenset({"bi_v150", "common"}),
@@ -167,7 +167,7 @@ _ALLOWED_VENDORS: Mapping[str, frozenset[str]] = {
 _DEPRECATED_PLATFORM_TOKENS = frozenset({"corex", "ascend_910"})
 _PLATFORM_TOKENS = frozenset({
     "nvidia", "amd", "ascend", "enflame", "iluvatar", "corex", "espressif", "esp32p4", "spacemit", "k3",
-    "sm89", "sm90", "sm120", "gfx1100", "gfx1201", "c220", "gcu400", "bi_v150",
+    "sm89", "sm90", "sm120", "gfx1100", "gfx1151", "gfx1201", "c220", "gcu400", "bi_v150",
 })
 _VENDOR_DIRS = frozenset(_ALLOWED_VENDORS)
 _ARCHITECTURES = frozenset().union(*_ALLOWED_VENDORS.values())
@@ -192,7 +192,7 @@ _PASS_BASES = frozenset({
 _RUNTIME_KERNELS = Path("runtime/backends/triton/kernels")
 _FROZEN_IQ4_Q8_KERNEL_FAMILIES = frozenset({"iq4_q8_glu", "iq4_q8_interleaved", "iq4_q8_projection"})
 QUANTIZATION_FORMATS = frozenset({
-    "block_fp8", "iq4_xs", "iq4_xs_q8_1", "nvfp4", "q4_0", "q5_k", "q6_k", "q6_k_q8_1", "q8_0", "q8_1",
+    "block_fp8", "iq4_xs", "iq4_xs_q8_1", "nvfp4", "q4_0", "q4_0x8", "q5_k", "q6_k", "q6_k_q8_1", "q8_0", "q8_1",
 })
 _QUANTIZED_KERNELS = ("codegen", "triton", "kernels", "quantized")
 _NATIVE_ROOTS = tuple(Path(path) for path in (

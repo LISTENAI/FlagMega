@@ -18,6 +18,12 @@ def _e4m3fn_values():
     return np.where(codes & 128, -values, values).astype(np.float32)
 
 
+def fp8_values(scale_bytes):
+    """All 256 E4M3FN byte values multiplied by the tensor's FP32 scale."""
+    scale, = np.frombuffer(scale_bytes, dtype="<f4", count=1)
+    return _e4m3fn_values() * scale
+
+
 def dequantize_row(payload, scale_bytes, dtype):
     """Scale one row in FP32, then round once if the output ABI is BF16."""
     scale, = np.frombuffer(scale_bytes, dtype="<f4", count=1)

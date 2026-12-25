@@ -1,0 +1,60 @@
+// flagmega-kernel: dense_matmul/gemv platform=amd
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "dense_matmul" and call.variant == "gemv" %}
+{% set rows = call.local_n_capacity %}
+{% set row_warps = [1, warps // rows] | max %}
+{% set slots = warps // row_warps %}
+// Rows are spread over warps, {{ row_warps }} warp(s) per row, so every thread streams K.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    using weight_type = std::remove_cv_t<std::remove_pointer_t<decltype(ftt_weight)>>;
+    using source_type = std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>;
+    struct alignas(4 * sizeof(weight_type)) weight_run { weight_type at[4]; };
+    struct alignas(4 * sizeof(source_type)) source_run { source_type at[4]; };
+    const int ftt_lane = (int)ftt_thread & 31, ftt_warp = (int)ftt_thread >> 5;
+{% if row_warps > 1 %}
+    __shared__ float ftt_partial[{{ (rows + slots - 1) // slots }}][{{ warps }}];
+{% endif %}
+    for (ftt::dim_t dense_local_n_offsets = ftt_warp / {{ row_warps }}; dense_local_n_offsets < {{ rows }}LL; dense_local_n_offsets += {{ slots }}) {
+        const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+        const ftt::dim_t dense_global_k = 0;
+        if (!({{ call.result_active | cppexpr }})) continue;
+        const weight_run *const ftt_row = reinterpret_cast<const weight_run *>(ftt_weight + ({{ call.weight_offset | cppexpr }}));
+        const source_run *const ftt_values = reinterpret_cast<const source_run *>(ftt_source);
+        float ftt_sum = 0.0f;
+        FTT_UNROLL
+        for (int step = 0; step < {{ call.local_k_capacity // (128 * row_warps) }}; ++step) {
+            const int index = (step * {{ row_warps }} + ftt_warp % {{ row_warps }}) * 32 + ftt_lane;
+            const weight_run weights = ftt_row[index];
+            const source_run values = ftt_values[index];
+            FTT_UNROLL
+            for (int part = 0; part < 4; ++part) ftt_sum += ftt::to_float(weights.at[part]) * ftt::to_float(values.at[part]);
+        }
+        ftt_sum = ftt::arch::warp_reduce_sum(ftt_sum);
+        if (ftt_lane == 0)
+{% if row_warps > 1 %}
+            ftt_partial[dense_local_n_offsets / {{ slots }}][ftt_warp] = ftt_sum;
+    }
+    ftt::arch::cta_sync();
+    if (ftt_lane == 0 && ftt_warp % {{ row_warps }} == 0) {
+        for (ftt::dim_t dense_local_n_offsets = ftt_warp / {{ row_warps }}; dense_local_n_offsets < {{ rows }}LL; dense_local_n_offsets += {{ slots }}) {
+            if (!({{ call.result_active | cppexpr }})) continue;
+            float ftt_sum = 0.0f;
+            FTT_UNROLL
+            for (int part = 0; part < {{ row_warps }}; ++part) ftt_sum += ftt_partial[dense_local_n_offsets / {{ slots }}][ftt_warp + part];
+            ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_sum);
+        }
+    }
+{% else %}
+            ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_sum);
+    }
+{% endif %}
+}
+{% endif %}
+{% endfor %}

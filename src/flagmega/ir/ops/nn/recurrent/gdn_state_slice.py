@@ -18,6 +18,7 @@ from flagmega.ir.ops.core import OpCost, OpDefinition, ParameterKind, input_para
 from flagmega.ir.schemas.states.gdn import (
     GDN_ACTIVATION_DTYPES,
     GDN_STATE_REF_KIND,
+    GDN_UPDATES_REF,
     gdn_state_config_from_type,
     is_ragged_gdn_type,
 )
@@ -36,6 +37,12 @@ class GatedDeltaNetStateSlice(OpDefinition):
     @classmethod
     def infer_type(cls, inputs, attrs):
         source = cls.state.type_of(inputs)
+        if source.name == GDN_UPDATES_REF:
+            fields = dict(source.fields)
+            recurrent = fields.get("recurrent")
+            if set(fields) != {"recurrent"} or not isinstance(recurrent, TensorType) or recurrent.rank < 1:
+                raise IRSchemaError("GatedDeltaNetStateSlice updates ref requires a rank>=1 recurrent field.")
+            return RefType(source.name, (("recurrent", tensor_type(recurrent.dtype, (1, *recurrent.shape[1:]))),))
         if source.name != GDN_STATE_REF_KIND:
             raise IRSchemaError("GatedDeltaNetStateSlice requires a configured GDN state reference.")
         if is_ragged_gdn_type(source):

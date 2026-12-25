@@ -71,12 +71,25 @@ class CppCallGraphRuntime(BaseCallGraphRuntime):
                 )
             if self.codegen.get('cpp_programs') is not None:
                 from flagmega.runtime.programs.cpp_programs import CppProgramLibrary, verified_cpp_programs
-                programs = verified_cpp_programs(self.codegen, self.ir_module, package=self.package_descriptor)
-                sections = {v['name']: v for v in self.manifest['sections']}
+                if "sections" in self.manifest:
+                    programs = verified_cpp_programs(self.codegen, self.ir_module, package=self.package_descriptor)
+                    sections = {v['name']: v for v in self.manifest['sections']}
+                    library_sha256 = sections['codegen.library']['sha256']
+                    source_path = resolve_artifact_path(Path(self.artifact), self.codegen['source'])
+                else:
+                    programs = self.codegen['cpp_programs']
+                    files = self.manifest.get('files') or {}
+                    file_entry = files.get(name) if isinstance(files, Mapping) else None
+                    library_sha256 = (
+                        file_entry.get('sha256')
+                        if isinstance(file_entry, Mapping)
+                        else self.codegen.get('library_sha256')
+                    )
+                    source_path = None
                 library = CppProgramLibrary(resolve_artifact_path(Path(self.artifact), name), programs,
-                    library_sha256=sections['codegen.library']['sha256'],
-                    source_path=resolve_artifact_path(Path(self.artifact), self.codegen['source']),
-                    source_sha256=self.codegen['source_sha256'], profile=self.codegen.get('program_profile'),
+                    library_sha256=library_sha256,
+                    source_path=source_path,
+                    source_sha256=self.codegen.get('source_sha256'), profile=self.codegen.get('program_profile'),
                     counter_epoch_plan=self.codegen.get('cpp_counter_epoch_plan'))
                 self._library_handle = library
                 return library
@@ -109,11 +122,12 @@ class CppCallGraphRuntime(BaseCallGraphRuntime):
             if contract is not None and getattr(self, "_cpp_scratch", None) is None:
                 if (not isinstance(contract, Mapping) or contract.get("kind") != "grid-barrier-counters/v1"
                         or contract.get("dtype") != "int32" or contract.get("reset") != "per-launch-stream"
-                        or not isinstance(contract.get("count"), int) or contract["count"] <= 0
-                        or contract.get("nbytes") != 4 * contract["count"]
+                        or type(contract.get("count")) is not int or contract["count"] <= 0
+                        or type(contract.get("nbytes")) is not int or contract["nbytes"] % 4 != 0
+                        or contract["nbytes"] < 4 * contract["count"]
                         or contract["count"] != self.codegen.get("grid_barrier_counter_slots")):
                     raise ArtifactError("C++ launch scratch does not match its barrier counter contract.")
-                self._cpp_scratch = torch.empty((contract["count"],), dtype=torch.int32, device=self._device)
+                self._cpp_scratch = torch.empty((contract["nbytes"] // 4,), dtype=torch.int32, device=self._device)
                 self._cpp_scratch_stream = None
             if self._cpp_resource_report is not None:
                 self._cpp_resource_report.update(
@@ -234,7 +248,7 @@ class CppCallGraphRuntime(BaseCallGraphRuntime):
             device = torch.cuda.current_device()
             self._cpp_resource_report = library.prepare(device=device)
             size = max((e['scratch_nbytes'] for e in library.manifest['entries']), default=0)
-            self._cpp_scratch = torch.empty((size,), dtype=torch.uint8, device=self._device) if size else None
+            self._cpp_scratch = torch.zeros((size,), dtype=torch.uint8, device=self._device) if size else None
             if library.counter_epoch_plan is not None:
                 self._cpp_program_frame = CppCounterEpochFrame(library, roots, device=device,
                     scratch=self._cpp_scratch.data_ptr(), scratch_bytes=size,
@@ -261,6 +275,10 @@ class CppCallGraphRuntime(BaseCallGraphRuntime):
             if frame.library.counter_epoch_plan is not None:
                 frame.submit(roots, selected, capturing=capturing)
             else:
+                if capturing and getattr(self, "_capturing_managed_step_graph", False):
+                    frame = type(frame)(frame.library, roots, device=frame.device,
+                        scratch=frame.scratch, scratch_bytes=frame.scratch_bytes)
+                    self._cpp_captured_frame = frame
                 frame.bind(roots)
                 frame.enqueue(int(selected.cuda_stream), capturing=capturing)
 

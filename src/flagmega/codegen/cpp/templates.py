@@ -66,6 +66,8 @@ class CppTemplateRegistry:
         # algebra: the strings are Python expressions, and the filter is the
         # only sanctioned path that turns them into C++. A template that
         # interpolates one directly would emit Python `//` into C++.
+        from flagmega.codegen.cpp.platforms.amd import fold_layer_calls
+        self.environment.filters["fold_layer_calls"] = fold_layer_calls
         self.environment.filters["cppexpr"] = _expression
         self.environment.filters["cpptype"] = cpp_scalar_type
         self.environment.filters["cppargs"] = _argument_list

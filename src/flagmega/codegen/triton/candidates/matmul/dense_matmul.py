@@ -33,6 +33,7 @@ from flagmega.ir import (
     VectorType,
     logical_type,
 )
+from flagmega.ir.formats.split_product import split_wmma_shape
 from flagmega.ir.fusion.op_fusion import has_ops
 from flagmega.ir.fusion.projection_logits_argmax import is_projection_view, scalar_row
 from flagmega.ir.ops.math.matmul import MatMul
@@ -54,19 +55,48 @@ class DenseMatmulCandidateProvider:
         node: Node,
         context: TritonCandidateContext,
     ) -> TritonCandidateProposal | None:
+        tiles = [item for item in context.implementations("dense_matmul") if item.variant == "split_wmma"]
+        if tiles and (shape := split_wmma_shape(node, context.module)) is not None:
+            mesh = effective_execution_mesh(context.module, node)
+            if mesh is not None and mesh.kind is ExecutionMeshKind.DYNAMIC:
+                tasks = -(-shape[0] // tiles[0].parameters["tile_m"]) * (shape[1] // tiles[0].parameters["tile_n"])
+                candidate = _configure_dense_implementation(
+                    context, tiles[0], vectorization_contract(node),
+                    dense_matmul_distribution_contract(node, context.module),
+                    semantic_parameters={"task_mapping": TaskLaunchRecipe(tasks, 1, "ordinary").to_data()})
+                return TritonCandidateProposal((candidate,), candidate.id)
         if node.attrs.get("round_product"):
             mesh = effective_execution_mesh(context.module, node)
-            if mesh is None or mesh.fixed_size != 1:
+            is_amd = getattr(context.target, "codegen_architecture", None) == "gfx1151"
+            if mesh is not None and mesh.fixed_size == 1:
+                out_t = logical_type(node.type)
+                in_t = logical_type(context.module.node_map[node.inputs[0]].type)
+                out_n = out_t.shape[-1].fixed_value if isinstance(out_t, TensorType) and out_t.shape[-1].is_fixed else 0
+                in_k = in_t.shape[-1].fixed_value if isinstance(in_t, TensorType) and in_t.shape[-1].is_fixed else 0
+                options = tuple(_configure_dense_implementation(
+                                    context, implementation, vectorization_contract(node),
+                                    dense_matmul_distribution_contract(node, context.module))
+                                for implementation in context.implementations("dense_matmul", node=node)
+                                if implementation.variant == "warp_gemv"
+                                and (not is_amd or out_n % implementation.parameters["tile_n"] == 0))
+                if not options:
+                    return None
+                preferred = options[0].id
+                if is_amd:
+                    want_tile = 64 if (out_n >= 4096 and in_k <= 512 and out_n % 64 == 0) else 4
+                    for opt in options:
+                        if opt.parameters.get("tile_n") == want_tile:
+                            preferred = opt.id
+                            break
+                default = context.choose_default("dense_matmul", options, node=node, portable_fallback=preferred)
+                if is_amd:
+                    default = preferred
+                return TritonCandidateProposal(options, default)
+            if not is_amd:
                 return None
-            options = tuple(_configure_dense_implementation(
-                                context, implementation, vectorization_contract(node),
-                                dense_matmul_distribution_contract(node, context.module))
-                            for implementation in context.implementations("dense_matmul", node=node)
-                            if implementation.variant == "warp_gemv")
-            if not options:
+            out_t = logical_type(node.type)
+            if not (isinstance(out_t, TensorType) and _scalar_dtype(out_t) == DType.FLOAT32):
                 return None
-            default = context.choose_default("dense_matmul", options, node=node, portable_fallback=options[0].id)
-            return TritonCandidateProposal(options, default)
         output_type = logical_type(node.type)
         if (
             not isinstance(output_type, TensorType)
@@ -292,11 +322,19 @@ class DenseMatmulCandidateProvider:
                        or value.dtype not in (DType.FLOAT32, DType.BFLOAT16, DType.FLOAT16)
                        or not all(dim.is_fixed for dim in value.shape)
                        for value in (input_type, rhs_type, output_type))
-                or input_type.dtype != rhs_type.dtype
+                or implementation.contract.get("required_weight_dtype", input_type.dtype.value) != rhs_type.dtype.value
                 or output_type.dtype not in (input_type.dtype, DType.FLOAT32)
                 or implementation.contract.get("required_input_dtype", input_type.dtype.value) != input_type.dtype.value
                 or implementation.contract.get("required_output_dtype", output_type.dtype.value)
                 != output_type.dtype.value
+                or (
+                    implementation.contract.get("min_k") is not None
+                    and reduction_extent < implementation.contract["min_k"]
+                )
+                or (
+                    implementation.contract.get("max_k") is not None
+                    and reduction_extent > implementation.contract["max_k"]
+                )
                 or input_type.shape[0].fixed_value != 1
                 or reduction_extent < 64
                 or local_output_extent is None

@@ -70,6 +70,31 @@ class GraphTrace:
             return None
 
         PreparedKernel.launch = launch
+        self._native = []
+        try:
+            from flagmega.runtime.backends.cpp.library import _CppPackageLibrary
+            from flagmega.runtime.programs.cpp_programs import CppProgramLibrary
+        except ImportError:
+            return self
+        for owner, label in (
+            (CppProgramLibrary, lambda args, kwargs: str((args[0] if args else kwargs.get("entry") or {}).get(
+                "entry_id", "program"))),
+            (_CppPackageLibrary, lambda args, kwargs: "flagmega_launch"),
+        ):
+            native = owner.launch
+
+            def timed(library: Any, *args: Any, _native: Any = native, _label: Any = label, **kwargs: Any) -> Any:
+                if recorder._anchor is None:
+                    return _native(library, *args, **kwargs)
+                launch_stream = kwargs.get("stream")
+                start = recorder.clock.record(launch_stream)
+                result = _native(library, *args, **kwargs)
+                end = recorder.clock.record(launch_stream)
+                recorder._launches.append((_label(args, kwargs), start, end))
+                return result
+
+            self._native.append((owner, native))
+            owner.launch = timed
         return self
 
     def __exit__(self, *exc: Any) -> bool:
@@ -77,6 +102,9 @@ class GraphTrace:
 
         if self._original is not None:
             PreparedKernel.launch = self._original
+        for owner, native in getattr(self, "_native", ()):
+            owner.launch = native
+        self._native = []
         return False
 
     # -- one step -----------------------------------------------------------

@@ -1,0 +1,21 @@
+// flagmega-kernel: rms_norm_rope/query_norm_rope platform=amd
+#include <ftt/kernels/token_rows.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "rms_norm_rope" and call.variant == "query_norm_rope" %}
+// {{ call.call }}: RMS norm and rotary embedding of {{ call.tokens }} x {{ call.heads }} query heads; one CTA per token.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_projection = {{ call.projection | cppexpr }};
+    auto *const ftt_scale = {{ call.scale | cppexpr }};
+    auto *const ftt_cosine = {{ call.cosine | cppexpr }};
+    auto *const ftt_sine = {{ call.sine | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+// ftt-shared-body
+    const long long ftt_token = (long long)ftt::arch::block_id();
+    ftt::token_rows::query_norm_rope<{{ call.heads }}, {{ call.width }}>(
+        ftt_projection + ftt_token * {{ 2 * call.heads * call.width }}, ftt_scale,
+        ftt_cosine + ftt_token * {{ call.rotary_dim }}, ftt_sine + ftt_token * {{ call.rotary_dim }},
+        {{ call.epsilon | cppfloat }}, ftt_result + ftt_token * {{ call.heads * call.width }});
+}
+{% endif %}
+{% endfor %}

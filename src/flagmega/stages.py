@@ -333,6 +333,7 @@ register_stage(
         lambda module, target: decompose_complex_ops(
             module,
             interleaved_projection=getattr(getattr(target, "machine", None), "forms_interleaved_projection", True),
+            rms_norm_rope=getattr(getattr(target, "machine", None), "supports_rms_norm_rope", True),
         ),
         compatible_input_stages=frozenset(
             {"imported", "canonical", "egraph_candidates", "extracted", "normalization_decomposed"}

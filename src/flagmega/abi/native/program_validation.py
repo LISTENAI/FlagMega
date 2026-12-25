@@ -90,7 +90,24 @@ def _verify_native_programs(codegen, module, package, config):
         verify_runtime_binding(manifest_binding, binding, message=_PLAN_ERROR)
 
     entries = actual["entries"]
-    _verify_native_entries(entries, request_by_call, config)
+    is_amd = (
+        codegen.get("platform") == "amd"
+        or (package is not None and package.abi.target_platform == "amd")
+        or str(module.metadata.get("target", "")).startswith("amd-")
+    )
+    _verify_native_entries(entries, request_by_call, config, is_amd=is_amd)
+    amd_package_plan = actual.get("amd_package_plan")
+    if amd_package_plan is not None:
+        _require(is_amd and isinstance(amd_package_plan, Mapping))
+        for key in ("fp16_mid_pairs", "fp16_routes_pairs"):
+            pairs = amd_package_plan.get(key, ())
+            _require(isinstance(pairs, (tuple, list)))
+            for pair in pairs:
+                _require(
+                    isinstance(pair, (tuple, list))
+                    and len(pair) == 2
+                    and all(type(eid) is int and 0 <= eid < len(entries) for eid in pair)
+                )
 
     invocations = actual["invocations"]
     _require(isinstance(invocations, (tuple, list)) and bool(invocations))
@@ -145,7 +162,7 @@ def _verify_native_programs(codegen, module, package, config):
     return actual
 
 
-def _verify_native_entries(entries, request_by_call, config):
+def _verify_native_entries(entries, request_by_call, config, *, is_amd=False):
     _require(isinstance(entries, (tuple, list)) and bool(entries))
     for index, entry in enumerate(entries):
         launch = request_by_call.get(tuple(entry["calls"]))
@@ -153,7 +170,9 @@ def _verify_native_entries(entries, request_by_call, config):
         if config.block_threads is not None:
             _require(entry["block_threads"] == config.block_threads)
         elif launch is not None:
-            _require(entry["block_threads"] == launch["num_warps"] * entry["warp_size"])
+            planned = launch["num_warps"] * entry["warp_size"]
+            expected = max(planned, 256) if is_amd else planned
+            _require(entry["block_threads"] in ({planned, expected} if is_amd else {planned}))
         _require(type(entry["block_threads"]) is int and entry["block_threads"] > 0
                  and entry["block_threads"] % entry["warp_size"] == 0)
         grid = entry["grid"]

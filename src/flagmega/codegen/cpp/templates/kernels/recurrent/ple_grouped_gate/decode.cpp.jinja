@@ -1,0 +1,43 @@
+// flagmega-kernel: ple_grouped_gate/decode platform=generic
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "ple_grouped_gate" and call.variant == "decode" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    __shared__ float ftt_ple_partial[{{ warps }}][3];
+    const ftt::dim_t group = ftt::arch::block_id();
+    if (group >= {{ call.tasks }}LL) return;
+    auto *const ftt_key = {{ call.key | cppexpr }};
+    auto *const ftt_query = {{ call.query | cppexpr }};
+    auto *const ftt_key_scale = {{ call.key_scale | cppexpr }};
+    auto *const ftt_query_scale = {{ call.query_scale | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    const ftt::dim_t key_scale_group = group{{ " % " ~ call.groups ~ "LL" if call.key_scale_broadcast }};
+    const ftt::dim_t query_scale_group = group{{ " % " ~ call.groups ~ "LL" if call.query_scale_broadcast }};
+    float sums[3] = {0.0f, 0.0f, 0.0f};
+{{ entry.strided_loop("d", call.width) }} {
+        const float key = ftt::to_float(ftt_key[group * {{ call.width }}LL + d]);
+        const float query = ftt::to_float(ftt_query[group * {{ call.width }}LL + d]);
+        sums[0] += key * key;
+        sums[1] += query * query;
+        sums[2] += (key * ftt::to_float(ftt_key_scale[key_scale_group * {{ call.width }}LL + d]))
+            * (query * ftt::to_float(ftt_query_scale[query_scale_group * {{ call.width }}LL + d]));
+    }
+    FTT_UNROLL
+    for (int item = 0; item < 3; ++item) {
+        sums[item] = ftt::arch::warp_reduce_sum(sums[item]);
+        if (ftt_thread % {{ warp_size }}LL == 0) ftt_ple_partial[ftt_thread / {{ warp_size }}LL][item] = sums[item];
+    }
+    ftt::arch::cta_sync();
+    if (ftt_thread != 0) return;
+    for (int warp = 1; warp < {{ warps }}; ++warp)
+        for (int item = 0; item < 3; ++item) sums[item] += ftt_ple_partial[warp][item];
+    const float dot = sums[2] * ftt::rsqrt(sums[0] / {{ call.width }}.0f + {{ call.key_epsilon | cppfloat }})
+        * ftt::rsqrt(sums[1] / {{ call.width }}.0f + {{ call.query_epsilon | cppfloat }}) * {{ call.dot_scale | cppfloat }};
+    const float sign = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);
+    const float root = sign * ftt::sqrt(ftt::max(ftt::abs(dot), 1e-6f));
+    ftt_result[group] = ftt::store_as(ftt_result, 1.0f / (1.0f + ftt::exp(-root)));
+}
+{% endif %}
+{% endfor %}

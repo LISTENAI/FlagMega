@@ -1,0 +1,28 @@
+// flagmega-kernel: block_fp8/q4_wmma platform=amd
+#include <ftt/kernels/q4_0x8_wmma.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "block_fp8" and call.variant == "q4_wmma" %}
+{% set tiles_n = (call.wmma_n + 127) // 128 %}
+// {{ call.call }}: [{{ call.wmma_m }}, {{ call.wmma_k }}] x Q4_0X8[{{ call.wmma_n }}, {{ call.wmma_k }}]^T in FP16
+// operands with FP32 accumulation; one CTA per {{ call.wmma_tile_m }}x{{ call.wmma_tile_n }} output tile, row-major.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_value = {{ call.wmma_value | cppexpr }};
+    auto *const ftt_weight = reinterpret_cast<const unsigned char *>({{ call.wmma_weight | cppexpr }});
+    auto *const ftt_result = {{ call.wmma_result | cppexpr }};
+// ftt-shared-body
+{% if call.wmma_tile_n == 272 %}
+    __shared__ _Float16 ftt_tile_shared[ftt::q4_0x8_wmma::kNarrowSharedHalves];
+    ftt::q4_0x8_wmma::narrow_tile(ftt_value, {{ call.wmma_k }}LL, ftt_weight, {{ call.wmma_row_bytes }}LL, ftt_result,
+                                  {{ call.wmma_n }}LL, {{ call.wmma_m }}, {{ call.wmma_n }}, {{ call.wmma_k }},
+                                  (int)ftt::arch::block_id() * {{ call.wmma_tile_m }}, ftt_tile_shared);
+{% else %}
+    __shared__ _Float16 ftt_tile_shared[ftt::q4_0x8_wmma::kSharedHalves];
+    const int ftt_tile = (int)ftt::arch::block_id();
+    ftt::q4_0x8_wmma::dense_tile(ftt_value, {{ call.wmma_k }}LL, ftt_weight, {{ call.wmma_row_bytes }}LL, ftt_result,
+                                 {{ call.wmma_n }}LL, {{ call.wmma_m }}, {{ call.wmma_n }}, {{ call.wmma_k }},
+                                 ftt_tile / {{ tiles_n }} * 128, ftt_tile % {{ tiles_n }} * 128, ftt_tile_shared);
+{% endif %}
+}
+{% endif %}
+{% endfor %}

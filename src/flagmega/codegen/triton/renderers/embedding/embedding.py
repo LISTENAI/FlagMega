@@ -40,13 +40,21 @@ def _embedding_call(raw) -> dict[str, object]:
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
     if encoding is not None:
         declared = tuple(raw.get("semantic_attrs", {}).get("output_lanes", ()))
-        supported = BLOCK_BYTES if raw.get("platform") == "hexagon" else {"IQ4_NL", "IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}
-        if (encoding not in supported or weight["abi"].get("scalar_dtype") != "uint8"
-                or tuple(weight["abi"].get("scalar_lane_shape", ()))
-                or (result_abi.get("scalar_dtype") != raw.get("semantic_attrs", {}).get("output_data_type", "bfloat16")
-                    and not raw.get("semantic_attrs", {}).get("post_ops"))
-                or tuple(result_abi.get("scalar_lane_shape", ())) != declared
-                or lanes != prod(declared)):
+        supported = (
+            BLOCK_BYTES if raw.get("platform") == "hexagon"
+            else {"IQ4_NL", "IQ4_XS", "Q4_0", "Q4_K", "Q5_0", "Q8_0"}
+        )
+        if (
+            encoding not in supported
+            or weight["abi"].get("scalar_dtype") != "uint8"
+            or tuple(weight["abi"].get("scalar_lane_shape", ()))
+            or (
+                result_abi.get("scalar_dtype") != raw.get("semantic_attrs", {}).get("output_data_type", "bfloat16")
+                and not raw.get("semantic_attrs", {}).get("post_ops")
+            )
+            or tuple(result_abi.get("scalar_lane_shape", ())) != declared
+            or lanes != prod(declared)
+        ):
             raise CodegenError("Native embedding requires scalar UINT8 rows and the declared output lanes and dtype.")
     if encoding is None and (
         tuple(weight["abi"].get("scalar_lane_shape", ())) != tuple(result_abi.get("scalar_lane_shape", ()))

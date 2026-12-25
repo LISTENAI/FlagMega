@@ -1,0 +1,91 @@
+// flagmega-kernel: routed_bank_gate_up/amd_dp4a_q4_0x8 platform=amd
+#include <ftt/kernels/q4_0x8.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "routed_bank_gate_up" and call.variant == "amd_dp4a_q4_0x8" %}
+{% set row_bytes = call.hidden_size // 256 * 144 %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{% if call.cpp_q8_source is not defined %}
+    // Declared before the shared body, which receives pointers only.
+    auto *const ftt_source = {{ call.pointers[0] | cppexpr }};
+{% endif %}
+    auto *const ftt_ids = {{ call.pointers[1] | cppexpr }};
+    auto *const ftt_gate = reinterpret_cast<const unsigned char *>({{ call.pointers[2] | cppexpr }});
+    auto *const ftt_up = reinterpret_cast<const unsigned char *>({{ call.pointers[3] | cppexpr }});
+    auto *const ftt_result = {{ call.pointers[4] | cppexpr }};
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% set tokens = call.tokens | default(1) | int %}
+    // Routes of {{ tokens }} token(s); every CTA's tasks lie in one route, so it reads one token's row.
+    constexpr int ftt_tokens = {{ tokens }};
+    static_assert({{ call.routes * call.expert_rows }} / {{ grid_total_blocks }} <= {{ call.expert_rows }}
+                  && {{ call.expert_rows }} % ({{ call.routes * call.expert_rows }} / {{ grid_total_blocks }}) == 0,
+                  "Routed gate/up needs every CTA's tasks within one route.");
+    const int ftt_token = (int)block_index * ({{ call.routes * call.expert_rows }} / {{ grid_total_blocks }})
+        / {{ call.expert_rows }} / ({{ call.routes }} / ftt_tokens);
+    (void)ftt_token;
+{% if call.cpp_q8_source is defined %}
+    const int *const ftt_words = reinterpret_cast<const int *>(reinterpret_cast<const unsigned char *>(ftt_grid_barrier)
+        + {{ call.cpp_q8_source }}LL + (long long)ftt_token * {{ call.hidden_size * 5 // 4 }}LL);
+    const float *const ftt_scales = reinterpret_cast<const float *>(ftt_words + {{ call.hidden_size // 4 }});
+    const float *const ftt_sums = ftt_scales + {{ call.hidden_size // 32 }};
+{% else %}
+    int *const ftt_words = reinterpret_cast<int *>(_ftt_lds_arena);
+    float *const ftt_scales = reinterpret_cast<float *>(ftt_words + {{ call.hidden_size // 4 }});
+    float *const ftt_sums = ftt_scales + {{ call.hidden_size // 32 }};
+    ftt::arch::cta_sync();
+    ftt::q4_0x8::quantize<{{ call.hidden_size }}>(ftt_source + (long long)ftt_token * {{ call.hidden_size }}LL,
+                                                 ftt_words, ftt_scales, ftt_sums, {{ warps }});
+    ftt::arch::cta_sync();
+{% endif %}
+    // One warp evaluates one 2048-element row of both banks.
+    constexpr int ftt_tasks = {{ call.routes * call.expert_rows }};
+    constexpr int ftt_share = ftt_tasks / {{ grid_total_blocks }};
+    const int ftt_lane = (int)ftt_thread & 31;
+    const int ftt_first = (int)block_index * ftt_share;
+    constexpr int ftt_batch = 1;
+{% set lds_publish = call.cpp_q8_target is defined and call.cpp_q8_source is defined %}
+{% if lds_publish %}
+    float *const ftt_mid = reinterpret_cast<float *>(_ftt_lds_arena);
+    ftt::arch::cta_sync();
+{% endif %}
+    const ftt::q4_0x8::Activation ftt_activation = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_sums, ftt_lane);
+    for (int start = (int)ftt_thread >> 5; start < ftt_share; start += {{ warps }} * ftt_batch) {
+        ftt::q4_0x8::Payload ftt_rows[ftt_batch][2];
+        FTT_UNROLL
+        for (int step = 0; step < ftt_batch; ++step) {
+            const int task = ftt_first + (start + step * {{ warps }}) % ftt_share;
+            const ftt::dim_t row = (ftt::dim_t)ftt_ids[task / {{ call.expert_rows }}] * {{ call.expert_rows }}LL + task % {{ call.expert_rows }};
+            ftt_rows[step][0] = ftt::q4_0x8::load_payload(ftt_gate + row * {{ row_bytes }}LL, ftt_lane);
+            ftt_rows[step][1] = ftt::q4_0x8::load_payload(ftt_up + row * {{ row_bytes }}LL, ftt_lane);
+        }
+        FTT_UNROLL
+        for (int step = 0; step < ftt_batch; ++step) {
+            const int local_idx = (start + step * {{ warps }}) % ftt_share;
+            const int task = ftt_first + local_idx;
+            const float gate = ftt::arch::warp_reduce_sum(ftt::q4_0x8::dot(ftt_rows[step][0], ftt_activation));
+            const float up = ftt::arch::warp_reduce_sum(ftt::q4_0x8::dot(ftt_rows[step][1], ftt_activation));
+            if (ftt_lane == 0) {
+                const float ftt_val = gate / (1.0f + ftt::exp(-gate)) * up;
+{% if lds_publish %}
+                ftt_mid[local_idx] = ftt_val;
+{% if not (call.cpp_q8_only | default(false)) %}
+                ftt_result[task] = ftt::store_as(ftt_result, ftt_val);
+{% endif %}
+{% else %}
+                ftt_result[task] = ftt::store_as(ftt_result, ftt_val);
+{% endif %}
+            }
+        }
+    }
+{% if call.cpp_q8_target is defined %}
+    ftt::arch::cta_sync();
+    for (int group = (int)ftt_thread >> 5; group < ftt_share / 32; group += {{ warps }})
+        ftt::q4_0x8::publish_group<ftt_tasks>(
+            {{ "ftt_mid[group * 32 + ftt_lane]" if lds_publish else "ftt::to_float(ftt_result[ftt_first + group * 32 + ftt_lane])" }},
+            reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ call.cpp_q8_target }}LL, ftt_first / 32 + group);
+{% endif %}
+}
+{% endif %}
+{% endfor %}

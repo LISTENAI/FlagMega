@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from flagmega.ir import DType, RefType, TensorType, TupleType, logical_type, tensor_type
-from flagmega.ir.schemas.states.gdn import is_ragged_gdn_type
+from flagmega.ir.schemas.states.gdn import GDN_UPDATES_REF, is_ragged_gdn_type
 from flagmega.ir.schemas.states.paged_attention import is_ragged_paged_type
 from flagmega.runtime.entries.composite_entry import CompositeModelEntry, _is_composite_model_entry
 from flagmega.runtime.entries.paged_entries import PagedAttentionLayerEntry, PagedAttentionModelEntry
@@ -24,17 +24,36 @@ def _is_host_staged_decode_entry(ir_module) -> bool:
     params = tuple(ir_module.node_map[node].type for node in function.parameters if node not in internal)
     outputs = tuple(ir_module.node_map[node].type for node in function.outputs)
     embedding = ir_module.metadata.get("host_token_embedding") is not None
+    tokens = int(ir_module.metadata.get("tokens_per_call") or 1)
+    slots = int(ir_module.metadata.get("rollback_slots", tokens - 1))
+    rows = 1 if tokens > 1 and not slots else tokens
+    if slots:
+        if (len(params) <= slots + 1 or getattr(params[-1], "name", None) != GDN_UPDATES_REF
+                or any(value != params[1] for value in params[-slots - 1:-1])):
+            return False
+        params = params[:-slots - 1]
+    kept = ir_module.metadata.get("prefill_kept_rows")
+    if kept:
+        rows_type, padding = (logical_type(value) for value in params[-2:])
+        if (slots or rows_type != tensor_type(DType.INT32, (kept,)) or not isinstance(padding, TensorType)
+                or padding.dtype != DType.FLOAT32 or padding.rank != 2 or padding.shape[0].fixed_value != tokens):
+            return False
+        params = params[:-2]
     ple_end = len(params) - embedding
     table_count, extra = divmod(ple_end - 4, 2)
-    if table_count < 0 or not (table_count or embedding) or extra or len(outputs) != 5 + table_count:
+    if table_count < 0 or not (table_count or embedding) or extra:
         return False
+    extra = len(outputs) - 5 - table_count - slots - (table_count if slots else 0) - (tokens > 1)
+    if extra not in ((0, 1) if tokens > 1 else (0,)):
+        return False
+    outputs = outputs[:5 + table_count]
     gdn, paged, index = params[1:4]
     logits = logical_type(outputs[0])
-    token = tensor_type(DType.INT32, (1,))
+    token = tensor_type(DType.INT32, (tokens,))
     return (
-        logical_type(params[0]) == logical_type(outputs[1]) == token
+        logical_type(params[0]) == token and logical_type(outputs[1]) == tensor_type(DType.INT32, (rows,))
         and isinstance(logits, TensorType) and logits.rank == 2
-        and logits.shape[0].is_fixed and logits.shape[0].fixed_value == 1
+        and logits.shape[0].is_fixed and logits.shape[0].fixed_value == rows
         and isinstance(gdn, RefType)
         and {name for name, field in gdn.fields if isinstance(field, TensorType)} == {"convolution", "recurrent"}
         and len(gdn.fields) == 2

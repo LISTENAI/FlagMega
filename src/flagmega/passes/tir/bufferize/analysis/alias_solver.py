@@ -506,6 +506,17 @@ class AliasSolver:
                     return False
         return True
 
+    def _token_states(self, node):
+        attrs = node.attrs.get("semantic_attrs") or {}
+        if node.op == "tir.call":
+            from flagmega.ir.tir import kernel_dispatch_of
+
+            function = self.module.kernel_callable_map.get(str(node.attrs.get("callee", "")))
+            dispatch = None if function is None else kernel_dispatch_of(function)
+            attrs = getattr(dispatch, "semantic_attrs", None) or attrs
+        attrs = dict(attrs)
+        return any(node.attrs.get(name) or attrs.get(name) for name in ("token_states", "deferred_updates"))
+
     def _ref_alias(self, node, field_type):
         if not isinstance(logical_type(field_type), RefType):
             return None
@@ -514,9 +525,12 @@ class AliasSolver:
             for input_id in node.inputs
             if isinstance(logical_type(self.module.node_map[input_id].type), RefType)
         ]
-        if len(candidates) == 2 and self._semantic_op(node) in {
+        gdn = self._semantic_op(node) in {
             "nn.gdn_convolution", "nn.gdn_recurrent_core", "nn.gdn_fused_q8",
-        }:
+        }
+        if gdn and self._token_states(node):
+            candidates = candidates[:1]
+        elif len(candidates) == 2 and gdn:
             candidates = [node.inputs[-1]]
         if len(candidates) > 1:
             # A loop may capture readonly parameter-bank storage alongside the

@@ -38,8 +38,10 @@ def _ple_short_conv_call(raw) -> dict[str, object]:
     rows, width = _static_shape(history["abi"], "logical_shape")
     _, _, taps = _static_shape(weight["abi"], "logical_shape")
     value_shape = _static_shape(value["abi"], "logical_shape")
-    if value_shape != (1, width):
-        raise CodegenError("PLE decode convolution requires a single token.")
+    if len(value_shape) != 2 or value_shape[1] != width or value_shape[0] < 1:
+        raise CodegenError("PLE convolution requires matching token rows and channel width.")
+    if value_shape[0] != 1 and raw.get("platform") != "amd":
+        raise CodegenError("PLE decode convolution supports multi-token rows on AMD C++ codegen only.")
     for binding in residuals:
         abi = binding["abi"]
         if (_static_shape(abi, "logical_shape") != value_shape
@@ -51,6 +53,7 @@ def _ple_short_conv_call(raw) -> dict[str, object]:
     return {"value": _pointer(value), "history": _pointer(history), "weight": _pointer(weight),
             "result": _pointer(result), "updated": _pointer(updated), "rows": rows, "width": width,
             "residuals": tuple(map(_pointer, residuals)),
+            "tokens": value_shape[0] if len(value_shape) == 2 else 1,
             "result_dtype": _triton_dtype(str(result["abi"]["scalar_dtype"])),
             "tile": min(256, _next_power_of_two(width)) if channel_tile is None else channel_tile,
             "channel_sharded": channel_tile is not None, "taps": taps,

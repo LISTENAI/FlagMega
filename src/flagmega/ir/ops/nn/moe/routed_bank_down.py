@@ -15,17 +15,25 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
+from flagmega.ir.ops.nn.moe.group_routes import group_layout
 from flagmega.ir.types.distributed_inference import placement_of, tensor_of
 from flagmega.ir.types.distributed_type import SBPSplit
 from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
-# Defaults for the existing one-token fusion rules.
-ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q5_K": "ggml_q8_1_ds4", "Q4_0": "none"}
+ACTIVATION_QUANTIZATION = {
+    "IQ4_XS": "ggml_q8_1_fp32",
+    "Q5_K": "ggml_q8_1_ds4",
+    "Q4_0": "none",
+    "Q4_0X8": "ggml_q8_1",
+    "Q4_K": "ggml_q8_1",
+    "Q6_K": "ggml_q8_1",
+}
 _ALLOWED_ACTIVATION_QUANTIZATIONS = {
     **dict.fromkeys(("Q6_K", "Q8_0"), frozenset({"ggml_q8_1", "none"})),
     "Q4_K": frozenset({"ggml_q8_1", "q8_1_rne_hp", "none"}),
     "Q5_K": frozenset({"ggml_q8_1", "ggml_q8_1_ds4", "none"}),
     "IQ4_XS": frozenset({"ggml_q8_1_fp32", "none"}),
+    "Q4_0X8": frozenset({"ggml_q8_1", "fp16_operands"}),
     "Q4_0": frozenset({"none"}),
 }
 
@@ -39,6 +47,12 @@ class RoutedBankDown(OpDefinition):
     weight_encoding = attribute_parameter(default="IQ4_XS")
     activation_quantization = attribute_parameter(default="ggml_q8_1_fp32")
     output_dtype = attribute_parameter(default="float32")
+    # Routes of several tokens: token t sums routes t * routes / tokens onwards into result row t.
+    tokens = attribute_parameter(default=1)
+    # Prefill: one weighted row per route, [routes, rows]; a following ordered sum adds each token's routes.
+    per_route = attribute_parameter(default=False)
+    # Prefill: router_expert_ids is nn.group_routes' index with tiles of this many routes; 0 means plain IDs.
+    group_rows = attribute_parameter(default=0)
     result_memory_effects = (MemoryEffect.CHIP_WRITE,)
     supports_broadcast_lifting = False
     const_evaluable = False
@@ -47,10 +61,26 @@ class RoutedBankDown(OpDefinition):
     def normalize_attrs(cls, attributes):
         attrs = super().normalize_attrs(attributes)
         modes = _ALLOWED_ACTIVATION_QUANTIZATIONS.get(attrs["weight_encoding"], ())
-        if attrs["activation_quantization"] not in modes or attrs["output_dtype"] != "float32":
+        mode = attrs["activation_quantization"]
+        if not attrs["per_route"]:
+            attrs = {key: value for key, value in attrs.items() if key != "per_route"}
+        allowed_output = ("float32", "float16") if attrs.get("per_route") and mode == "fp16_operands" else ("float32",)
+        if mode not in modes or attrs["output_dtype"] not in allowed_output:
             raise IRSchemaError(
-                "Routed down requires a supported native encoding, its activation mode and FP32 output."
+                "Routed down requires a supported native encoding, its activation mode and valid output dtype."
             )
+        raw_group_rows = attrs["group_rows"]
+        if type(raw_group_rows) is not int or raw_group_rows not in (0, 64, 128):
+            raise IRSchemaError("Routed down group_rows must be 0, 64, or 128.")
+        if raw_group_rows and mode != "fp16_operands":
+            raise IRSchemaError("Grouped routes need FP16 operands.")
+        if not raw_group_rows:
+            attrs = {key: value for key, value in attrs.items() if key != "group_rows"}
+        raw_tokens = attrs["tokens"]
+        if type(raw_tokens) is not int or raw_tokens < 1:
+            raise IRSchemaError("Routed down needs at least one token.")
+        if raw_tokens == 1:
+            attrs = {key: value for key, value in attrs.items() if key != "tokens"}
         return attrs
 
     @classmethod
@@ -66,21 +96,41 @@ class RoutedBankDown(OpDefinition):
         experts, rows, row_bytes = (dim.fixed_value for dim in bank.shape)
         encoding = attrs["weight_encoding"]
         block = block_elements(encoding)
+        fp16 = attrs["activation_quantization"] == "fp16_operands"
+        grouped = attrs.get("group_rows")
+        score_tokens, score_routes = scores.shape
+        if (not score_routes.is_fixed or score_routes.fixed_value <= 0):
+            raise IRSchemaError("Routed down requires a positive static route count.")
+        flat_tokens = attrs.get("tokens")
+        if flat_tokens is not None or grouped:
+            flat_tokens = int(flat_tokens or 1)
+            routes = score_routes.fixed_value
+            if routes % flat_tokens or (grouped and routes % grouped):
+                raise IRSchemaError("Routed down needs complete token rows and route groups.")
+            indices = group_layout(routes, experts, grouped)[2] if grouped else routes
+            expected_ids = tensor_type(ids.dtype, (1, indices)).shape
+            expected_flattened, output_tokens = routes, flat_tokens
+            routes_per_token = routes // flat_tokens
+        else:
+            expected_ids = scores.shape
+            expected_flattened, output_tokens = score_tokens * score_routes.fixed_value, score_tokens
+            routes_per_token = score_routes.fixed_value
         if (
-            value.dtype != DType.FLOAT32
+            value.dtype not in ({DType.FLOAT32, DType.FLOAT16} if fp16 else {DType.FLOAT32})
             or ids.dtype not in {DType.INT32, DType.INT64}
-            or flattened != tokens * routes
+            or ids.shape != expected_ids
+            or not flattened.equivalent(expected_flattened)
             or scores.dtype != DType.FLOAT32
-            or scores.shape != ids.shape
+            or (flat_tokens is not None and score_tokens.value != 1)
             or bank.dtype != DType.UINT8
-            or routes > experts
+            or routes_per_token > experts
             or width % block
             or row_bytes != width // block * BLOCK_BYTES[encoding]
         ):
             raise IRSchemaError(
                 "Routed down requires FP32 activations and scores, integer route IDs, and a matching byte bank."
             )
-        result = tensor_type("float32", (tokens, rows))
+        result = tensor_type(attrs["output_dtype"], (flattened if attrs.get("per_route") else output_tokens, rows))
         placement = placement_of(*types)
         if placement is None:
             return result

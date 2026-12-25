@@ -32,6 +32,7 @@ from flagmega.ir.ops.nn.matmul.qkv_parallel_linear import QKVParallelLinear
 from flagmega.ir.ops.nn.moe import fp32_router_logits as fp32_router_logits
 from flagmega.ir.ops.nn.moe import routed_experts as routed_experts
 from flagmega.ir.ops.nn.moe import sparse_experts_common as sparse_experts_common
+from flagmega.ir.ops.nn.moe.group_routes import GroupRoutes as GroupRoutes
 from flagmega.ir.ops.nn.moe.native_routed_experts import RoutedExperts
 from flagmega.ir.ops.nn.moe.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
 from flagmega.ir.ops.nn.moe.routed_bank_down import RoutedBankDown as RoutedBankDown
@@ -56,6 +57,7 @@ from flagmega.ir.ops.nn.quantized.gated_block_scaled_matmul import GatedBlockSca
 from flagmega.ir.ops.nn.quantized.matmul_glu import MatMulGlu
 from flagmega.ir.ops.nn.quantized.pack_int8_weight import PackInt8Weight
 from flagmega.ir.ops.nn.quantized.pack_nvfp4_weight import PackNvfp4Weight
+from flagmega.ir.ops.nn.quantized.pack_q4_0x8_weight import PackQ40X8Weight
 from flagmega.ir.ops.nn.quantized.pack_q6_k_weight import PackQ6KWeight
 from flagmega.ir.ops.nn.quantized.packed_matmul_glu import PackedMatMulGlu
 from flagmega.ir.ops.nn.quantized.partitioned_block_scaled_linear import PartitionedBlockScaledLinear
@@ -85,12 +87,18 @@ from flagmega.ir.ops.nn.recurrent.ple import PleShortConv as PleShortConv
 from flagmega.ir.ops.nn.residual import mhc_contiguous_projection as mhc_contiguous_projection
 from flagmega.ir.ops.nn.residual import mhc_ordered_projection as mhc_ordered_projection
 from flagmega.ir.ops.nn.residual.gated_residual_inject import GatedResidualInject
+from flagmega.ir.ops.nn.residual.hc_pre import HcInjectNormRows as HcInjectNormRows
+from flagmega.ir.ops.nn.residual.hc_pre import HcInjectRoutedRows as HcInjectRoutedRows
 from flagmega.ir.ops.nn.residual.hc_pre import HcPreCollapse as HcPreCollapse
 from flagmega.ir.ops.nn.residual.hc_pre import HcPreDownGate as HcPreDownGate
 from flagmega.ir.ops.nn.residual.hc_pre import HcPreNorm as HcPreNorm
+from flagmega.ir.ops.nn.residual.hc_pre import HcUpCollapseRows as HcUpCollapseRows
 from flagmega.ir.ops.nn.residual.hyper_inject import HyperInject
 from flagmega.ir.ops.nn.residual.mhc_post import MhcPost
 from flagmega.ir.ops.nn.residual.mhc_pre import MhcPre
+from flagmega.ir.ops.nn.residual.token_rows import GatedAttentionRows as GatedAttentionRows
+from flagmega.ir.ops.nn.residual.token_rows import GateDotRows as GateDotRows
+from flagmega.ir.ops.nn.residual.token_rows import QueryNormRopeRows as QueryNormRopeRows
 from flagmega.ir.ops.nn.sampling.greedy_sample import GreedySample
 from flagmega.ir.schemas.states.dsa_indexer import DsaIndexerStateConfig
 
@@ -158,6 +166,9 @@ from .matmul import (
     qkv_parallel_linear as qkv_parallel_linear,
 )
 from .moe import (
+    group_routes as group_routes,
+)
+from .moe import (
     partitioned_sparse_experts_down as partitioned_sparse_experts_down,
 )
 from .moe import (
@@ -213,6 +224,9 @@ from .quantized import (
 )
 from .quantized import (
     matmul_glu as matmul_glu,
+)
+from .quantized import (
+    pack_q4_0x8_weight as pack_q4_0x8_weight,
 )
 from .quantized import (
     packed_matmul_glu as packed_matmul_glu,
@@ -283,6 +297,9 @@ from .residual import (
 from .residual import (
     mhc_pre as mhc_pre,
 )
+from .residual import (
+    token_rows as token_rows,
+)
 from .sampling import (
     greedy_sample as greedy_sample,
 )
@@ -300,6 +317,7 @@ __all__ = [
     "MlaProjection", "KdaInputProjection", "PartitionedLinear", "PartitionedBlockScaledLinear",
     "PackInt8Weight",
     "PackNvfp4Weight",
+    "PackQ40X8Weight",
     "PackQ6KWeight",
     "RequantizeBlockScaledFP8",
     "Embedding", "InterleavedProjection",

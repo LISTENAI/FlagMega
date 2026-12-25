@@ -3,6 +3,7 @@
 """Stateful convolution stage of decomposed Gated DeltaNet."""
 
 from collections.abc import Mapping, Sequence
+from inspect import signature
 from math import prod
 
 from flagmega.errors import IRSchemaError
@@ -24,6 +25,16 @@ from flagmega.ir.schemas.states.gdn import gdn_state_config_from_type, is_ragged
 from flagmega.ir.types.distributed_inference import placement_of, tensor_of
 from flagmega.ir.types.distributed_type import SBPBroadCast, SBPSplit, boxing_crossing_chip_axes
 from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
+
+
+def _check_token_states(output_types, state_type, tokens, attrs, name):
+    """With token_states, the T - 1 state_out refs receive the state after tokens 0..T-2."""
+    if not attrs.get("token_states"):
+        if output_types not in ((), (state_type,)):
+            raise IRSchemaError(f"{name} accepts at most one state_out with the same type as state.")
+        return
+    if tokens is None or tokens < 2 or len(output_types) != tokens - 1 or any(t != state_type for t in output_types):
+        raise IRSchemaError(f"{name} token_states needs one state_out of the state type per token but the last.")
 
 
 @op_definition(
@@ -51,6 +62,43 @@ class GatedDeltaNetConvolution(OpDefinition):
     round_products = attribute_parameter(default=True)
     round_before_activation = attribute_parameter(default=True)
     accumulation_order = attribute_parameter(default="current_first")
+    # Verify steps: state_out[t] receives the state after token t, for every token but the last.
+    token_states = attribute_parameter(default=False)
+
+    @classmethod
+    def construct_functional(
+        cls,
+        qkv: Node,
+        state: Node,
+        conv_weight: Node,
+        state_out: Node | None = None,
+        *,
+        conv_kernel_size: int,
+        round_products: bool = True,
+        round_before_activation: bool = True,
+        accumulation_order: str = "current_first",
+        token_states: "Sequence[Node]" = (),
+        name: str | None = None,
+        metadata=None,
+    ) -> Node:
+        if state_out is not None and token_states:
+            raise IRSchemaError("GatedDeltaNetConvolution cannot combine state_out with token_states.")
+        return cls.construct(
+            qkv,
+            state,
+            conv_weight,
+            *((state_out,) if state_out is not None else tuple(token_states)),
+            conv_kernel_size=conv_kernel_size,
+            round_products=round_products,
+            round_before_activation=round_before_activation,
+            accumulation_order=accumulation_order,
+            **({"token_states": True} if token_states else {}),
+            name=name,
+            metadata=metadata,
+        )
+
+    functional_signature = signature(construct_functional.__func__)
+    functional_signature = functional_signature.replace(parameters=tuple(functional_signature.parameters.values())[1:])
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
@@ -63,15 +111,21 @@ class GatedDeltaNetConvolution(OpDefinition):
                 raise IRSchemaError(f"GatedDeltaNetConvolution {name} must be boolean.")
         if attrs["accumulation_order"] not in ("current_first", "chronological"):
             raise IRSchemaError("GatedDeltaNetConvolution accumulation_order must be current_first or chronological.")
-        return {**attrs, "conv_kernel_size": kernel}
+        if not isinstance(attrs.get("token_states", False), bool):
+            raise IRSchemaError("GatedDeltaNetConvolution token_states must be boolean.")
+        values = {**attrs, "conv_kernel_size": kernel}
+        if not values.get("token_states"):
+            values.pop("token_states", None)
+        return values
 
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
         qkv_type = cls.qkv.type_of(inputs)
         state_type = cls.state.type_of(inputs)
         output_types = cls.state_out.type_of(inputs)
-        if output_types not in ((), (state_type,)):
-            raise IRSchemaError("GDN accepts at most one state_out with the same type as state.")
+        rows = tensor_of(qkv_type).shape[0]
+        _check_token_states(output_types, state_type, rows.fixed_value if rows.is_fixed else None, attrs,
+                            "GatedDeltaNetConvolution")
         conv_weight_type = cls.conv_weight.type_of(inputs)
         qkv = tensor_of(qkv_type)
         conv_weight = tensor_of(conv_weight_type)
@@ -197,6 +251,7 @@ def gated_delta_net_convolution(
     accumulation_order: str = "current_first",
     torch=None,
     state_out=None,
+    token_states=(),
 ):
     from flagmega.ir.ops.core import get_evaluation_helper
 
@@ -210,6 +265,7 @@ def gated_delta_net_convolution(
         accumulation_order=accumulation_order,
         torch=torch,
         state_out=state_out,
+        token_states=token_states,
     )
 
 

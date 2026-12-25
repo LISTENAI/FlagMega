@@ -20,7 +20,7 @@ static unsigned char *ftt_rdata_chunk[{{ (hexagon_rdata_chunks | length) - 1 }}]
 #include <ftt/arch/hexagon/hc_decode.h>
 {% endif %}
 {% endif %}
-{% if distributed_entry and platform != "nvidia" %}
+{% if distributed_entry and platform not in ("nvidia", "amd") %}
 
 // Grid-barrier arrival counters. Declared before the kernel templates because
 // a kernel whose schedule has an internal grid barrier refers to them.
@@ -34,6 +34,13 @@ static unsigned char *ftt_rdata_chunk[{{ (hexagon_rdata_chunks | length) - 1 }}]
 // Slot 0 is the whole-grid barrier; the rest are one slot per axis-group
 // instance, indexed by FTT_BARRIER_GROUP_*_SLOT.
 __device__ unsigned int _ftt_grid_barrier_counters[{{ grid_barrier_counter_slots }}];
+{% endif %}
+{% if platform | default("") == "amd" %}
+{{ amd_lds_arena }}
+{% if cpp_prefetch_code | default(false) %}
+// The first function of this program: its address starts the range that prefetch_code reads.
+static __device__ __attribute__((noinline, used)) void ftt_code_begin() { __asm__ __volatile__(""); }
+{% endif %}
 {% endif %}
 {% if sme_arena_elems %}
 

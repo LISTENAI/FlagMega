@@ -175,7 +175,7 @@ Qwen3.8 27B IQ4_XS，单张 **RTX 5060 Ti 16 GB**，默认频率，greedy 采样
 | GLM5 MoE | `glm5_moe` | decode-1 |
 | DFlash | `dflash` | decode-1 |
 
-**目标**——`nvidia-sm90`、`nvidia-sm89`、`nvidia-sm120`、`amd-gfx1100`、`amd-gfx1201`、
+**目标**——`nvidia-sm90`、`nvidia-sm89`、`nvidia-sm120`、`amd-gfx1100`、`amd-gfx1151`、`amd-gfx1201`、
 `iluvatar-bi-v150`、`ascend-910`、`espressif-esp32p4`、`hexagon-v73`、`hexagon-v81`。见[目标](docs/design/03-targets-and-codegen.md)。
 
 **后端**——默认生成基于 Triton Language Extensions (TLE) 的 kernel；也可走 FTT 的 C++ 预编译

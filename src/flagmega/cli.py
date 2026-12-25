@@ -244,6 +244,10 @@ def _parser() -> argparse.ArgumentParser:
     artifact_export_serve.add_argument("--output", required=True, help="Output directory for minimal serve artifact")
     artifact_export_serve.add_argument("--device", default="cuda:0", help="Target accelerator device (default: cuda:0)")
     artifact_export_serve.add_argument(
+        "--prefill-artifact", action="append", default=[],
+        help="Optional fixed-token C++ prefill chunk artifact directory with shared leading weights (repeatable)",
+    )
+    artifact_export_serve.add_argument(
         "--precompile-cubins", action="store_true",
         help="Capture direct-launch cubins on --device before exporting if not already present",
     )
@@ -319,6 +323,10 @@ def _parser() -> argparse.ArgumentParser:
         "--device", default="cuda:0", help="Accelerator device for precompiling cubins if needed (default: cuda:0)",
     )
     artifact_publish.add_argument(
+        "--prefill-artifact", action="append", default=[],
+        help="Optional fixed-token C++ prefill chunk artifact directory with shared leading weights (repeatable)",
+    )
+    artifact_publish.add_argument(
         "--dry-run", action="store_true", help="Export and verify locally without uploading to the Hub",
     )
     _json_option(artifact_publish)
@@ -385,6 +393,10 @@ def _import_options(parser: argparse.ArgumentParser) -> None:
     buckets.add_argument("--no-shape-bucket", action="store_true", help="Compile the full bounded dynamic interval")
     parser.add_argument("--max-num-seqs", type=int, help="Maximum active sequences and selected logits rows")
     parser.add_argument("--max-batched-tokens", type=int, help="Upper bound on the total input tokens in one call")
+    parser.add_argument("--fixed-tokens", type=int, help="Fixed tokens per call for static decode/verify/prefill")
+    parser.add_argument("--context-tokens", type=int, help="KV cache capacity in tokens for model import")
+    parser.add_argument("--qsa-query-block", type=int,
+                        help="Opt-in QSA query block size for shared sparse-attention selection")
     parser.add_argument("--entry", help="Select a named function from the imported module")
     parser.add_argument(
         "--in-place-gguf",
@@ -622,6 +634,12 @@ def _import_from_args(args: argparse.Namespace) -> IRModule:
                    max_num_seqs=args.max_num_seqs, max_batched_tokens=args.max_batched_tokens,
                    enable_shape_bucket=not args.no_shape_bucket, entry=args.entry,
                    **_read_import_buckets(args.buckets))
+    if args.fixed_tokens is not None:
+        options["num_tokens"] = args.fixed_tokens
+    if args.context_tokens is not None:
+        options["context_tokens"] = args.context_tokens
+    if args.qsa_query_block is not None:
+        options["qsa_query_block"] = args.qsa_query_block
     if getattr(args, "in_place_gguf", False):
         options["in_place_gguf"] = True
     if args.full_model:
@@ -688,8 +706,12 @@ def _handle_compile(args: argparse.Namespace) -> dict[str, Any]:
     source = _import_from_args(args) if from_model else load_module(args.input)
     if args.command == "compile" and not from_model:
         source = select_entry(source, args.entry)
-        if args.max_batched_tokens is not None or args.max_num_seqs is not None or args.buckets is not None:
-            raise IRSchemaError("Set token bounds and bucket ranges when importing the checkpoint.")
+        if any(value is not None for value in (
+            args.max_batched_tokens, args.max_num_seqs, args.buckets,
+            args.fixed_tokens, args.context_tokens, args.qsa_query_block,
+        )):
+            raise IRSchemaError("Set token bounds, bucket ranges, KV context, and QSA query blocks "
+                                "when importing the checkpoint.")
         if args.no_shape_bucket:
             declaration = shape_bucket_declaration(source)
             if BINDING_KEY in source.metadata:
@@ -924,7 +946,9 @@ def _handle_artifact_export_serve(args: argparse.Namespace) -> dict[str, Any]:
         src_manifest = read_artifact_manifest(src)
         if str(src_manifest.get("codegen_backend") or "triton") != "cpp":
             precompile_artifact_cubins(src, device=args.device, trust_verified=bool(args.fast_load))
-    hex_kwargs: dict[str, Any] = {}
+    export_kwargs: dict[str, Any] = {}
+    if args.prefill_artifact:
+        export_kwargs["prefill_artifacts"] = tuple(args.prefill_artifact)
     for attr, key in (
         ("hardware", "hardware"),
         ("quantization", "quantization"),
@@ -935,11 +959,11 @@ def _handle_artifact_export_serve(args: argparse.Namespace) -> dict[str, Any]:
     ):
         value = getattr(args, attr, None)
         if value is not None:
-            hex_kwargs[key] = value
+            export_kwargs[key] = value
     if not bool(getattr(args, "hardlink_gguf", True)):
-        hex_kwargs["hardlink_gguf"] = False
+        export_kwargs["hardlink_gguf"] = False
     result = export_serve_artifact(
-        src, args.output, device=args.device, verify=True, trust_verified=bool(args.fast_load), **hex_kwargs,
+        src, args.output, device=args.device, verify=True, trust_verified=bool(args.fast_load), **export_kwargs,
     )
     return _ok("artifact.export-serve", **result.to_dict())
 
@@ -992,26 +1016,28 @@ def _handle_artifact_publish(args: argparse.Namespace) -> dict[str, Any]:
     token = args.token
     if not token and args.token_file:
         token = Path(args.token_file).expanduser().read_text(encoding="utf-8").strip()
-    result = publish_artifact_to_hub(
-        args.path,
-        repo_id=args.repo,
-        hardware=args.hardware,
-        quantization=args.quantization,
-        model_name=args.model_name,
-        branch=args.branch,
-        checkpoint=args.checkpoint,
-        tokenizer_repo=args.tokenizer_repo,
-        min_vram_gb=args.min_vram_gb,
-        flagtree_ref=args.flagtree_ref,
-        private=bool(args.private),
-        endpoint=args.endpoint,
-        token=token,
-        staging_dir=args.staging_dir,
-        num_workers=int(args.workers),
-        verify=True,
-        device=args.device,
-        dry_run=bool(args.dry_run),
-    )
+    publish_kwargs: dict[str, Any] = {
+        "repo_id": args.repo,
+        "hardware": args.hardware,
+        "quantization": args.quantization,
+        "model_name": args.model_name,
+        "branch": args.branch,
+        "checkpoint": args.checkpoint,
+        "tokenizer_repo": args.tokenizer_repo,
+        "min_vram_gb": args.min_vram_gb,
+        "flagtree_ref": args.flagtree_ref,
+        "private": bool(args.private),
+        "endpoint": args.endpoint,
+        "token": token,
+        "staging_dir": args.staging_dir,
+        "num_workers": int(args.workers),
+        "verify": True,
+        "device": args.device,
+        "dry_run": bool(args.dry_run),
+    }
+    if args.prefill_artifact:
+        publish_kwargs["prefill_artifacts"] = tuple(args.prefill_artifact)
+    result = publish_artifact_to_hub(args.path, **publish_kwargs)
     return _ok("artifact.publish", **result.to_dict())
 
 

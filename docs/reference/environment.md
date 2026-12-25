@@ -83,6 +83,8 @@ CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 | `FLAGMEGA_SERVE_HOST` | `127.0.0.1` | Default bind host (or `host:port`) for `flagmega serve` (also falls back to `OLLAMA_HOST`). |
 | `FLAGMEGA_SERVE_PORT` | `11434` | Default bind port for `flagmega serve`. |
 | `FLAGMEGA_HUB` | `huggingface` | Default model hub (`huggingface` or `modelscope`) for short `owner/repo` references. |
+| `FLAGMEGA_DEVICE_NGRAM_TABLE` | auto on 64+ GiB HIP | Set `1` to force GPU-resident FP8 n-gram tables or `0` to keep them in host memory. |
+| `FLAGMEGA_HIPCC` | `$ROCM_PATH/bin/hipcc` | Override path to `hipcc` for the AMD C++ HIP backend (`ROCM_PATH`/`HIP_PATH` also apply). |
 | `HF_ENDPOINT` | `https://huggingface.co` | Custom Hugging Face endpoint or mirror URL. |
 | `HF_TOKEN` | — | Optional Hugging Face authentication token. |
 | `MODELSCOPE_ENDPOINT` | `https://modelscope.cn` | Custom ModelScope endpoint URL. |

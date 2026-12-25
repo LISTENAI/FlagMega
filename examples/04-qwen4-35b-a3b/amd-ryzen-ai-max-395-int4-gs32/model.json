@@ -1,0 +1,52 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen4-35b-a3b-amd-ryzen-ai-max-395-int4-gs32",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "family": "qwen4",
+    "task": "llm-prefill-decode",
+    "checkpoint": "amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32"
+  },
+  "hardware": {
+    "vendor": "AMD",
+    "device": "AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151)",
+    "target": "amd-gfx1151",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "Q4_0X8",
+    "format": "onnx-int4-gs32"
+  },
+  "backend": "cpp-hip",
+  "performance": {
+    "metric": "Historical batch-1 decode throughput (no MTP, 3-run median)",
+    "value": "81.67",
+    "unit": "tokens/s",
+    "boundary": "The archived run used the four-bucket C++ HIP `serve-bundle` (`s1`, `s256`, `s1024`, `s4096`) with 19.035 GiB of shared leading weights, exact per-row QSA, and no MTP/DFlash. The bundle was compiled, verified, and run at FlagMega `471fdba5` on Linux ROCm 7.2.",
+    "flagtree_ref": null,
+    "workload": "Historical build 471fdba5 · decode 128 tokens (16-tok prompt) and 16K/32K TTFT",
+    "note": "The README links the archived benchmark JSON and records its SHA-256 and rendering command.",
+    "baseline": {
+      "name": "AMD HIP EP v0.5.4 (Windows Day-0 blog reference)",
+      "value": "63.8",
+      "speedup": "N/A (different OS/runtime boundary)"
+    }
+  },
+  "commands": {
+    "setup": "CHECKPOINT=\"/path/to/amd/Qwen4-35B-A3B-fp16-ve-fp16-int4-rtn-gs32\"\nCHECKPOINT_REVISION=\"ddd740721c058a6cb261f39b37251c7f224fc874\"\nOUT_ROOT=\"/path/to/artifacts\"",
+    "compile": "python3 examples/04-qwen4-35b-a3b/amd-ryzen-ai-max-395-int4-gs32/compile.py \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --revision \"$CHECKPOINT_REVISION\" \\\n  --tokens 1,256,1024,4096 \\\n  --context-tokens 32768 \\\n  --output \"$OUT_ROOT\"",
+    "export": "python3 -m flagmega artifact export-serve \"$OUT_ROOT/s1\" \\\n  --prefill-artifact \"$OUT_ROOT/s256\" \\\n  --prefill-artifact \"$OUT_ROOT/s1024\" \\\n  --prefill-artifact \"$OUT_ROOT/s4096\" \\\n  --output \"$OUT_ROOT/serve-bundle\"",
+    "run": "python3 -m flagmega serve \"$OUT_ROOT/serve-bundle\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --models-dir \"$OUT_ROOT/serve-models\" \\\n  --name qwen4-amd-395"
+  },
+  "figures": [
+    "figures/comparison.svg"
+  ],
+  "published_artifact": null,
+  "flagrelease": {
+    "release_id": "qwen4-35b-a3b-amd-gfx1151-int4-gs32",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

@@ -469,4 +469,3 @@ def test_spacemit_k3_export_serve_and_publish_dry_run(tmp_path, monkeypatch):
     assert pub.variant_id == "spacemit-k3-q4-k-m"
     assert pub.branch == "spacemit-k3-q4-k-m"
     assert pub.target == "spacemit-k3"
-

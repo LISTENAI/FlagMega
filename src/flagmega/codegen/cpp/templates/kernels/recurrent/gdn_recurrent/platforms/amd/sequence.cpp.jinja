@@ -1,0 +1,37 @@
+// flagmega-kernel: gdn_recurrent/sequence platform=amd
+#include <ftt/kernels/gdn_broadcast.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "gdn_recurrent" and call.variant == "sequence" %}
+// Prefill GDN: one CTA walks value head blockIdx through {{ call.tokens }} tokens, normalizes and gates it.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    __shared__ ftt::gdn_broadcast::Shared ftt_shared;
+    const long long value_head = (long long)ftt::arch::block_id();
+    const long long key_head = value_head {{ "%" if call.tiled_value_heads else "/" }} {{ call.key_heads if call.tiled_value_heads else call.repeats }}LL;
+    const float *const ftt_qkv = {{ call.qkv | cppexpr }};
+    auto *const ftt_z = {{ call.z | cppexpr }} + value_head * {{ call.value_dim }}LL;
+    auto *const ftt_b_gate = {{ call.b_weight | cppexpr }} + value_head;
+    auto *const ftt_a_gate = {{ call.a_weight | cppexpr }} + value_head;
+    auto *const ftt_a_log = {{ call.a_log | cppexpr }};
+    auto *const ftt_dt_bias = {{ call.dt_bias | cppexpr }};
+    auto *const ftt_norm_weight = {{ call.norm_weight | cppexpr }};
+    float *const ftt_result = {{ call.result | cppexpr }} + value_head * {{ call.value_dim }}LL;
+    const float ftt_a_scale = expf(ftt::to_float(ftt_a_log[value_head])), ftt_bias = ftt::to_float(ftt_dt_bias[value_head]);
+    ftt::gdn_broadcast::head({{ call.tokens }}, ftt_qkv + key_head * {{ call.key_dim }}LL,
+        ftt_qkv + {{ call.key_heads * call.key_dim }}LL + key_head * {{ call.key_dim }}LL,
+        ftt_qkv + {{ 2 * call.key_heads * call.key_dim }}LL + value_head * {{ call.value_dim }}LL, {{ call.qkv_stride }}LL,
+        {{ call.state | cppexpr }} + value_head * {{ call.value_dim * call.key_dim }}LL,
+        {{ call.qk_norm_epsilon | cppfloat }}, {{ call.query_scale | cppfloat }}, {{ call.epsilon | cppfloat }}, ftt_shared,
+        [&](int token, float *beta, float *decay) {
+            *beta = ftt::sigmoid(ftt::to_float(ftt::to_bfloat16(ftt::to_float(ftt_b_gate[token * {{ call.b_stride }}LL]))));
+            const float input = ftt::to_float(ftt::to_bfloat16(ftt::to_float(ftt_a_gate[token * {{ call.a_stride }}LL]))) + ftt_bias;
+            *decay = expf(-ftt_a_scale * (input > 20.0f ? input : log1pf(expf(input))));
+        },
+        [&](int token, int column, float core, float inverse) {
+            const float gate = ftt::to_float(ftt_z[token * {{ call.z_stride }}LL + column]);
+            ftt_result[token * {{ call.result_stride }}LL + column] = core * inverse * ftt::to_float(ftt_norm_weight[column])
+                * {{ 'ftt::sigmoid(gate)' if call.output_gate == 'sigmoid' else '(gate / (1.0f + ftt::exp(-gate)))' }};
+        });
+}
+{% endif %}
+{% endfor %}

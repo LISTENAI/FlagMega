@@ -110,9 +110,9 @@
 {% macro device_signature(call) -%}
 {% if call.arguments %}
 {%- for name in call.arguments %}{{ parameter(name) }}{{ ", " if not loop.last }}{% endfor %}
-{%- else %}{% if not (platform | default("") == "nvidia" and (barrier_abi | default(distributed_entry))) and not (program_trace | default(false)) %}void{% endif %}{% endif %}
-{% if platform | default("") == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if call.arguments }}unsigned int *ftt_grid_barrier{% endif %}
-{% if program_trace | default(false) %}{{ ", " if call.arguments or (platform == "nvidia" and (barrier_abi | default(distributed_entry))) }}FlagmegaProgramTrace ftt_program_trace{% endif %}
+{%- else %}{% if not (platform | default("") in ("nvidia", "amd") and (barrier_abi | default(distributed_entry))) and not (program_trace | default(false)) %}void{% endif %}{% endif %}
+{% if platform | default("") in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}{{ ", " if call.arguments }}unsigned int *ftt_grid_barrier{% endif %}
+{% if program_trace | default(false) %}{{ ", " if call.arguments or (platform in ("nvidia", "amd") and (barrier_abi | default(distributed_entry))) }}FlagmegaProgramTrace ftt_program_trace{% endif %}
 {%- endmacro %}
 
 {# Grid-wide rendezvous.
@@ -142,13 +142,13 @@
    has explicit buffer ABI storage, which is what makes the split legal. #}
 {% macro phase_schedule(call, phases) -%}
 static FTT_DEVICE void {{ call.symbol }}({{ device_signature(call) }}) {
-{% if distributed_entry and platform | default("") != "nvidia" %}
+{% if distributed_entry and platform | default("") not in ("nvidia", "amd") %}
     unsigned int *const ftt_grid_barrier = _ftt_grid_barrier_counters;
 {% endif %}
 {{ mesh_coordinates() }}
 {{ barrier_group_slots() }}
 {% for phase in phases %}
-    {{ call.symbol }}__{{ phase }}({{ call.arguments | join(", ") }}{% if platform | default("") == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if call.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}, ftt_program_trace{% endif %});
+    {{ call.symbol }}__{{ phase }}({{ call.arguments | join(", ") }}{% if platform | default("") in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}{{ ", " if call.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}, ftt_program_trace{% endif %});
 {% if not loop.last %}
 {{ stage_barrier() }}
 {% endif %}

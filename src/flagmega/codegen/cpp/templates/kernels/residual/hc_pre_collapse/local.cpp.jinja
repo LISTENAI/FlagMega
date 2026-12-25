@@ -1,0 +1,41 @@
+// flagmega-kernel: hc_pre_collapse/local platform=generic
+{% if platform | default("") == "amd" %}
+#include <ftt/kernels/q4_0x8.h>
+{% endif %}
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "hc_pre_collapse" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_norm = {{ call.norm | cppexpr }};
+    auto *const ftt_up = {{ call.up | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.dynamic_grid %}
+    // Dynamic task: one CTA per (token, {{ call.tile }} columns).
+    const ftt::dim_t token = ftt::arch::block_id() / {{ call.tiles_per_token }}LL;
+    const ftt::dim_t ftt_first = ftt::arch::block_id() % {{ call.tiles_per_token }}LL * {{ call.tile }}LL;
+    if (token < {{ call.tokens }}LL) {
+        for (ftt::dim_t column = ftt_first + ftt_thread; column < {{ call.width }}LL && column < ftt_first + {{ call.tile }}LL; column += {{ block_threads }}LL) {
+{% else %}
+    for (ftt::dim_t token = 0; token < {{ call.tokens }}LL; ++token) {
+        // Each CTA owns whole 32-element tiles, one per warp.
+        for (ftt::dim_t column = shard_index * {{ warp_size }}LL + ftt_thread % {{ warp_size }}LL + ftt_thread / {{ warp_size }}LL * {{ warp_size * grid_total_blocks }}LL;
+             column < {{ call.width }}LL; column += {{ block_threads * grid_total_blocks }}LL) {
+{% endif %}
+            float accumulator = 0.0f;
+            FTT_UNROLL
+            for (int stream = 0; stream < {{ call.hc_count }}; ++stream) {
+                const ftt::dim_t offset = token * {{ call.packed }}LL + stream * {{ call.width }}LL + column;
+                accumulator += ftt::to_float(ftt_norm[offset]) * ftt::sigmoid(ftt::to_float(ftt_up[offset]));
+            }
+            ftt_result[token * {{ call.width }}LL + column] = ftt::store_as(ftt_result, accumulator * {{ call.stream_scale | cppfloat }});
+{% if call.cpp_q8_target is defined %}
+            ftt::q4_0x8::publish_group<{{ call.width }}>(accumulator * {{ call.stream_scale | cppfloat }},
+                reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ call.cpp_q8_target }}LL + token * {{ call.width * 5 // 4 }}LL, column / 32);
+{% endif %}
+        }
+    }
+}
+{% endif %}
+{% endfor %}

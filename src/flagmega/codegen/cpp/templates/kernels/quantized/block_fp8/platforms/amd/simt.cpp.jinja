@@ -1,0 +1,531 @@
+// flagmega-kernel: block_fp8/simt platform=amd
+#include <ftt/quantized_ops.h>
+#include <ftt/kernels/q4_0x8.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "block_fp8" and call.variant == "simt" and call.cpp_gate is defined %}
+{% set gate = call.cpp_gate %}
+{% set row_warps = call.k // 2048 %}
+{% set slots = warps // row_warps %}
+{% set share = gate.up_rank // grid_total_blocks %}
+{% set local_rows = share + 1 %}
+{% set tokens = call.local_m | default(1) | int %}
+// {{ call.call }} with {{ gate.call }} applied to each row as it is produced, for {{ tokens }} token(s).
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_source = {{ call.value | cppexpr }};
+    auto *const ftt_weight = reinterpret_cast<const unsigned char *>({{ call.weight | cppexpr }});
+    auto *const ftt_result = {{ gate.result | cppexpr }};
+    auto *const ftt_inject = {{ gate.inject | cppexpr }};
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    float (*const ftt_partial)[{{ local_rows }}][{{ row_warps }}] = reinterpret_cast<float (*)[{{ local_rows }}][{{ row_warps }}]>(_ftt_lds_arena);
+    const int ftt_lane = (int)ftt_thread & 31, ftt_warp = (int)ftt_thread >> 5;
+    const int ftt_part = ftt_warp % {{ row_warps }}, ftt_pair = ftt_part * 32 + ftt_lane;
+    // Every CTA owns {{ share }} features; the first ones add an injection row.
+    const int ftt_count = {{ share }} + (shard_index < {{ gate.rank - gate.up_rank }}LL);
+    auto global_row = [&](int row) -> ftt::dim_t {
+        return row < {{ share }} ? shard_index * {{ share }}LL + row : {{ gate.up_rank }}LL + shard_index;
+    };
+    ftt::q4_0x8::Payload ftt_rows[{{ share // slots }}];
+    FTT_UNROLL
+    for (int step = 0; step < {{ share // slots }}; ++step)
+        ftt_rows[step] = ftt::q4_0x8::load_payload(ftt_weight + global_row(step * {{ slots }} + ftt_warp / {{ row_warps }}) * {{ call.k // 256 * 144 }}LL, ftt_pair);
+    ftt::arch::cta_sync();
+    // The weight rows stay in registers for every token; all tokens reduce before one barrier.
+    for (int ftt_token = 0; ftt_token < {{ tokens }}; ++ftt_token) {
+        const int *const ftt_words = reinterpret_cast<const int *>(reinterpret_cast<const unsigned char *>(ftt_grid_barrier)
+            + {{ call.cpp_q8_source }}LL + (long long)ftt_token * {{ call.k * 5 // 4 }}LL);
+        const float *const ftt_scales = reinterpret_cast<const float *>(ftt_words + {{ call.k // 4 }});
+        const float *const ftt_sums = ftt_scales + {{ call.k // 32 }};
+        const ftt::q4_0x8::Activation ftt_activation = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_sums, ftt_pair);
+        for (int row = ftt_warp / {{ row_warps }}, step = 0; row < ftt_count; row += {{ slots }}, ++step) {
+            const ftt::q4_0x8::Payload payload = row < {{ share }} ? ftt_rows[step]
+                : ftt::q4_0x8::load_payload(ftt_weight + global_row(row) * {{ call.k // 256 * 144 }}LL, ftt_pair);
+            const float value = ftt::arch::warp_reduce_sum(ftt::q4_0x8::dot(payload, ftt_activation));
+            if (ftt_lane == 0) ftt_partial[ftt_token][row][ftt_part] = value;
+        }
+    }
+    ftt::arch::cta_sync();
+    for (int ftt_task = (int)ftt_thread; ftt_task < {{ tokens }} * ftt_count; ftt_task += (int)ftt_threads) {
+        const int ftt_token = ftt_task / ftt_count, ftt_row = ftt_task % ftt_count;
+        float value = 0.0f;
+        FTT_UNROLL
+        for (int part = 0; part < {{ row_warps }}; ++part) value += ftt_partial[ftt_token][ftt_row][part];
+        if (ftt_row < {{ share }}) {
+            const float scaled = value * {{ gate.down_scale | cppfloat }};
+            ftt_result[(long long)ftt_token * {{ gate.up_rank }}LL + global_row(ftt_row)] = ftt::store_as(ftt_result, scaled * ftt::sigmoid(scaled));
+        } else {
+            ftt_inject[(long long)ftt_token * {{ gate.rank - gate.up_rank }}LL + shard_index] = ftt::store_as(ftt_inject,
+                ftt::sigmoid(value * {{ gate.inject_in_scale | cppfloat }}) * {{ gate.inject_out_scale | cppfloat }});
+        }
+    }
+}
+{% elif call.family == "block_fp8" and call.variant == "simt" and call.cpp_collapse is defined %}
+{% set collapse = call.cpp_collapse %}
+{% set columns = collapse.width // grid_total_blocks %}
+{% set pairs = call.k // 64 %}
+{% set lane_rows = 32 // pairs %}
+{% set steps = collapse.hc_count * columns // (warps * lane_rows) %}
+{% set tokens = call.local_m | default(1) | int %}
+// {{ call.call }} with {{ collapse.call }}: each CTA owns one {{ columns }}-column tile of every stream, for {{ tokens }} token(s).
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_source = {{ call.value | cppexpr }};
+    auto *const ftt_weight = reinterpret_cast<const unsigned char *>({{ call.weight | cppexpr }});
+    auto *const ftt_norm = {{ collapse.norm | cppexpr }};
+    auto *const ftt_result = {{ collapse.result | cppexpr }};
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    const int ftt_lane = (int)ftt_thread & 31, ftt_warp = (int)ftt_thread >> 5;
+    const ftt::dim_t ftt_first = shard_index * {{ columns }}LL;
+    const int ftt_slot = ftt_warp * {{ lane_rows }} + ftt_lane / {{ pairs }}, ftt_pair = ftt_lane % {{ pairs }};
+    ftt::q4_0x8::Payload ftt_rows[{{ steps }}];
+    FTT_UNROLL
+    for (int step = 0; step < {{ steps }}; ++step) {
+        const int task = step * {{ warps * lane_rows }} + ftt_slot;
+        ftt_rows[step] = ftt::q4_0x8::load_payload(ftt_weight
+            + (task / {{ columns }} * {{ collapse.width }}LL + ftt_first + task % {{ columns }}) * {{ call.k // 256 * 144 }}LL, ftt_pair);
+    }
+{% if tokens > 1 %}
+    // Quantize all tokens' down-activations into LDS together while the weight rows arrive, then collapse all tokens in parallel.
+    constexpr int ftt_q8_stride = {{ call.k * 5 // 4 }};
+    constexpr int ftt_up_stride = {{ collapse.hc_count * columns }};
+    float *const ftt_up = reinterpret_cast<float *>(_ftt_lds_arena + {{ tokens * call.k * 5 // 4 }});
+    ftt::arch::cta_sync();
+    for (int ftt_task = ftt_warp; ftt_task < {{ tokens * call.k // 32 }}; ftt_task += {{ warps }}) {
+        const int ftt_token = ftt_task / {{ call.k // 32 }}, ftt_group = ftt_task % {{ call.k // 32 }};
+        int *const ftt_words = reinterpret_cast<int *>(_ftt_lds_arena + ftt_token * ftt_q8_stride);
+        float *const ftt_scales = reinterpret_cast<float *>(ftt_words + {{ call.k // 4 }});
+        ftt::q4_0x8::quantize_group(ftt::to_float(ftt_source[(long long)ftt_token * {{ call.k }}LL + ftt_group * 32 + ftt_lane]),
+                                    ftt_words + ftt_group * 8, ftt_scales + ftt_group, ftt_scales + {{ call.k // 32 }} + ftt_group);
+    }
+    ftt::arch::cta_sync();
+    for (int ftt_token = 0; ftt_token < {{ tokens }}; ++ftt_token) {
+        const int *const ftt_words = reinterpret_cast<const int *>(_ftt_lds_arena + ftt_token * ftt_q8_stride);
+        const float *const ftt_scales = reinterpret_cast<const float *>(ftt_words + {{ call.k // 4 }});
+        const ftt::q4_0x8::Activation ftt_activation = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_scales + {{ call.k // 32 }}, ftt_pair);
+        FTT_UNROLL
+        for (int step = 0; step < {{ steps }}; ++step) {
+            const float value = ftt::arch::lane_group_reduce_sum<{{ pairs }}>(ftt::q4_0x8::dot(ftt_rows[step], ftt_activation));
+            if (ftt_pair == 0) ftt_up[ftt_token * ftt_up_stride + step * {{ warps * lane_rows }} + ftt_slot] = value;
+        }
+    }
+    ftt::arch::cta_sync();
+    for (int ftt_token = ftt_warp; ftt_token < {{ tokens }}; ftt_token += {{ warps }}) {
+        float accumulator = 0.0f;
+        FTT_UNROLL
+        for (int stream = 0; stream < {{ collapse.hc_count }}; ++stream)
+            accumulator += ftt::to_float(ftt_norm[(long long)ftt_token * {{ collapse.hc_count * collapse.width }}LL
+                + stream * {{ collapse.width }}LL + ftt_first + ftt_lane])
+                * ftt::sigmoid(ftt_up[ftt_token * ftt_up_stride + stream * {{ columns }} + ftt_lane]);
+        accumulator *= {{ collapse.stream_scale | cppfloat }};
+        ftt_result[(long long)ftt_token * {{ collapse.width }}LL + ftt_first + ftt_lane] = ftt::store_as(ftt_result, accumulator);
+{% if collapse.cpp_q8_target is defined %}
+        ftt::q4_0x8::publish_group<{{ collapse.width }}>(accumulator,
+            reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ collapse.cpp_q8_target }}LL
+            + (long long)ftt_token * {{ collapse.width * 5 // 4 }}LL, ftt_first / 32);
+{% endif %}
+    }
+{% else %}
+    int *const ftt_words = reinterpret_cast<int *>(_ftt_lds_arena);
+    float *const ftt_scales = reinterpret_cast<float *>(ftt_words + {{ call.k // 4 }});
+    float *const ftt_sums = ftt_scales + {{ call.k // 32 }};
+    float *const ftt_up = ftt_sums + {{ call.k // 32 }};
+    float ftt_normalized[{{ collapse.hc_count }}];
+    FTT_UNROLL
+    for (int stream = 0; stream < {{ collapse.hc_count }}; ++stream)
+        ftt_normalized[stream] = ftt_warp == 0 ? ftt::to_float(ftt_norm[stream * {{ collapse.width }}LL + ftt_first + ftt_lane]) : 0.0f;
+    ftt::arch::cta_sync();
+    ftt::q4_0x8::quantize<{{ call.k }}>(ftt_source, ftt_words, ftt_scales, ftt_sums, {{ warps }});
+    ftt::arch::cta_sync();
+    const ftt::q4_0x8::Activation ftt_activation = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_sums, ftt_pair);
+    FTT_UNROLL
+    for (int step = 0; step < {{ steps }}; ++step) {
+        const float value = ftt::arch::lane_group_reduce_sum<{{ pairs }}>(ftt::q4_0x8::dot(ftt_rows[step], ftt_activation));
+        if (ftt_pair == 0) ftt_up[step * {{ warps * lane_rows }} + ftt_slot] = value;
+    }
+    ftt::arch::cta_sync();
+    if (ftt_warp == 0) {
+        float accumulator = 0.0f;
+        FTT_UNROLL
+        for (int stream = 0; stream < {{ collapse.hc_count }}; ++stream)
+            accumulator += ftt_normalized[stream] * ftt::sigmoid(ftt_up[stream * {{ columns }} + ftt_lane]);
+        accumulator *= {{ collapse.stream_scale | cppfloat }};
+        ftt_result[ftt_first + ftt_lane] = ftt::store_as(ftt_result, accumulator);
+{% if collapse.cpp_q8_target is defined %}
+        ftt::q4_0x8::publish_group<{{ collapse.width }}>(accumulator,
+            reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ collapse.cpp_q8_target }}LL, ftt_first / 32);
+{% endif %}
+    }
+{% endif %}
+}
+{% elif call.family == "block_fp8" and call.variant == "simt" and call.local_m | default(1) | int > 1 %}
+{% set tokens = call.local_m | int %}
+{% set pairs = call.k // 64 %}
+{% set row_warps = [1, pairs // 32] | max %}
+{% set warp_rows = [1, 32 // pairs] | max %}
+{% set slots = warps // row_warps * warp_rows %}
+{# FP32 activations are large: when the rows leave warps idle, each warp group takes some of the tokens. #}
+{% set token_groups = [slots, tokens] | min if call.activation_quantization == "none" and row_warps == 1 and warp_rows == 1 and call.local_n_capacity < slots else 1 %}
+{% set token_groups = token_groups if tokens % token_groups == 0 and slots % token_groups == 0 else 1 %}
+{% set group_slots = slots // token_groups %}
+{% set warp_tokens = tokens // token_groups %}
+{% set shared_tree = warp_rows == 1 and warp_tokens in (2, 4, 8) %}
+{% set n_offsets = (call.local_names | default({})).get('local_n_offsets', 'local_n_offsets') %}
+{% set row_name = (call.local_names | default({})).get('linear_row', 'linear_row') %}
+{% set stream_q8 = tokens >= 4 and (shared_tree or warp_rows > 1) and call.activation_quantization != "none" and (call.cpp_q8_source is defined or call.cpp_q8_private is defined) %}
+{% set row_batch = 2 if stream_q8 and shared_tree and call.local_n_capacity >= group_slots * 2 else 1 %}
+// {{ tokens }} activation rows: each weight row is read once and multiplied by every activation.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_weight = reinterpret_cast<const unsigned char *>({{ call.weight | cppexpr }});
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.cpp_q8_source is not defined %}
+    // One pointer per activation row, declared before the shared body, which receives pointers only.
+{% for token in range(tokens) %}
+    auto *const ftt_source_{{ token }} = {{ call.value_row | replace(row_name, "(" ~ token ~ ")") | cppexpr }};
+{% endfor %}
+{% endif %}
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% if call.cpp_q8_source is not defined %}
+    decltype(ftt_source_0) ftt_sources[{{ tokens }}] = { {% for token in range(tokens) %}ftt_source_{{ token }}{{ ", " if not loop.last }}{% endfor %} };
+{% endif %}
+    const int ftt_lane = (int)ftt_thread & 31;
+    const int ftt_warp = (int)ftt_thread >> 5;
+{% if row_warps > 1 %}
+    const int ftt_slot = ftt_warp / {{ row_warps }};
+    const int ftt_pair = (ftt_warp % {{ row_warps }}) * 32 + ftt_lane;
+{% elif warp_rows > 1 %}
+    const int ftt_slot = ftt_warp * {{ warp_rows }} + ftt_lane / {{ pairs }};
+    const int ftt_pair = ftt_lane % {{ pairs }};
+{% else %}
+    const int ftt_slot = ftt_warp{{ " %% %d" % group_slots if token_groups > 1 }};
+    const int ftt_pair = ftt_lane;
+{% endif %}
+{% if stream_q8 %}
+{% if call.cpp_q8_source is defined %}
+    const unsigned char *const ftt_q8_base = reinterpret_cast<const unsigned char *>(ftt_grid_barrier) + {{ call.cpp_q8_source }}LL;
+{% else %}
+    // The CTAs quantize the rows together, then stream one token's activation at a time without spilling VGPRs.
+    unsigned char *const ftt_q8_base = reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ call.cpp_q8_private }}LL;
+    for (int task = (int)block_index * {{ warps }} + ftt_warp; task < {{ tokens * call.k // 32 }}; task += {{ grid_total_blocks * warps }}) {
+        const int ftt_token = task / {{ call.k // 32 }}, group = task % {{ call.k // 32 }};
+        ftt::q4_0x8::publish_group<{{ call.k }}>(ftt::to_float(ftt_sources[ftt_token][group * 32 + ftt_lane]),
+                                                 ftt_q8_base + ftt_token * {{ call.k * 5 // 4 }}LL, group);
+    }
+    ftt::arch::grid_barrier(ftt_grid_barrier, {{ grid_total_blocks }});
+{% endif %}
+{% elif call.cpp_q8_source is defined %}
+    // Every row was quantized once by its producer; row t follows row t - 1.
+    ftt::q4_0x8::Activation ftt_activation[{{ tokens }}];
+    FTT_UNROLL
+    for (int ftt_token = 0; ftt_token < {{ tokens }}; ++ftt_token) {
+        const unsigned char *const ftt_row = reinterpret_cast<const unsigned char *>(ftt_grid_barrier)
+            + {{ call.cpp_q8_source }}LL + ftt_token * {{ call.k * 5 // 4 }}LL;
+        const int *const ftt_words = reinterpret_cast<const int *>(ftt_row);
+        const float *const ftt_scales = reinterpret_cast<const float *>(ftt_words + {{ call.k // 4 }});
+        ftt_activation[ftt_token] = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_scales + {{ call.k // 32 }}, ftt_pair);
+    }
+{% elif call.activation_quantization == "none" %}
+{% if token_groups > 1 %}
+    const int ftt_first_token = ftt_warp / {{ group_slots }} * {{ warp_tokens }};
+    if (ftt_first_token >= {{ tokens }}) return;
+{% endif %}
+    ftt::q4_0x8::FloatActivation ftt_activation[{{ warp_tokens }}];
+    FTT_UNROLL
+    for (int ftt_token = 0; ftt_token < {{ warp_tokens }}; ++ftt_token) {
+        ftt_activation[ftt_token] = ftt::q4_0x8::load_activation(ftt_sources[{{ "ftt_first_token + " if token_groups > 1 }}ftt_token], ftt_pair);
+    }
+{% elif call.cpp_q8_private is defined %}
+    // The CTAs quantize the rows together, then every lane reads its slice of each row.
+    unsigned char *const ftt_region = reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ call.cpp_q8_private }}LL;
+    for (int task = (int)block_index * {{ warps }} + ftt_warp; task < {{ tokens * call.k // 32 }}; task += {{ grid_total_blocks * warps }}) {
+        const int ftt_token = task / {{ call.k // 32 }}, group = task % {{ call.k // 32 }};
+        ftt::q4_0x8::publish_group<{{ call.k }}>(ftt::to_float(ftt_sources[ftt_token][group * 32 + ftt_lane]),
+                                                 ftt_region + ftt_token * {{ call.k * 5 // 4 }}LL, group);
+    }
+    ftt::arch::grid_barrier(ftt_grid_barrier, {{ grid_total_blocks }});
+    ftt::q4_0x8::Activation ftt_activation[{{ tokens }}];
+    FTT_UNROLL
+    for (int ftt_token = 0; ftt_token < {{ tokens }}; ++ftt_token) {
+        const int *const ftt_words = reinterpret_cast<const int *>(ftt_region + ftt_token * {{ call.k * 5 // 4 }}LL);
+        const float *const ftt_scales = reinterpret_cast<const float *>(ftt_words + {{ call.k // 4 }});
+        ftt_activation[ftt_token] = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_scales + {{ call.k // 32 }}, ftt_pair);
+    }
+{% else %}
+    // The LDS arena holds one quantized row at a time; each lane keeps its slice of every row.
+    int *const ftt_words = reinterpret_cast<int *>(_ftt_lds_arena);
+    float *const ftt_scales = reinterpret_cast<float *>(ftt_words + {{ call.k // 4 }});
+    float *const ftt_sums = ftt_scales + {{ call.k // 32 }};
+    ftt::q4_0x8::Activation ftt_activation[{{ tokens }}];
+    FTT_UNROLL
+    for (int ftt_token = 0; ftt_token < {{ tokens }}; ++ftt_token) {
+        ftt::arch::cta_sync();
+        ftt::q4_0x8::quantize<{{ call.k }}>(ftt_sources[ftt_token], ftt_words, ftt_scales, ftt_sums, {{ warps }});
+        ftt::arch::cta_sync();
+        ftt_activation[ftt_token] = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_sums, ftt_pair);
+    }
+{% endif %}
+{% if row_warps > 1 %}
+    __shared__ float ftt_partial[{{ tokens }}][{{ (call.local_n_capacity + slots - 1) // slots * warps }}];
+{% endif %}
+    auto row_address = [&](ftt::dim_t {{ n_offsets }}) { return ftt_weight + ({{ call.weight_row_offset | cppexpr }}); };
+{% if stream_q8 and shared_tree %}
+    // Stream one quantized token at a time across {{ row_batch }} weight row(s) in flight to stay under the VGPR cap.
+    const ftt::dim_t {{ row_name }} = ftt::q4_0x8::reduced_index<{{ warp_tokens }}>(ftt_lane);
+    for (ftt::dim_t ftt_start = ftt_slot; ftt_start < {{ call.local_n_capacity }}LL; ftt_start += {{ group_slots * row_batch }}) {
+        ftt::q4_0x8::Payload ftt_rows[{{ row_batch }}];
+        bool ftt_any[{{ row_batch }}];
+        FTT_UNROLL
+        for (int ftt_b = 0; ftt_b < {{ row_batch }}; ++ftt_b) {
+            const ftt::dim_t {{ n_offsets }} = ftt_start + ftt_b * {{ group_slots }};
+            bool ftt_active = false;
+            if ({{ n_offsets }} < {{ call.local_n_capacity }}LL) {
+                FTT_UNROLL
+                for (int ftt_t = 0; ftt_t < {{ warp_tokens }}; ++ftt_t) {
+                    const ftt::dim_t {{ row_name }} = ftt_t;
+                    ftt_active = ftt_active || ({{ call.n_mask | cppexpr }});
+                }
+            }
+            ftt_any[ftt_b] = ftt_active;
+            if (ftt_active)
+                ftt_rows[ftt_b] = ftt::q4_0x8::load_payload(row_address({{ n_offsets }}), ftt_pair);
+        }
+        float ftt_values[{{ row_batch }}][{{ warp_tokens }}];
+        #pragma unroll 1
+        for (int ftt_token = 0; ftt_token < {{ warp_tokens }}; ++ftt_token) {
+            const unsigned char *const ftt_row = ftt_q8_base + ftt_token * {{ call.k * 5 // 4 }}LL;
+            const int *const ftt_words = reinterpret_cast<const int *>(ftt_row);
+            const float *const ftt_scales = reinterpret_cast<const float *>(ftt_words + {{ call.k // 4 }});
+            const ftt::q4_0x8::Activation ftt_act = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_scales + {{ call.k // 32 }}, ftt_pair);
+            FTT_UNROLL
+            for (int ftt_b = 0; ftt_b < {{ row_batch }}; ++ftt_b)
+                if (ftt_any[ftt_b])
+                    ftt_values[ftt_b][ftt_token] = ftt::q4_0x8::dot(ftt_rows[ftt_b], ftt_act);
+        }
+        FTT_UNROLL
+        for (int ftt_b = 0; ftt_b < {{ row_batch }}; ++ftt_b) {
+            const ftt::dim_t {{ n_offsets }} = ftt_start + ftt_b * {{ group_slots }};
+            if (ftt_any[ftt_b]) {
+                const float ftt_value = ftt::q4_0x8::warp_reduce_sums(ftt_values[ftt_b]);
+                if (ftt_lane % {{ 32 // warp_tokens }} == 0 && ({{ call.n_mask | cppexpr }}))
+{% if row_warps > 1 %}
+                    ftt_partial[{{ row_name }}][({{ n_offsets }} / {{ slots }}) * {{ warps }} + ftt_warp] = ftt_value;
+{% else %}
+                    ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+{% endif %}
+            }
+        }
+    }
+{% elif stream_q8 %}
+    // Stream one quantized token at a time for sub-warp K (warp_rows > 1) without holding Activation[tokens] in VGPRs.
+    for (ftt::dim_t ftt_start = ftt_slot; ftt_start < {{ call.local_n_capacity }}LL; ftt_start += {{ group_slots }}) {
+        const ftt::dim_t {{ n_offsets }} = ftt_start;
+        bool ftt_any = false;
+        FTT_UNROLL
+        for (int ftt_token = 0; ftt_token < {{ tokens }}; ++ftt_token) {
+            const ftt::dim_t {{ row_name }} = ftt_token;
+            ftt_any = ftt_any || ({{ call.n_mask | cppexpr }});
+        }
+        if (!ftt_any) continue;
+        const ftt::q4_0x8::Payload ftt_row = ftt::q4_0x8::load_payload(row_address({{ n_offsets }}), ftt_pair);
+        #pragma unroll 1
+        for (int ftt_token = 0; ftt_token < {{ tokens }}; ++ftt_token) {
+            const ftt::dim_t {{ row_name }} = ftt_token;
+            const unsigned char *const ftt_q8_row = ftt_q8_base + ftt_token * {{ call.k * 5 // 4 }}LL;
+            const int *const ftt_words = reinterpret_cast<const int *>(ftt_q8_row);
+            const float *const ftt_scales = reinterpret_cast<const float *>(ftt_words + {{ call.k // 4 }});
+            const ftt::q4_0x8::Activation ftt_act = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_scales + {{ call.k // 32 }}, ftt_pair);
+            float ftt_value = ftt::arch::lane_group_reduce_sum<{{ pairs }}>(ftt::q4_0x8::dot(ftt_row, ftt_act));
+{% if call.cpp_shared_gate_mul is defined %}
+            ftt_value *= reinterpret_cast<const float *>(reinterpret_cast<const unsigned char *>(ftt_grid_barrier) + {{ call.cpp_shared_gate_mul.offset }}LL)[(long long)ftt_token * {{ call.cpp_shared_gate_mul.stride }}LL];
+{% endif %}
+            if (ftt_pair == 0 && ({{ call.n_mask | cppexpr }}))
+                ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+        }
+    }
+{% elif shared_tree %}
+{% set small_steps = (call.local_n_capacity + group_slots - 1) // group_slots %}
+{% set small_batch = [small_steps, 4] | min if call.activation_quantization != "none" and warp_tokens <= 2 else 1 %}
+    // The tokens' sums share one reduction tree, which leaves each token's sum on lanes of its own.
+    const ftt::dim_t {{ row_name }} = {{ "ftt_first_token + " if token_groups > 1 }}ftt::q4_0x8::reduced_index<{{ warp_tokens }}>(ftt_lane);
+    for (ftt::dim_t ftt_start = ftt_slot; ftt_start < {{ call.local_n_capacity }}LL; ftt_start += {{ group_slots * small_batch }}) {
+        ftt::q4_0x8::Payload ftt_rows[{{ small_batch }}];
+        bool ftt_any[{{ small_batch }}];
+        FTT_UNROLL
+        for (int ftt_b = 0; ftt_b < {{ small_batch }}; ++ftt_b) {
+            const ftt::dim_t {{ n_offsets }} = ftt_start + ftt_b * {{ group_slots }};
+            bool ftt_active = false;
+            if ({{ n_offsets }} < {{ call.local_n_capacity }}LL) {
+                FTT_UNROLL
+                for (int ftt_t = 0; ftt_t < {{ warp_tokens }}; ++ftt_t) {
+                    const ftt::dim_t {{ row_name }} = {{ "ftt_first_token + " if token_groups > 1 }}ftt_t;
+                    ftt_active = ftt_active || ({{ call.n_mask | cppexpr }});
+                }
+            }
+            ftt_any[ftt_b] = ftt_active;
+            if (ftt_active)
+                ftt_rows[ftt_b] = ftt::q4_0x8::load_payload(row_address({{ n_offsets }}), ftt_pair);
+        }
+        FTT_UNROLL
+        for (int ftt_b = 0; ftt_b < {{ small_batch }}; ++ftt_b) {
+            const ftt::dim_t {{ n_offsets }} = ftt_start + ftt_b * {{ group_slots }};
+            if (!ftt_any[ftt_b]) continue;
+            float ftt_values[{{ warp_tokens }}];
+            FTT_UNROLL
+            for (int ftt_token = 0; ftt_token < {{ warp_tokens }}; ++ftt_token)
+                ftt_values[ftt_token] = ftt::q4_0x8::dot(ftt_rows[ftt_b], ftt_activation[ftt_token]);
+            const float ftt_value = ftt::q4_0x8::warp_reduce_sums(ftt_values);
+            if (ftt_lane % {{ 32 // warp_tokens }} == 0 && ({{ call.n_mask | cppexpr }}))
+{% if row_warps > 1 %}
+                ftt_partial[{{ row_name }}][({{ n_offsets }} / {{ slots }}) * {{ warps }} + ftt_warp] = ftt_value;
+{% else %}
+                ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+{% endif %}
+        }
+    }
+{% else %}
+    for (ftt::dim_t ftt_start = ftt_slot; ftt_start < {{ call.local_n_capacity }}LL; ftt_start += {{ group_slots }}) {
+        const ftt::dim_t {{ n_offsets }} = ftt_start;
+        bool ftt_any = false;
+        FTT_UNROLL
+        for (int ftt_token = 0; ftt_token < {{ tokens }}; ++ftt_token) {
+            const ftt::dim_t {{ row_name }} = ftt_token;
+            ftt_any = ftt_any || ({{ call.n_mask | cppexpr }});
+        }
+        // The row predicate is uniform over the lanes that reduce together.
+        if (!ftt_any) continue;
+        const ftt::q4_0x8::Payload ftt_row = ftt::q4_0x8::load_payload(row_address({{ n_offsets }}), ftt_pair);
+        FTT_UNROLL
+        for (int ftt_token = 0; ftt_token < {{ warp_tokens }}; ++ftt_token) {
+            const ftt::dim_t {{ row_name }} = {{ "ftt_first_token + " if token_groups > 1 }}ftt_token;
+            float ftt_value = ftt::q4_0x8::dot(ftt_row, ftt_activation[ftt_token]);
+{% if warp_rows > 1 %}
+            ftt_value = ftt::arch::lane_group_reduce_sum<{{ pairs }}>(ftt_value);
+{% if call.cpp_shared_gate_mul is defined %}
+            ftt_value *= reinterpret_cast<const float *>(reinterpret_cast<const unsigned char *>(ftt_grid_barrier) + {{ call.cpp_shared_gate_mul.offset }}LL)[(long long)ftt_token * {{ call.cpp_shared_gate_mul.stride }}LL];
+{% endif %}
+            if (ftt_pair == 0 && ({{ call.n_mask | cppexpr }}))
+                ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+{% else %}
+            ftt_value = ftt::arch::warp_reduce_sum(ftt_value);
+            if (ftt_lane == 0 && ({{ call.n_mask | cppexpr }}))
+{% if row_warps > 1 %}
+                ftt_partial[ftt_token][({{ n_offsets }} / {{ slots }}) * {{ warps }} + ftt_warp] = ftt_value;
+{% else %}
+                ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+{% endif %}
+{% endif %}
+        }
+    }
+{% endif %}
+{% if row_warps > 1 %}
+    ftt::arch::cta_sync();
+    for (int ftt_task = (int)ftt_thread; ftt_task < {{ tokens }} * {{ call.local_n_capacity }}; ftt_task += (int)ftt_threads) {
+        const ftt::dim_t {{ row_name }} = ftt_task / {{ call.local_n_capacity }};
+        const ftt::dim_t {{ n_offsets }} = ftt_task % {{ call.local_n_capacity }};
+        if (!({{ call.n_mask | cppexpr }})) continue;
+        const float *ftt_row = &ftt_partial[{{ row_name }}][({{ n_offsets }} / {{ slots }}) * {{ warps }} + ({{ n_offsets }} % {{ slots }}) * {{ row_warps }}];
+        float ftt_value = ftt_row[0];
+        FTT_UNROLL
+        for (int part = 1; part < {{ row_warps }}; ++part)
+            ftt_value += ftt_row[part];
+        ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+    }
+{% endif %}
+}
+{% elif call.family == "block_fp8" and call.variant == "simt" %}
+{% set pairs = call.k // 64 %}
+{% set row_warps = [1, pairs // 32] | max %}
+{% set warp_rows = [1, 32 // pairs] | max %}
+{% set slots = warps // row_warps * warp_rows %}
+{% set n_offsets = (call.local_names | default({})).get('local_n_offsets', 'local_n_offsets') %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_source = {{ call.value | cppexpr }};
+    auto *const ftt_weight = reinterpret_cast<const unsigned char *>({{ call.weight | cppexpr }});
+    auto *const ftt_result = {{ call.result | cppexpr }};
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% if call.activation_quantization == "none" %}
+{% elif call.cpp_q8_source is defined %}
+    // Quantized once by the producer; read-only until the next barrier.
+    const int *const ftt_words = reinterpret_cast<const int *>(reinterpret_cast<const unsigned char *>(ftt_grid_barrier) + {{ call.cpp_q8_source }}LL);
+    const float *const ftt_scales = reinterpret_cast<const float *>(ftt_words + {{ call.k // 4 }});
+    const float *const ftt_sums = ftt_scales + {{ call.k // 32 }};
+{% else %}
+    int *const ftt_words = reinterpret_cast<int *>(_ftt_lds_arena);
+    float *const ftt_scales = reinterpret_cast<float *>(ftt_words + {{ call.k // 4 }});
+    float *const ftt_sums = ftt_scales + {{ call.k // 32 }};
+    ftt::arch::cta_sync();
+    ftt::q4_0x8::quantize<{{ call.k }}>(ftt_source, ftt_words, ftt_scales, ftt_sums, {{ warps }});
+    ftt::arch::cta_sync();
+{% endif %}
+{% if row_warps > 1 %}
+    __shared__ float ftt_partial[{{ (call.local_n_capacity + slots - 1) // slots * warps }}];
+{% endif %}
+    const int ftt_lane = (int)ftt_thread & 31;
+    const int ftt_warp = (int)ftt_thread >> 5;
+{% if row_warps > 1 %}
+    const int ftt_slot = ftt_warp / {{ row_warps }};
+    const int ftt_pair = (ftt_warp % {{ row_warps }}) * 32 + ftt_lane;
+{% elif warp_rows > 1 %}
+    const int ftt_slot = ftt_warp * {{ warp_rows }} + ftt_lane / {{ pairs }};
+    const int ftt_pair = ftt_lane % {{ pairs }};
+{% else %}
+    const int ftt_slot = ftt_warp;
+    const int ftt_pair = ftt_lane;
+{% endif %}
+{% set steps = (call.local_n_capacity + slots - 1) // slots %}
+{% set batch = [steps, 4] | min %}
+{% if call.activation_quantization == "none" %}
+    const ftt::q4_0x8::FloatActivation ftt_activation = ftt::q4_0x8::load_activation(ftt_source, ftt_pair);
+{% else %}
+    const ftt::q4_0x8::Activation ftt_activation = ftt::q4_0x8::load_activation(ftt_words, ftt_scales, ftt_sums, ftt_pair);
+{% endif %}
+    auto row_address = [&](ftt::dim_t {{ n_offsets }}) { return ftt_weight + ({{ call.weight_row_offset | cppexpr }}); };
+    auto row_active = [&](ftt::dim_t {{ n_offsets }}) -> bool { return {{ n_offsets }} < {{ call.local_n_capacity }}LL && ({{ call.n_mask | cppexpr }}); };
+    for (ftt::dim_t ftt_start = ftt_slot; ftt_start < {{ call.local_n_capacity }}LL; ftt_start += {{ slots * batch }}) {
+    ftt::q4_0x8::Payload ftt_rows[{{ batch }}];
+    FTT_UNROLL
+    for (int step = 0; step < {{ batch }}; ++step)
+        if (row_active(ftt_start + step * {{ slots }}))
+            ftt_rows[step] = ftt::q4_0x8::load_payload(row_address(ftt_start + step * {{ slots }}), ftt_pair);
+    FTT_UNROLL
+    for (int step = 0; step < {{ batch }}; ++step) {
+        const ftt::dim_t {{ n_offsets }} = ftt_start + step * {{ slots }};
+        // The row predicate is uniform over the lanes that reduce together.
+        if (!row_active({{ n_offsets }})) continue;
+        float ftt_value = ftt::q4_0x8::dot(ftt_rows[step], ftt_activation);
+{% if warp_rows > 1 %}
+        ftt_value = ftt::arch::lane_group_reduce_sum<{{ pairs }}>(ftt_value);
+        if (ftt_pair == 0)
+            ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+{% else %}
+        ftt_value = ftt::arch::warp_reduce_sum(ftt_value);
+        if (ftt_lane == 0)
+{% if row_warps > 1 %}
+            ftt_partial[({{ n_offsets }} / {{ slots }}) * {{ warps }} + ftt_warp] = ftt_value;
+{% else %}
+            ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+{% endif %}
+{% endif %}
+    }
+    }
+{% if row_warps > 1 %}
+    ftt::arch::cta_sync();
+    for (ftt::dim_t {{ n_offsets }} = ftt_thread; {{ n_offsets }} < {{ call.local_n_capacity }}LL; {{ n_offsets }} += ftt_threads) {
+        if (!({{ call.n_mask | cppexpr }})) continue;
+        const float *ftt_row = ftt_partial + ({{ n_offsets }} / {{ slots }}) * {{ warps }} + ({{ n_offsets }} % {{ slots }}) * {{ row_warps }};
+        float ftt_value = ftt_row[0];
+        FTT_UNROLL
+        for (int part = 1; part < {{ row_warps }}; ++part)
+            ftt_value += ftt_row[part];
+        ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+    }
+{% endif %}
+}
+{% endif %}
+{% endfor %}

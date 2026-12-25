@@ -12,6 +12,9 @@ static FTT_DEVICE void {{ call.symbol }}__partials({{ entry.device_signature(cal
 {% if shared_arena_reuse | default(false) %}
     auto *const ftt_argmax_value = reinterpret_cast<float *>(_ftt_sme_arena);
     auto *const ftt_argmax_index = reinterpret_cast<ftt::dim_t *>(_ftt_sme_arena + {{ block_threads * 2 }});
+{% elif amd_lds_arena is defined %}
+    auto *const ftt_argmax_value = reinterpret_cast<float *>(_ftt_lds_arena);
+    auto *const ftt_argmax_index = reinterpret_cast<ftt::dim_t *>(_ftt_lds_arena + {{ warps * 8 }});
 {% else %}
     __shared__ float ftt_argmax_value[{{ block_threads }}];
     __shared__ ftt::dim_t ftt_argmax_index[{{ block_threads }}];
@@ -32,6 +35,33 @@ static FTT_DEVICE void {{ call.symbol }}__partials({{ entry.device_signature(cal
             ftt::argmax_combine(greedy_best, greedy_index, vocab_value,
                                 {{ call.logical_index | cppexpr }});
         }
+{% if amd_lds_arena is defined %}
+        FTT_UNROLL
+        for (int ftt_off = 16; ftt_off > 0; ftt_off >>= 1) {
+            const float ftt_ov = __shfl_xor(greedy_best, ftt_off, 32);
+            const ftt::dim_t ftt_oi = __shfl_xor(greedy_index, ftt_off, 32);
+            ftt::argmax_combine(greedy_best, greedy_index, ftt_ov, ftt_oi);
+        }
+        ftt::arch::cta_sync();
+        if ((ftt_thread & 31) == 0) {
+            ftt_argmax_value[ftt_thread >> 5] = greedy_best;
+            ftt_argmax_index[ftt_thread >> 5] = greedy_index;
+        }
+        ftt::arch::cta_sync();
+        if (ftt_thread == 0) {
+            for (int ftt_w = 1; ftt_w < {{ warps }}; ++ftt_w) {
+                ftt::argmax_combine(greedy_best, greedy_index,
+                                    ftt_argmax_value[ftt_w],
+                                    ftt_argmax_index[ftt_w]);
+            }
+            const ftt::dim_t partial_offset =
+                batch_local * {{ mesh_size }}LL + shard_index;
+            ftt_partial_max[partial_offset] =
+                ftt::store_as(ftt_partial_max, greedy_best);
+            ftt_partial_index[partial_offset] =
+                ftt::store_index(ftt_partial_index, greedy_index);
+        }
+{% else %}
         ftt_argmax_value[ftt_thread] = greedy_best;
         ftt_argmax_index[ftt_thread] = greedy_index;
         ftt::arch::cta_sync();
@@ -49,6 +79,7 @@ static FTT_DEVICE void {{ call.symbol }}__partials({{ entry.device_signature(cal
                 ftt::store_index(ftt_partial_index, greedy_index);
         }
         ftt::arch::cta_sync();
+{% endif %}
     }
 }
 

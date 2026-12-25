@@ -1,0 +1,28 @@
+// flagmega-kernel: hc_pre_collapse/q4_wmma platform=amd
+#include <ftt/kernels/q4_0x8_wmma.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "hc_pre_collapse" and call.variant == "q4_wmma" %}
+// {{ call.call }}: up projection, sigmoid and collapse of {{ call.tokens }} rows; one CTA per 64x64 result tile.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_streams = {{ call.streams | cppexpr }};
+    auto *const ftt_inverse = {{ call.inverse | cppexpr }};
+    auto *const ftt_affine = {{ call.norm_weight | cppexpr }};
+    auto *const ftt_head = {{ call.head | cppexpr }};
+    auto *const ftt_weight = reinterpret_cast<const unsigned char *>({{ call.up_weight | cppexpr }});
+    auto *const ftt_result = {{ call.result | cppexpr }};
+// ftt-shared-body
+    __shared__ _Float16 ftt_tile_shared[ftt::q4_0x8_wmma::kCollapseSharedHalves];
+    const int ftt_tile = (int)ftt::arch::block_id();
+    ftt::q4_0x8_wmma::up_collapse_tile(ftt_head, {{ call.rank }}, ftt_weight, {{ call.row_bytes }}LL, {{ call.width }},
+                                       {{ call.stream_scale | cppfloat }}, ftt_result, {{ call.tokens }},
+                                       ftt_tile / {{ call.width // 64 }} * 64, ftt_tile % {{ call.width // 64 }} * 64, ftt_tile_shared,
+                                       [&](int row, int stream, int column) {
+        // The normalized stream, recomputed with the operations that made the down projection's input.
+        const int at = stream * {{ call.width }} + column;
+        return (ftt_streams[(long long)row * {{ call.packed }} + at] * ftt_inverse[(long long)row * 4 + stream])
+            * (ftt::to_float(ftt_affine[at]) + {{ call.weight_bias | cppfloat }});
+    });
+}
+{% endif %}
+{% endfor %}

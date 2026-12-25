@@ -289,6 +289,98 @@ def _plan_fixed_tensor(self, request):
     return geometry, kind
 
 
+def _plan_amd_block_fp8_wmma(self, request):
+    from flagmega.ir import DistributedType, TensorType, VectorType, local_tensor_type
+
+    result_type = request.result_type
+    params = request.params
+    result = local_tensor_type(result_type) if isinstance(result_type, DistributedType) else result_type
+    if not isinstance(result, TensorType) or result.rank != 2 or any(not dim.is_fixed for dim in result.shape):
+        return None
+    rows, width = (dim.fixed_value for dim in result.shape)
+    if isinstance(result.dtype, VectorType):
+        width *= prod(result.dtype.lanes)
+    tiles = -(-rows // params["tile_m"]) * -(-width // params["tile_n"])
+    return (tiles, params["compute_num_warps"]), "wmma_tiles"
+
+
+def _plan_amd_routed_wmma(self, request):
+    from flagmega.ir import DistributedType, local_tensor_type
+    from flagmega.ir.ops.nn.moe.group_routes import group_layout
+
+    params = request.params
+    bank = request.input_types[2]
+    bank = local_tensor_type(bank) if isinstance(bank, DistributedType) else bank
+    experts, rows = bank.shape[0].fixed_value, bank.shape[1].fixed_value
+    result_type = request.result_type
+    value = local_tensor_type(result_type) if isinstance(result_type, DistributedType) else result_type
+    tiles = group_layout(value.shape[0].fixed_value, experts, request.semantic_attrs["group_rows"])[3]
+    tasks = tiles * (rows // params["tile_n"] if self.family == "routed_bank_gate_up" else params["column_splits"])
+    return (tasks, params["compute_num_warps"]), "wmma_tiles"
+
+
+def _plan_dsa_prefill_rows(self, request):
+    from flagmega.ir import DistributedType, local_tensor_type
+
+    params = request.params
+    query = request.input_types[0]
+    query = local_tensor_type(query) if isinstance(query, DistributedType) else query
+    state = request.input_types[2]
+    cache = (
+        next(value for _, value in state.fields)
+        if hasattr(state, "fields") and not hasattr(state, "shape")
+        else state
+    )
+    cache = local_tensor_type(cache) if isinstance(cache, DistributedType) else cache
+    tasks = query.shape[0].fixed_value * cache.shape[-2].fixed_value
+    return (-(-tasks // params["rows_per_cta"]), params["compute_num_warps"]), "tensor"
+
+
+def _plan_amd_split_wmma(self, request):
+    from flagmega.ir import DistributedType, local_tensor_type
+
+    params = request.params
+    result_type = request.result_type
+    result = local_tensor_type(result_type) if isinstance(result_type, DistributedType) else result_type
+    rows, width = (dim.fixed_value for dim in result.shape)
+    return (-(-rows // params["tile_m"]) * (width // params["tile_n"]), params["compute_num_warps"]), "wmma_tiles"
+
+
+def _plan_hc_inject_norm_rows(self, request):
+    from flagmega.ir import DistributedType, local_tensor_type
+
+    inverse = request.result_type.fields[-1]
+    inverse = local_tensor_type(inverse) if isinstance(inverse, DistributedType) else inverse
+    return (prod(dim.fixed_value for dim in inverse.shape), request.params["compute_num_warps"]), "rows"
+
+
+def _plan_hyper_inject_routed_rows(self, request):
+    from flagmega.ir import DistributedType, local_tensor_type
+
+    streams = request.input_types[0]
+    streams = local_tensor_type(streams) if isinstance(streams, DistributedType) else streams
+    return (streams.shape[0].fixed_value, request.params["compute_num_warps"]), "rows"
+
+
+def _plan_token_rows(self, request):
+    from flagmega.ir import DistributedType, local_tensor_type
+
+    first = request.input_types[0]
+    rows = local_tensor_type(first) if isinstance(first, DistributedType) else first
+    return (rows.shape[0].fixed_value // request.params["tokens_per_cta"], request.params["compute_num_warps"]), "rows"
+
+
+def _plan_gdn_prefill_tiles(self, request):
+    from flagmega.ir import DistributedType, local_tensor_type
+
+    params = request.params
+    value = request.input_types[0]
+    value = local_tensor_type(value) if isinstance(value, DistributedType) else value
+    rows, channels = (dim.fixed_value for dim in value.shape)
+    tasks = -(-rows // params["tile_tokens"]) * (channels // params["tile_channels"])
+    return (tasks // params["warps_per_cta"], params["warps_per_cta"]), "tensor"
+
+
 def _plan_gdn_whole_head(self, request):
     semantic_attrs = request.semantic_attrs
     params = request.params
@@ -657,9 +749,10 @@ def _plan_native_quantized_gemv(self, request):
             k = value.shape[1].fixed_value
         if q8_k256_tile(width, k) is None:
             return None
-    elif encoding not in ("Q6_K", "Q5_K", "IQ4_XS"):
+    elif encoding not in ("Q6_K", "Q5_K", "IQ4_XS", "Q4_K", "Q4_0X8"):
         return None
     prepared = params.get("prequantize_q8_1")
+    amd_dp4a = params.get("amd_q4_k_dp4a") or params.get("amd_q6_k_dp4a")
     geometry = native_gemv_task_geometry(
         encoding,
         rows,
@@ -673,6 +766,7 @@ def _plan_native_quantized_gemv(self, request):
         iq4_gated=self.family == "gated_block_fp8",
         iq4_scheduled=bool(params.get("iq4_schedule")),
         prepared_warps=(requested_warps or 4) if prepared else None,
+        amd_tile=params.get("dp4a_tile_n") if amd_dp4a else None,
     )
     if prepared:
         kind = "prepared_gemv"
@@ -688,9 +782,55 @@ _TASK_LAUNCH_PLANNERS = {
         lambda self, request: self.facts.get("compact_tensor_tasks") is True,
         _plan_compact_tensor,
     ),
+    "amd_block_fp8_wmma": (
+        lambda self, request: self.family == "block_fp8" and bool(request.params.get("amd_q4_0x8_wmma")),
+        _plan_amd_block_fp8_wmma,
+    ),
     "fixed_tensor": (
         lambda self, request: self.family in {"elementwise", "slice"} and "fixed_tensor_tile" in request.params,
         _plan_fixed_tensor,
+    ),
+    "amd_routed_wmma": (
+        lambda self, request: self.family in ("routed_bank_gate_up", "routed_bank_down")
+        and bool(request.params.get("q4_wmma")),
+        _plan_amd_routed_wmma,
+    ),
+    "dsa_prefill_rows": (
+        lambda self, request: self.family == "dsa_paged_attention" and self.variant == "prefill_rows",
+        _plan_dsa_prefill_rows,
+    ),
+    "amd_split_wmma": (
+        lambda self, request: (self.family, self.variant) in (
+            ("dense_matmul", "split_wmma"), ("hc_pre_collapse", "q4_wmma"),
+        ),
+        _plan_amd_split_wmma,
+    ),
+    "hc_inject_norm_rows": (
+        lambda self, request: self.family == "hc_pre_norm" and self.variant == "inject_norm_rows",
+        _plan_hc_inject_norm_rows,
+    ),
+    "hyper_inject_routed_rows": (
+        lambda self, request: self.family == "hyper_inject" and self.variant == "routed_rows",
+        _plan_hyper_inject_routed_rows,
+    ),
+    "group_routes": (
+        lambda self, request: self.variant == "group_routes",
+        lambda self, request: ((1, request.params["compute_num_warps"]), "rows"),
+    ),
+    "token_rows": (
+        lambda self, request: self.variant in ("query_norm_rope", "gated_attention", "gate_dot"),
+        _plan_token_rows,
+    ),
+    "gdn_prefill_tiles": (
+        lambda self, request: self.family == "gdn_convolution" and self.variant == "prefill_tiles",
+        _plan_gdn_prefill_tiles,
+    ),
+    "gdn_sequence_head": (
+        lambda self, request: self.family == "gdn_recurrent" and self.facts.get("sequence_head_cta") is True,
+        lambda self, request: (
+            (int(request.semantic_attrs["num_value_heads"]), request.params["num_warps"]),
+            "recurrent",
+        ),
     ),
     "gdn_whole_head": (
         lambda self, request: self.family == "gdn_recurrent" and self.facts.get("whole_head_cta") is True,

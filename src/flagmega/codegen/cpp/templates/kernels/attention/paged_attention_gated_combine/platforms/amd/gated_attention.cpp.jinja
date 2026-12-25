@@ -1,0 +1,18 @@
+// flagmega-kernel: paged_attention_gated_combine/gated_attention platform=amd
+#include <ftt/kernels/token_rows.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "paged_attention_gated_combine" and call.variant == "gated_attention" %}
+// {{ call.call }}: gated attention rows of {{ call.tokens }} tokens as the FP16 projection input; one CTA per token.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_attention = {{ call.attention | cppexpr }};
+    auto *const ftt_projection = {{ call.projection | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+// ftt-shared-body
+    const long long ftt_token = (long long)ftt::arch::block_id();
+    ftt::token_rows::gated_attention<{{ call.heads }}, {{ call.width }}>(
+        ftt_attention + ftt_token * {{ call.heads * call.width }}, ftt_projection + ftt_token * {{ 2 * call.heads * call.width }},
+        ftt_result + ftt_token * {{ call.heads * call.width }});
+}
+{% endif %}
+{% endfor %}

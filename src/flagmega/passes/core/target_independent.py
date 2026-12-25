@@ -11,6 +11,7 @@ from flagmega.passes.graph.recurrent.form_gated_delta_net import decompose_gated
 from flagmega.passes.graph.tensor.fuse_static_tensor_blocks import fuse_static_tensor_blocks
 from flagmega.rules.neutral import (
     decompose_layer_norm_rule,
+    decompose_rms_norm_rope_rule,
     decompose_rms_norm_rule,
     decompose_sparse_experts_rule,
     fuse_norm_apply_cast_rule,
@@ -27,7 +28,9 @@ from flagmega.rules.neutral.fusion.fuse_concat_sequence_attention import fuse_co
 from flagmega.rules.neutral.fusion.fuse_norm_stats_input_cast import fuse_norm_stats_input_cast_rule
 
 
-def decompose_complex_ops(module: IRModule, *, interleaved_projection: bool = True) -> IRModule:
+def decompose_complex_ops(
+    module: IRModule, *, interleaved_projection: bool = True, rms_norm_rope: bool = True,
+) -> IRModule:
     """Expose independently optimizable semantic stages without target policy.
 
     ``interleaved_projection=False`` keeps a head-interleaved projection as a
@@ -35,14 +38,15 @@ def decompose_complex_ops(module: IRModule, *, interleaved_projection: bool = Tr
     interleaved-projection kernel.
     """
 
-    current = DataflowPass(
-        "DecomposeComplexOps",
-        (fold_cast_rule(), fold_router_input_cast_rule(), fold_singleton_gather_rule(),
-         decompose_layer_norm_rule(), decompose_rms_norm_rule(),
-         fuse_wide_glu_rule(), decompose_sparse_experts_rule(),
-         fuse_norm_apply_cast_rule(), form_qkv_rope_with_cache_rule(),
-         form_paged_attention_kv_cache_pair_rule(), fuse_concat_sequence_attention_rule()),
-    ).run(verify_module(module))
+    rules = (
+        fold_cast_rule(), fold_router_input_cast_rule(), fold_singleton_gather_rule(),
+        decompose_layer_norm_rule(), decompose_rms_norm_rule(),
+        *((decompose_rms_norm_rope_rule(),) if not rms_norm_rope else ()),
+        fuse_wide_glu_rule(), decompose_sparse_experts_rule(),
+        fuse_norm_apply_cast_rule(), form_qkv_rope_with_cache_rule(),
+        form_paged_attention_kv_cache_pair_rule(), fuse_concat_sequence_attention_rule(),
+    )
+    current = DataflowPass("DecomposeComplexOps", rules).run(verify_module(module))
     # Form larger semantic regions before canonicalizing their remaining
     # output conversions; local precision changes must not hide those regions.
     current = decompose_gated_delta_net(current)

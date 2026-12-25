@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 from flagmega.artifacts.manifest import resolve_artifact_path
 from flagmega.artifacts.program_sources import program_source_records
-from flagmega.artifacts.reader import VerifiedMultiBucketPackage
+from flagmega.artifacts.reader import VerifiedCppProgramBundle, VerifiedMultiBucketPackage
 from flagmega.artifacts.reader import _read_artifact as load_artifact
 from flagmega.contracts.runtime import load_runtime_host
 from flagmega.errors import ArtifactError
@@ -192,6 +192,36 @@ def load_with_registry(path, packages, resolve_hal, *, device=None, shared_rdata
         artifact, verify_rdata_payload=False, expert_bank_pins=expert_bank_pins,
         trust_verified=trust_verified,
     )
+    if isinstance(package, VerifiedCppProgramBundle):
+        if any(value is not None for value in (shared_rdata, diagnostic_resources, frozen_native)):
+            raise ArtifactError("C++ serve bundles own their shared pools and program contracts.")
+        if "host_staging" not in manifest:
+            raise ArtifactError("C++ multi-program serve bundles currently require host-staged decode/prefill entries.")
+        from flagmega.runtime.programs.cpp_bundle_runtime import HostStagedCppBundleRuntime
+
+        shared_host = {"host_staging": manifest["host_staging"]} if "host_staging" in manifest else {}
+        children = tuple(
+            (
+                program.tokens,
+                _create_runtime(
+                    artifact,
+                    {**program.manifest, **shared_host},
+                    program.module,
+                    None,
+                    packages,
+                    resolve_hal,
+                    trust_verified=trust_verified,
+                ),
+            )
+            for program in package.programs
+        )
+        leading_nbytes = int(manifest["shared_leading_rdata"]["nbytes"])
+        result = HostStagedCppBundleRuntime(
+            artifact, manifest, module, children, leading_nbytes=leading_nbytes,
+        )
+        if trust_verified:
+            result._trust_verified = True
+        return result.load(device) if device is not None else result
     if isinstance(package, VerifiedMultiBucketPackage):
         if any(value is not None for value in (shared_rdata, diagnostic_resources, frozen_native)):
             raise ArtifactError("Multi-bucket artifacts own their shared pools and program contracts.")

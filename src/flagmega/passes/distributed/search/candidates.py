@@ -65,8 +65,25 @@ class DistributedCandidateContext:
         hierarchy_axes: tuple[int, ...],
         *,
         purpose: str = "generic",
+        is_weight: bool = False,
     ) -> tuple[SBPSplit, ...]:
         dimension = tensor.shape[tensor_axis]
+        # On targets opting into whole-batch multi-token rows (e.g. amd-gfx1151),
+        # activation rows stay whole in every owner rather than splitting on axis 0.
+        tokens = (self.module.metadata or {}).get("tokens_per_call")
+        if (
+            getattr(self.split_candidate_provider, "keep_multi_token_rows_whole", False)
+            and not is_weight
+            and self.source_call.op not in ("builtin.const", "builtin.param", "nn.pack_q4_0x8_weight")
+            and isinstance(tokens, int)
+            and not isinstance(tokens, bool)
+            and tokens > 1
+            and tensor_axis == 0
+            and len(tensor.shape) >= 2
+            and dimension.is_fixed
+            and dimension.fixed_value == tokens
+        ):
+            return ()
         divisor = 1
         for axis in hierarchy_axes:
             divisor *= self.placement.hierarchy[axis]

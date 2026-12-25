@@ -267,9 +267,10 @@ def _split_n_gemv_call(raw):
     recipe = TaskLaunchRecipe.from_data(params.get("task_mapping"))
     attrs = raw["semantic_attrs"]
     transpose_b = glu or attrs.get("transpose_b", False)
+    mixed_f32_bf16 = lhs_abi["scalar_dtype"] == "float32" and rhs_abi["scalar_dtype"] == "bfloat16"
     if (attrs.get("transpose_a") or not transpose_b and lhs_abi["scalar_dtype"] == "float32"
             or lhs_abi["scalar_dtype"] not in ("float32", "bfloat16", "float16")
-            or lhs_abi["scalar_dtype"] != rhs_abi["scalar_dtype"]
+            or (lhs_abi["scalar_dtype"] != rhs_abi["scalar_dtype"] and not mixed_f32_bf16)
             or result_abi["scalar_dtype"] not in (lhs_abi["scalar_dtype"], "float32")
             or any(abi.get("scalar_lane_count", 1) != 1 for abi in (lhs_abi, rhs_abi, result_abi))
             or _static_shape(lhs_abi, "logical_shape") != (1, k)
@@ -335,6 +336,24 @@ def _warp_gemv_call(raw):
     return {"source": _pointer(source), "weight": _pointer(weight), "result": _pointer(result),
             "k": k, "local_n_capacity": n, "tile_n": tile_n, "block_k": _next_power_of_two(k),
             "product_dtype": _triton_dtype(str(source["abi"]["scalar_dtype"]))}
+
+
+def _split_wmma_call(raw) -> dict[str, object]:
+    """Whole dense [rows, columns] operands; one ordinary CTA per 64 x 32 result tile."""
+    source, result = _buffer(raw, "inputs", "lhs"), _buffer(raw, "outputs", "result")
+    weight = _buffer_from_formals(raw, "inputs", ("rhs", "weight"))
+    shapes = [_static_shape(item["abi"], "logical_shape") for item in (source, weight, result)]
+    for item, shape in zip((source, weight, result), shapes, strict=True):
+        if (
+            _static_shape(item["abi"], "local_capacity_shape") != shape
+            or tuple(item["abi"]["scalar_storage_strides"])[-1] != 1
+        ):
+            raise CodegenError("Matrix-core FP32 tiles need whole row-major operands.")
+    strides = [int(item["abi"]["scalar_storage_strides"][0]) for item in (source, weight, result)]
+    return {"source": _pointer(source), "weight": _pointer(weight), "result": _pointer(result),
+            "source_stride": strides[0], "weight_stride": strides[1], "result_stride": strides[2],
+            "m": shapes[2][0], "k": shapes[0][1], "column_tiles": shapes[2][1] // int(raw["parameters"]["tile_n"]),
+            "cpp_task_mapping": "independent-cta"}
 
 
 def _configure_dense_lhs_staging(raw, result) -> None:

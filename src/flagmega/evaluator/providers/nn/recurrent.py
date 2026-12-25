@@ -10,7 +10,7 @@ from dataclasses import replace
 from math import prod
 from types import SimpleNamespace
 
-from flagmega.abi.states.gdn import GatedDeltaNetState
+from flagmega.abi.states.gdn import GatedDeltaNetState, GatedDeltaNetUpdates, advance_recurrent_state
 from flagmega.errors import EvaluationError
 from flagmega.evaluator.providers.tensor_helpers import reference_torch
 from flagmega.ir.core.model import tensor_type
@@ -297,7 +297,8 @@ def evaluate_gdn_convolution(cls, node, arguments, context):
         round_before_activation=bool(node.attrs.get("round_before_activation", True)),
         accumulation_order=str(node.attrs.get("accumulation_order", "current_first")),
         torch=context.torch,
-        state_out=outputs[0] if outputs else None,
+        state_out=None if node.attrs.get("token_states") else (outputs[0] if outputs else None),
+        token_states=outputs if node.attrs.get("token_states") else (),
     )
 
 
@@ -312,6 +313,7 @@ def gated_delta_net_convolution(
     accumulation_order: str = "current_first",
     torch=None,
     state_out=None,
+    token_states=(),
 ):
     torch = torch or reference_torch("Gated delta net evaluation requires PyTorch.")
     if not isinstance(state, GatedDeltaNetState):
@@ -359,6 +361,8 @@ def gated_delta_net_convolution(
         else:
             activated = torch.nn.functional.silu(value)
         outputs.append(activated.to(dtype=qkv.dtype))
+        if token < len(token_states):
+            token_states[token].update_convolution_layer(conv_state, 0)
     state_out = state if state_out is None else state_out
     state_out.update_convolution_layer(conv_state, 0)
     return torch.stack(outputs), state_out
@@ -378,14 +382,15 @@ def evaluate_gdn_recurrent_core(cls, node, arguments, context):
         norm_weight=cls.norm_weight.read(arguments),
         attrs=node.attrs,
         torch=context.torch,
-        state_out=outputs[0] if outputs else None,
+        state_out=None if node.attrs.get("deferred_updates") else (outputs[0] if outputs else None),
+        updates=outputs[0] if node.attrs.get("deferred_updates") else None,
     )
 
 
 def evaluate_gdn_state_slice(cls, node, arguments, context):
     state = cls.state.read(arguments)
-    if not isinstance(state, GatedDeltaNetState):
-        raise EvaluationError("GatedDeltaNetStateSlice requires GatedDeltaNetState backing.")
+    if not isinstance(state, (GatedDeltaNetState, GatedDeltaNetUpdates)):
+        raise EvaluationError("GatedDeltaNetStateSlice requires GatedDeltaNetState or GatedDeltaNetUpdates backing.")
     layer_id = int(cls.layer_id.read(arguments).item())
     return state.__flagmega_ref_slice__(layer_id)
 
@@ -436,6 +441,7 @@ def gated_delta_net_recurrent_core(
     attrs,
     torch=None,
     state_out=None,
+    updates=None,
 ):
     torch = torch or reference_torch("Gated delta net evaluation requires PyTorch.")
     if not isinstance(state, GatedDeltaNetState):
@@ -466,6 +472,11 @@ def gated_delta_net_recurrent_core(
     if int(qkv.shape[-1]) != conv_dim or int(z.shape[-1]) != value_dim:
         raise EvaluationError("GatedDeltaNet recurrent QKV/Z dimensions do not match attributes.")
     recurrent_state = state.recurrent_layer(0).float()
+    stored = []
+    if updates is not None:
+        for update in updates.pending(0, key_head_dim):
+            recurrent_state = advance_recurrent_state(recurrent_state, *update)
+        state.update_recurrent_layer(recurrent_state, 0)
     from flagmega.ir.formats.block_scaled import ggml_q8_1_dequantize, quantize_native_activation
     from flagmega.ir.formats.quantized import native_linear
     def project(weight, encoding):
@@ -511,10 +522,9 @@ def gated_delta_net_recurrent_core(
         else:
             softplus = torch.nn.functional.softplus(gate_input)
         decay_log = -torch.exp(a_log.float()) * softplus
-        decayed_state = recurrent_state * torch.exp(decay_log).reshape(num_value_heads, 1, 1)
-        recalled = (decayed_state * key.unsqueeze(-1)).sum(dim=1)
-        delta = (value.float() - recalled) * beta.unsqueeze(-1)
-        recurrent_state = decayed_state + key.unsqueeze(-1) * delta.unsqueeze(1)
+        update = (key, value.float(), beta, torch.exp(decay_log).reshape(num_value_heads))
+        recurrent_state = advance_recurrent_state(recurrent_state, *update)
+        stored.append(update)
         scaled_query = query * (1.0 / math.sqrt(key_head_dim))
         core = (recurrent_state * scaled_query.unsqueeze(-1)).sum(dim=1)
         if attrs.get("round_core", False):
@@ -525,6 +535,9 @@ def gated_delta_net_recurrent_core(
         gate = (torch.sigmoid(gate_input) if attrs.get("output_gate", "silu") == "sigmoid"
                 else torch.nn.functional.silu(gate_input))
         outputs.append((normalized * gate).reshape(1, value_dim).to(dtype=z.dtype))
+    if updates is not None:
+        updates.store(0, stored)
+        return torch.cat(outputs, dim=0), state
     state_out = state if state_out is None else state_out
     state_out.update_recurrent_layer(recurrent_state, 0)
     return torch.cat(outputs, dim=0), state_out

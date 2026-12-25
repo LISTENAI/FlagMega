@@ -355,6 +355,20 @@ class VerifiedMultiBucketPackage:
     buckets: tuple[VerifiedBucket, ...]
 
 
+@dataclass(frozen=True)
+class VerifiedCppProgram:
+    id: str
+    tokens: int
+    manifest: dict
+    module: object
+
+
+@dataclass(frozen=True)
+class VerifiedCppProgramBundle:
+    decode_id: str
+    programs: tuple[VerifiedCppProgram, ...]
+
+
 def verify_artifact(path, *, backend=None):
     """Verify all sections and executable contracts of a v2 or v3 artifact."""
     return load_artifact(path, backend=backend)

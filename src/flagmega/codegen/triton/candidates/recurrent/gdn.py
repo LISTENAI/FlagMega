@@ -13,7 +13,8 @@ from flagmega.codegen.triton.candidates.core import (
 )
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, DType, Node, RefType, TensorType, VectorType
-from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, ExecutionMeshKind, effective_execution_mesh
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.schemas.states.gdn import gdn_state_config_from_type, is_ragged_gdn_type, is_singleton_ragged_gdn
 from flagmega.ir.types.distributed_inference import tensor_of
 from flagmega.ir.types.distributed_type import SBPSplit, is_fully_sharded_across_placement
@@ -64,15 +65,13 @@ class GdnCandidateProvider:
                 node, context, implementation
             ):
                 continue
+            if implementation.variant in ("sequence", "prefill_tiles"):
+                candidates.append(_configure_amd_gdn_prefill(implementation, node, context))
+                continue
             if implementation.parameters.get("gdn_q4_gates"):
-                if not _gdn_q4_gates_applicable(node, context):
-                    continue
-                params = {}
-                if implementation.parameters.get("gdn_split_v"):
-                    params = _gdn_split_v_parameters(node, context, implementation)
-                    if params is None:
-                        continue
-                candidates.append(context.configure_implementation(implementation, semantic_parameters=params))
+                candidate = _configure_gdn_q4_gates(node, context, implementation)
+                if candidate is not None:
+                    candidates.append(candidate)
             else:
                 candidates.append(_configure_gdn(implementation, node, context))
         if not candidates:
@@ -176,6 +175,83 @@ def _configure_gdn(implementation, node, context):
     )
 
 
+def _gdn_sequence_rows(node, context):
+    output = node.type.fields[0]
+    tensor = output.tensor if isinstance(output, DistributedType) else output
+    if not all(dim.is_fixed for dim in tensor.shape) or tensor.rank != 2:
+        return None
+    return tensor.shape[0].fixed_value
+
+
+def _configure_gdn_q4_gates(node, context, implementation):
+    if not _gdn_q4_gates_applicable(node, context):
+        return None
+    params = {}
+    if implementation.parameters.get("gdn_split_v"):
+        params = _gdn_split_v_parameters(node, context, implementation)
+        if params is None:
+            return None
+    return context.configure_implementation(implementation, semantic_parameters=params)
+
+
+def _configure_amd_gdn_prefill(implementation, node, context):
+    if implementation.variant == "sequence":
+        heads = int(node.attrs["num_value_heads"])
+        return context.configure_implementation(implementation, semantic_parameters={
+            "task_mapping": TaskLaunchRecipe(heads, 1, "ordinary").to_data()})
+    rows, channels = (dim.fixed_value for dim in tensor_of(node.type.fields[0]).shape)
+    tile = implementation.parameters
+    return context.configure_implementation(implementation, semantic_parameters={
+        "task_mapping": TaskLaunchRecipe(
+            -(-rows // tile["tile_tokens"]) * (channels // tile["tile_channels"]), tile["warps_per_cta"],
+            "ordinary").to_data()})
+
+
+def _amd_gdn_prefill_applicable(node, context, implementation) -> bool | None:
+    is_gfx1151 = getattr(context.target, "codegen_architecture", None) == "gfx1151"
+    if node.op == "nn.gdn_convolution":
+        mesh = effective_execution_mesh(context.module, node)
+        out_shape = tensor_of(node.type.fields[0]).shape
+        tile = implementation.parameters
+        tile_stride = int(tile.get("tile_channels", 32)) * int(tile.get("warps_per_cta", 8))
+        tiles = (
+            mesh is not None
+            and mesh.kind is ExecutionMeshKind.DYNAMIC
+            and is_gfx1151
+            and not node.attrs.get("token_states")
+            and not node.attrs.get("round_products")
+            and not node.attrs.get("round_before_activation")
+            and len(out_shape) == 2
+            and all(dim.is_fixed for dim in out_shape)
+            and out_shape[0].fixed_value >= int(node.attrs.get("conv_kernel_size", 2))
+            and out_shape[1].fixed_value > 0
+            and out_shape[1].fixed_value % tile_stride == 0
+        )
+        if tiles or implementation.variant == "prefill_tiles":
+            return tiles and implementation.variant == "prefill_tiles"
+    if node.op == "nn.gdn_recurrent_core":
+        rows = _gdn_sequence_rows(node, context)
+        output = tensor_of(node.type.fields[0])
+        attrs = node.attrs
+        prefill = (
+            rows is not None
+            and rows >= 16
+            and node.metadata.get("kernel_program_kind") == "ordinary"
+            and output.dtype == DType.FLOAT32
+            and bool(attrs.get("preprojected_gates"))
+            and not attrs.get("deferred_updates")
+            and attrs.get("b_weight_encoding") is None
+            and attrs.get("a_weight_encoding") is None
+            and int(attrs.get("key_head_dim", 0)) == 128
+            and int(attrs.get("value_head_dim", 0)) == 128
+        )
+        if implementation.variant == "sequence":
+            return prefill and is_gfx1151
+        if prefill and is_gfx1151:
+            return False
+    return None
+
+
 def _gdn_applicable(node, context, implementation):
     from flagmega.codegen.triton.candidates.recurrent.platforms.nvidia.sm120 import gdn as gdn_sm120
     from flagmega.codegen.triton.catalogs.recurrent.gdn import (
@@ -183,6 +259,10 @@ def _gdn_applicable(node, context, implementation):
         SM90_WHOLE_HEAD_IMPLEMENTATIONS,
         matches_sm90_direct_kernel,
     )
+
+    amd_prefill = _amd_gdn_prefill_applicable(node, context, implementation)
+    if amd_prefill is not None:
+        return amd_prefill
 
     if (node.attrs.get("preprojected_gates")
             and implementation.id != SM90_PHASED_V5.id

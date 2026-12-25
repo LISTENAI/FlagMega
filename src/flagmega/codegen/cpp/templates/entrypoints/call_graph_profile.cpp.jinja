@@ -46,10 +46,10 @@ static FTT_DEVICE_INLINE void _flagmega_profile_end(volatile unsigned long long 
     // tir.call {{ event.call }} -> @{{ event.callee }}
 {% if event.participation_active | default("True") != "True" %}
     if ({{ event.participation_active | cppexpr }}) {
-        {{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and distributed_entry %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}, ftt_profile_trace, ftt_profile_epoch, ({{ profile_base }} + {{ event.profile_base }}ULL));
+        {{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform in ("nvidia", "amd") and distributed_entry %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}, ftt_profile_trace, ftt_profile_epoch, ({{ profile_base }} + {{ event.profile_base }}ULL));
     }
 {% else %}
-    {{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and distributed_entry %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}, ftt_profile_trace, ftt_profile_epoch, ({{ profile_base }} + {{ event.profile_base }}ULL));
+    {{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform in ("nvidia", "amd") and distributed_entry %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}, ftt_profile_trace, ftt_profile_epoch, ({{ profile_base }} + {{ event.profile_base }}ULL));
 {% endif %}
 {% else %}
 {% if event.barrier_before %}
@@ -62,10 +62,10 @@ static FTT_DEVICE_INLINE void _flagmega_profile_end(volatile unsigned long long 
     // tir.call {{ event.call }} -> {{ event.family }}/{{ event.variant }} ({{ event.execution_kind }})
 {% if event.participation_active | default("True") != "True" %}
     if ({{ event.participation_active | cppexpr }}) {
-        {{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and distributed_entry %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %});
+        {{ event.symbol }}({{ event.arguments }}{% if platform in ("nvidia", "amd") and distributed_entry %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %});
     }
 {% else %}
-    {{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and distributed_entry %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %});
+    {{ event.symbol }}({{ event.arguments }}{% if platform in ("nvidia", "amd") and distributed_entry %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %});
 {% endif %}
 {% endif %}
 {% if event.kind != "function_call" %}
@@ -85,14 +85,14 @@ static FTT_DEVICE_INLINE void _flagmega_profile_end(volatile unsigned long long 
 {% for definition in device_functions | default(()) %}
 static FTT_DEVICE void {{ definition.symbol }}(
 {% for argument in definition.signature_arguments %}
-    {{ entry.parameter(argument) }}{{ "," if not loop.last or (platform == "nvidia" and distributed_entry) }}
+    {{ entry.parameter(argument) }}{{ "," if not loop.last or (platform in ("nvidia", "amd") and distributed_entry) }}
 {% endfor %}
-{% if platform == "nvidia" and distributed_entry %}
+{% if platform in ("nvidia", "amd") and distributed_entry %}
     unsigned int *ftt_grid_barrier,
 {% endif %}
     volatile unsigned long long *ftt_profile_trace, unsigned long long ftt_profile_epoch, unsigned long long ftt_profile_base
 ) {
-{% if distributed_entry and platform != "nvidia" %}
+{% if distributed_entry and platform not in ("nvidia", "amd") %}
     unsigned int *const ftt_grid_barrier = _ftt_grid_barrier_counters;
 {% endif %}
 {{ entry.mesh_coordinates() }}
@@ -104,9 +104,9 @@ static FTT_DEVICE void {{ definition.symbol }}(
 {% endfor %}
 FTT_GLOBAL void {{ symbol }}(
 {% for argument in signature_arguments %}
-    {{ entry.parameter(argument) }}{{ "," if not loop.last or (platform == "nvidia" and distributed_entry) }}
+    {{ entry.parameter(argument) }}{{ "," if not loop.last or (platform in ("nvidia", "amd") and distributed_entry) }}
 {% endfor %}
-{% if platform == "nvidia" and distributed_entry %}
+{% if platform in ("nvidia", "amd") and distributed_entry %}
     unsigned int *ftt_grid_barrier,
 {% endif %}
     volatile unsigned long long *ftt_profile_trace, unsigned long long ftt_profile_epoch
@@ -114,7 +114,7 @@ FTT_GLOBAL void {{ symbol }}(
 {% for argument in signature_arguments %}
     (void){{ argument }};
 {% endfor %}
-{% if distributed_entry and platform != "nvidia" %}
+{% if distributed_entry and platform not in ("nvidia", "amd") %}
 {# Grid barriers need counters in global memory. The Triton backend gets them
    from Triton's compiler-owned global scratch, which the FlagMega runtime
    allocates and zeroes per launch (see runtime/core/prepared.py). A C++ package
@@ -132,7 +132,7 @@ FTT_GLOBAL void {{ symbol }}(
 // Host launch shim.  `arguments` is the artifact's runtime-binding signature
 // in order (external buffers, then memory pools), each entry a device address
 // the Python runtime obtained from `tensor.data_ptr()`.
-{% if platform == "nvidia" %}
+{% if platform in ("nvidia", "amd") %}
 {% include "entrypoints/platforms/nvidia/_profile_launch.cpp.jinja" %}
 {% else %}
 extern "C" int flagmega_launch(void **arguments, void *stream) {

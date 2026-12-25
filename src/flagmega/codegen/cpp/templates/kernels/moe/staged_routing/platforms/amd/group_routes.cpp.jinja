@@ -1,0 +1,13 @@
+// flagmega-kernel: staged_routing/group_routes platform=amd
+#include <ftt/kernels/q4_0x8_wmma.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "staged_routing" and call.variant == "group_routes" %}
+// {{ call.call }}: one CTA sorts {{ call.routes }} routes by expert and cuts them into tiles of {{ call.group_rows }}.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    __shared__ int ftt_count[{{ call.experts }}], ftt_cursor[{{ call.experts }}];
+    ftt::q4_0x8_wmma::group_routes<{{ call.experts }}, {{ call.group_rows }}>({{ call.ids | cppexpr }}, {{ call.routes }},
+        {{ call.result | cppexpr }}, {{ call.tile_table }}, {{ call.route_order }}, ftt_count, ftt_cursor);
+}
+{% endif %}
+{% endfor %}

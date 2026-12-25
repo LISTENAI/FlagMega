@@ -13,7 +13,12 @@
 #define FTT_ARCH_ILUVATAR 1
 #endif
 
-#if !defined(FTT_ARCH_ILUVATAR) && !defined(FTT_ARCH_HEXAGON) && (defined(FTT_ARCH_NVIDIA) || defined(__NVCC__))
+#if defined(FTT_ARCH_AMD) || defined(__HIP__)
+#define FTT_ARCH_AMD 1
+#endif
+
+#if !defined(FTT_ARCH_ILUVATAR) && !defined(FTT_ARCH_HEXAGON) && !defined(FTT_ARCH_AMD) \
+    && (defined(FTT_ARCH_NVIDIA) || defined(__NVCC__))
 #define FTT_ARCH_NVIDIA 1
 #endif
 
@@ -27,13 +32,15 @@
 #endif
 #endif
 
-#if (defined(FTT_ARCH_ILUVATAR) + defined(FTT_ARCH_NVIDIA) + defined(FTT_ARCH_ESPRESSIF_ESP32P4) + defined(FTT_ARCH_HEXAGON) + (defined(FTT_ARCH_SPACEMIT_K3) || defined(FTT_ARCH_RISCV64))) > 1
+#if (defined(FTT_ARCH_ILUVATAR) + defined(FTT_ARCH_NVIDIA) + defined(FTT_ARCH_AMD) \
+     + defined(FTT_ARCH_ESPRESSIF_ESP32P4) + defined(FTT_ARCH_HEXAGON) \
+     + (defined(FTT_ARCH_SPACEMIT_K3) || defined(FTT_ARCH_RISCV64))) > 1
 #error "Select at most one FTT architecture."
 #endif
 
 // Device/host function qualifiers.  Iluvatar's COREX toolchain accepts the
 // CUDA-style attributes, so the shapes here match what the vendor clang wants.
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIP__)
 #define FTT_DEVICE __device__
 #define FTT_HOST __host__
 #define FTT_HOST_DEVICE __host__ __device__
@@ -55,7 +62,7 @@
 // on the wrong macro is silent: every primitive takes its host stub, so
 // `thread_id()` returns 0 on device and a kernel computes one lane's worth of
 // a correct-looking answer.  Spell the guard only through this macro.
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #define FTT_DEVICE_PASS 1
 #endif
 
@@ -75,7 +82,7 @@
 
 // Loop hints.  Kernel bodies are generated with statically known trip counts
 // wherever the IR knows them, so full unrolling is the common case.
-#if defined(FTT_ARCH_NVIDIA) || defined(FTT_ARCH_ILUVATAR) || defined(FTT_ARCH_HEXAGON)
+#if defined(FTT_ARCH_NVIDIA) || defined(FTT_ARCH_ILUVATAR) || defined(FTT_ARCH_HEXAGON) || defined(FTT_ARCH_AMD)
 #define FTT_UNROLL _Pragma("unroll")
 #if defined(FTT_ARCH_NVIDIA)
 #define FTT_NO_UNROLL _Pragma("unroll 1")

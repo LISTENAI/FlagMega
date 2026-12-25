@@ -1,0 +1,8 @@
+/.local/
+.flagmega-rdata-cache/
+artifacts/
+*.bin
+*.so
+*.json
+!model.json
+!figures/benchmark-results.json

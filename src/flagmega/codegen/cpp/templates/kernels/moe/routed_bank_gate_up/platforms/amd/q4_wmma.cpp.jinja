@@ -1,0 +1,23 @@
+// flagmega-kernel: routed_bank_gate_up/q4_wmma platform=amd
+#include <ftt/kernels/q4_0x8_wmma.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "routed_bank_gate_up" and call.variant == "q4_wmma" %}
+{% set tiles = call.expert_rows // 64 %}
+// {{ call.call }}: CTA t multiplies route tile t / {{ tiles }} by its expert's gate and up columns
+// (t % {{ tiles }}) * 64 .. +64 in FP16 operands, FP32 accumulation; result row = route.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    __shared__ _Float16 ftt_shared[ftt::q4_0x8_wmma::kRoutedSharedHalves<{{ call.group_rows }}>];
+    __shared__ int ftt_routes[{{ call.group_rows }}];
+    const int *const ftt_groups = {{ call.pointers[1] | cppexpr }};
+    const int ftt_task = (int)ftt::arch::block_id();
+    const ftt::q4_0x8_wmma::RouteTile ftt_tile = ftt::q4_0x8_wmma::route_tile<{{ call.group_rows }}>(
+        ftt_groups, {{ call.tile_table }}, {{ call.route_order }}, ftt_task / {{ tiles }}, ftt_routes);
+    ftt::q4_0x8_wmma::routed_gate_up_tile<{{ call.group_rows }}>({{ call.pointers[0] | cppexpr }}, {{ call.hidden_size }}, {{ call.routes_per_token }},
+        reinterpret_cast<const unsigned char *>({{ call.pointers[2] | cppexpr }}),
+        reinterpret_cast<const unsigned char *>({{ call.pointers[3] | cppexpr }}),
+        {{ call.expert_rows }}, {% if call.cpp_fp16_mid | default(false) %}reinterpret_cast<_Float16 *>({{ call.pointers[4] | cppexpr }}){% else %}{{ call.pointers[4] | cppexpr }}{% endif %}, ftt_tile, ftt_task % {{ tiles }} * 64,
+        ftt_shared, ftt_routes);
+}
+{% endif %}
+{% endfor %}

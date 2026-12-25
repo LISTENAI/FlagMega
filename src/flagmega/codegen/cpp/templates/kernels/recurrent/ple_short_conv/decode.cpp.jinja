@@ -1,0 +1,78 @@
+// flagmega-kernel: ple_short_conv/decode platform=generic
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "ple_short_conv" and call.variant == "decode" %}
+{% if call.tokens | default(1) | int > 1 %}
+{% set tokens = call.tokens | int %}
+{% set span = call.rows + tokens %}
+// {{ tokens }} tokens slide through one window of history rows and new rows.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_value = {{ call.value | cppexpr }};
+    auto *const ftt_history = {{ call.history | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    auto *const ftt_updated = {{ call.updated | cppexpr }};
+    const ftt::dim_t first = ftt::arch::block_id() * {{ call.tile }}LL;
+    for (ftt::dim_t channel = first + ftt_thread; channel < first + {{ call.tile }}LL && channel < {{ call.width }}LL; channel += ftt_threads) {
+        float window[{{ span }}];
+        FTT_UNROLL
+        for (int row = 0; row < {{ call.rows }}; ++row)
+            window[row] = ftt::to_float(ftt_history[row * {{ call.width }}LL + channel]);
+        FTT_UNROLL
+        for (int token = 0; token < {{ tokens }}; ++token)
+            window[{{ call.rows }} + token] = ftt::to_float(ftt_value[token * {{ call.width }}LL + channel]);
+        FTT_UNROLL
+        for (int token = 0; token < {{ tokens }}; ++token) {
+            float total = 0.0f;
+            FTT_UNROLL
+            for (int tap = 0; tap < {{ call.taps }}; ++tap)
+                total = __builtin_fmaf(window[token + tap * {{ call.dilation }}], ftt::to_float(ftt_weight[channel * {{ call.taps }}LL + tap]), total);
+            const float rounded = ftt::to_float(ftt::store_as(ftt_value, total));
+            float activated = rounded / (1.0f + ftt::exp(-rounded));
+{% for residual in call.residuals %}
+            activated += ftt::to_float(({{ residual | cppexpr }})[token * {{ call.width }}LL + channel]);
+{% endfor %}
+            ftt_result[token * {{ call.width }}LL + channel] = ftt::store_as(ftt_result, activated);
+        }
+        // The window is in registers, so the update may alias the history buffer.
+        FTT_UNROLL
+        for (int row = 0; row < {{ call.rows }}; ++row)
+            ftt_updated[row * {{ call.width }}LL + channel] = ftt::store_as(ftt_updated, window[{{ tokens }} + row]);
+    }
+}
+{% else %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_value = {{ call.value | cppexpr }};
+    auto *const ftt_history = {{ call.history | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    auto *const ftt_updated = {{ call.updated | cppexpr }};
+    const ftt::dim_t first = ftt::arch::block_id() * {{ call.tile }}LL;
+    for (ftt::dim_t channel = first + ftt_thread; channel < first + {{ call.tile }}LL && channel < {{ call.width }}LL; channel += ftt_threads) {
+        const float current = ftt::to_float(ftt_value[channel]);
+        float total = 0.0f;
+        FTT_UNROLL
+        for (int tap = 0; tap < {{ call.taps }}; ++tap) {
+            const float sample = tap == {{ call.taps - 1 }} ? current
+                : ftt::to_float(ftt_history[tap * {{ call.dilation * call.width }}LL + channel]);
+            total = __builtin_fmaf(sample, ftt::to_float(ftt_weight[channel * {{ call.taps }}LL + tap]), total);
+        }
+        const float rounded = ftt::to_float(ftt::store_as(ftt_value, total));
+        float activated = rounded / (1.0f + ftt::exp(-rounded));
+{% for residual in call.residuals %}
+        activated += ftt::to_float(({{ residual | cppexpr }})[channel]);
+{% endfor %}
+        ftt_result[channel] = ftt::store_as(ftt_result, activated);
+        // Ascending rows: the update may alias the history buffer.
+        for (int row = 0; row < {{ call.rows - 1 }}; ++row)
+            ftt_updated[row * {{ call.width }}LL + channel] = ftt_history[(row + 1) * {{ call.width }}LL + channel];
+        ftt_updated[{{ (call.rows - 1) * call.width }}LL + channel] = ftt::store_as(ftt_updated, current);
+    }
+}
+{% endif %}
+{% endif %}
+{% endfor %}

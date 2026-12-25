@@ -15,17 +15,18 @@ from flagmega.ir.ops.core import (
     op_definition,
     tensor_nbytes,
 )
+from flagmega.ir.ops.nn.moe.group_routes import grouped_routes
 from flagmega.ir.ops.nn.moe.sparse_experts_common import role_axes
 from flagmega.ir.types.distributed_inference import all_broadcast, placement_of, tensor_of
 from flagmega.ir.types.type_pattern import has_rank, is_tensor
 
-# Defaults for the existing one-token fusion rules.
-ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "none"}
+ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "none", "Q4_K": "ggml_q8_1", "Q4_0X8": "ggml_q8_1"}
 _ALLOWED_ACTIVATION_QUANTIZATIONS = {
     **dict.fromkeys(("Q6_K", "Q8_0"), frozenset({"ggml_q8_1", "none"})),
     "Q4_K": frozenset({"ggml_q8_1", "q8_1_rne_hp", "none"}),
     "Q5_K": frozenset({"ggml_q8_1", "ggml_q8_1_ds4", "none"}),
     "IQ4_XS": frozenset({"ggml_q8_1_fp32", "none"}),
+    "Q4_0X8": frozenset({"ggml_q8_1", "fp16_operands"}),
     "Q4_0": frozenset({"none"}),
 }
 
@@ -40,6 +41,10 @@ class RoutedBankGateUp(OpDefinition):
     activation_quantization = attribute_parameter(default="ggml_q8_1_fp32")
     activation = attribute_parameter(default="silu")
     output_dtype = attribute_parameter(default="float32")
+    # Routes of several tokens: route r reads activation row r // (routes / tokens).
+    tokens = attribute_parameter(default=1)
+    # Prefill: router_expert_ids is nn.group_routes' index with tiles of this many routes; 0 means plain IDs.
+    group_rows = attribute_parameter(default=0)
     result_memory_effects = (MemoryEffect.CHIP_WRITE,)
     supports_broadcast_lifting = False
     const_evaluable = False
@@ -48,6 +53,7 @@ class RoutedBankGateUp(OpDefinition):
     def normalize_attrs(cls, attributes):
         attrs = super().normalize_attrs(attributes)
         modes = _ALLOWED_ACTIVATION_QUANTIZATIONS.get(attrs["weight_encoding"], ())
+        mode = attrs["activation_quantization"]
         if (
             attrs["activation_quantization"] not in modes
             or attrs["activation"] != "silu"
@@ -56,6 +62,18 @@ class RoutedBankGateUp(OpDefinition):
             raise IRSchemaError(
                 "Routed gate/up requires a supported native encoding, its activation mode, SiLU and FP32 output."
             )
+        raw_group_rows = attrs["group_rows"]
+        if type(raw_group_rows) is not int or raw_group_rows not in (0, 64, 128):
+            raise IRSchemaError("Routed gate/up group_rows must be 0, 64, or 128.")
+        if raw_group_rows and mode != "fp16_operands":
+            raise IRSchemaError("Grouped routes need FP16 operands.")
+        if not raw_group_rows:
+            attrs = {key: value for key, value in attrs.items() if key != "group_rows"}
+        raw_tokens = attrs["tokens"]
+        if type(raw_tokens) is not int or raw_tokens < 1:
+            raise IRSchemaError("Routed gate/up needs at least one token.")
+        if raw_tokens == 1:
+            attrs = {key: value for key, value in attrs.items() if key != "tokens"}
         return attrs
 
     @classmethod
@@ -70,14 +88,29 @@ class RoutedBankGateUp(OpDefinition):
             raise IRSchemaError("Routed gate/up requires bounded positive tokens and positive static bank extents.")
         width, routes = width_dim.fixed_value, route_dim.fixed_value
         experts, rows, row_bytes = (dim.fixed_value for dim in gate.shape)
+        if attrs.get("group_rows"):
+            routes = grouped_routes(routes, experts, attrs["group_rows"]) or 0
         encoding = attrs["weight_encoding"]
         block = block_elements(encoding)
-        if (token != index_token or routes > experts
-                or value.dtype != DType.FLOAT32 or ids.dtype not in {DType.INT32, DType.INT64}
+        flat_tokens = attrs.get("tokens")
+        if flat_tokens is not None or attrs.get("group_rows"):
+            flat_tokens = int(flat_tokens or 1)
+            route_shape_valid = (
+                token.value == flat_tokens and index_token.value == 1 and routes >= flat_tokens
+                and routes % flat_tokens == 0 and routes // flat_tokens <= experts
+            )
+            output_routes = routes
+        else:
+            route_shape_valid = token == index_token and routes <= experts
+            output_routes = token * routes
+        fp16 = attrs["activation_quantization"] == "fp16_operands"
+        if (not route_shape_valid
+                or value.dtype not in ({DType.FLOAT32, DType.FLOAT16} if fp16 else {DType.FLOAT32})
+                or ids.dtype not in {DType.INT32, DType.INT64}
                 or gate.dtype != DType.UINT8 or gate != up
                 or width % block or row_bytes != width // block * BLOCK_BYTES[encoding]):
             raise IRSchemaError("Routed gate/up requires FP32 tokens, integer route IDs and matching native banks.")
-        result = tensor_type("float32", (token * routes, rows))
+        result = tensor_type("float32", (output_routes, rows))
         placement = placement_of(*types)
         if placement is None:
             return result

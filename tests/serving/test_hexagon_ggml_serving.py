@@ -948,6 +948,22 @@ def test_cli_artifact_export_serve_preserves_identity_and_schema(tmp_path, capsy
     assert manifest["runtime"]["gguf"]["source"] == "ModelScope: openbmb/MiniCPM5-15B-A2B-GGUF"
 
 
+def test_cli_hexagon_export_rejects_cpp_prefill_artifacts(tmp_path, capsys):
+    from flagmega.cli import main as cli_main
+
+    src_runtime, _ = _make_fake_unpacked_release(tmp_path / "runtime")
+    output = tmp_path / "serve"
+    rc = cli_main([
+        "artifact", "export-serve", str(src_runtime), "--output", str(output),
+        "--prefill-artifact", str(tmp_path / "compiled-prefill"), "--json",
+    ])
+
+    assert rc == 50
+    payload = json.loads(capsys.readouterr().out)
+    assert "--prefill-artifact requires a compiled C++ artifact" in payload["error"]["message"]
+    assert not output.exists()
+
+
 _UNSET = object()
 
 
@@ -1047,6 +1063,10 @@ def test_hexagon_publish_checks_artifact_quantization(tmp_path, capsys):
     ]
     assert cli_main([*args, "--quantization", "q4_k_m"]) != 0
     assert "does not match" in json.loads(capsys.readouterr().out)["error"]["message"]
+    assert cli_main([
+        *args, "--quantization", "q8_0", "--prefill-artifact", str(tmp_path / "compiled-prefill"),
+    ]) == 50
+    assert "--prefill-artifact requires a compiled C++ artifact" in json.loads(capsys.readouterr().out)["error"]["message"]
     assert cli_main([*args, "--quantization", "Q8-0"]) == 0
     assert json.loads(capsys.readouterr().out)["branch"] == "qualcomm-x2-elite-extreme-q8-0"
 
@@ -1112,4 +1132,3 @@ def test_hexagon_ggml_rejects_whole_bundle_provider_incompatibilities(tmp_path):
         with pytest.raises(ArtifactError, match=pattern):
             verify_hexagon_ggml_artifact(copy_dir, verify_payloads=True)
         assert cli_main(["artifact", "verify", str(copy_dir), "--json"]) != 0
-

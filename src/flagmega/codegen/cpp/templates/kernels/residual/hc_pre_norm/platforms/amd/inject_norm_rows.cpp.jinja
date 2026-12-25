@@ -1,0 +1,31 @@
+// flagmega-kernel: hc_pre_norm/inject_norm_rows platform=amd
+#include <ftt/kernels/hc_rows.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "hc_pre_norm" and call.variant == "inject_norm_rows" %}
+// {{ call.call }}: {{ "gated injection and " if call.updated is defined else "" }}norm of {{ call.tokens }} x 4 streams; one CTA per (token, stream).
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_streams = {{ call.streams | cppexpr }};
+    auto *const ftt_affine = {{ call.norm_weight | cppexpr }};
+    auto *const ftt_half = {{ call.half_norm | cppexpr }};
+    auto *const ftt_inverse = {{ call.inverse | cppexpr }};
+{% if call.updated is defined %}
+    auto *const ftt_delta = {{ call.value | cppexpr }};
+    auto *const ftt_gate = {{ call.injection | cppexpr }};
+    auto *const ftt_updated = {{ call.updated | cppexpr }};
+{% endif %}
+// ftt-shared-body
+    __shared__ float ftt_partial[8];
+    const long long ftt_row = (long long)ftt::arch::block_id(), ftt_at = ftt_row * {{ call.width }};
+    if (ftt_row >= {{ 4 * call.tokens }}LL) return;
+    ftt::hc_rows::inject_norm<{{ call.width }}>(
+{% if call.updated is defined %}
+        ftt_streams + ftt_at, ftt_delta + ftt_row / 4 * {{ call.width }}, ftt_gate[ftt_row], ftt_updated + ftt_at,
+{% else %}
+        ftt_streams + ftt_at, nullptr, 0.0f, nullptr,
+{% endif %}
+        ftt_affine + ftt_row % 4 * {{ call.width }}, {{ call.weight_bias | cppfloat }}, {{ call.epsilon | cppfloat }},
+        ftt_half + ftt_at, ftt_inverse + ftt_row, ftt_partial);
+}
+{% endif %}
+{% endfor %}

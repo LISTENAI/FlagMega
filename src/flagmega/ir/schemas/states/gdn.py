@@ -14,6 +14,7 @@ from flagmega.ir.types import DType, VectorType
 from flagmega.ir.types.dim_expr import Dimension
 
 GDN_STATE_REF_KIND = "qwen3_5_gated_delta_net_state"
+GDN_UPDATES_REF = "gated_delta_net_updates"
 
 
 class GatedDeltaNetStateKind(str, Enum):
@@ -179,6 +180,12 @@ class GatedDeltaNetStateConfig:
             (("hidden_size", (self.hidden_size,)), ("activation_lanes", self.activation_lanes))
             if self.is_ragged else (),
         )
+
+    def updates_type(self, capacity: int) -> RefType:
+        """The updates a verify step leaves for the next one."""
+        record = self.key_head_dim + self.value_head_dim + 4
+        return RefType(GDN_UPDATES_REF, (
+            ("recurrent", tensor_type("float32", (self.num_layers, capacity, self.num_value_heads, record))),))
 
     def _parts(self, kind: GatedDeltaNetStateKind):
         if kind == GatedDeltaNetStateKind.CONVOLUTION:

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from flagmega.ir import (
     SBP,
     DistributedType,
@@ -24,11 +26,29 @@ from flagmega.passes.distributed.search.candidates import (
 )
 
 
+def _passes_token_states(base_inputs: int):
+    """Enumerate as without a verify step's refs, then pass those refs through every candidate."""
+    def decorate(method):
+        def enumerate_candidates(self, context):
+            node = context.source_call
+            if not any(map(node.attrs.get, ("token_states", "deferred_updates"))):
+                return method(self, context)
+            refs = tuple(context.module.node_map[value].type for value in node.inputs[base_inputs:])
+            attrs = {key: value for key, value in node.attrs.items() if key not in ("token_states", "deferred_updates")}
+            inner = replace(context, source_call=replace(node, inputs=node.inputs[:base_inputs], attrs=attrs),
+                            available_input_types=context.available_input_types[:base_inputs])
+            return tuple(replace(candidate, input_types=(*candidate.input_types, *refs))
+                         for candidate in method(self, inner))
+        return enumerate_candidates
+    return decorate
+
+
 class GdnConvolutionCandidateProvider(DistributedCandidateProviderBase):
     op_names = frozenset({"nn.gdn_convolution"})
     allows_partial_inputs = True
     is_exhaustive = True
 
+    @_passes_token_states(3)
     def _enumerate_candidates(self, context: DistributedCandidateContext) -> tuple[DistributedCandidate, ...]:
         node = context.source_call
         module = context.module
@@ -104,6 +124,7 @@ class GdnRecurrentCandidateProvider(DistributedCandidateProviderBase):
     allows_partial_inputs = True
     is_exhaustive = True
 
+    @_passes_token_states(9)
     def _enumerate_candidates(self, context: DistributedCandidateContext) -> tuple[DistributedCandidate, ...]:
         node = context.source_call
         module = context.module

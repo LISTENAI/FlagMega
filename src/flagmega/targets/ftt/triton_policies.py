@@ -41,16 +41,20 @@ def fuse_routed_expert_banks(module, target):
                 and width % contract.get("k_alignment", k_alignment) == 0
                 and (contract.get("masked_rows") or rows % impl.parameters["tile_n"] == 0))
 
-    gate_impls = catalog.find("routed_bank_gate_up")
+    backend = getattr(target, "codegen_backend", None) or "triton"
+    coop = getattr(target, "codegen_architecture", None) == "gfx1151"
+    gate_impls, down_impls = (
+        [impl for impl in catalog.find(family) if impl.facts.get("required_codegen_backend", backend) == backend]
+        for family in ("routed_bank_gate_up", "routed_bank_down")
+    )
     if gate_impls:
         module = fuse_routed_bank_gate_up(module, admit=lambda encoding, routes, width, rows: any(
             rows % impl.contract.get("fusion_row_alignment", 1) == 0
             and admit(impl, encoding, routes, width, rows, k_alignment=1)
             for impl in gate_impls
-        ))
-    down_impls = catalog.find("routed_bank_down")
+        ), cooperative=coop)
     if down_impls:
         module = fuse_routed_bank_down(module, admit=lambda encoding, routes, width, rows: any(
             admit(impl, encoding, routes, width, rows, k_alignment=256) for impl in down_impls
-        ))
+        ), cooperative=coop)
     return module

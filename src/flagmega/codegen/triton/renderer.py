@@ -77,6 +77,20 @@ def render_triton_package(
             raise CodegenError(
                 f"Selected implementation {call.get('implementation')!r} requires codegen backend {required!r}."
             )
+        if (
+            call.get("family") == "ple_short_conv"
+            and call.get("variant") == "decode"
+            and int(call.get("tokens", 1)) != 1
+        ):
+            raise CodegenError("Triton PLE decode convolution lowers single-token queries only.")
+        if (
+            call.get("family") == "qsa_indexer"
+            and call.get("variant") != "sm120_prefill"
+            and (int(call.get("tokens", 1)) != 1 or int(call.get("query_block", 1)) != 1)
+        ):
+            raise CodegenError(
+                "Triton QSA decode indexer supports single-token queries with query_block=1 only."
+            )
         native = {"int16_block32", "int8_block32", "fp16_hmx"}
         if (call.get("activation_quantization") in native
                 or call.get("projection_activation_quantization") in native):

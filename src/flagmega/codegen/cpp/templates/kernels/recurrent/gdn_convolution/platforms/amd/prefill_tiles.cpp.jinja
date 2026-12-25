@@ -1,0 +1,53 @@
+// flagmega-kernel: gdn_convolution/prefill_tiles platform=amd
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "gdn_convolution" and call.variant == "prefill_tiles" %}
+// One CTA per ({{ call.tile_tokens }} tokens, {{ block_threads }} channels): a thread slides its channel's window over the
+// tile's tokens in registers. Every tile but the first starts from the chunk's own rows, so only the
+// first one reads the state, and it also stores the chunk's last rows there.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.thread_identity() }}
+    const int tile = (int)ftt::arch::block_id() / {{ call.channel_blocks }};
+    const ftt::dim_t local_channels = (ftt::arch::block_id() % {{ call.channel_blocks }}) * {{ block_threads }}LL + ftt_thread;
+    const int first = tile * {{ call.tile_tokens }}, last = ftt::min(first + {{ call.tile_tokens }}, {{ call.tokens }});
+    if (first >= {{ call.tokens }} || local_channels >= {{ call.total_channels | default(call.channel_blocks * block_threads) }}LL) return;
+    auto *const ftt_gdn_qkv = {{ call.qkv | cppexpr }};
+    auto *const ftt_gdn_state = {{ call.state | cppexpr }};
+    auto *const ftt_gdn_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_gdn_result = {{ call.result | cppexpr }};
+    const ftt::dim_t channel = {{ call.global_channel | cppexpr }};
+    const ftt::dim_t weight_base = {{ call.weight_offset | cppexpr }};
+    auto source = [&](int token_index) { return ftt::to_float(ftt_gdn_qkv[{{ call.source_offset | cppexpr }}]); };
+    auto state_at = [&](int history_index) -> ftt::dim_t {
+        return (channel / 8) * {{ call.history * 8 }}LL + history_index * 8 + channel % 8;
+    };
+    float window[{{ call.kernel }}], coefficient[{{ call.kernel }}];
+    FTT_UNROLL
+    for (int h = 0; h < {{ call.kernel }}; ++h)
+        coefficient[h] = ftt::to_float(ftt_gdn_weight[weight_base + h * {{ call.weight_kernel_stride }}LL]);
+    FTT_UNROLL
+    for (int h = 0; h < {{ call.history }}; ++h)
+        window[h] = tile == 0 ? ftt::to_float(ftt_gdn_state[state_at(h)]) : source(first - {{ call.history }} + h);
+    for (int token_index = first; token_index < last; ++token_index) {
+        window[{{ call.history }}] = source(token_index);
+{% if call.current_first %}
+        float total = window[{{ call.history }}] * coefficient[{{ call.history }}];
+{% else %}
+        float total = 0.0f;
+{% endif %}
+        FTT_UNROLL
+        for (int h = 0; h < {{ call.history }}; ++h) total = __builtin_fmaf(window[h], coefficient[h], total);
+{% if not call.current_first %}
+        total = __builtin_fmaf(window[{{ call.history }}], coefficient[{{ call.history }}], total);
+{% endif %}
+        ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, ftt::silu(total));
+        FTT_UNROLL
+        for (int h = 0; h < {{ call.history }}; ++h) window[h] = window[h + 1];
+    }
+    if (tile == 0)
+        FTT_UNROLL
+        for (int h = 0; h < {{ call.history }}; ++h)
+            ftt_gdn_state[state_at(h)] = ftt::store_as(ftt_gdn_state, source({{ call.tokens }} - {{ call.history }} + h));
+}
+{% endif %}
+{% endfor %}

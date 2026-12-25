@@ -364,10 +364,17 @@ def verify_host_staging_abi(module, descriptor):
             or any(table.get("encoding") != "q8_0" for table in tables)
     ):
         raise ArtifactError("Q8_0 host table staging requires Q8_0 storage descriptors.")
-    if len(parameters) != 4 + 2 * len(tables) + (embedding is not None) or len(entry.outputs) != 5 + len(tables):
+    # The descriptor holds one token's rows; a fixed multi-token step stages one per token, and a
+    # verify step also takes T - 1 GDN states and updates and returns rollback PLE histories.
+    tokens = int(module.metadata.get("tokens_per_call", 1))
+    slots = int(module.metadata.get("rollback_slots", tokens - 1))
+    extra = len(entry.outputs) - 5 - len(tables) - slots - (len(tables) if slots else 0) - (tokens > 1)
+    if (len(parameters) != 4 + 2 * len(tables) + (embedding is not None) + slots + (slots > 0)
+            + 2 * bool(module.metadata.get("prefill_kept_rows"))
+            or extra not in ((0, 1) if tokens > 1 else (0,))):
         raise ArtifactError("Host staging table count does not match the entry ABI.")
     logits = logical_type(module.node_map[entry.outputs[0]].type)
-    expected_shape = (1, descriptor["vocab_size"])
+    expected_shape = (tokens if slots or tokens == 1 else 1, descriptor["vocab_size"])
     if (not isinstance(logits, TensorType)
             or tuple(dim.fixed_value if dim.is_fixed else None for dim in logits.shape) != expected_shape):
         raise ArtifactError("Host staging vocabulary does not match the entry logits shape.")
@@ -377,7 +384,7 @@ def verify_host_staging_abi(module, descriptor):
     def expected_row(dtype, shape):
         if shape[0] == 1 and dtype != DType.UINT8 and isinstance(ids, TensorType) and ids.rank == 1:
             return tensor_type(dtype, (ids.shape[0], *shape[1:]))
-        return tensor_type(dtype, shape)
+        return tensor_type(dtype, (tokens * shape[0], *shape[1:]))
 
     if embedding is not None:
         parameter = parameters[embedding["rows_parameter_index"]]

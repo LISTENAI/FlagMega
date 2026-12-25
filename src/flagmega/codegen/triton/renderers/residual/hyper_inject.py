@@ -30,6 +30,29 @@ def ascend_hyper_inject_tiles(operands, tile):
     return tokens * gates * (width // _ascend_hyper_inject_tile(tokens, gates, width, tile))
 
 
+def _routed_rows_call(raw):
+    """Whole dense rows of a prefill chunk; one ordinary CTA per token."""
+    from flagmega.codegen.triton.renderers.common import _buffer, _pointer, dense_row_abi
+
+    names = ("streams", "rows", "shared", "shared_gate", "injection")
+    buffers = {**{name: _buffer(raw, "inputs", name) for name in names}, "result": _buffer(raw, "outputs", "result")}
+    rows_dtype = buffers["rows"]["abi"]["scalar_dtype"]
+    if rows_dtype not in {"float32", "float16"}:
+        raise CodegenError("Injection of routed rows requires FP32 or FP16 route activations.")
+    shapes = {
+        name: dense_row_abi(item["abi"], rows_dtype if name == "rows" else "float32")
+        for name, item in buffers.items()
+    }
+    tokens, packed = shapes["streams"]
+    width, routes = packed // 4, shapes["rows"][0] // tokens
+    if (width % 256 or not raw["parameters"].get("task_mapping")
+            or shapes != {"streams": (tokens, 4 * width), "rows": (tokens * routes, width), "shared": (tokens, width),
+                          "shared_gate": (tokens, 1), "injection": (tokens, 4), "result": (tokens, 4 * width)}):
+        raise CodegenError("Injection of routed rows needs dense chunk rows.")
+    return {**{name: _pointer(item) for name, item in buffers.items()}, "tokens": tokens, "width": width,
+            "routes": routes, "cpp_task_mapping": "independent-cta"}
+
+
 def hyper_inject_call(raw):
     from flagmega.codegen.triton.layout.physical_access import emit_active_extent
     from flagmega.codegen.triton.renderers.common import (
@@ -41,6 +64,9 @@ def hyper_inject_call(raw):
         dense_token_abi,
     )
     from flagmega.codegen.triton.renderers.distributed.boxing import _canonical_writer_active
+
+    if raw["variant"] == "routed_rows":
+        return _routed_rows_call(raw)
 
     streams, value, injection = (_buffer(raw, "inputs", name) for name in ("streams", "value", "injection"))
     result = _buffer(raw, "outputs", "result")
@@ -73,4 +99,6 @@ def hyper_inject_call(raw):
         "stream_offset": source["offset"], "value_offset": contribution["offset"], "result_offset": output["offset"],
         "writer_active": _canonical_writer_active(result_abi),
         "round_output_bf16": raw["semantic_attrs"].get("round_output_bf16", False),
+        # Only prefill calls carry the key: small-T manifests stay as they were.
+        **({"cpp_task_mapping": "independent-cta"} if raw["parameters"].get("task_mapping") else {}),
     }

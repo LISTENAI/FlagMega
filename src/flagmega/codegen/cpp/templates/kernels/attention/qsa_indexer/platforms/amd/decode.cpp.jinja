@@ -1,0 +1,549 @@
+// flagmega-kernel: qsa_indexer/decode platform=amd
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "qsa_indexer" and call.variant == "decode" %}
+{% set winners = call.budget // call.ratio %}
+{# Several query rows share one pass over the keys. #}
+{% set rows = call.tokens if call.cpp_keys_offset is defined else 1 %}
+{% set batch = 4 %}
+{% if call.cpp_prepared_offset is not defined %}
+// One warp scores one group of {{ call.ratio }} tokens; lane l owns dimensions l, l+32, l+64, l+96,
+// which keeps both members of every rotary pair in the same lane.
+static FTT_DEVICE void {{ call.symbol }}__score({{ entry.device_signature(call) }}, int n_groups, int row) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    const int lane = (int)ftt_thread & 31;
+    auto *const ftt_query = ({{ call.query | cppexpr }}) + row * {{ call.query_token_stride | default(0) }}LL;
+    auto *const ftt_cache = {{ call.cache | cppexpr }};
+    auto *const ftt_table = {{ call.table | cppexpr }};
+    auto *const ftt_norm = {{ call.norm | cppexpr }};
+{% if rows > 1 %}
+    unsigned int *const ftt_keys = reinterpret_cast<unsigned int *>(reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ call.cpp_keys_offset }}LL);
+{% else %}
+    unsigned int *const ftt_keys = reinterpret_cast<unsigned int *>({{ call.rank_keys | cppexpr }});
+{% endif %}
+    float query[{{ rows * call.heads }}][{{ call.dim // 32 }}], scale[{{ call.dim // 32 }}];
+    FTT_UNROLL
+    for (int part = 0; part < {{ call.dim // 32 }}; ++part) {
+        scale[part] = 1.0f + ftt::to_float(ftt_norm[part * 32 + lane]);
+        FTT_UNROLL
+        for (int head = 0; head < {{ rows * call.heads }}; ++head)
+            query[head][part] = ftt::to_float(ftt_query[{% if rows > 1 %}head / {{ call.heads }} * {{ call.query_token_stride }}LL + head % {{ call.heads }}{% else %}head{% endif %} * {{ call.dim }} + part * 32 + lane]);
+    }
+    const float inverse_frequency = exp2f(-{{ call.log2_theta | cppfloat }} * (float)lane / {{ call.rotary_half }}.0f);
+    for (int group = (int)block_index * {{ warps }} + ((int)ftt_thread >> 5); group < n_groups; group += {{ grid_total_blocks * warps }}) {
+        const int first = group * {{ call.ratio }};
+        const ftt::dim_t base = (ftt::dim_t)ftt_table[first / {{ call.page_size }}] * {{ call.cache_strides[0] }}LL
+            + ({{ call.layer | cppexpr }}) * {{ call.cache_strides[1] }}LL + (first % {{ call.page_size }}) * {{ call.cache_strides[3] }}LL;
+        float key[{{ call.dim // 32 }}], square = 0.0f;
+        FTT_UNROLL
+        for (int part = 0; part < {{ call.dim // 32 }}; ++part) {
+            float pooled = 0.0f;
+            FTT_UNROLL
+            for (int token = 0; token < {{ call.ratio }}; ++token)
+                pooled += ftt::to_float(ftt_cache[base + token * {{ call.cache_strides[3] }}LL + part * 32 + lane]);
+            key[part] = ftt::to_float(ftt::to_bfloat16(pooled / {{ call.ratio }}.0f));
+            square += key[part] * key[part];
+        }
+        const float rms = ftt::rsqrt(ftt::arch::warp_reduce_sum(square) / {{ call.dim }}.0f + {{ call.epsilon | cppfloat }});
+        FTT_UNROLL
+        for (int part = 0; part < {{ call.dim // 32 }}; ++part)
+            key[part] = ftt::to_float(ftt::to_bfloat16(key[part] * rms * scale[part]));
+        const float angle = (float)first * inverse_frequency;
+        const float cosine = cosf(angle), sine = sinf(angle);
+        const float low = key[0] * cosine - key[1] * sine, high = key[1] * cosine + key[0] * sine;
+        key[0] = ftt::to_float(ftt::to_bfloat16(low));
+        key[1] = ftt::to_float(ftt::to_bfloat16(high));
+{% if rows > 1 %}
+        FTT_UNROLL
+        for (int query_row = 0; query_row < {{ rows }}; ++query_row) {
+{% endif %}
+        float score = 0.0f;
+        FTT_UNROLL
+        for (int head = 0; head < {{ call.heads }}; ++head) {
+            float dot = 0.0f;
+            FTT_UNROLL
+            for (int part = 0; part < {{ call.dim // 32 }}; ++part) dot += query[{{ "query_row * %d + " % call.heads if rows > 1 }}head][part] * key[part];
+            score += ftt::max(ftt::arch::warp_reduce_sum(dot), 0.0f);
+        }
+        if (lane == 0) {
+            score *= {{ call.scale | cppfloat }};
+            // Non-negative finite scores order like their bit patterns.
+            __builtin_memcpy(ftt_keys + {{ "query_row * %dLL + " % call.group_tile if rows > 1 }}group, &score, sizeof(score));
+        }
+{% if rows > 1 %}
+        }
+{% endif %}
+    }
+}
+
+{% else %}
+// A prefill chunk ranks {{ call.tokens }} rows against the same keys. One warp pools, normalizes and rotates one
+// group's key once for all of them; lane l owns dimensions l, l+32, l+64, l+96.
+static FTT_DEVICE void {{ call.symbol }}__prepare({{ entry.device_signature(call) }}, ftt::bfloat16_t *prepared, int n_groups) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    const int lane = (int)ftt_thread & 31;
+    auto *const ftt_cache = {{ call.cache | cppexpr }};
+    auto *const ftt_table = {{ call.table | cppexpr }};
+    auto *const ftt_norm = {{ call.norm | cppexpr }};
+    float scale[{{ call.dim // 32 }}];
+    FTT_UNROLL
+    for (int part = 0; part < {{ call.dim // 32 }}; ++part) scale[part] = 1.0f + ftt::to_float(ftt_norm[part * 32 + lane]);
+    const float inverse_frequency = exp2f(-{{ call.log2_theta | cppfloat }} * (float)lane / {{ call.rotary_half }}.0f);
+    for (int group = (int)block_index * {{ warps }} + ((int)ftt_thread >> 5); group < n_groups; group += {{ grid_total_blocks * warps }}) {
+        const int first = group * {{ call.ratio }};
+        const ftt::dim_t base = (ftt::dim_t)ftt_table[first / {{ call.page_size }}] * {{ call.cache_strides[0] }}LL
+            + ({{ call.layer | cppexpr }}) * {{ call.cache_strides[1] }}LL + (first % {{ call.page_size }}) * {{ call.cache_strides[3] }}LL;
+        float key[{{ call.dim // 32 }}], square = 0.0f;
+        FTT_UNROLL
+        for (int part = 0; part < {{ call.dim // 32 }}; ++part) {
+            float pooled = 0.0f;
+            FTT_UNROLL
+            for (int token = 0; token < {{ call.ratio }}; ++token)
+                pooled += ftt::to_float(ftt_cache[base + token * {{ call.cache_strides[3] }}LL + part * 32 + lane]);
+            key[part] = ftt::to_float(ftt::to_bfloat16(pooled / {{ call.ratio }}.0f));
+            square += key[part] * key[part];
+        }
+        const float rms = ftt::rsqrt(ftt::arch::warp_reduce_sum(square) / {{ call.dim }}.0f + {{ call.epsilon | cppfloat }});
+        FTT_UNROLL
+        for (int part = 0; part < {{ call.dim // 32 }}; ++part)
+            key[part] = ftt::to_float(ftt::to_bfloat16(key[part] * rms * scale[part]));
+        const float angle = (float)first * inverse_frequency;
+        const float cosine = cosf(angle), sine = sinf(angle);
+        const float low = key[0] * cosine - key[1] * sine, high = key[1] * cosine + key[0] * sine;
+        key[0] = low;
+        key[1] = high;
+        // Every kept value is already BF16, so this copy is exact; store contiguous dim order for WMMA.
+        FTT_UNROLL
+        for (int part = 0; part < {{ call.dim // 32 }}; ++part)
+            prepared[(ftt::dim_t)group * {{ call.dim }} + part * 32 + lane] = ftt::to_bfloat16(key[part]);
+    }
+}
+
+// One warp scores prepared groups for {{ batch }} rows of its CTA.
+static FTT_DEVICE void {{ call.symbol }}__score_rows({{ entry.device_signature(call) }}, const ftt::bfloat16_t *prepared,
+                                           unsigned int *keys, int n_groups, int first_row) {
+    const int thread = ftt::arch::thread_id(), lane = thread & 31;
+    auto *const ftt_query = ({{ call.query | cppexpr }}) + first_row * {{ call.query_token_stride }}LL;
+{% if batch == 4 and call.heads == 4 and call.dim == 128 and call.query_token_stride == 512 %}
+    using ftt_query_t = std::remove_cv_t<std::remove_pointer_t<decltype(ftt_query)>>;
+    if constexpr (__is_same(ftt_query_t, ftt::bfloat16_t)) {
+    // 4 rows x 4 heads = 16 exact rows of 16x16x16 BF16 WMMA (FP32 accumulate); each warp scores 16 groups per step.
+    typedef short bf16_16 __attribute__((ext_vector_type(16)));
+    typedef float float8 __attribute__((ext_vector_type(8)));
+    const int col = lane & 15, upper = lane >> 4, warp = thread >> 5;
+    bf16_16 q_reg[8];
+    const bf16_16 *const q_ptr = reinterpret_cast<const bf16_16 *>(ftt_query + col * 128);
+    FTT_UNROLL
+    for (int k = 0; k < 8; ++k) q_reg[k] = q_ptr[k];
+    for (int g_base = warp * 16; g_base < n_groups; g_base += {{ warps }} * 16) {
+        const int g = g_base + col;
+        const int g_safe = g < n_groups ? g : 0;
+        const bf16_16 *const k_ptr = reinterpret_cast<const bf16_16 *>(prepared + (ftt::dim_t)g_safe * 128);
+        float8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        FTT_UNROLL
+        for (int k = 0; k < 8; ++k) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) \
+    || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q_reg[k], k_ptr[k], acc);
+#else
+#error "qsa_indexer BF16 WMMA requires an AMD gfx11 target"
+#endif
+#endif
+        }
+        FTT_UNROLL
+        for (int r = 0; r < 4; ++r) {
+            float score = ftt::max(acc[2 * r], 0.0f) + ftt::max(acc[2 * r + 1], 0.0f);
+            score += __shfl_xor(score, 16, 32);
+            if (upper == 0 && g < n_groups) {
+                score *= {{ call.scale | cppfloat }};
+                __builtin_memcpy(keys + r * {{ call.group_tile }}LL + g, &score, sizeof(score));
+            }
+        }
+    }
+    return;
+    }
+{% endif %}
+    float query[{{ batch }}][{{ call.heads }}][{{ call.dim // 32 }}];
+    FTT_UNROLL
+    for (int row = 0; row < {{ batch }}; ++row)
+        FTT_UNROLL
+        for (int head = 0; head < {{ call.heads }}; ++head)
+            FTT_UNROLL
+            for (int part = 0; part < {{ call.dim // 32 }}; ++part)
+                query[row][head][part] = ftt::to_float(ftt_query[row * {{ call.query_token_stride }}LL + head * {{ call.dim }} + part * 32 + lane]);
+    for (int group = thread >> 5; group < n_groups; group += {{ warps }}) {
+        float key[{{ call.dim // 32 }}];
+        FTT_UNROLL
+        for (int part = 0; part < {{ call.dim // 32 }}; ++part)
+            key[part] = ftt::to_float(prepared[(ftt::dim_t)group * {{ call.dim }} + part * 32 + lane]);
+        FTT_UNROLL
+        for (int row = 0; row < {{ batch }}; ++row) {
+            float score = 0.0f;
+            FTT_UNROLL
+            for (int head = 0; head < {{ call.heads }}; ++head) {
+                float dot = 0.0f;
+                FTT_UNROLL
+                for (int part = 0; part < {{ call.dim // 32 }}; ++part) dot += query[row][head][part] * key[part];
+                score += ftt::max(ftt::arch::warp_reduce_sum(dot), 0.0f);
+            }
+            if (lane == 0) {
+                score *= {{ call.scale | cppfloat }};
+                __builtin_memcpy(keys + row * {{ call.group_tile }}LL + group, &score, sizeof(score));
+            }
+        }
+    }
+}
+{% if call.query_block | default(1) > 1 %}
+
+// One warp scores one prepared group for the mean query of rows first_row .. first_row + {{ call.query_block - 1 }}.
+static FTT_DEVICE void {{ call.symbol }}__score_block({{ entry.device_signature(call) }}, const ftt::bfloat16_t *prepared,
+                                            unsigned int *keys, int n_groups, int first_row) {
+    const int thread = ftt::arch::thread_id(), lane = thread & 31;
+    auto *const ftt_query = ({{ call.query | cppexpr }}) + first_row * {{ call.query_token_stride }}LL;
+    float query[{{ call.heads }}][{{ call.dim // 32 }}];
+    FTT_UNROLL
+    for (int head = 0; head < {{ call.heads }}; ++head)
+        FTT_UNROLL
+        for (int part = 0; part < {{ call.dim // 32 }}; ++part) {
+            // The rows add in order; the reference makes the same sum.
+            float sum = ftt::to_float(ftt_query[head * {{ call.dim }} + part * 32 + lane]);
+            for (int row = 1; row < {{ call.query_block }}; ++row)
+                sum += ftt::to_float(ftt_query[row * {{ call.query_token_stride }}LL + head * {{ call.dim }} + part * 32 + lane]);
+            query[head][part] = sum * (1.0f / {{ call.query_block }}.0f);
+        }
+    for (int group = thread >> 5; group < n_groups; group += {{ warps }}) {
+        float key[{{ call.dim // 32 }}];
+        FTT_UNROLL
+        for (int part = 0; part < {{ call.dim // 32 }}; ++part)
+            key[part] = ftt::to_float(prepared[(ftt::dim_t)group * {{ call.dim }} + part * 32 + lane]);
+        float score = 0.0f;
+        FTT_UNROLL
+        for (int head = 0; head < {{ call.heads }}; ++head) {
+            float dot = 0.0f;
+            FTT_UNROLL
+            for (int part = 0; part < {{ call.dim // 32 }}; ++part) dot += query[head][part] * key[part];
+            score += ftt::max(ftt::arch::warp_reduce_sum(dot), 0.0f);
+        }
+        if (lane == 0) {
+            score *= {{ call.scale | cppfloat }};
+            __builtin_memcpy(keys + group, &score, sizeof(score));
+        }
+    }
+}
+{% endif %}
+{% endif %}
+
+// Finds the {{ winners }}-th largest key by radix selection and emits winners in token order.
+// Equal keys keep the lower group index.
+static FTT_DEVICE void {{ call.symbol }}__select(const unsigned int *keys, int *winners, int n_groups) {
+    const int thread = ftt::arch::thread_id();
+    constexpr int threads = {{ block_threads }};
+{% if block_threads == 256 %}
+    const int lane = thread & 31, warp = thread >> 5;
+    unsigned int *const hist = reinterpret_cast<unsigned int *>(_ftt_lds_arena);
+    unsigned int *const wsum = hist + 256;
+    unsigned int *const out_thr = hist + 272;
+    const int chunk = (n_groups + threads - 1) / threads;
+    const int begin = thread * chunk, end = ftt::min(begin + chunk, n_groups);
+    const int count = end > begin ? end - begin : 0;
+    unsigned int reg_k[16];
+    const bool cached = (chunk <= 16);
+    if (cached) {
+        for (int i = 0; i < count; ++i) reg_k[i] = keys[begin + i];
+    }
+    unsigned int threshold = 0, remaining = {{ winners }};
+    ftt::arch::cta_sync();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[thread] = 0u;
+        ftt::arch::cta_sync();
+        const unsigned int mask = (shift == 24) ? 0u : (~0u << (shift + 8));
+        if (cached) {
+            for (int i = 0; i < count; ++i) {
+                const unsigned int k = reg_k[i];
+                if (((k ^ threshold) & mask) == 0u) atomicAdd(hist + ((k >> shift) & 255u), 1u);
+            }
+        } else {
+            for (int g = begin; g < end; ++g) {
+                const unsigned int k = keys[g];
+                if (((k ^ threshold) & mask) == 0u) atomicAdd(hist + ((k >> shift) & 255u), 1u);
+            }
+        }
+        ftt::arch::cta_sync();
+        unsigned int c = hist[255 - thread];
+        unsigned int s = c;
+        FTT_UNROLL
+        for (int off = 1; off < 32; off <<= 1) {
+            unsigned int up = __shfl_up(s, off, 32);
+            if (lane >= off) s += up;
+        }
+        if (lane == 31) wsum[warp] = s;
+        ftt::arch::cta_sync();
+        if (warp == 0) {
+            unsigned int ws = (lane < {{ warps }}) ? wsum[lane] : 0u;
+            FTT_UNROLL
+            for (int off = 1; off < {{ warps }}; off <<= 1) {
+                unsigned int up = __shfl_up(ws, off, 32);
+                if (lane >= off) ws += up;
+            }
+            if (lane < {{ warps }}) wsum[lane] = ws;
+        }
+        ftt::arch::cta_sync();
+        const unsigned int prev_warps = (warp > 0) ? wsum[warp - 1] : 0u;
+        const unsigned int incl = prev_warps + s, excl = incl - c;
+        if (excl < remaining && (remaining <= incl || thread == 255)) {
+            out_thr[0] = threshold | ((unsigned int)(255 - thread) << shift);
+            out_thr[1] = remaining - excl;
+        }
+        ftt::arch::cta_sync();
+        threshold = out_thr[0];
+        remaining = out_thr[1];
+    }
+    unsigned int above = 0u, equal = 0u;
+    if (cached) {
+        for (int i = 0; i < count; ++i) {
+            above += reg_k[i] > threshold;
+            equal += reg_k[i] == threshold;
+        }
+    } else {
+        for (int g = begin; g < end; ++g) {
+            const unsigned int k = keys[g];
+            above += k > threshold;
+            equal += k == threshold;
+        }
+    }
+    unsigned int above_ps = above, equal_ps = equal;
+    FTT_UNROLL
+    for (int off = 1; off < 32; off <<= 1) {
+        unsigned int up_a = __shfl_up(above_ps, off, 32);
+        unsigned int up_e = __shfl_up(equal_ps, off, 32);
+        if (lane >= off) {
+            above_ps += up_a;
+            equal_ps += up_e;
+        }
+    }
+    if (lane == 31) {
+        wsum[warp] = above_ps;
+        hist[warp] = equal_ps;
+    }
+    ftt::arch::cta_sync();
+    if (warp == 0) {
+        unsigned int ws_a = (lane < {{ warps }}) ? wsum[lane] : 0u;
+        unsigned int ws_e = (lane < {{ warps }}) ? hist[lane] : 0u;
+        FTT_UNROLL
+        for (int off = 1; off < {{ warps }}; off <<= 1) {
+            unsigned int up_a = __shfl_up(ws_a, off, 32);
+            unsigned int up_e = __shfl_up(ws_e, off, 32);
+            if (lane >= off) {
+                ws_a += up_a;
+                ws_e += up_e;
+            }
+        }
+        if (lane < {{ warps }}) {
+            wsum[lane] = ws_a;
+            hist[lane] = ws_e;
+        }
+    }
+    ftt::arch::cta_sync();
+    above = ((warp > 0) ? wsum[warp - 1] : 0u) + above_ps - above;
+    equal = ((warp > 0) ? hist[warp - 1] : 0u) + equal_ps - equal;
+    if (cached) {
+        for (int i = 0; i < count; ++i) {
+            const unsigned int k = reg_k[i];
+            const bool gt = k > threshold, eq = k == threshold;
+            if (gt || (eq && equal < remaining)) winners[above + ftt::min(equal, remaining)] = begin + i;
+            above += gt;
+            equal += eq;
+        }
+    } else {
+        for (int g = begin; g < end; ++g) {
+            const unsigned int k = keys[g];
+            const bool gt = k > threshold, eq = k == threshold;
+            if (gt || (eq && equal < remaining)) winners[above + ftt::min(equal, remaining)] = g;
+            above += gt;
+            equal += eq;
+        }
+    }
+    ftt::arch::cta_sync();
+{% else %}
+    unsigned int *const histogram = reinterpret_cast<unsigned int *>(_ftt_lds_arena);
+    unsigned int threshold = 0, remaining = {{ winners }};
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        ftt::arch::cta_sync();
+        if (thread < 16) histogram[thread] = 0;
+        ftt::arch::cta_sync();
+        for (int group = thread; group < n_groups; group += threads) {
+            const unsigned int key = keys[group];
+            if (((unsigned long long)(key ^ threshold) >> (shift + 4)) == 0) atomicAdd(histogram + ((key >> shift) & 15u), 1u);
+        }
+        ftt::arch::cta_sync();
+        unsigned int digit = 15;
+        while (digit > 0 && remaining > histogram[digit]) remaining -= histogram[digit--];
+        threshold |= digit << shift;
+    }
+    ftt::arch::cta_sync();
+    const int chunk = (n_groups + threads - 1) / threads;
+    const int begin = thread * chunk, end = ftt::min(begin + chunk, n_groups);
+    unsigned int above = 0, equal = 0;
+    for (int group = begin; group < end; ++group) {
+        above += keys[group] > threshold;
+        equal += keys[group] == threshold;
+    }
+    histogram[thread * 2] = above;
+    histogram[thread * 2 + 1] = equal;
+    ftt::arch::cta_sync();
+    above = equal = 0;
+    for (int before = 0; before < thread; ++before) {
+        above += histogram[before * 2];
+        equal += histogram[before * 2 + 1];
+    }
+    for (int group = begin; group < end; ++group) {
+        const bool tie = keys[group] == threshold;
+        if (keys[group] > threshold || (tie && equal < remaining)) winners[above + ftt::min(equal, remaining)] = group;
+        above += keys[group] > threshold;
+        equal += tie;
+    }
+    ftt::arch::cta_sync();
+{% endif %}
+}
+
+// Query row r selects for the token at position + r, which sees the keys up to itself.
+// The rows run in order; they share the rank keys and the winner list.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% if rows > 1 %}
+    // All rows are scored in one pass, then CTA r ranks row r.
+    const int ftt_length = (int)({{ call.position | cppexpr }})[0] + 1;
+    unsigned char *const ftt_scratch = reinterpret_cast<unsigned char *>(ftt_grid_barrier);
+    const unsigned int *const ftt_keys = reinterpret_cast<const unsigned int *>(ftt_scratch + {{ call.cpp_keys_offset }}LL);
+    int *const ftt_winners = reinterpret_cast<int *>(ftt_scratch + {{ call.cpp_scratch_offset }}LL);
+    const int ftt_last_groups = (ftt_length + {{ rows - 1 }}) / {{ call.ratio }};
+    if (ftt_last_groups * {{ call.ratio }} > {{ call.budget }}) {
+        {{ call.symbol }}__score({{ call.arguments | join(", ") }}, ftt_grid_barrier, ftt_last_groups, 0);
+{{ entry.stage_barrier() }}
+        if (block_index < {{ rows }}) {
+            const int groups = (ftt_length + (int)block_index) / {{ call.ratio }};
+            if (groups * {{ call.ratio }} > {{ call.budget }})
+                {{ call.symbol }}__select(ftt_keys + block_index * {{ call.group_tile }}LL, ftt_winners + block_index * {{ winners }}LL, groups);
+        }
+{{ entry.stage_barrier() }}
+    }
+    // Every CTA keeps its own copy of the index rows.
+    for (int row = 0; row < {{ rows }}; ++row) {
+        auto *const ftt_result = ({{ call.result | cppexpr }}) + row * {{ call.result_token_stride }}LL;
+        const int length = ftt_length + row;
+        const int n_groups = length / {{ call.ratio }};
+        if (n_groups * {{ call.ratio }} <= {{ call.budget }}) {
+            for (int token = (int)ftt_thread; token < ftt::min(length, {{ call.width }}); token += (int)ftt_threads) ftt_result[token] = token;
+            continue;
+        }
+        const int *const ftt_row_winners = ftt_winners + row * {{ winners }}LL;
+        for (int slot = (int)ftt_thread; slot < {{ winners * call.ratio }}; slot += (int)ftt_threads)
+            ftt_result[slot] = ftt_row_winners[slot / {{ call.ratio }}] * {{ call.ratio }} + slot % {{ call.ratio }};
+        if (ftt_thread < {{ call.ratio - 1 }}) {
+            const int tail = n_groups * {{ call.ratio }} + (int)ftt_thread;
+            ftt_result[{{ winners * call.ratio }} + ftt_thread] = tail < length ? tail : -1;
+        }
+    }
+}
+{% elif call.cpp_prepared_offset is defined %}
+    // The grid prepares the keys together; every CTA then selects for its own {{ batch }}-row batches.
+    const int ftt_length = (int)({{ call.position | cppexpr }})[0] + 1;
+    unsigned char *const ftt_scratch = reinterpret_cast<unsigned char *>(ftt_grid_barrier);
+    auto *const ftt_prepared = reinterpret_cast<ftt::bfloat16_t *>(ftt_scratch + {{ call.cpp_prepared_offset }}LL);
+    unsigned int *const ftt_keys = reinterpret_cast<unsigned int *>(ftt_scratch + {{ call.cpp_row_keys_offset }}LL)
+        + block_index * {{ batch * call.group_tile }}LL;
+    int *const ftt_winners = reinterpret_cast<int *>(ftt_scratch + {{ call.cpp_scratch_offset }}LL) + block_index * {{ winners }}LL;
+    const int ftt_last_groups = (ftt_length + {{ call.tokens - 1 }}) / {{ call.ratio }};
+    if (ftt_last_groups * {{ call.ratio }} > {{ call.budget }}) {
+        {{ call.symbol }}__prepare({{ call.arguments | join(", ") }}, ftt_grid_barrier, ftt_prepared, ftt_last_groups);
+{{ entry.stage_barrier() }}
+    }
+{% if call.query_block | default(1) > 1 %}
+{% set block = call.query_block %}
+    // Each block of {{ block }} rows is ranked once; a row drops the groups past its own complete groups.
+    for (int first = (int)block_index * {{ block }}; first < {{ call.tokens }}; first += {{ grid_total_blocks * block }}) {
+        const int block_groups = (ftt_length + first + {{ block - 1 }}) / {{ call.ratio }};
+        if (block_groups * {{ call.ratio }} > {{ call.budget }}) {
+            {{ call.symbol }}__score_block({{ call.arguments | join(", ") }}, ftt_grid_barrier, ftt_prepared, ftt_keys, block_groups, first);
+            ftt::arch::cta_sync();
+            {{ call.symbol }}__select(ftt_keys, ftt_winners, block_groups);
+        }
+        for (int row = first; row < first + {{ block }}; ++row) {
+            auto *const ftt_result = ({{ call.result | cppexpr }}) + row * {{ call.result_token_stride }}LL;
+            const int length = ftt_length + row, n_groups = length / {{ call.ratio }};
+            if (n_groups * {{ call.ratio }} <= {{ call.budget }}) {
+                for (int token = (int)ftt_thread; token < ftt::min(length, {{ call.width }}); token += (int)ftt_threads) ftt_result[token] = token;
+                continue;
+            }
+            for (int slot = (int)ftt_thread; slot < {{ winners * call.ratio }}; slot += (int)ftt_threads) {
+                const int group = ftt_winners[slot / {{ call.ratio }}];
+                ftt_result[slot] = group < n_groups ? group * {{ call.ratio }} + slot % {{ call.ratio }} : -1;
+            }
+            if (ftt_thread < {{ call.ratio - 1 }}) {
+                const int tail = n_groups * {{ call.ratio }} + (int)ftt_thread;
+                ftt_result[{{ winners * call.ratio }} + ftt_thread] = tail < length ? tail : -1;
+            }
+        }
+        ftt::arch::cta_sync();
+    }
+{% else %}
+    for (int first = (int)block_index * {{ batch }}; first < {{ call.tokens }}; first += {{ grid_total_blocks * batch }}) {
+        const int batch_groups = (ftt_length + first + {{ batch - 1 }}) / {{ call.ratio }};
+        if (batch_groups * {{ call.ratio }} > {{ call.budget }}) {
+            {{ call.symbol }}__score_rows({{ call.arguments | join(", ") }}, ftt_grid_barrier, ftt_prepared, ftt_keys, batch_groups, first);
+            ftt::arch::cta_sync();
+        }
+        for (int row = first; row < first + {{ batch }}; ++row) {
+            auto *const ftt_result = ({{ call.result | cppexpr }}) + row * {{ call.result_token_stride }}LL;
+            const int length = ftt_length + row, n_groups = length / {{ call.ratio }};
+            if (n_groups * {{ call.ratio }} <= {{ call.budget }}) {
+                for (int token = (int)ftt_thread; token < ftt::min(length, {{ call.width }}); token += (int)ftt_threads) ftt_result[token] = token;
+                continue;
+            }
+            {{ call.symbol }}__select(ftt_keys + (row - first) * {{ call.group_tile }}LL, ftt_winners, n_groups);
+            for (int slot = (int)ftt_thread; slot < {{ winners * call.ratio }}; slot += (int)ftt_threads)
+                ftt_result[slot] = ftt_winners[slot / {{ call.ratio }}] * {{ call.ratio }} + slot % {{ call.ratio }};
+            if (ftt_thread < {{ call.ratio - 1 }}) {
+                const int tail = n_groups * {{ call.ratio }} + (int)ftt_thread;
+                ftt_result[{{ winners * call.ratio }} + ftt_thread] = tail < length ? tail : -1;
+            }
+            ftt::arch::cta_sync();
+        }
+    }
+{% endif %}
+}
+{% else %}
+    const int ftt_length = (int)({{ call.position | cppexpr }})[0] + 1;
+    for (int row = 0; row < {{ call.tokens | default(1) }}; ++row) {
+    auto *const ftt_result = ({{ call.result | cppexpr }}) + row * {{ call.result_token_stride | default(0) }}LL;
+    const int length = ftt_length + row;
+    const int n_groups = length / {{ call.ratio }};
+    if (n_groups * {{ call.ratio }} <= {{ call.budget }}) {
+{% if call.tokens | default(1) >= 16 %}
+        // A prefill chunk's rows are shared by the grid; one CTA writes each.
+        if (block_index != row % {{ grid_total_blocks }}) continue;
+{% endif %}
+        for (int token = (int)ftt_thread; token < ftt::min(length, {{ call.width }}); token += (int)ftt_threads) ftt_result[token] = token;
+        continue;
+    }
+    int *const ftt_winners = reinterpret_cast<int *>(reinterpret_cast<unsigned char *>(ftt_grid_barrier) + {{ call.cpp_scratch_offset }}LL);
+    {{ call.symbol }}__score({{ call.arguments | join(", ") }}, ftt_grid_barrier, n_groups, row);
+{{ entry.stage_barrier() }}
+    if (block_index == 0)
+        {{ call.symbol }}__select(reinterpret_cast<const unsigned int *>({{ call.rank_keys | cppexpr }}), ftt_winners, n_groups);
+{{ entry.stage_barrier() }}
+    for (int slot = (int)ftt_thread; slot < {{ winners * call.ratio }}; slot += (int)ftt_threads)
+        ftt_result[slot] = ftt_winners[slot / {{ call.ratio }}] * {{ call.ratio }} + slot % {{ call.ratio }};
+    if (ftt_thread < {{ call.ratio - 1 }}) {
+        const int tail = n_groups * {{ call.ratio }} + (int)ftt_thread;
+        ftt_result[{{ winners * call.ratio }} + ftt_thread] = tail < length ? tail : -1;
+    }
+    }
+}
+{% endif %}
+{% endif %}
+{% endfor %}

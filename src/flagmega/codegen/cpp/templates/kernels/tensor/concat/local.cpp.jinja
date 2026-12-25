@@ -1,20 +1,25 @@
 // flagmega-kernel: concat/local platform=generic
+{% if render_calls is defined %}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
-{% for call in render_calls if call.family == "concat" and call.variant == "local" %}
+{% for call in render_calls %}
+{% if call.family == "concat" and call.variant == "local" %}
+// Each input is copied element by element to its place along the concatenation axis.
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
-    if (!({{ call.writer_active | cppexpr }}))
-        return;
-    auto *const result = {{ call.result | cppexpr }};
-{% for source in call.entries %}
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% for input in call.entries %}
     {
-        const auto *const input = {{ source.source | cppexpr }};
-{{ entry.strided_loop("_fm_offsets", source.capacity) }} {
-            if ({{ source.active | cppexpr }})
-                result[{{ source.output_offset | cppexpr }}] = input[{{ source.input_offset | cppexpr }}];
+        auto *const ftt_source = {{ input.source | cppexpr }};
+{{ entry.strided_loop("_fm_offsets", input.capacity) }} {
+            if (!({{ input.active | cppexpr }}) || !({{ call.writer_active | cppexpr }})) continue;
+            ftt_result[{{ input.output_offset | cppexpr }}] =
+                ftt::copy_as(ftt_result, ftt_source[{{ input.input_offset | cppexpr }}]);
         }
     }
 {% endfor %}
 }
+
+{% endif %}
 {% endfor %}
+{% endif %}

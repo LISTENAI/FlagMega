@@ -41,7 +41,7 @@ from flagmega.ir import (
 )
 from flagmega.ir.types.dim_expr import dim, iter_dim_vars
 
-_MAX_OWNER_LOCAL_ROWS = 6
+_MAX_OWNER_LOCAL_ROWS = 8
 
 
 def _bind_explicit_task_recipe(call, raw):

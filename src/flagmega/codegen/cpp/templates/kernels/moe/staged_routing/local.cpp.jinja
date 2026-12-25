@@ -1,0 +1,74 @@
+// flagmega-kernel: staged_routing/local platform=generic
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "staged_routing" and call.variant == "local" %}
+// Every candidate finds its own rank by counting the candidates ahead of it in
+// the stable order (descending score, then lower index).
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_values = {{ call.values_pointer | cppexpr }};
+    auto *const ftt_indices = {{ call.indices_pointer | cppexpr }};
+// ftt-shared-body
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    if (!(({{ call.values_active | cppexpr }}) || ({{ call.indices_active | cppexpr }}))) return;
+    __shared__ float ftt_scores[{{ call.capacity }}];
+    __shared__ float ftt_selected[{{ call.k }}];
+    __shared__ int ftt_selected_index[{{ call.k }}];
+    for (ftt::dim_t _fm_row = 0; _fm_row < {{ call.rows }}LL; ++_fm_row) {
+{{ entry.strided_loop("_fm_offsets", call.capacity) }}
+            ftt_scores[_fm_offsets] = ({{ call.active | cppexpr }})
+                ? ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]) : -__builtin_inff();
+        ftt::arch::cta_sync();
+{% if call.scoring == "softmax" %}
+        float ftt_maximum = -__builtin_inff();
+        for (int index = 0; index < {{ call.capacity }}; ++index)
+            ftt_maximum = ftt::max(ftt_maximum, ftt_scores[index]);
+        ftt::arch::cta_sync();
+{{ entry.strided_loop("_fm_offsets", call.capacity) }}
+            ftt_scores[_fm_offsets] = ftt::exp(ftt_scores[_fm_offsets] - ftt_maximum);
+        ftt::arch::cta_sync();
+        float ftt_total = 0.0f;
+        for (int index = 0; index < {{ call.capacity }}; ++index)
+            ftt_total += ftt_scores[index];
+        ftt::arch::cta_sync();
+{{ entry.strided_loop("_fm_offsets", call.capacity) }}
+            ftt_scores[_fm_offsets] /= ftt_total;
+{% else %}
+{{ entry.strided_loop("_fm_offsets", call.capacity) }}
+            ftt_scores[_fm_offsets] = ftt::sigmoid(ftt_scores[_fm_offsets]);
+{% endif %}
+        ftt::arch::cta_sync();
+{{ entry.strided_loop("_fm_offsets", call.capacity) }} {
+            const float score = ftt_scores[_fm_offsets];
+            int rank = 0;
+            for (int index = 0; index < {{ call.capacity }}; ++index) {
+                const float other = ftt_scores[index];
+                rank += (other > score || (other == score && index < (int)_fm_offsets)) ? 1 : 0;
+            }
+            if (rank < {{ call.k }}) {
+                ftt_selected[rank] = score;
+                ftt_selected_index[rank] = (int)_fm_offsets;
+            }
+        }
+        ftt::arch::cta_sync();
+        if (ftt_thread < {{ call.k }}LL && ({{ call.outer_active | cppexpr }})) {
+            const ftt::dim_t _fm_selected_offsets = ftt_thread;
+            float ftt_value = ftt_selected[ftt_thread];
+{% if call.normalize %}
+            float ftt_selected_sum = 0.0f;
+            for (int index = 0; index < {{ call.k }}; ++index)
+                ftt_selected_sum += ftt_selected[index];
+            ftt_value /= ftt_selected_sum;
+{% endif %}
+            ftt_value *= {{ call.scaling | cppfloat }};
+            if ({{ call.values_active | cppexpr }})
+                ftt_values[{{ call.values_offset | cppexpr }}] = ftt::store_as(ftt_values, ftt_value);
+            if ({{ call.indices_active | cppexpr }})
+                ftt_indices[{{ call.indices_offset | cppexpr }}] = ftt::store_index(ftt_indices, ftt_selected_index[ftt_thread]);
+        }
+        ftt::arch::cta_sync();
+    }
+}
+{% endif %}
+{% endfor %}

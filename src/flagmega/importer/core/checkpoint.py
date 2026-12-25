@@ -402,7 +402,7 @@ class GGUFCheckpoint(GgufStorage, _TypedCheckpoint):
 
 
 def checkpoint_from_path(path: str | Path, *, in_place_gguf: bool = False) -> Checkpoint:
-    """Open a safetensors directory, safetensors file, or GGUF file."""
+    """Open a safetensors directory, safetensors file, GGUF file, or INT4 ONNX directory."""
 
     value = Path(path)
     if in_place_gguf:
@@ -420,6 +420,10 @@ def checkpoint_from_path(path: str | Path, *, in_place_gguf: bool = False) -> Ch
             from flagmega.importer.gguf_in_place import InPlaceGGUFCheckpoint
 
             return InPlaceGGUFCheckpoint(value)
+    from flagmega.importer.formats.onnx_int4 import OnnxInt4Checkpoint
+
+    if OnnxInt4Checkpoint.accepts(value):
+        return OnnxInt4Checkpoint(value)
     return DirectoryCheckpoint(value)
 
 

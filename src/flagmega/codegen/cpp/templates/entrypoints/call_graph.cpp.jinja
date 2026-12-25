@@ -52,7 +52,12 @@ extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;
     flagmega_program_event(ftt_program_trace, {{ event.cpp_trace_before }});
 {% endif %}
 {% if event.kind == "barrier" %}
-{% if event.scope == "grid" %}
+{% if event.scope == "grid" and cpp_prefetch_code | default(false) %}
+    ftt::arch::prefetch_code(reinterpret_cast<const void *>(&ftt_code_begin), {{ warps }});
+{% endif %}
+{% if event.scope == "grid" and event.cpp_prefetch is defined %}
+    ftt::arch::grid_barrier_prefetch(ftt_grid_barrier, {{ grid_total_blocks }}, {{ event.cpp_prefetch.base | cppexpr }}, {{ event.cpp_prefetch.segments }}, {{ event.cpp_prefetch.stride }}LL, {{ event.cpp_prefetch.bytes }});
+{% elif event.scope == "grid" %}
 {{ entry.stage_barrier(event.barrier_axis_group_key | default(none)) }}
 {% else %}
     ftt::arch::cta_sync();
@@ -73,10 +78,10 @@ extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;
     // tir.call {{ event.call }} -> @{{ event.callee }}
 {% if event.participation_active | default("True") != "True" %}
     if ({{ event.participation_active | cppexpr }}) {
-        {% if event.hexagon_skip_head | default(false) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+        {% if event.hexagon_skip_head | default(false) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
     }
 {% else %}
-    {% if event.hexagon_skip_head | default(false) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+    {% if event.hexagon_skip_head | default(false) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
 {% endif %}
 {% else %}
 {% if event.barrier_before %}
@@ -90,10 +95,10 @@ extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;
 {% set fused = (hexagon_calls | default({})).get(event.symbol, {}) %}
 {{ hexagon_before(fused) }}{% if event.participation_active | default("True") != "True" %}
     if ({{ event.participation_active | cppexpr }}) {
-        {% if event.arm_epilogue_symbol | default(none) %}{{ event.arm_epilogue_symbol }}({{ event.arm_epilogue_arguments }}); {% endif %}{% if event.hexagon_skip_head | default(false) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+        {% if event.arm_epilogue_symbol | default(none) %}{{ event.arm_epilogue_symbol }}({{ event.arm_epilogue_arguments }}); {% endif %}{% if event.hexagon_skip_head | default(false) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
     }
 {% else %}
-    {% if fused.hc_decode_covers is defined %}if (!{{ fused.hc_decode_covers }}) {% endif %}{% if event.arm_epilogue_symbol | default(none) %}{{ event.arm_epilogue_symbol }}({{ event.arm_epilogue_arguments }}); {% endif %}{% if event.hexagon_skip_head | default(false) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+    {% if fused.hc_decode_covers is defined %}if (!{{ fused.hc_decode_covers }}) {% endif %}{% if event.arm_epilogue_symbol | default(none) %}{{ event.arm_epilogue_symbol }}({{ event.arm_epilogue_arguments }}); {% endif %}{% if event.hexagon_skip_head | default(false) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
 {% endif %}
 {{ hexagon_after(fused) }}{% endif %}
 {% for chunk_idx in event.hexagon_finished_chunks | default(()) %}
@@ -128,16 +133,16 @@ static FTT_DEVICE void {{ definition.symbol }}(
 {% for definition in device_functions | default(()) %}
 static FTT_DEVICE void {{ definition.symbol }}(
 {% for argument in definition.signature_arguments %}
-    {{ entry.parameter(argument) }}{{ "," if not loop.last or (platform == "nvidia" and (barrier_abi | default(distributed_entry))) or (program_trace | default(false)) }}
+    {{ entry.parameter(argument) }}{{ "," if not loop.last or (platform in ("nvidia", "amd") and (barrier_abi | default(distributed_entry))) or (program_trace | default(false)) }}
 {% endfor %}
-{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}
+{% if platform in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}
     unsigned int *ftt_grid_barrier{{ "," if program_trace | default(false) }}
 {% endif %}
 {% if program_trace | default(false) %}
     FlagmegaProgramTrace ftt_program_trace
 {% endif %}
 ) {
-{% if distributed_entry and platform != "nvidia" %}
+{% if distributed_entry and platform not in ("nvidia", "amd") %}
     unsigned int *const ftt_grid_barrier = _ftt_grid_barrier_counters;
 {% endif %}
 {{ entry.mesh_coordinates() }}
@@ -149,9 +154,9 @@ static FTT_DEVICE void {{ definition.symbol }}(
 {% endfor %}
 FTT_GLOBAL void {{ symbol }}(
 {% for argument in signature_arguments %}
-    {{ entry.parameter(argument) }}{{ "," if not loop.last or (platform == "nvidia" and (barrier_abi | default(distributed_entry))) or (program_trace | default(false)) }}
+    {{ entry.parameter(argument) }}{{ "," if not loop.last or (platform in ("nvidia", "amd") and (barrier_abi | default(distributed_entry))) or (program_trace | default(false)) }}
 {% endfor %}
-{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}
+{% if platform in ("nvidia", "amd") and (barrier_abi | default(distributed_entry)) %}
     unsigned int *ftt_grid_barrier{{ "," if program_trace | default(false) }}
 {% endif %}
 {% if program_trace | default(false) %}
@@ -161,7 +166,7 @@ FTT_GLOBAL void {{ symbol }}(
 {% for argument in signature_arguments %}
     (void){{ argument }};
 {% endfor %}
-{% if distributed_entry and platform != "nvidia" %}
+{% if distributed_entry and platform not in ("nvidia", "amd") %}
 {# Grid barriers need counters in global memory. The Triton backend gets them
    from Triton's compiler-owned global scratch, which the FlagMega runtime
    allocates and zeroes per launch (see runtime/core/prepared.py). A C++ package
@@ -179,7 +184,7 @@ FTT_GLOBAL void {{ symbol }}(
 {% if program_trace | default(false) %}
     flagmega_program_event(ftt_program_trace, 0);
 {% endif %}
-{{ entry_events_body(entry_events) }}
+{{ (entry_events_body(entry_events) | fold_layer_calls) if platform == "amd" else entry_events_body(entry_events) }}
 {% if program_trace | default(false) %}
     flagmega_program_event(ftt_program_trace, 1);
 {% endif %}
@@ -202,7 +207,7 @@ FTT_GLOBAL void {{ symbol }}(
 // Host launch shim.  `arguments` is the artifact's runtime-binding signature
 // in order (external buffers, then memory pools), each entry a device address
 // the Python runtime obtained from `tensor.data_ptr()`.
-{% if platform == "nvidia" %}
+{% if platform in ("nvidia", "amd") %}
 {% include "entrypoints/platforms/nvidia/_launch.cpp.jinja" %}
 {% elif platform == "hexagon" %}
 // Hexagon: the entry runs on the calling DSP thread; there is no stream.

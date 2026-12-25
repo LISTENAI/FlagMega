@@ -279,7 +279,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
     # activation row and walks K in the same order a single-row decode call
     # does. The SIMT template owns that row loop, so only it may accept M>1;
     # every other variant keeps the single-row contract.
-    multirow_capable = raw.get("family") == "block_fp8" and raw.get("variant") == "simt"
+    multirow_capable = raw.get("family") == "block_fp8" and raw.get("variant") in ("simt", "q4_wmma")
     active_rows = emit_active_extent(result_abi, 0)
     dynamic_rows = result_abi.get("active_shape_data") and active_rows != str(local_m)
     if local_m != 1 and not multirow_capable:
@@ -293,6 +293,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         and encoding != "IQ4_XS"
         and not dynamic_rows
         and raw.get("platform") != "hexagon"
+        and raw.get("variant") != "q4_wmma"
     ):
         raise CodegenError(f"TIR block-FP8 supports at most {_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}.")
     if local_m != 1 and prod(value_local[:-1], start=1) != local_m:
@@ -492,6 +493,30 @@ def _configure_weight_only_gemv(
             context["int8_chunk_k"] = raw["parameters"]["int8_chunk_k"]
 
 
+def _configure_amd_q4_0x8_wmma(
+    raw, context, weight, value_abi, result_abi, result, encoding, global_k_size, global_n_size, local_m,
+    lanes, value_domain, output_domain,
+):
+    # One ordinary CTA per 128x128 tile of the whole [M, N] result: dense rows on both sides.
+    lane_count = prod(lanes)
+    if (encoding != "Q4_0X8" or context["activation_quantization"] != "fp16_operands"
+            or value_domain["capacity"] != global_k_size or output_domain["capacity"] != global_n_size
+            or global_k_size % 64
+            or tuple(value_abi["scalar_storage_strides"]) != (global_k_size, 1)
+            or tuple(result_abi["scalar_storage_strides"]) != (global_n_size, lane_count)
+            or result_abi["scalar_dtype"] not in ("float32", "float16")):
+        raise CodegenError("Q4_0X8 WMMA tiles require dense [M, K] activations and dense [M, N] results.")
+    context.update(
+        amd_q4_0x8_wmma=True, cpp_task_mapping="independent-cta",
+        wmma_tile_m=raw["parameters"]["tile_m"], wmma_tile_n=raw["parameters"]["tile_n"],
+        wmma_m=local_m, wmma_n=global_n_size, wmma_k=global_k_size,
+        wmma_row_bytes=global_k_size // 256 * 144,
+        wmma_value=context["value"],
+        wmma_weight=f"({_pointer(weight)} + ({_native_gguf_row_start(weight['abi'], '0', 'Q4_0X8 WMMA')}))",
+        wmma_result=f"({_pointer(result)} + ({output_domain['owner_base_offset']}))",
+    )
+
+
 def _configure_native_block_fp8(
     raw,
     context,
@@ -532,6 +557,15 @@ def _configure_native_block_fp8(
             context.update(_iq4_projection_alignment(value_abi, weight["abi"]))
     elif raw["parameters"].get("iq4_xs_dp4a"):
         context.update(_iq4_dp4a_context(raw, context, value_abi, weight["abi"], global_n_size, global_k_size, local_m))
+    if raw["parameters"].get("amd_q4_0x8_wmma"):
+        _configure_amd_q4_0x8_wmma(
+            raw, context, weight, value_abi, result_abi, result, encoding,
+            global_k_size, global_n_size, local_m, lanes, value_domain, output_domain,
+        )
+    if raw["parameters"].get("amd_q4_k_dp4a") or raw["parameters"].get("amd_q6_k_dp4a"):
+        context["amd_q4_k_dp4a"] = bool(raw["parameters"].get("amd_q4_k_dp4a"))
+        context["amd_q6_k_dp4a"] = bool(raw["parameters"].get("amd_q6_k_dp4a"))
+        context["dp4a_tile_n"] = raw["parameters"]["dp4a_tile_n"]
     if raw["parameters"].get("q6_k_dp4a"):
         if (
             encoding != "Q6_K"
@@ -861,7 +895,7 @@ def _validate_block_fp8_operands(
         global_k=global_k_size,
         owner="TIR block-FP8",
     )
-    if (encoding not in (None, "NVFP4", "IQ4_XS", "Q4_0", "Q4_K", "Q5_K", "Q8_0", "Q6_K")
+    if (encoding not in (None, "NVFP4", "IQ4_XS", "Q4_0", "Q4_0X8", "Q4_K", "Q5_K", "Q8_0", "Q6_K")
             and not (raw.get("platform") == "ascend" and encoding == "IQ4_NL")):
         raise CodegenError(f"Unsupported native GGUF weight encoding {encoding!r}.")
     try:

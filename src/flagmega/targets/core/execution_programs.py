@@ -245,9 +245,12 @@ def _execution_policy(module, node, default):
     from flagmega.ir.tir.kernels.kernel_dispatch import kernel_dispatch_for_call
     dispatch = kernel_dispatch_for_call(module, node)
     parameters = dispatch.parameters if dispatch is not None else node.attrs.get('parameters', {})
-    standalone_geometry = parameters.get('family') in (
-        'routed_bank_gate_up', 'swiglu_block_scaled_matmul', 'gated_residual_inject',
-    ) or parameters.get('persistent_grid', False)
+    standalone_geometry = (
+        parameters.get('family') in ('swiglu_block_scaled_matmul', 'gated_residual_inject')
+        or (parameters.get('family') == 'routed_bank_gate_up' and mesh.kind is ExecutionMeshKind.DYNAMIC)
+        or parameters.get('variant') == 'prefill_rows'
+        or parameters.get('persistent_grid', False)
+    )
     phased_qsa = dispatch is not None and dispatch.facts.get('phased_qsa') is True
     default_warps = parameters.get('compute_num_warps') if standalone_geometry or phased_qsa else None
     if parameters.get("variant") in (
@@ -304,9 +307,14 @@ def _isolated_native(node):
 
     parameters = node.attrs.get("parameters", {})
     return (parameters.get("family") == "block_fp8" and parameters.get("variant") in ("prefill_mma", "hc8_mma")
-             or parameters.get("variant") in (*VARIANTS, "sm120_two_pass", "sm120_prefill",
-                                          "sm120_chunked_wy", "sm120_token_scan", "sm120_paged_flash",
-                                          "sm120_hc8_up_collapse")
+             or parameters.get("variant") in (
+                 *VARIANTS, "sm120_two_pass", "sm120_prefill",
+                 "sm120_chunked_wy", "sm120_token_scan", "sm120_paged_flash",
+                 "sm120_hc8_up_collapse",
+                 "q4_wmma", "sequence", "prefill_rows", "prefill_tiles", "split_wmma",
+                 "inject_norm_rows", "routed_rows", "query_norm_rope", "gated_attention",
+                 "gate_dot", "group_routes",
+             )
              or parameters.get("family") in {
                  "gqa_decode_attn", "gdn_fused_q8", "paged_attention_split",
                  "rms_qkv_proj", "rope_kv_cache_gqa_decode", "sm90_pdl_gemv",

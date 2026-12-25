@@ -44,6 +44,8 @@ class CppToolchain:
         self, source: Path, output: Path, *, max_registers_per_thread: int | None = None,
     ) -> tuple[str, ...]:
         validate_cpp_max_registers(max_registers_per_thread, target=self.name)
+        if max_registers_per_thread is not None and self.arch_define == "FTT_ARCH_AMD":
+            raise CodegenError("AMD hipcc C++ toolchain does not accept NVCC --maxrregcount.")
         resource_flags = (() if max_registers_per_thread is None else
                           (f"--maxrregcount={max_registers_per_thread}",))
         return (
@@ -200,6 +202,22 @@ def nvidia_toolchain(target: str) -> CppToolchain:
     )
 
 
+def amd_toolchain(target: str) -> CppToolchain:
+    """hipcc from the active ROCm installation; workgroups stay in WGP mode."""
+    root = Path(os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH") or "/opt/rocm")
+    override = os.environ.get("FLAGMEGA_HIPCC")
+    return CppToolchain(
+        name=target,
+        compiler=Path(override) if override else root / "bin" / "hipcc",
+        target_flags=("-x", "hip", f"--offload-arch={target.removeprefix('amd-')}"),
+        link_flags=(),
+        arch_define="FTT_ARCH_AMD",
+    )
+
+
+for _target in ("amd-gfx1151",):
+    _TOOLCHAINS[_target] = lambda target=_target: amd_toolchain(target)
+
 for _target in ("nvidia-sm89", "nvidia-sm90", "nvidia-sm120"):
     _TOOLCHAINS[_target] = lambda target=_target: nvidia_toolchain(target)
 
@@ -220,9 +238,8 @@ def resolve_toolchain(target: str) -> CppToolchain:
     if not toolchain.compiler.is_file():
         raise CodegenError(
             f"C++ backend device compiler {toolchain.compiler} is missing. Set "
-            "CUDA_HOME/CUDA_PATH for NVIDIA, COREX_HOME for Iluvatar or "
-            "HEXAGON_TOOLS_ROOT for Hexagon if "
-            "the toolchain is installed elsewhere."
+            "ROCM_PATH/HIP_PATH/FLAGMEGA_HIPCC for AMD, CUDA_HOME/CUDA_PATH for NVIDIA, "
+            "COREX_HOME for Iluvatar, or HEXAGON_TOOLS_ROOT for Hexagon if the toolchain is installed elsewhere."
         )
     return toolchain
 

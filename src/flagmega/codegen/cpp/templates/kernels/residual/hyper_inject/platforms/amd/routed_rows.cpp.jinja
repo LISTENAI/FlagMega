@@ -1,0 +1,24 @@
+// flagmega-kernel: hyper_inject/routed_rows platform=amd
+#include <ftt/kernels/hc_rows.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "hyper_inject" and call.variant == "routed_rows" %}
+// {{ call.call }}: {{ call.routes }} routed rows and the gated shared expert of each token, injected into its 4 streams; one CTA per token.
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+    auto *const ftt_streams = {{ call.streams | cppexpr }};
+    auto *const ftt_routes = {{ call.rows | cppexpr }};
+    auto *const ftt_expert = {{ call.shared | cppexpr }};
+    auto *const ftt_expert_gate = {{ call.shared_gate | cppexpr }};
+    auto *const ftt_gates = {{ call.injection | cppexpr }};
+    auto *const ftt_updated = {{ call.result | cppexpr }};
+// ftt-shared-body
+    const long long ftt_token = (long long)ftt::arch::block_id();
+    if (ftt_token >= {{ call.tokens }}LL) return;
+    ftt::hc_rows::inject_routes<{{ call.width }}, {{ call.routes }}>(
+        ftt_streams + ftt_token * {{ 4 * call.width }},
+        ftt_routes + ftt_token * {{ call.routes * call.width }},
+        ftt_expert + ftt_token * {{ call.width }}, ftt_expert_gate[ftt_token], ftt_gates + ftt_token * 4,
+        ftt_updated + ftt_token * {{ 4 * call.width }});
+}
+{% endif %}
+{% endfor %}

@@ -203,7 +203,7 @@ Text decoders use bounded Ragged token, sequence, and logits dimensions. Select 
 for a single-token artifact, or compile the enabled interval buckets into one executable.
 
 **Targets** — `nvidia-sm90`, `nvidia-sm89`, `nvidia-sm120`, `amd-gfx1100`,
-`amd-gfx1201`, `iluvatar-bi-v150`, `ascend-910`, `espressif-esp32p4`, `hexagon-v73`, `hexagon-v81`. See [Targets](docs/design/03-targets-and-codegen.md).
+`amd-gfx1151`, `amd-gfx1201`, `iluvatar-bi-v150`, `ascend-910`, `espressif-esp32p4`, `hexagon-v73`, `hexagon-v81`. See [Targets](docs/design/03-targets-and-codegen.md).
 
 **Backends** — Triton Language Extensions (TLE) kernels by default; an ahead-of-time C++
 backend through FTT. Both consume the same buffer plan and call ABI.

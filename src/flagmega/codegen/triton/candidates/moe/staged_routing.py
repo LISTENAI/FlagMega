@@ -49,6 +49,12 @@ class StagedRoutingCandidateProvider:
         mapping = {"task_mapping": TaskLaunchRecipe(1, 1, "ordinary").to_data()} if dynamic and single_row else {}
         if dynamic and value_type.rank == 2 and not value_type.shape[0].is_fixed:
             mapping = {"task_mapping": TaskLaunchRecipe(value_type.shape[0], 1, "ordinary").to_data()}
+        elif (getattr(context.target, "codegen_platform", None) == "amd"
+                and dynamic and not single_row and all(dim.is_fixed for dim in value_type.shape[:-1])):
+            # A prefill chunk routes its token rows as independent tasks, two per CTA.
+            from math import prod
+            rows = prod(dim.fixed_value for dim in value_type.shape[:-1])
+            mapping = {"task_mapping": TaskLaunchRecipe(rows, 2, "ordinary").to_data()}
         implementations = context.implementations("staged_routing", indexing="local")
         softmax = single_row and node.attrs["scoring"] == "softmax" and node.attrs["k"] <= 8 and (
             context.module.node_map[node.inputs[1]].op == "builtin.none"

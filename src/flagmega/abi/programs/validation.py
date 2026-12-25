@@ -737,6 +737,7 @@ def _verify_cpp_root_threads(codegen, abi):
     expected = config.block_threads if config and config.block_threads is not None else (
         1024 if abi.target_platform == "iluvatar"
         else 1 if abi.target_platform == "hexagon"
+        else max(planned * warp_size, 256) if abi.target_platform == "amd"
         else planned * warp_size
     )
     if type(codegen.get("block_threads")) is not int or codegen["block_threads"] != expected:

@@ -34,6 +34,9 @@ from flagmega.codegen.triton.renderers.matmul.gemv import (
     _split_n_gemv_call as _split_n_gemv_call,
 )
 from flagmega.codegen.triton.renderers.matmul.gemv import (
+    _split_wmma_call as _split_wmma_call,
+)
+from flagmega.codegen.triton.renderers.matmul.gemv import (
     _warp_gemv_call as _warp_gemv_call,
 )
 from flagmega.codegen.triton.renderers.matmul.weight_access import (
@@ -51,6 +54,8 @@ from flagmega.errors import CodegenError
 def _dense_matmul_core(raw) -> dict[str, object]:
     if raw["variant"] == "warp_gemv":
         return _warp_gemv_call(raw)
+    if raw["variant"] == "split_wmma":
+        return _split_wmma_call(raw)
     from flagmega.codegen.triton.layout.fusion import producer_post_program
 
     # A split carry is a different mathematical order, never an implementation

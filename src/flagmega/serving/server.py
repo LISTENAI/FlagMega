@@ -21,6 +21,7 @@ from typing import Any
 from flagmega._version import __version__
 from flagmega.errors import FlagMegaError
 from flagmega.serving.hardware import resolve_hardware
+from flagmega.serving.hub import parse_model_ref
 from flagmega.serving.manager import (
     CompletionOutput,
     ContextLengthExceededError,
@@ -1078,7 +1079,8 @@ def run_serve_command(
         default_model: str | None = None
         if args.model:
             existing = model_store.get_model(args.name or args.model) or model_store.get_model(args.model)
-            if existing is not None and existing.artifact_dir.is_dir():
+            ref = parse_model_ref(args.model, hub=args.hub, revision=args.revision)
+            if ref.kind != "local" and existing is not None and existing.artifact_dir.is_dir():
                 record = existing
             else:
                 record = manager.pull(

@@ -45,6 +45,9 @@ class QsaIndexer(OpDefinition):
     theta = attribute_parameter()
     epsilon = attribute_parameter()
     selection_order = attribute_parameter(default="score")
+    # Rows query_block * b .. query_block * (b + 1) - 1 share one selection, ranked for their mean query
+    # against the groups that their last row sees; each row still drops what lies past it. 1 selects per row.
+    query_block = attribute_parameter(default=1)
 
     @classmethod
     def normalize_attrs(cls, attributes):
@@ -54,6 +57,8 @@ class QsaIndexer(OpDefinition):
                 raise IRSchemaError(f"QSA {name} must be a positive integer.")
         if attrs["token_budget"] % attrs["compress_ratio"]:
             raise IRSchemaError("QSA token budget must contain whole groups.")
+        if type(attrs["query_block"]) is not int or attrs["query_block"] <= 0:
+            raise IRSchemaError("QSA query_block must be a positive integer.")
         if attrs["selection_order"] not in ("score", "index"):
             raise IRSchemaError("QSA selection_order must be score or index.")
         RoPE.validate_rotary_dim(attrs["rotary_dim"])
@@ -66,7 +71,7 @@ class QsaIndexer(OpDefinition):
     @classmethod
     def ir_attrs(cls, attrs):
         return {key: value for key, value in attrs.items()
-                if key != "selection_order" or value != "score"}
+                if (key, value) not in {("selection_order", "score"), ("query_block", 1)}}
 
     @classmethod
     def infer_type(cls, inputs, attrs):

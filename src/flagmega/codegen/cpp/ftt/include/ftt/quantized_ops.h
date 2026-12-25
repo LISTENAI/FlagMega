@@ -44,6 +44,15 @@ FTT_DEVICE_INLINE float load_f16(const unsigned char *p) {
     return value;
 }
 
+// GGML Q5_0: 32 elements in 22 bytes (FP16 scale, 32 high bits, 32 low nibbles).
+FTT_DEVICE_INLINE float decode_q5_0(const unsigned char *row, dim_t feature) {
+    const unsigned char *block = row + (feature / 32) * 22;
+    const int lane = static_cast<int>(feature % 32);
+    const int high = ((block[2 + lane / 8] >> (lane % 8)) & 1) << 4;
+    const int low = (block[6 + lane % 16] >> (lane < 16 ? 0 : 4)) & 15;
+    return load_f16(block) * static_cast<float>((low | high) - 16);
+}
+
 template <encoding Format> FTT_DEVICE_INLINE constexpr int block_bytes() {
     return Format == encoding::iq4_xs ? 136 : Format == encoding::q4_k ? 144
          : Format == encoding::q5_k ? 176 : Format == encoding::q6_k ? 210 : 34;

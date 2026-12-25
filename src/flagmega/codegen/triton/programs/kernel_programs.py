@@ -33,6 +33,12 @@ from flagmega.abi.programs.contracts import KERNEL_PROGRAM_DAG_SCHEMA as KERNEL_
 from flagmega.abi.programs.launch import _valid_symbol
 from flagmega.abi.programs.launch import target_kernel_programs as target_kernel_programs
 from flagmega.codegen.triton.implementation import ascend_wide_proj_geometry
+from flagmega.codegen.triton.programs.owner_task_partition import (
+    verify_owner_local_task_writes as _verify_owner_local_task_writes,
+)
+from flagmega.codegen.triton.programs.owner_task_partition import (
+    verify_whole_head_partition as _verify_whole_head_partition,
+)
 from flagmega.errors import ArtifactError, CodegenError, IRVerificationError
 from flagmega.ir.formats.block_formats import (
     Q5_V4_SPLIT_GEOMETRIES,
@@ -110,6 +116,19 @@ def _entry_item_id(event, function):
     return f"{function}.{event['loop_var']}" if event["kind"] == "loop" else str(event["call"])
 
 
+def _amd_native_gemv_geometry(encoding, rows, width, amd_tile):
+    if (
+        encoding in ("Q4_K", "Q4_0X8", "Q6_K")
+        and rows == 1
+        and amd_tile >= 4
+        and amd_tile % 4 == 0
+        and width > amd_tile
+        and width % amd_tile == 0
+    ):
+        return width // amd_tile, 4
+    return None
+
+
 def native_gemv_task_geometry(
     encoding,
     rows,
@@ -124,8 +143,11 @@ def native_gemv_task_geometry(
     iq4_warps=None,
     iq4_gated=False,
     iq4_scheduled=False,
+    amd_tile=None,
 ):
     """Return the CTA count and warps for a complete native GEMV partition."""
+    if amd_tile is not None:
+        return _amd_native_gemv_geometry(encoding, rows, width, amd_tile)
     if prepared_warps is not None:
         if (
             encoding == "Q6_K"
@@ -324,153 +346,17 @@ def _task_owner_partition(request, descriptor, selected, *, events=(), target_ca
 
     if plain_package_value(request.get("execution_mesh")) == ATTENTION_MESH.to_data():
         return verify_attention_head_mesh(request, descriptor, selected, events)
-    _verify_owner_local_task_writes(request, logical, selected, tasks, vectorized)
+    _verify_owner_local_task_writes(
+        request,
+        logical,
+        selected,
+        tasks,
+        vectorized,
+        greedy_sample_chunk=greedy_sample_chunk,
+        native_gemv_task_geometry=native_gemv_task_geometry,
+    )
 
     return {"tasks_per_owner": tasks, "owner_count": logical[0], "order": "owner-then-task"}
-
-
-def _verify_whole_head_partition(request, selected, tasks, grid):
-    head_ctas = [call for call in selected if call.get("whole_head_cta")]
-    if head_ctas:
-        expected_tasks = head_ctas[0]["task_partition"]["tasks_per_owner"]
-        mesh = request.get("execution_mesh", {})
-        placement = request.get("data_placement", {})
-        if (
-            len(selected) != 1
-            or tasks != expected_tasks
-            or grid != [expected_tasks, 1, 1]
-            or request["num_warps"] != head_ctas[0]["parameters"]["num_warps"]
-            or request.get("program_kind") != "ordinary"
-            or request.get("requires_grid_wide_sync") is not False
-            or mesh.get("kind") != "fixed"
-            or mesh.get("mapping") != "row_major"
-            or tuple(mesh.get("shape", ())) != (1,)
-            or tuple(placement.get("hierarchy", ())) != (1,)
-            or placement.get("hierarchy_levels") != "b"
-            or "launch_recipe" in request
-        ):
-            raise CodegenError(
-                "Whole-head execution requires an independent ordinary launch with the selected one-owner task "
-                "geometry."
-            )
-
-
-def _verify_owner_local_task_writes(request, logical, selected, tasks, vectorized):
-    routers = [call for call in selected if call["family"] == "fp32_router_logits" and call["variant"] == "row_k256_v1"]
-    if routers and (
-        len(selected) != 1
-        or logical != [1, 1, 1]
-        or request.get("program_kind") != "ordinary"
-        or request["num_warps"] != routers[0]["parameters"]["num_warps"]
-        or request.get("requires_grid_wide_sync") is not False
-    ):
-        raise CodegenError("FP32 router logits require an independent four-warp launch for one owner.")
-    if (len(selected) == 1 and selected[0]["family"] == "q6_k_q8_1_prepare") and (
-        logical != [1, 1, 1]
-        or request["num_warps"] != 4
-        or request.get("program_kind", "ordinary") != "ordinary"
-        or (request.get("requires_grid_wide_sync") is not False)
-    ):
-        raise CodegenError("Q6_K activation preparation requires independent four-warp tasks for one owner.")
-    if any(call["family"] == "greedy_sample" for call in selected):
-        call = selected[0]
-        if (
-            len(selected) != 1
-            or call["variant"] != "distributed_argmax"
-            or call.get("single_owner") is not True
-            or logical != [1, 1, 1]
-            or request.get("program_kind") != "ordinary"
-            or request["num_warps"] != 4
-            or request.get("requires_grid_wide_sync") is not False
-            or not 1 < tasks <= call.get("partial_workspace_slots", 0)
-        ):
-            raise CodegenError("Greedy argmax tasks require one ordinary owner and disjoint partial workspace slots.")
-        capacity = call["local_capacity"]
-        chunk = greedy_sample_chunk(capacity, call["tile"], tasks)
-        if -(-capacity // chunk) != tasks:
-            raise CodegenError("Greedy argmax tasks must partition the complete owner-local vocabulary.")
-        selected = [
-            {
-                **call,
-                "task_partition": {
-                    "tasks_per_owner": tasks,
-                    "disjoint_writes": True,
-                    "owner_extent": tasks * chunk,
-                    "task_extent": chunk,
-                },
-            }
-        ]
-    if len(selected) == 1 and selected[0]["variant"] == "warp_gemv":
-        call = selected[0]
-        width, tile = call["local_n_capacity"], call["tile_n"]
-        if (
-            logical != [1, 1, 1]
-            or width != tasks * tile
-            or request.get("program_kind") != "ordinary"
-            or request["num_warps"] != 4
-        ):
-            raise CodegenError("Warp GEMV tasks require one ordinary CTA per complete output tile.")
-        selected = [
-            {
-                **call,
-                "task_partition": {
-                    "tasks_per_owner": tasks,
-                    "disjoint_writes": True,
-                    "owner_extent": width,
-                    "task_extent": tile,
-                },
-            }
-        ]
-    if len(selected) == 1 and selected[0]["family"] in ("block_fp8", "gated_block_fp8", "interleaved_projection"):
-        call = selected[0]
-        width = call["local_n_capacity"]
-        int8 = call.get("int8_chunk_k")
-        geometry = int8_gemv_task_geometry(
-            call["local_m"], width, call["k"], logical[0], shape_tuning=call.get("int8_shape_tuning", False),
-            legacy_hc=request["num_warps"] == 1,
-            reuse_rows=call["parameters"].get("int8_reuse_rows", False),
-            block_k=call.get("block_k", 128),
-        ) if int8 else None
-        nvfp4 = call.get("nvfp4_weight_only", False)
-        if nvfp4:
-            geometry = nvfp4_gemv_task_geometry(call["local_m"], width, call["k"])
-        elif not int8:
-            geometry = native_gemv_task_geometry(call["weight_encoding"], call["local_m"], width, call["tile_n"],
-                                                 q8_k=call["k"] if vectorized else None,
-                                                 q5_tile=call.get("dp4a_tile_n"),
-                                                 q5_warps=call.get("dp4a_warps"),
-                                                 iq4_tile=call.get("dp4a_tile_n") if call.get("iq4_xs_dp4a") else None,
-                                                 iq4_warps=call.get("dp4a_warps") if call.get("iq4_xs_dp4a") else None,
-                                                 iq4_gated=call["family"] == "gated_block_fp8",
-                                                 iq4_scheduled=bool(call.get('iq4_schedule')),
-                                                 prepared_warps=request["num_warps"]
-                                                 if call.get("q6_k_dp4a_prequantized") else None)
-        mesh = request.get('execution_mesh', {})
-        if (call["variant"] != "simt" or not (int8 or nvfp4) and logical != [1, 1, 1]
-                or geometry != (tasks, request["num_warps"])
-                or request.get('program_kind', 'ordinary') != 'ordinary'
-                or mesh.get('kind', 'fixed') != 'fixed'
-                or mesh.get('mapping') not in (None, 'row_major')):
-            raise CodegenError("Native GEMV tasks must partition each supported owner into complete N tiles.")
-        call = {**call, "task_partition": {"tasks_per_owner": tasks, "disjoint_writes": True,
-                                          "owner_extent": width, "task_extent": width // tasks}}
-        selected = [call]
-    if not selected or any(
-        c.get("task_partition", {}).get("tasks_per_owner") != tasks
-        or c["task_partition"].get("disjoint_writes") is not True
-        or c["task_partition"].get("owner_extent") != tasks * c["task_partition"].get("task_extent", 0)
-        or c.get("internal_grid_barriers", 0)
-        for c in selected
-    ):
-        raise CodegenError("Every task-to-owner callee must prove complete disjoint output writes.")
-    if any(
-        int(buffer.get("abi", {}).get("pool_scope_stride_bytes", 0))
-        for call in selected
-        for side in ("inputs", "outputs")
-        for binding in call[side]
-        for buffer in binding.get("buffers", ())
-    ):
-        raise CodegenError("Task-to-owner callees cannot address writable CTA-private pool slices.")
 
 
 def _ascend_task_owner_partition(request, descriptor, selected, logical, tasks, target_capability):

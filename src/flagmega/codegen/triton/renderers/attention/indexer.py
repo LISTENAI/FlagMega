@@ -111,8 +111,11 @@ def _qsa_indexer_call(raw) -> dict[str, object]:
         if _static_shape(abi, "logical_shape") != _static_shape(abi, "local_capacity_shape"):
             raise CodegenError("QSA index selection requires complete owner-local tensors.")
     prefill = raw["variant"] == "sm120_prefill"
-    if tokens != 1 and not prefill:
-        raise CodegenError("QSA index selection requires one query token.")
+    is_amd = raw.get("platform") == "amd"
+    if tokens != 1 and not prefill and not is_amd:
+        raise CodegenError("QSA index selection currently lowers single-token decode queries only.")
+    if int(attrs.get("query_block", 1)) != 1 and not is_amd:
+        raise CodegenError("QSA shared query_block > 1 is currently supported on AMD C++ codegen only.")
     ratio = int(attrs["compress_ratio"])
     pooled_index = cache_planes == 1
     page_size = (storage_rows - ratio) * ratio if pooled_index else storage_rows
@@ -191,7 +194,12 @@ def _qsa_indexer_call(raw) -> dict[str, object]:
         "table": _pointer(state[4]), "layer": _scalar_expression(layer), "norm": _pointer(norm),
         "result": _pointer(result), "writer_active": _tensor_output_writer_active(result["abi"]),
         "page_size": page_size, "cache_strides": strides, "heads": heads, "dim": dim,
+        # Query row r selects for the token at position + r.
+        "tokens": tokens, "query_token_stride": int(query["abi"]["scalar_storage_strides"][0]),
+        "result_token_stride": int(result["abi"]["scalar_storage_strides"][0]),
         "ratio": ratio, "budget": budget, "width": width, "can_rank": can_rank,
+        # Present only for a shared selection, so the calls of per-row selection stay as they were.
+        **({"query_block": int(attrs["query_block"])} if attrs.get("query_block", 1) != 1 else {}),
         "rank_keys": rank_keys,
         "qsa_index_order": index_order,
         "ascend_ordered_qsa": ascend and not index_order,

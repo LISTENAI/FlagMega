@@ -441,13 +441,22 @@ def evaluate_qsa_indexer(cls, node, arguments, context):
     torch = context.torch
     query, state, layer, norm = arguments
     base = int(state.slot_mapping[0].item())
-    return torch.cat([
-        _evaluate_qsa_row(torch, row, state, layer, norm, node.attrs, base + i + 1)
-        for i, row in enumerate(query)
-    ], dim=0)
+    block = int(node.attrs.get("query_block", 1))
+    rows = []
+    for start in range(0, query.shape[0], block):
+        end = min(start + block, query.shape[0])
+        if block == 1:
+            rows.append(_evaluate_qsa_row(torch, query[start], state, layer, norm, node.attrs, base + start + 1))
+            continue
+        mean = query[start:end].float().mean(dim=0)
+        rank_length = base + end
+        for i in range(start, end):
+            rows.append(_evaluate_qsa_row(torch, mean, state, layer, norm, node.attrs, base + i + 1,
+                                          rank_length=rank_length))
+    return torch.cat(rows, dim=0)
 
 
-def _evaluate_qsa_row(torch, query, state, layer, norm, attrs, length):
+def _evaluate_qsa_row(torch, query, state, layer, norm, attrs, length, *, rank_length=None):
     ratio = attrs["compress_ratio"]
     budget = attrs["token_budget"]
     complete, tail = divmod(length, ratio)
@@ -455,6 +464,8 @@ def _evaluate_qsa_row(torch, query, state, layer, norm, attrs, length):
     if complete * ratio <= budget:
         output[0, :length] = torch.arange(length, device=query.device, dtype=torch.int32)
         return output
+    own = complete
+    complete = complete if rank_length is None else rank_length // ratio
 
     keys, _ = state.gather(layer_id=_scalar_int(layer), length=complete * ratio)
     dim = keys.shape[-1]
@@ -473,6 +484,7 @@ def _evaluate_qsa_row(torch, query, state, layer, norm, attrs, length):
     if attrs.get("selection_order") == "index":
         selected = selected.sort().values
     tokens = selected[:, None] * ratio + torch.arange(ratio, device=query.device)[None, :]
+    tokens = torch.where(selected[:, None] < own, tokens, torch.full_like(tokens, -1))
     output[0, :budget] = tokens.flatten()
     output[0, budget:budget + tail] = torch.arange(length - tail, length, device=query.device)
     return output

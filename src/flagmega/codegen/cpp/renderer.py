@@ -28,6 +28,11 @@ from flagmega.abi.package.runtime_binding import runtime_dimension_arguments
 from flagmega.abi.package.safe_expr import SafeExpressionError, parse_arithmetic_expr
 from flagmega.codegen.cpp.hexagon_chunks import chunk_table_words, plan_finished_chunks
 from flagmega.codegen.cpp.hexagon_fusion import apply_hexagon_fusions, hexagon_launch_flags
+from flagmega.codegen.cpp.platforms.amd import (
+    AMD_BLOCK_THREADS,
+    amd_compute_capability,
+    configure_amd_entry,
+)
 from flagmega.codegen.cpp.templates import (
     CppKernelTemplateSpec,
     CppTemplateRegistry,
@@ -177,6 +182,13 @@ def _cpp_block_threads(descriptor, capability, config: CppCodegenConfig) -> int:
         threads = (CPP_BLOCK_THREADS if descriptor["platform"] == "iluvatar"
                    else 1 if descriptor["platform"] == "hexagon"
                    else int(descriptor["num_warps"]) * int(capability.warp_size))
+        # A prefill recurrence owns one state row per thread; every other AMD kernel assumes the full block.
+        calls = descriptor.get("render_calls", ())
+        exact = bool(calls) and all(
+            call.get("family") == "gdn_recurrent" and call.get("variant") == "sequence" for call in calls
+        )
+        if descriptor["platform"] == "amd" and not exact:
+            threads = max(threads, AMD_BLOCK_THREADS)
     if threads <= 0 or threads % capability.warp_size or threads > capability.max_threads_per_block:
         raise CodegenError(
             f"C++ block_threads={threads} must be a positive multiple of the target "
@@ -299,8 +311,6 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capabil
     # The flat SME ISA and FIFO count waits are an ivcore11 capability.
     from types import SimpleNamespace
 
-    from flagmega.codegen.cpp.readonly_layout import select_readonly_layouts
-
     snapshot = capability_snapshot or module.metadata.get("target_capability")
     if not isinstance(snapshot, Mapping):
         snapshot = resolve_capability_snapshot(architecture)
@@ -313,6 +323,8 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capabil
         raise CodegenError("NVIDIA FTT requires the target's physical 32-lane warp contract.")
     use_sme = config.use_sme and getattr(capability, "supports_flat_sme_count_wait", False)
     if use_sme:
+        from flagmega.codegen.cpp.readonly_layout import select_readonly_layouts
+
         descriptor.update(block_threads=block_threads, warp_size=warp_size,
                           sme_slots=config.sme_slots, sme_pad=config.sme_pad)
         descriptor["readonly_device_layout"] = select_readonly_layouts(module, descriptor)
@@ -336,9 +348,9 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capabil
         # mis-sizing the buffers.
         "warp_size": warp_size,
         "warps": block_threads // warp_size,
-        "launch_admission": ("cuda-occupancy-cooperative/v1" if platform == "nvidia"
+        "launch_admission": ("cuda-occupancy-cooperative/v1" if platform in ("nvidia", "amd")
                              else "hexagon-sequential/v1" if platform == "hexagon" else "corex-sm-bound/v1"),
-        "launch_abi_version": 2 if platform == "nvidia" else 1,
+        "launch_abi_version": 2 if platform in ("nvidia", "amd") else 1,
         **({"hexagon_launch_flags": hexagon_launch_flags(descriptor)} if platform == "hexagon" else {}),
         "launch_scratch": ({
             "kind": "grid-barrier-counters/v1",
@@ -346,12 +358,14 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capabil
             "nbytes": 4 * _grid_barrier_counter_slots(descriptor),
             "dtype": "int32",
             "reset": "per-launch-stream",
-        } if platform == "nvidia" and descriptor.get("distributed_entry") else None),
+        } if platform in ("nvidia", "amd") and descriptor.get("barrier_abi", descriptor.get("distributed_entry"))
+          else None),
         "launch_resource_limits": {
             "max_threads_per_block": capability.max_threads_per_block,
             "max_shared_memory_bytes": capability.max_shared_memory_bytes,
             "max_registers_per_sm": capability.max_registers_per_sm,
-            "compute_capability": list(getattr(capability, "compute_capability", (7, 1))),
+            "compute_capability": (amd_compute_capability(architecture) if platform == "amd"
+                                   else list(getattr(capability, "compute_capability", (7, 1)))),
         },
         "sme": use_sme,
         "sme_slots": config.sme_slots,
@@ -367,6 +381,8 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig, capabil
         "grid_barrier_group_bases": _barrier_group_bases(descriptor),
         "argument_types": _argument_types(descriptor, module),
     })
+    if platform == "amd":
+        configure_amd_entry(descriptor)
     if platform == "espressif":
         from flagmega.codegen.cpp.platforms.espressif.esp32p4.package import RUNNER_TEMPLATE, runner_layout
 
@@ -1148,9 +1164,11 @@ def _reject_unsupported_constructs(
         str(call.get("call"))
         for call in descriptor.get("render_calls", ())
         if ((call.get("family") in {"block_fp8", "matmul_glu", "interleaved_projection"}
-             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"})
+             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}
+             and not (descriptor.get("platform") == "amd" and call["family"] == "block_fp8"
+                      and call.get("weight_encoding") == "Q4_0X8"))
             or (call.get("family") == "embedding"
-                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}))
+                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K", "Q5_0", "Q5_K", "Q6_K", "Q8_0"}))
     )
     if unsupported_encodings:
         raise CodegenError(

@@ -1205,6 +1205,7 @@ class _nn:
         round_products: Any = ...,
         round_before_activation: Any = ...,
         accumulation_order: Any = ...,
+        token_states: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -1241,6 +1242,7 @@ class _nn:
         packed_projection_q8_1: Any = ...,
         preprojected_gates: Any = ...,
         phase_plan: Any = ...,
+        deferred_updates: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -1834,6 +1836,14 @@ class _nn:
         condition: Condition = ...,
     ) -> CallPattern: ...
     @staticmethod
+    def is_pack_q4_0x8_weight(
+        weight: PatternInput = ...,
+        *,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
     def is_pack_q6_k_weight(
         weight: PatternInput = ...,
         *,
@@ -2111,6 +2121,7 @@ class _nn:
         theta: Any = ...,
         epsilon: Any = ...,
         selection_order: Any = ...,
+        query_block: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2326,6 +2337,9 @@ class _nn:
         weight_encoding: Any = ...,
         activation_quantization: Any = ...,
         output_dtype: Any = ...,
+        tokens: Any = ...,
+        per_route: Any = ...,
+        group_rows: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2341,6 +2355,8 @@ class _nn:
         activation_quantization: Any = ...,
         activation: Any = ...,
         output_dtype: Any = ...,
+        tokens: Any = ...,
+        group_rows: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,

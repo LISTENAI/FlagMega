@@ -112,6 +112,15 @@ branch-per-variant layout:
       "backend": "triton"
     },
     {
+      "id": "amd-ryzen-ai-max-395-int4-gs32",
+      "hardware": ["amd-ryzen-ai-max-395"],
+      "target": "amd-gfx1151",
+      "quantization": "int4-gs32",
+      "revision": "amd-ryzen-ai-max-395-int4-gs32",
+      "min_vram_gb": 48,
+      "backend": "cpp"
+    },
+    {
       "id": "qualcomm-x2-elite-extreme-q4_k_m",
       "hardware": ["qualcomm-x2-elite-extreme"],
       "target": "hexagon-v81",
@@ -148,6 +157,25 @@ flagmega artifact publish /path/to/compiled-artifact \
   --quantization nvfp4 \
   --checkpoint /path/to/tokenizer-checkpoint \
   --private
+```
+
+For AMD Ryzen AI Max+ 395 (`amd-gfx1151`, C++ HIP backend), deduplicate fixed-token prefill
+chunks with the decode program into one multi-program `flagmega.serve-artifact/v1` bundle
+sharing `assets/rdata_leading.bin`, then publish to `amd-ryzen-ai-max-395-int4-gs32`:
+
+```sh
+flagmega artifact export-serve /path/to/s1 \
+  --prefill-artifact /path/to/s256 \
+  --prefill-artifact /path/to/s1024 \
+  --prefill-artifact /path/to/s4096 \
+  --output /path/to/serve-bundle
+
+flagmega artifact publish /path/to/serve-bundle \
+  --repo FlagRelease/Qwen4-35B-A3B-FlagMega \
+  --hardware amd-ryzen-ai-max-395 \
+  --quantization int4-gs32 \
+  --checkpoint /path/to/amd-qwen4-onnx-checkpoint \
+  --min-vram-gb 48
 ```
 
 For Qualcomm Snapdragon X2 Elite Extreme (Hexagon v81, Windows 11 ARM64), export an unpacked

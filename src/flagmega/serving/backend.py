@@ -299,7 +299,12 @@ class ArtifactBackend:
                 model.run_into(self.logits, self.token, self.input_ids, self.state, capture_graph=False)
             model.reset_state(self.state, preserve_graphs=False)
         prefill_into = getattr(model, "prefill_into", None)
-        if warmups > 0 and self.capacity >= 2 and callable(prefill_into):
+        if (
+            warmups > 0
+            and self.capacity >= 2
+            and callable(prefill_into)
+            and not getattr(model, "prefill_chunk_sizes", ())
+        ):
             warmup_lengths = [2]
             shape_bucket = getattr(model, "manifest", {}).get("shape_bucket", {})
             for bucket in shape_bucket.get("buckets", ()):
@@ -462,8 +467,16 @@ class ArtifactBackend:
                 return
             prefill_into = getattr(self.model, "prefill_into", None)
             if callable(prefill_into) and len(tokens) >= 2:
+                import inspect
+
                 self._token_value_on_device = None
-                prefill_into(self.logits, self.token, tokens, self.state)
+                if "capture_graph" in inspect.signature(prefill_into).parameters:
+                    prefill_into(
+                        self.logits, self.token, tokens, self.state,
+                        capture_graph=self._use_cuda_graph,
+                    )
+                else:
+                    prefill_into(self.logits, self.token, tokens, self.state)
                 self._history.extend(tokens)
                 self.length = self.state.length
                 self._has_logits = True
@@ -600,8 +613,14 @@ class ArtifactBackend:
             # descriptor rather than assuming one.
             "artifact_source_sha256": (
                 hashlib.sha256((artifact / str(manifest["codegen"]["source"])).read_bytes()).hexdigest()
-                if manifest["codegen"].get("source")
-                else manifest["codegen"].get("library_sha256") or manifest.get("artifact_semantic_hash")
+                if manifest.get("codegen", {}).get("source")
+                and (artifact / str(manifest["codegen"]["source"])).is_file()
+                else str(
+                    manifest.get("codegen", {}).get("source_sha256")
+                    or manifest.get("codegen", {}).get("library_sha256")
+                    or manifest.get("artifact_semantic_hash")
+                    or ""
+                )
             ),
             "artifact_semantic_hash": manifest["semantic_hash"],
             "serving_source_sha256": serving_source.hexdigest(),

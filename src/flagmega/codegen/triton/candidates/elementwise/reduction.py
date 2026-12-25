@@ -10,9 +10,29 @@ class ReductionCandidateProvider:
 
     def propose(self, node, context):
         family = node.op.split(".", 1)[1]
+        semantic = {}
+        from flagmega.ir.schemas.execution_mesh import ExecutionMeshKind, effective_execution_mesh
+        mesh = effective_execution_mesh(context.module, node)
+        if (getattr(context.target, "codegen_platform", None) == "amd"
+                and family == "reduce_sum" and mesh is not None and mesh.kind is ExecutionMeshKind.DYNAMIC):
+            # A dynamic reduction walks its output rows as independent tiles; a warp reduces a row.
+            from math import prod
+
+            from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+            from flagmega.ir.types.distributed_inference import tensor_of
+            out_tensor = tensor_of(node.type)
+            in_tensor = tensor_of(context.module.node_map[node.inputs[0]].type)
+            if all(dim.is_fixed for dim in out_tensor.shape) and all(dim.is_fixed for dim in in_tensor.shape):
+                def scalars(value):
+                    # The template walks scalars: a packed vector element holds lane_count of them.
+                    return prod(dim.fixed_value for dim in value.shape) * getattr(value.dtype, "lane_count", 1)
+                rows = scalars(out_tensor)
+                extent = scalars(in_tensor) // rows
+                semantic = {"task_mapping": TaskLaunchRecipe(rows, 8 if extent >= 256 else 256, "ordinary").to_data()}
         candidates = tuple(
-            context.configure_implementation(implementation)
-            for implementation in context.implementations(family, indexing="local"))
+            context.configure_implementation(implementation, semantic_parameters=semantic)
+            for implementation in context.implementations(family, indexing="local")
+            if not semantic or implementation.variant == "local")
         if not candidates:
             return None
         return TritonCandidateProposal(
