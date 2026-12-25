@@ -331,7 +331,11 @@ class ArtifactBackend:
         self.num_layers = metadata.get("num_layers", metadata.get("num_hidden_layers", state_layers))
         self.input_ids = torch.zeros((1,), dtype=torch.int32, device=self.device)
         self.logits, self.token = model.create_outputs()
-        self._alt_token = torch.zeros_like(self.token) if self.device.type != "cpu" else None
+        self._alt_token = (
+            None
+            if getattr(self._host_decode, "prefers_stable_token_buffers", False)
+            else torch.zeros_like(self.token)
+        )
         self._token_value_on_device = None
         vocab = metadata.get("vocab_size")
         if not isinstance(vocab, int) or tuple(self.logits.shape) != (1, vocab):

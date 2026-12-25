@@ -834,6 +834,7 @@ class HostStagedDecodeState:
 
 class HostStagedDecodeEntry:
     result_kind = "host_staged_logits_token_state"
+    _staging_device: bool = True
 
     def __init__(self, artifact, manifest, ir_module, kernel, **kwargs):
         if not _is_host_staged_decode_entry(ir_module):

@@ -239,6 +239,8 @@ def _tensor_pointer(value: object) -> int:
 class SpacemitK3CallGraphRuntime(BaseCallGraphRuntime):
     """Execute a generated SpacemiT K3 C++ package over mmap'd standard rdata."""
 
+    prefers_stable_token_buffers: bool = True
+
     def __init__(
         self,
         artifact,
