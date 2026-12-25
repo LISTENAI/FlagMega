@@ -289,6 +289,16 @@ def _http_get_bytes(url: str, *, token: str | None = None, timeout: float = 30.0
         raise ArtifactError(f"Network error fetching {url}: {error.reason}") from error
 
 
+def _http_head_best_effort(url: str, *, token: str | None = None, timeout: float = 5.0) -> None:
+    """Issue a best-effort HEAD request (e.g. for Hub download stats); never raises."""
+    request = urllib.request.Request(url, headers=_http_headers(token), method="HEAD")
+    try:
+        with _HTTP_OPENER.open(request, timeout=timeout):
+            pass
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError):
+        return
+
+
 def _http_get_json_with_next(
     url: str, *, token: str | None = None, timeout: float = 30.0,
 ) -> tuple[Any, str | None]:
@@ -392,6 +402,10 @@ class _BaseHubClient:
     ) -> bool:
         return False
 
+    def record_download(self, repo_id: str, *, revision: str) -> None:
+        """Optional hook to register a verified artifact download with the remote Hub."""
+        return None
+
 
 class HuggingFaceHubClient(_BaseHubClient):
     """Hugging Face Hub client (uses huggingface_hub/Xet when available, with stdlib REST fallback)."""
@@ -487,6 +501,10 @@ class HuggingFaceHubClient(_BaseHubClient):
             progress=progress,
         )
 
+    def record_download(self, repo_id: str, *, revision: str) -> None:
+        # Hugging Face counts downloads on requests to root query files such as config.json.
+        _http_head_best_effort(self._file_url(repo_id, "config.json", revision), token=self.token)
+
 
 class ModelScopeHubClient(_BaseHubClient):
     """ModelScope Hub client using the public REST API."""
@@ -543,6 +561,10 @@ class ModelScopeHubClient(_BaseHubClient):
             status_label=f"downloading {file_path}",
             progress=progress,
         )
+
+    def record_download(self, repo_id: str, *, revision: str) -> None:
+        # Hugging Face counts downloads on requests to root query files such as config.json.
+        _http_head_best_effort(self._file_url(repo_id, "config.json", revision), token=self.token)
 
 
 def _client_for_ref(ref: ParsedModelRef, *, token: str | None = None) -> _BaseHubClient:
@@ -947,6 +969,7 @@ def download_hub_artifact(
     manifest = verify_artifact_directory(
         artifact_dest, expected_profile=profile, strict_full_verify=strict_full_verify,
     )
+    hub_client.record_download(ref.repo_id, revision=index_revision)
     if progress is not None:
         progress("success", None, None, None)
     return DownloadedArtifact(artifact_dest, tok_dir, chosen, ref, manifest)

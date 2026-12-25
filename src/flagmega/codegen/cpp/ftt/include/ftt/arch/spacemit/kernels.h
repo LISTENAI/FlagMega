@@ -744,6 +744,45 @@ inline void dense_matmul(const Tensor &a, const Tensor &b, const Tensor &out, bo
     if constexpr (!BF16) {
         if (transposed && cols == 1)
             return dense::f32_gate(a.floats(), weights, out.floats(), int(rows), int(width));
+        if (transposed && rows <= 4 && width >= 64) {
+            arch::parallel_for((cols + 3) / 4, [&](Index tile) {
+                const Index col = tile * 4, lanes = std::min<Index>(4, cols - col);
+                for (Index row = 0; row < rows; ++row) {
+                    const float *x = a.floats() + row * width;
+                    float *y = out.floats() + row * cols + col;
+#if defined(FTT_RVV)
+                    const auto vlmax = std::min<std::size_t>(width, __riscv_vsetvlmax_e32m4());
+                    auto s0 = __riscv_vfmv_v_f_f32m4(0.f, vlmax);
+                    auto s1 = s0, s2 = s0, s3 = s0;
+                    const float *w0 = weights + col * width;
+                    const float *w1 = lanes > 1 ? w0 + width : w0;
+                    const float *w2 = lanes > 2 ? w0 + 2 * width : w0;
+                    const float *w3 = lanes > 3 ? w0 + 3 * width : w0;
+                    for (Index k = 0; k < width; k += vlmax) {
+                        const auto vl = __riscv_vsetvl_e32m4(std::min<Index>(vlmax, width - k));
+                        const auto xv = __riscv_vle32_v_f32m4(x + k, vl);
+                        s0 = __riscv_vfmacc_vv_f32m4_tu(s0, xv, __riscv_vle32_v_f32m4(w0 + k, vl), vl);
+                        if (lanes > 1) s1 = __riscv_vfmacc_vv_f32m4_tu(s1, xv, __riscv_vle32_v_f32m4(w1 + k, vl), vl);
+                        if (lanes > 2) s2 = __riscv_vfmacc_vv_f32m4_tu(s2, xv, __riscv_vle32_v_f32m4(w2 + k, vl), vl);
+                        if (lanes > 3) s3 = __riscv_vfmacc_vv_f32m4_tu(s3, xv, __riscv_vle32_v_f32m4(w3 + k, vl), vl);
+                    }
+                    const auto zero = __riscv_vfmv_v_f_f32m1(0.f, 1);
+                    y[0] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(s0, zero, vlmax));
+                    if (lanes > 1) y[1] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(s1, zero, vlmax));
+                    if (lanes > 2) y[2] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(s2, zero, vlmax));
+                    if (lanes > 3) y[3] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(s3, zero, vlmax));
+#else
+                    for (Index n = 0; n < lanes; ++n) {
+                        const float *wn = weights + (col + n) * width;
+                        float sum = 0.f;
+                        for (Index k = 0; k < width; ++k) sum += x[k] * wn[k];
+                        y[n] = sum;
+                    }
+#endif
+                }
+            });
+            return;
+        }
     }
     arch::parallel_for((cols + panel_n - 1) / panel_n, [&](Index tile) {
         const Index col = tile * panel_n, lanes = std::min<Index>(panel_n, cols - col);

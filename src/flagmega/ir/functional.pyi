@@ -2534,6 +2534,7 @@ class _spacemit_k3:
         activation_quantization: Any = ...,
         weight_shape: Any,
         panel_kind: Any,
+        output_lanes: Any = ...,
         name: str | None = ...,
         metadata: Metadata = ...,
     ) -> Node: ...

@@ -202,6 +202,10 @@ class _K3Packer:
         self.node_map = module.node_map
         self.constant_ids = constant_ids
         self.calls_by_callee = _calls_by_callee(module)
+        self.user_counts: dict[str, int] = {}
+        for node in module.nodes:
+            for inp in node.inputs:
+                self.user_counts[inp] = self.user_counts.get(inp, 0) + 1
         self.occupied = set(self.node_map)
         self.pack_cache: dict[tuple[str, str], Node] = {}
         self.out: list[Node] = []
@@ -228,7 +232,7 @@ class _K3Packer:
         encoding = node.attrs.get("weight_encoding")
         if (has_ops(node.attrs) or encoding not in ("Q4_K", "Q8_0")
                 or node.attrs.get("paired_swiglu") or node.attrs.get("int8_plane_screen")
-                or node.attrs.get("output_lanes") or node.attrs.get("output_data_type") not in (None, "float32")):
+                or node.attrs.get("output_data_type") not in (None, "float32")):
             return None
         a_node, w_node = self.node_map[node.inputs[0]], self.node_map[node.inputs[1]]
         a_tensor, w_tensor = tensor_of(a_node.type), tensor_of(w_node.type)
@@ -244,14 +248,18 @@ class _K3Packer:
             return None
         kind = "q4_panel_v2" if encoding == "Q4_K" else select_q8_panel_kind(rows, stride)
         packed = self.emit_pack(w_node, kind)
+        attrs: dict[str, object] = {
+            "weight_encoding": encoding,
+            "activation_quantization": node.attrs.get("activation_quantization", "ggml_q8_1"),
+            "weight_shape": (rows, stride),
+            "panel_kind": kind,
+        }
+        output_lanes = node.attrs.get("output_lanes")
+        if output_lanes:
+            attrs["output_lanes"] = tuple(output_lanes)
         return _make_node(
             node.id, "spacemit_k3.packed_block_scaled_matmul", (a_node, packed),
-            {
-                "weight_encoding": encoding,
-                "activation_quantization": node.attrs.get("activation_quantization", "ggml_q8_1"),
-                "weight_shape": (rows, stride),
-                "panel_kind": kind,
-            },
+            attrs,
             metadata=_strip_candidate_metadata(node),
         )
 
@@ -363,12 +371,65 @@ class _K3Packer:
             metadata=_strip_candidate_metadata(node),
         )
 
+    def _try_reduce_sum_gemv(self, node: Node) -> Node | None:
+        """Lower fixed-M=1 broadcast-mul-reduce_sum GEMV over constant BF16 weights to packed_matmul."""
+        if (has_ops(node.attrs) or tuple(node.attrs.get("axes", ())) != (-1,)
+                or node.attrs.get("keep_dims")):
+            return None
+        mul_node = self.node_map[node.inputs[0]]
+        if mul_node.op != "math.mul" or has_ops(mul_node.attrs) or len(mul_node.inputs) != 2:
+            return None
+        if self.user_counts.get(mul_node.id, 0) != 1:
+            return None
+        lhs, rhs = self.node_map[mul_node.inputs[0]], self.node_map[mul_node.inputs[1]]
+        if lhs.op == "tensors.broadcast_to" and rhs.id in self.constant_ids:
+            bcast_node, w_node = lhs, rhs
+        elif rhs.op == "tensors.broadcast_to" and lhs.id in self.constant_ids:
+            bcast_node, w_node = rhs, lhs
+        else:
+            return None
+        if self.user_counts.get(bcast_node.id, 0) != 1 or len(bcast_node.inputs) != 1:
+            return None
+        x_node = self.node_map[bcast_node.inputs[0]]
+        x_tensor, w_tensor = tensor_of(x_node.type), tensor_of(w_node.type)
+        if (not all(_is_broadcast(n.type) for n in (x_node, bcast_node, w_node, mul_node, node))
+                or x_tensor.dtype != DType.FLOAT32 or x_tensor.rank != 2
+                or not x_tensor.shape[0].is_fixed or x_tensor.shape[0].fixed_value != 1
+                or not x_tensor.shape[1].is_fixed
+                or w_tensor.rank != 2 or not all(d.is_fixed for d in w_tensor.shape)
+                or w_tensor.shape[1].fixed_value != x_tensor.shape[1].fixed_value
+                or _is_token_embedding(w_node.id, self.module, self.calls_by_callee)):
+            return None
+        rows, width = w_tensor.shape[0].fixed_value, w_tensor.shape[1].fixed_value
+        if rows < 32 or width < 32:
+            return None
+        bf16_src = w_node if w_tensor.dtype == DType.BFLOAT16 else _bf16_cast_source(w_node, self.node_map)
+        if bf16_src is None:
+            return None
+        kind = select_bf16_panel_kind(rows, width)
+        mm = _make_node(
+            self.fresh(f"{node.id}.k3_packed_gemv"),
+            "spacemit_k3.packed_matmul",
+            (x_node, self.emit_pack(bf16_src, kind)),
+            {
+                "transpose_a": False, "transpose_b": True,
+                "weight_shape": (rows, width), "weight_dtype": "bfloat16", "panel_kind": kind,
+            },
+            metadata=_strip_candidate_metadata(node),
+        )
+        self.out.append(mm)
+        return _make_node(
+            node.id, "tensors.reshape", (mm,), {"shape": (rows,)},
+            metadata=_strip_candidate_metadata(node),
+        )
+
     def run(self) -> IRModule:
         handlers = {
             "math.block_scaled_matmul": self._try_block_scaled_matmul,
             "nn.routed_bank_gate_up": self._try_routed_gate_up,
             "nn.routed_bank_down": self._try_routed_down,
             "math.matmul": self._try_matmul,
+            "math.reduce_sum": self._try_reduce_sum_gemv,
             "nn.gdn_convolution": self._try_gdn_conv,
         }
         for node in self.module.nodes:

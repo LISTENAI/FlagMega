@@ -226,16 +226,20 @@ extern "C" int flagmega_k3_launch(void **arguments, LaunchContext *context, int 
         if constexpr (slot_count != 0) {
             thread_local BindingCache cache;
 {% set dynamic_bindings = device_functions | selectattr("dynamic_bindings", "defined") | selectattr("dynamic_bindings") | list %}
+{% if dynamic_bindings %}
             const std::array<std::uint64_t, {{ native_runner.arguments | length }}> keys{
 {% for argument in native_runner.arguments %}
 {% if argument.runtime_value_kind | default("") == "scalar" %}
-                {{ "argument_bits(*static_cast<" ~ (argument.dtype | cpptype) ~ " *>(arguments[" ~ loop.index0 ~ "]))" if dynamic_bindings else "0" }},
+                argument_bits(*static_cast<{{ argument.dtype | cpptype }} *>(arguments[{{ loop.index0 }}])),
 {% else %}
                 reinterpret_cast<std::uintptr_t>(arguments[{{ loop.index0 }}]),
 {% endif %}
 {% endfor %}
             };
             if (!cache.validate_or_reset(*context, {{ "arguments[0]" if native_runner.arguments else "nullptr" }}, dim_tokens, keys)) {
+{% else %}
+            if (!cache.validate_or_reset(*context, nullptr, dim_tokens)) {
+{% endif %}
                 bind_{{ entry_function }}(*context, cache, slots.data(){{ launch_arguments() }});
                 cache.finish();
             }
@@ -259,3 +263,4 @@ extern "C" int flagmega_k3_launch(void **arguments, LaunchContext *context, int 
 }
 extern "C" int flagmega_argument_count() { return {{ native_runner.arguments | length }}; }
 extern "C" int flagmega_abi_version() { return 1; }
+extern "C" void *flagmega_k3_shared_pool() { return &ftt::arch::thread_pool(); }

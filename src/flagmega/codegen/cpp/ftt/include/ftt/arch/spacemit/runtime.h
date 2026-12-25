@@ -100,8 +100,21 @@ public:
         }
         const int protection = fd < 0 ? PROT_READ | PROT_WRITE : PROT_READ;
         const int flags = fd < 0 ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_SHARED;
-        data_ = static_cast<Byte *>(mmap(nullptr, mapped_bytes_, protection, flags, fd, 0));
-        if (data_ == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "mmap");
+        if (fd < 0 && bytes_ >= huge_page_bytes) {
+            const std::size_t extra = mapped_bytes_ + huge_page_bytes;
+            Byte *raw = static_cast<Byte *>(mmap(nullptr, extra, protection, flags, -1, 0));
+            if (raw == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "mmap");
+            const auto addr = reinterpret_cast<std::uintptr_t>(raw);
+            const auto aligned = (addr + huge_page_bytes - 1) & ~(huge_page_bytes - 1);
+            const std::size_t head = aligned - addr;
+            if (head) munmap(raw, head);
+            const std::size_t tail = extra - head - mapped_bytes_;
+            if (tail) munmap(reinterpret_cast<Byte *>(aligned) + mapped_bytes_, tail);
+            data_ = reinterpret_cast<Byte *>(aligned);
+        } else {
+            data_ = static_cast<Byte *>(mmap(nullptr, mapped_bytes_, protection, flags, fd, 0));
+            if (data_ == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "mmap");
+        }
     }
     Region(const Region &) = delete;
     Region &operator=(const Region &) = delete;
@@ -174,9 +187,7 @@ public:
         const auto abi = symbol<int (*)()>("flagmega_abi_version");
         const auto count = symbol<int (*)()>("flagmega_argument_count");
         require(abi() == 1 && count() == int(layout["arguments"].size()), "native ABI mismatch");
-        using BindTails = decltype(&flagmega_k3_bind_q8_compact_tails);
-        if (auto bind = reinterpret_cast<BindTails>(dlsym(handle_.get(), "flagmega_k3_bind_q8_compact_tails")))
-            bind(&q8_compact_tails);
+        // Each compiled bucket library registers its own packed Q8 tails inside BindingCache.
     }
 
 private:
@@ -223,9 +234,31 @@ public:
                 close(fd);
                 throw std::runtime_error("unexpected rdata image size: " + image_path.string());
             }
-            image_ = std::make_unique<Region>(nbytes_, fd);
-            close(fd);
-            image_->advise_huge_pages();
+            const char *mmap_only = std::getenv("FLAGMEGA_K3_MMAP_RDATA");
+            const bool use_mmap = (mmap_only && mmap_only[0] == '1') || nbytes_ < huge_page_bytes;
+            if (use_mmap) {
+                image_ = std::make_unique<Region>(nbytes_, fd);
+                close(fd);
+                image_->advise_huge_pages();
+            } else {
+#if defined(POSIX_FADV_DONTNEED)
+                posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+                image_ = std::make_unique<Region>(nbytes_);
+                image_->advise_huge_pages();
+                constexpr std::size_t chunk = 64 * 1024 * 1024;
+                for (std::uint64_t off = 0; off < nbytes_; off += chunk) {
+                    const std::size_t len = std::min<std::size_t>(chunk, nbytes_ - off);
+                    if (!read_at(fd, off, len, image_->data() + off)) {
+                        close(fd);
+                        throw std::runtime_error("failed to read rdata image: " + image_path.string());
+                    }
+#if defined(POSIX_FADV_DONTNEED)
+                    posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED);
+#endif
+                }
+                close(fd);
+            }
         }
     }
 

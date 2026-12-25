@@ -1140,3 +1140,65 @@ def test_cpp_bundle_runtime_uses_weakrefs_and_propagates_capture_graph():
     del st
     gc.collect()
     assert len(rt._decode_history_base) == 0
+
+
+def test_publish_mirrors_root_config_json_on_main_branch(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    art = _create_minimal_serve_artifact(tmp_path / "serve-art")
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    config_payload = '{"architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe"}\n'
+    (ckpt / "config.json").write_text(config_payload, encoding="utf-8")
+    (ckpt / "tokenizer.json").write_text('{"version": "1.0"}\n', encoding="utf-8")
+    (ckpt / "tokenizer_config.json").write_text('{"eos_token": "</s>"}\n', encoding="utf-8")
+
+    staged_main_files: dict[str, bytes] = {}
+
+    class _FakeHfApi:
+        def __init__(self, *, endpoint=None, token=None):
+            self.endpoint = endpoint
+            self.token = token
+
+        def create_repo(self, **kwargs):
+            return None
+
+        def repo_info(self, **kwargs):
+            return types.SimpleNamespace(private=False)
+
+        def create_branch(self, **kwargs):
+            return None
+
+        def list_repo_files(self, **kwargs):
+            return []
+
+        def upload_large_folder(self, **kwargs):
+            return None
+
+        def upload_folder(self, *, folder_path, revision, **kwargs):
+            if revision == "main":
+                root = Path(folder_path)
+                for path in root.rglob("*"):
+                    if path.is_file():
+                        staged_main_files[path.relative_to(root).as_posix()] = path.read_bytes()
+
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.HfApi = _FakeHfApi
+    fake_hf.CommitOperationDelete = lambda **kwargs: kwargs
+    fake_hf.hf_hub_download = lambda **kwargs: (_ for _ in ()).throw(FileNotFoundError("no prior index"))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    res = publish_artifact_to_hub(
+        art,
+        repo_id="FlagRelease/TestModel",
+        hardware="nvidia-rtx5060ti",
+        quantization="nvfp4",
+        checkpoint=ckpt,
+        private=False,
+        dry_run=False,
+    )
+    assert res.dry_run is False
+    assert "tokenizer/config.json" in staged_main_files
+    assert "config.json" in staged_main_files
+    assert staged_main_files["config.json"] == staged_main_files["tokenizer/config.json"]

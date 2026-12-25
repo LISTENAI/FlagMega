@@ -106,6 +106,27 @@ def _start_mock_hub_server(branches: dict[tuple[str, str], dict[str, bytes]]):
             self.end_headers()
             self.wfile.write(data)
 
+        def do_HEAD(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            requested_paths.append(f"HEAD {self.path}")
+            if "/resolve/" in path:
+                repo_id, tail = path.lstrip("/").split("/resolve/", 1)
+                rev, file_path = tail.split("/", 1)
+                rev = urllib.parse.unquote(rev)
+                file_path = urllib.parse.unquote(file_path)
+                data = branches.get((repo_id, rev), {}).get(file_path)
+                if data is None:
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.end_headers()
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.end_headers()
+
         def do_GET(self):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
@@ -457,3 +478,53 @@ def test_missing_hub_index_tampered_section_and_card_mismatch_are_rejected(tmp_p
     assert record.managed is False
     store.delete_model("my-local")
     assert local_h800.exists()
+
+
+def test_hf_download_records_root_config_head_best_effort(tmp_path):
+    main_with_cfg = tmp_path / "main_with_cfg"
+    _make_tokenizer_dir(main_with_cfg / "tokenizer")
+    (main_with_cfg / "config.json").write_bytes((main_with_cfg / "tokenizer" / "config.json").read_bytes())
+    index = {
+        "schema": HUB_INDEX_SCHEMA,
+        "model": "Qwen4-Test",
+        "default_tokenizer_path": "tokenizer",
+        "variants": [
+            {
+                "id": "nvidia-rtx5060ti-nvfp4",
+                "target": "nvidia-sm120",
+                "hardware": ["nvidia-rtx5060ti"],
+                "quantization": "nvfp4",
+                "revision": "nvidia-rtx5060ti-nvfp4",
+            },
+        ],
+    }
+    (main_with_cfg / "flagmega-hub.json").write_text(json.dumps(index), encoding="utf-8")
+
+    main_without_cfg = tmp_path / "main_without_cfg"
+    _make_tokenizer_dir(main_without_cfg / "tokenizer")
+    (main_without_cfg / "flagmega-hub.json").write_text(json.dumps(index), encoding="utf-8")
+
+    branch = _make_fake_executable_artifact(
+        tmp_path / "branch_nvfp4", target="nvidia-sm120", hardware="nvidia-rtx5060ti", quantization="nvfp4"
+    )
+    server, base_url, requests = _start_mock_hub_server({
+        ("flagos/with-cfg", "main"): _collect_repo_bytes(main_with_cfg),
+        ("flagos/with-cfg", "nvidia-rtx5060ti-nvfp4"): _collect_repo_bytes(branch),
+        ("flagos/no-cfg", "main"): _collect_repo_bytes(main_without_cfg),
+        ("flagos/no-cfg", "nvidia-rtx5060ti-nvfp4"): _collect_repo_bytes(branch),
+    })
+    try:
+        store = ModelStore(tmp_path / "models", strict_full_verify=False)
+        client = HuggingFaceHubClient(endpoint=base_url)
+        profile = resolve_hardware(hardware="nvidia-rtx5060ti")
+
+        store.pull_model("flagos/with-cfg", profile, client=client)
+        assert "HEAD /flagos/with-cfg/resolve/main/config.json" in requests
+
+        # Missing root config.json returns 404 on HEAD and must not break the download.
+        rec = store.pull_model("flagos/no-cfg", profile, client=client)
+        assert (rec.artifact_dir / "artifact.json").is_file()
+        assert "HEAD /flagos/no-cfg/resolve/main/config.json" in requests
+    finally:
+        server.shutdown()
+        server.server_close()

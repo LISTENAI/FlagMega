@@ -81,7 +81,7 @@ def dense_q8_panel_enabled(encoding: str, rows: int, width: int) -> bool:
     if encoding == "BF16":
         if os.environ.get("FLAGMEGA_K3_Q8_BF16_PANELS") != "1":
             return False
-        return (width == 8192 and rows == 260) or (width == 256 and rows == 8192) or (
+        return (width == 8192 and rows in (256, 260)) or (width == 256 and rows == 8192) or (
             width == 2048 and rows in (512, 128)
         )
     return False

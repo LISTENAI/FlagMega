@@ -13,6 +13,16 @@ EXAMPLE = (Path(__file__).resolve().parents[3] / "examples" / "04-qwen4-35b-a3b"
            / "spacemit-k3-q4_k_m" / "benchmark")
 
 
+@pytest.fixture(autouse=True)
+def _isolate_k3_benchmark_modules(monkeypatch):
+    # Prevent K3's benchmark/numerics.py from leaking into sys.modules across xdist tests.
+    for name in ("board", "numerics", "scoring"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    yield
+    for name in ("board", "numerics", "scoring"):
+        sys.modules.pop(name, None)
+
+
 @pytest.mark.parametrize(("override", "threads"), [(None, 16), ("8", 8)])
 def test_k3_board_uses_same_thread_count_for_execution_and_reporting(monkeypatch, override, threads):
     monkeypatch.syspath_prepend(str(EXAMPLE))

@@ -673,7 +673,7 @@ inline bool gdn_use_half_state(const Tensor &state, const Tensor &next, bool wid
 #if defined(FTT_SPACEMIT_SUPER_WORKERS) && defined(__riscv_zvfh)
     static const bool enabled = [] {
         const char *setting = std::getenv("FLAGMEGA_K3_GDN_FP16_STATE");
-        return setting && std::string_view(setting) == "1";
+        return !setting || std::string_view(setting) != "0";
     }();
     return enabled && state.dense_f32() && next.dense_f32() && state.data == next.data && wide_state;
 #else

@@ -32,7 +32,7 @@ class SpacemitK3Machine:
         return default_tir_backend().catalog(self.name)
 
     def bufferization_options(self):
-        return BufferizationOptions.generic(alignment=64)
+        return BufferizationOptions.generic(alignment=64, rdata_alignment=4096)
 
     def distributed_operation_cost_model(self):
         return DistributedOperationCostModel(identity="spacemit-k3-single-owner/v1")
