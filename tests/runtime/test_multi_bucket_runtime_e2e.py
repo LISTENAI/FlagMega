@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -22,6 +24,24 @@ def test_multi_bucket_cpu_dispatch_contract(multi_bucket_artifact):
             runtime.bucket_for_inputs(torch.arange(65, dtype=torch.int64))
         with pytest.raises(RuntimeContractError, match="conflicting"):
             runtime.run_into(torch.arange(5), torch.empty((4, HIDDEN), dtype=torch.bfloat16))
+
+
+def test_eager_bucket_prepares_raw_arguments_when_it_also_stages_host_state():
+    events = []
+    child = SimpleNamespace(
+        prepared=False,
+        _prepare_external=lambda args: events.append(("prepare", args)),
+        _launch_external_eager=lambda args: events.append(("launch", args)),
+    )
+    descriptor = {"id": "prefill", "ranges": {"tokens": [17, 2048]}, "execution_mode": "eager_dynamic"}
+    runtime = MultiBucketCallGraphRuntime(
+        None, {"buckets": [descriptor]}, None, {"arguments": [], "dim_bounds": {}},
+        [(SimpleNamespace(id="prefill", index=1), child)],
+    )
+    runtime._mark_loaded("cpu")
+    arguments = (object(), object(), object())
+    runtime._submit("prefill", arguments, cuda_graph=False)
+    assert events == [("prepare", arguments), ("launch", arguments)]
 
 
 @pytest.mark.gpu

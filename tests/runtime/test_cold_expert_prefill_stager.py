@@ -41,6 +41,17 @@ def test_cold_stage_disable_flag(monkeypatch):
     assert not cold_stage_enabled()
 
 
+@pytest.mark.parametrize(("tokens", "waves"), [(32, 1), (4096, 1), (4097, 2), (16384, 4)])
+def test_stager_skips_empty_activation_waves(tokens, waves):
+    from flagmega.runtime.backends.triton.cold_expert_prefill import ColdExpertPrefillStager
+
+    stager = ColdExpertPrefillStager.__new__(ColdExpertPrefillStager)
+    stager._active_tokens = tokens
+    stager.top_k = 8
+    kernels = ("gate0", "quant0", "gate1", "quant1", "gate2", "quant2", "gate3", "quant3", "down")
+    assert stager._active_projections(kernels) == (*kernels[:2 * waves], "down")
+
+
 def test_cold_slot_sources_include_original_and_shadow_slots():
     import struct
     from types import SimpleNamespace
@@ -93,6 +104,7 @@ def test_stage_submission_overlaps_copy_and_reuses_safely(count):
     stager.slot_bytes = 4096
     stager.host_base = 100_000
     stager.copy_stream = stream(2)
+    stager._bank_in_use = set()
     stager.routes_ready = Event("routes_ready")
     stager.offsets_ready = Event("offsets_ready")
     stager.cold_copied = Event("cold_copied")
@@ -104,6 +116,7 @@ def test_stage_submission_overlaps_copy_and_reuses_safely(count):
     stager.staging = (pointer(200_000), pointer(300_000))
     map_width = 256 + STAGE_SLOTS
     host_maps = (ctypes.c_int32 * (9 * map_width))()
+    stager._chunks_per_layer = 9
     stager.host_maps = pointer(ctypes.addressof(host_maps))
     stager._map_stride = map_width * 4
     stager._copy_to_host = lambda *args: operations.append(("d2h", *args))
@@ -167,7 +180,7 @@ def test_dense_cold_chunks_skips_shadow_copied_residents():
     assert [len(copies) for copies, _ in all_chunks] == [STAGE_SLOTS, 2]
 
 
-def test_lookahead_prefill_prefetches_across_layers_without_mid_sync():
+def test_lookahead_prefill_prefetches_across_layers_without_mid_sync(monkeypatch):
     import ctypes
     from types import SimpleNamespace
 
@@ -227,6 +240,7 @@ def test_lookahead_prefill_prefetches_across_layers_without_mid_sync():
         {2: 200 * 4096, 3: 201 * 4096, 4: 202 * 4096},
     )
     stager.copy_stream = stream(2)
+    stager._bank_in_use = set()
     stager.routes_ready = Event("routes_ready")
     stager.offsets_ready = Event("offsets_ready")
     stager.cold_copied = (Event("cold_copied_0"), Event("cold_copied_1"))
@@ -248,6 +262,7 @@ def test_lookahead_prefill_prefetches_across_layers_without_mid_sync():
     stager._copy_to_device = lambda *args: operations.append(("h2d", *args))
 
     compute = stream(1)
+    monkeypatch.delenv("FLAGMEGA_PREFILL_LOOKAHEAD_THRESHOLD", raising=False)
     # Below threshold stays on the sparse path.
     assert not stager.begin_prefill(compute, LOOKAHEAD_TOKEN_THRESHOLD - 1)
     assert operations == []
@@ -305,3 +320,152 @@ def test_lookahead_prefill_prefetches_across_layers_without_mid_sync():
     operations.clear()
     stager.launch(30, compute, launch)
     assert ("sync", "offsets_ready") in operations
+
+    stager._admit_enabled = True
+    stager._snapshot_sparse = lambda *args, **kwargs: pytest.fail("Lookahead must not snapshot for admission")
+    stager._admit_chunk_experts = lambda *args: pytest.fail("Lookahead must not admit experts")
+    assert stager.begin_prefill(compute, LOOKAHEAD_TOKEN_THRESHOLD)
+    stager.launch(10, compute, launch)
+    stager.end_prefill()
+
+
+@pytest.mark.parametrize("projections", [(4, 5, 6), (4, 6)])
+def test_reused_cold_stage_resolves_layer_from_the_invocation(projections):
+    from types import SimpleNamespace
+
+    from flagmega.runtime.backends.triton.cold_expert_prefill import cold_stage_groups
+
+    empty = SimpleNamespace()
+    marker = {
+        phase: SimpleNamespace(arg_names=["workspace", "layer"],
+                               flagmega_cold_stage=(phase, "layer", 2, f"resident_{phase}", f"cold_{phase}"))
+        for phase in (1, 4, 5, 6)
+    }
+    launches = [marker[1], empty, empty, *(marker[phase] for phase in projections), empty]
+    kernels = launches * 2
+    specs = [
+        dict(calls=["grouped"], call_path=[f"layer_{layer}"],
+             argument_bindings=[dict(kind="argument", source=0), dict(kind="immediate", value=layer, dtype="int32")])
+        for layer in (0, 1) for _ in launches
+    ]
+    groups = cold_stage_groups(kernels, specs, ({1: 0}, {1: 4096}), 2)
+    assert [(index, group[0]) for index, group in groups.items()] == [(0, 0), (len(launches), 1)]
+    assert all(tuple(phase[0] for phase in group[2]) == projections for group in groups.values())
+
+
+def test_sparse_copy_ahead_waits_and_reuses_matching_slots(monkeypatch):
+    from types import SimpleNamespace
+
+    from flagmega.runtime.backends.triton.cold_expert_prefill import ColdExpertPrefillStager
+
+    operations = []
+    stager = object.__new__(ColdExpertPrefillStager)
+    stager._active_tokens = 255
+    stager._hot_cold = {}
+    stager._prefetched = None
+    stager._bank_in_use = {0}
+    stager._next_group = {10: 20}
+    stager.groups = {10: (0,), 20: (1,)}
+    stager.stage_slots = 4
+    stager.sources = ({2: 0}, {1: 100, 2: 200, 3: 300})
+    stager._original_cold_bytes = 250
+    stager._profile_ranks = None
+    stager._offsets = [0, 0, ~0, 1]
+    stager.cold_consumed = ("consumed",)
+    stager.allocation_ready = "allocated"
+    stager.cold_copied = (SimpleNamespace(record=lambda stream: operations.append(("record", stream)),),)
+    copy = SimpleNamespace(wait_event=lambda event: operations.append(("wait_copy", event)))
+    compute = SimpleNamespace(wait_event=lambda event: operations.append(("wait_compute", event)))
+    stager.copy_stream = copy
+    stager._submit_slot_copies = lambda bank, sources, stream: operations.append(("copy", bank, sources, stream))
+
+    monkeypatch.delenv("FLAGMEGA_PREFILL_COPY_AHEAD", raising=False)
+    assert not stager._copy_ahead_enabled()
+    stager._active_tokens = 256
+    assert stager._copy_ahead_enabled()
+    monkeypatch.setenv("FLAGMEGA_PREFILL_COPY_AHEAD", "0")
+    assert not stager._copy_ahead_enabled()
+    stager._enqueue_copy_ahead(10, 0)
+    assert operations == [
+        ("wait_copy", "allocated"), ("wait_copy", "consumed"), ("copy", 0, [100, 200], copy), ("record", copy),
+    ]
+    assert stager._bank_in_use == set()
+    active = [(3, 300), (2, 200), (1, 100)]
+    assert stager._reuse_copy_ahead(20, active, compute) == (100, 200)
+    assert active == [(1, 100), (2, 200), (3, 300)]
+    assert stager._reuse_copy_ahead(20, active, compute) == ()
+
+    stager._enqueue_copy_ahead(10, 0)
+    assert stager._reuse_copy_ahead(20, [], compute) == (100, 200)
+    assert operations[-1] == ("wait_compute", stager.cold_copied[0])
+
+
+@pytest.mark.gpu
+def test_prefill_clock_warmup_preserves_staging_and_publishes_only_copied_experts():
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("SM120 CUDA is required")
+
+    from flagmega.runtime.backends.triton.kernels.nvidia.sm120.prefill_clock import (
+        copy_staged_clock_rows,
+        plan_clock_warmup,
+        publish_clock_warmup,
+    )
+    from flagmega.runtime.memory.expert_cache import CACHE_HEADER, HAND, MAX_SLOTS, REFERENCES, SLOT_COUNT
+
+    device = "cuda"
+    slot_bytes = 256
+    hits = torch.zeros(256, dtype=torch.int32)
+    hits[[0, 1, 2, 3, 4, 5]] = torch.tensor([2, 4, 20, 20, 30, 6], dtype=torch.int32)
+    prefix = torch.cat((torch.zeros(1, dtype=torch.int32), hits.cumsum(0).to(torch.int32)))
+    prefix[2:6] = ~prefix[2:6]
+    offsets = torch.full((256, 2), -1, device=device, dtype=torch.int64)
+    offsets[:2, 0] = torch.tensor([0, slot_bytes], device=device)
+    offsets[2:6, 1] = 0
+    clock = torch.full((CACHE_HEADER + MAX_SLOTS + 8,), -1, device=device, dtype=torch.int64)
+    clock[SLOT_COUNT], clock[HAND], clock[REFERENCES] = 2, 0, 0
+    clock[CACHE_HEADER:CACHE_HEADER + 2] = torch.tensor([0, 1], device=device)
+    destinations = torch.empty(256, device=device, dtype=torch.int64)
+    replacements = torch.empty(256, device=device, dtype=torch.int32)
+    copied = torch.empty(256, device=device, dtype=torch.int32)
+    route_counts = torch.empty_like(copied)
+    resident = torch.zeros(2 * slot_bytes, device=device, dtype=torch.uint8)
+    staged = torch.cat(tuple(torch.full((slot_bytes,), value, device=device, dtype=torch.uint8)
+                             for value in (32, 33, 34)))
+    stage_map = torch.full((259,), -1, device=device, dtype=torch.int32)
+    stage_map[256:] = torch.tensor([2, 3, 4], device=device, dtype=torch.int32)
+
+    plan = plan_clock_warmup[(1,)](prefix.to(device), offsets, clock, destinations, replacements, copied, route_counts)
+    assert torch.equal(route_counts.cpu(), hits)
+    copy = copy_staged_clock_rows[(2, 1)](
+        resident, staged, stage_map, destinations, copied, 0, slot_bytes // 4, 64, 1,
+    )
+    assert offsets[:6, 0].tolist() == [0, slot_bytes, -1, -1, -1, -1]
+    commit = publish_clock_warmup[(1,)](offsets, clock, replacements, copied)
+    # Expert 4 ranked first, but its stage slot was never copied. Expert 2 wins the tie for second.
+    assert offsets[:6, 0].tolist() == [0, -1, slot_bytes, -1, -1, -1]
+    assert clock[CACHE_HEADER:CACHE_HEADER + 2].tolist() == [0, 2]
+    assert clock[REFERENCES].item() == 2
+    assert resident[:slot_bytes].count_nonzero().item() == 0
+    assert torch.equal(resident[slot_bytes:], staged[:slot_bytes])
+    assert all(kernel.n_spills == 0 for kernel in (plan, copy, commit))
+
+
+@pytest.mark.parametrize(("bank_routes", "expert_count", "packed"), [
+    (32768, 64, True),
+    (32769, 64, False),
+    (32768, 65, False),
+])
+def test_packed_cold_projections_respect_activation_capacity(bank_routes, expert_count, packed):
+    from flagmega.runtime.backends.triton.cold_expert_prefill import ColdExpertPrefillStager
+
+    stager = ColdExpertPrefillStager.__new__(ColdExpertPrefillStager)
+    stager._active_tokens = 16384
+    stager._packed_activation = True
+    stager.top_k = 8
+    stager._offsets = [~(bank_routes * index // expert_count) for index in range(expert_count)]
+    stager._offsets.append(bank_routes)
+    phases = tuple(range(9))
+    expected = (0, 1, 8) if packed else phases
+    assert stager._cold_projections(phases, tuple(range(expert_count))) == expected

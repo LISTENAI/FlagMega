@@ -1,14 +1,14 @@
 {
   "entries": {
     ".": {
-      "artifact_path": "/mnt/home-nas/disks/flagmega-qwen4-local/artifacts/g019-sm120-sota-256k-champion",
-      "artifact_sha256": "d2092943672d3be4eee113b32a1e8061788a60b9f6e1782c52abcbf97413ea5a",
+      "artifact_path": "/mnt/home-nas/disks/flagmega-build/.j23a-j1798177023-c90b/artifact-j23a",
+      "artifact_sha256": "68f44e75ede8a375bcaf12122de3460b9200d33cce1090a4b349c49c3277fcdc",
       "files": {
-        "generated/generated_kernels.py": "0c3f66020da4bc3cfb2ed4511980a985bafd4af5c52a4b8a7f1190af817b0dc6",
-        "ir/buckets/decode/bufferized_tir/final.script": "e7c816c99f868f1e66ba338f54a5248113fc92ed1d0a5909465178c423f3e526",
-        "ir/buckets/prefill/bufferized_tir/final.script": "9207bf6305ffdba2c0f130d0292052ec342233a789661a4d8f2f68a00262c2a9",
-        "ir/buckets/prefill_short/bufferized_tir/final.script": "e40c3e7d480ea29ae62aafbe50e5184ec42f70135408ebc4092e437fbca358ca",
-        "ir/bufferized_tir/final.script": "9207bf6305ffdba2c0f130d0292052ec342233a789661a4d8f2f68a00262c2a9"
+        "generated/generated_kernels.py": "783e3456f8962c4819e2615524446e7b645cf71c7b01e2b5a82ac2ac3c59bca6",
+        "ir/buckets/prefill/bufferized_tir/final.script": "3c5549eb0c243ae8e97c6b0032fb7cb1b203b5175f256eaee764d3ddba417771",
+        "ir/buckets/prefill_short/bufferized_tir/final.script": "b768d1376cf8588defac6d046c9f0dd7f193ebfa96d969a55810450034caefbc",
+        "ir/buckets/small_t/bufferized_tir/final.script": "1d1fd74d2941e5ba87502aa9e6cf224ccd68a5f280008c7a24f05bad2e94eee8",
+        "ir/bufferized_tir/final.script": "3c5549eb0c243ae8e97c6b0032fb7cb1b203b5175f256eaee764d3ddba417771"
       },
       "target": "nvidia-sm120"
     }

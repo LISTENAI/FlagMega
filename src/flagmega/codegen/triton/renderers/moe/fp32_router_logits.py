@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Physical binding for SM120 decode and batched router projections."""
 
-from flagmega.codegen.triton.layout.physical_access import emit_buffer_pointer
+from flagmega.codegen.triton.layout.physical_access import emit_active_extent, emit_buffer_pointer
 from flagmega.errors import CodegenError
 from flagmega.ir.ops.nn.moe.fp32_router_logits import INPUT_ALIGNMENT, Fp32RouterLogits
 
@@ -35,24 +35,56 @@ def _bind_group(values, specs):
 
 
 def _fp32_router_mma_call(raw):
-    from flagmega.codegen.triton.renderers.common import _buffer, _pointer, dense_row_abi, dense_token_abi
+    from flagmega.codegen.triton.renderers.common import (
+        _buffer,
+        _logical_dimensions,
+        _pointer,
+        dense_row_abi,
+        dense_token_abi,
+        verify_split_outputs,
+    )
+    from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T
+    from flagmega.ir.types.dim_expr import is_bounded_rows
 
     activation = _buffer(raw, "inputs", "activation")
     weights = _buffer(raw, "inputs", "weights")
-    result = _buffer(raw, "outputs", "result")
-    rows, k = dense_token_abi(activation["abi"], "float32")
+    params = raw["parameters"]
+    split_width = params.get("verify_output_width")
+    result = None if split_width else _buffer(raw, "outputs", "result")
+    activation_dtype = activation["abi"]["scalar_dtype"]
+    if activation_dtype not in ("float32", "bfloat16"):
+        raise CodegenError("Batched router logits require FP32 or BF16 activation rows.")
+    rows, k = dense_token_abi(activation["abi"], activation_dtype)
+    row_axis = _logical_dimensions(activation["abi"])[0]
     n, weight_k = dense_row_abi(weights["abi"], "bfloat16")
-    if rows == 1 or k != weight_k or dense_token_abi(result["abi"], "float32") != (rows, n):
-        raise CodegenError("Batched FP32 router logits require dense FP32 rows and BF16 weights.")
+    if (rows == 1 or k != weight_k
+            or (result is not None and dense_token_abi(result["abi"], "float32") != (rows, n))
+            or (split_width is not None and (not is_bounded_rows(row_axis, max_rows=MAX_SMALL_T)
+                                             or n != split_width or n < 16))):
+        raise CodegenError("Batched router logits require dense rows and BF16 weights.")
+    tile_n = params.get("mma_tile_n", params["tile_n"])
+    geometry = {}
+    stages = params.get("mma_prefill_stages", 0)
+    if (stages and params.get("mma_tile_m", params["tile_m"]) == 128
+            and activation_dtype == "float32" and row_axis.maximum <= 2048 and 640 <= n < 1024):
+        # Match the PLE path's column panels to keep the accumulator and
+        # FP32 input conversion within the register limit of a call frame.
+        geometry["mma_prefill_panel_n"] = tile_n // 2
     return {
-        "activation": _pointer(activation), "weights": _pointer(weights), "result": _pointer(result),
-        "rows": rows, "k": k, "n": n, "tiles_n": (n + raw["parameters"]["tile_n"] - 1) // raw["parameters"]["tile_n"],
-        "vector_k": min(256, 1 << (k - 1).bit_length()),
+        **geometry,
+        "activation": _pointer(activation), "weights": _pointer(weights), "activation_dtype": activation_dtype,
+        "result": _pointer(result) if result else None,
+        "bf16_prefill": activation_dtype == "bfloat16" and row_axis.maximum >= 256,
+        "verify_splits": verify_split_outputs(raw, n, row_axis=row_axis),
+        "rows": rows, "k": k, "n": n, "mma_tile_n": tile_n, "tiles_n": -(-n // tile_n),
+        "mma_tile_m": params.get("mma_tile_m", params["tile_m"]),
+        "vector_k": params.get("mma_vector_k", min(256, 1 << (k - 1).bit_length())),
+        "active_rows": emit_active_extent(activation["abi"], 0),
     }
 
 
 def fp32_router_logits_call(raw):
-    if raw["variant"] == "mma":
+    if raw["variant"] in ("mma", "warp_fma"):
         return _fp32_router_mma_call(raw)
 
     from flagmega.codegen.triton.candidates.moe.fp32_router_logits import SM120_IMPLEMENTATION

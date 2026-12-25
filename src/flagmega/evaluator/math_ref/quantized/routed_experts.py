@@ -13,6 +13,7 @@ from flagmega.ir.ops.nn.moe.routed_experts import (
     STAGE_SLOT_BYTES,
     gather_extent,
 )
+from flagmega.ir.ops.nn.moe.routed_experts import ordered_combine as ordered_combine
 
 _IQ4_CODES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.int32)
 _LANES = np.arange(32)
@@ -127,14 +128,6 @@ def project_rows(weights, packets, encoding, grid=None):
         groups = values[:, start:start + 32]
         lanes[:, :groups.shape[1]] += groups
     return integer, _xor_sum(lanes)
-
-
-def ordered_combine(parts, scores):
-    products = parts * scores.reshape(-1, 1)
-    result = products[0].copy()
-    for rank in range(1, len(products)):
-        result += products[rank]
-    return result[None, :]
 
 
 def validate_ids(ids, num_experts):
@@ -263,8 +256,11 @@ def _evaluate_cuda_primitive(context, name, values):
 
 
 def evaluate(node, arguments, context):
-    args = tuple(x.detach().cpu().numpy() if hasattr(x, "detach") else np.asarray(x) for x in arguments)
     stage = node.op.removeprefix("nn.routed_experts_")
+    bf16_parts = stage == "combine" and getattr(arguments[0], "dtype", None) == context.torch.bfloat16
+    if bf16_parts:
+        arguments = (arguments[0].float(), *arguments[1:])
+    args = tuple(x.detach().cpu().numpy() if hasattr(x, "detach") else np.asarray(x) for x in arguments)
     reciprocal = getattr(context, "routed_q8_rcp_approx_ftz", None)
     if reciprocal is None:
         def reciprocal(values):
@@ -283,7 +279,7 @@ def evaluate(node, arguments, context):
         extent = gather_extent(node.attrs) if node.attrs.get("gate_weight_encoding") is not None else None
         result = gather(*args, layer, stage_slot_bytes=slot, expected_extent=extent)
     elif stage == "combine":
-        result = ordered_combine(*args)
+        result = ordered_combine(*args, zero_start=bf16_parts)
     elif stage in ("nvfp4_gate_up", "nvfp4_down"):
         gate_up = stage == "nvfp4_gate_up"
         rows = node.attrs["intermediate_dim" if gate_up else "hidden_dim"]

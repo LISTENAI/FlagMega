@@ -1,43 +1,158 @@
 # flagmega-kernel: dsa_paged_attention/sm120_paged_flash platform=nvidia architecture=sm120
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% if render_calls | selectattr("q8_head_width", "defined") | list %}
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.verify_dense_m8 import (
+    _store_q8_1_rows_m8,
+)
+{% endif %}
 {% for call in render_calls if call.family == "dsa_paged_attention" and call.variant == "sm120_paged_flash" %}
-{% if call.flash_phase | default("core") == "union" %}
+{% set phase = call.flash_phase | default("core") %}
+{% set long_prefill = phase == "prefill_query" %}
+{% set pair = phase in ("union_pair", "core_pair") %}
+{% set quad = phase in ("union_quad", "core_quad") %}
+{% set cascade = call.prefill_quad_cap is defined %}
+{% set quad_start = call.prefill_quad_start | default(call.prefill_query_start) %}
+{% set pair_fallback = call.prefill_pair_overflow_fallback | default(false) %}
+{% set pair_count_dtype = "tl.int16" if pair_fallback else "tl.uint16" %}
+{% set query_tile = 2 if pair else 4 %}
+{% set union_stride = query_tile * (call.union_slots_per_query | default(512)) %}
+{% set split_d = long_prefill and call.prefill_quad_cap | default(0) == 1024 %}
+{% set split_kv = split_d or long_prefill or (phase == "core" and call.prefill_pair_start is defined) %}
+{% if phase in ("union", "union_pair", "union_quad") %}
+{% set sorted_union = quad or (pair and pair_fallback) or (not pair and call.union_sort | default(false)) %}
+{% if sorted_union %}
+@triton.jit
+def {{ call.symbol }}__merge(left_group, left_mask, right_group, right_mask):
+    return right_group, tl.where(left_group == right_group, left_mask | right_mask, right_mask)
+
+{% endif %}
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
     base = tl.load({{ call.position }}).to(tl.int32)
     end = base + {{ call.tokens }}
+{% if call.prefill_query_start is defined and not (quad or (pair and pair_fallback)) %}
+    if base >= {{ call.prefill_query_start }}:
+        return
+{% endif %}
+{% if quad %}
+    if base < {{ quad_start }}:
+        return
+{% elif pair %}
+    if base < {{ call.prefill_pair_start }}:
+        return
+{% elif call.prefill_pair_start is defined %}
+    if base >= {{ call.prefill_pair_start }}:
+        return
+{% endif %}
+    # Two adjacent pair counts occupy the same bytes as one four-query count slot.
+    counts = ({{ call.union_counts }}){{ ".to(tl.pointer_type(" ~ pair_count_dtype ~ "))" if pair or quad else "" }}
     tile = tl.program_id(0)
-    q0 = tile * 4
+    q0 = tile * {{ query_tile }}
     if q0 >= {{ call.tokens }}:
         return
+{% if pair and cascade %}
+    if base >= {{ quad_start }}:
+        if tl.load(counts + tile) < -1:
+            return
+{% endif %}
+{% if call.dense_query_tile | default(0) %}
+    if {{ call.tokens }} >= 256 and base + tl.minimum(q0 + {{ query_tile }}, {{ call.tokens }}) <= 2048:
+        return
+{% endif %}
     if end <= 2048:
-        d_blks = (tl.minimum(end, base + q0 + 4) + 3) // 4
+        d_blks = (tl.minimum(end, base + q0 + {{ query_tile }}) + 3) // 4
         b_idx = tl.arange(0, 512)
         b_ok = b_idx < d_blks
-        tl.store({{ call.union_blocks }} + tile * 2048 + b_idx, b_idx, mask=b_ok)
-        tl.store({{ call.union_masks }} + tile * 2048 + b_idx, tl.full((512,), 15, tl.uint8), mask=b_ok)
-        tl.store({{ call.union_counts }} + tile, d_blks)
+        tl.store({{ call.union_blocks }} + tile * {{ union_stride }} + b_idx, b_idx, mask=b_ok)
+        tl.store({{ call.union_masks }} + tile * {{ union_stride }} + b_idx, tl.full((512,), {{ (2 ** query_tile) - 1 }}, tl.uint8), mask=b_ok)
+        tl.store(counts + tile, d_blks)
         return
+{% if sorted_union %}
+{% if pair or quad %}
+    # Sort the contributing rows instead of scanning every KV window.
+    if base >= {{ quad_start if cascade else call.prefill_query_start }}:
+{% else %}
+    # Sort for wide prefills that would scan more than twelve shared-memory windows.
+    if (end + 3) // 4 > 12 * 4096 and {{ call.tokens }} >= 256:
+{% endif %}
+        # Each query contributes one representative token per complete index group.
+        query_tile: tl.constexpr = {{ query_tile }}
+        slots_per_query: tl.constexpr = {{ call.union_slots_per_query }}
+        union_stride: tl.constexpr = slots_per_query * query_tile
+        lane = tl.arange(0, union_stride)
+        row = lane // slots_per_query
+        slot = lane % slots_per_query
+        max_group = (end + 3) // 4
+        selected = tl.load({{ call.topk }} + (q0 + row) * {{ call.topk_strides[0] }}
+                           + (slot * 4) * {{ call.topk_strides[1] }},
+                           q0 + row < {{ call.tokens }}, -1)
+        group = selected // 4
+        packed = tl.where((selected >= 0) & (group < max_group), group, max_group) * query_tile + row
+        ordered = tl.sort(packed, descending=False)
+        group = ordered // query_tile
+        bit = 1 << (ordered % query_tile)
+        _, mask = tl.associative_scan((group, bit), 0, {{ call.symbol }}__merge)
+        next_group = tl.gather(group, tl.minimum(lane + 1, union_stride - 1), axis=0)
+        unique = (group < max_group) & ((group != next_group) | (lane == union_stride - 1))
+        rank = tl.cumsum(unique.to(tl.int32), axis=0) - 1
+
+        # The current group must be visible even if the indexer omitted it.
+        current = (base + q0) // 4
+        final = (base + tl.minimum(q0 + query_tile - 1, {{ call.tokens }} - 1)) // 4
+        before_current = tl.sum((unique & (group < current)).to(tl.int32), axis=0)
+        before_final = tl.sum((unique & (group < final)).to(tl.int32), axis=0)
+        insert_current = tl.sum((unique & (group == current)).to(tl.int32), axis=0) == 0
+        insert_final = (final != current) & (tl.sum((unique & (group == final)).to(tl.int32), axis=0) == 0)
+        active_rows = tl.minimum(query_tile, {{ call.tokens }} - q0)
+        active_mask = (1 << active_rows) - 1
+        current_mask = active_mask & ((1 << (4 - (base + q0) % 4)) - 1)
+        final_mask = active_mask ^ current_mask
+        mask = mask | tl.where(group == current, current_mask, 0) | tl.where(group == final, final_mask, 0)
+
+        index = rank + (insert_current & (group > current)).to(tl.int32) + (insert_final & (group > final)).to(tl.int32)
+        block_dst = {{ call.union_blocks }} + tile * union_stride
+        mask_dst = {{ call.union_masks }} + tile * union_stride
+        tl.store(block_dst + index, group, unique & (index < union_stride))
+        tl.store(mask_dst + index, mask, unique & (index < union_stride))
+        tl.store(block_dst + before_current, current, insert_current & (before_current < union_stride))
+        tl.store(mask_dst + before_current, current_mask, insert_current & (before_current < union_stride))
+        final_index = before_final + insert_current.to(tl.int32)
+        tl.store(block_dst + final_index, final, insert_final & (final_index < union_stride))
+        tl.store(mask_dst + final_index, final_mask, insert_final & (final_index < union_stride))
+        count = tl.sum(unique.to(tl.int32), axis=0) + insert_current.to(tl.int32) + insert_final.to(tl.int32)
+{% if quad %}
+        # Negative values below -1 reserve both pair records for this quad.
+        eligible = count <= {{ call.prefill_quad_cap }}
+        tl.store(counts + 2 * tile, tl.where(eligible, -2 - count, -1))
+        tl.store(counts + 2 * tile + 1, tl.where(eligible, -2, -1), q0 + 2 < {{ call.tokens }})
+{% else %}
+        tl.store(counts + tile, {{ "tl.where(count <= union_stride, count, -1)" if pair else "tl.minimum(count, union_stride)" }})
+{% endif %}
+        return
+{% endif %}
+{% if not quad %}
     smem = tle.gpu.alloc((4096,), tl.int32, nv_mma_shared_layout=False)
     smem_ptr = tle.gpu.local_ptr(smem, (0,))
     lane = tl.arange(0, 512)
     w_idx = tl.arange(0, 4096)
     v1 = q0 + 1 < {{ call.tokens }}
-    v2 = q0 + 2 < {{ call.tokens }}
-    v3 = q0 + 3 < {{ call.tokens }}
     t0 = tl.load({{ call.topk }} + q0 * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
     t1 = tl.load({{ call.topk }} + tl.minimum(q0 + 1, {{ call.tokens }} - 1) * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
-    t2 = tl.load({{ call.topk }} + tl.minimum(q0 + 2, {{ call.tokens }} - 1) * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
-    t3 = tl.load({{ call.topk }} + tl.minimum(q0 + 3, {{ call.tokens }} - 1) * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
     g0 = tl.where(t0 >= 0, t0 // 4, -1)
     g1 = tl.where(v1 & (t1 >= 0), t1 // 4, -1)
-    g2 = tl.where(v2 & (t2 >= 0), t2 // 4, -1)
-    g3 = tl.where(v3 & (t3 >= 0), t3 // 4, -1)
     gt0 = (base + q0) // 4
     gt1 = tl.where(v1, (base + q0 + 1) // 4, -1)
+{% if not pair %}
+    v2 = q0 + 2 < {{ call.tokens }}
+    v3 = q0 + 3 < {{ call.tokens }}
+    t2 = tl.load({{ call.topk }} + tl.minimum(q0 + 2, {{ call.tokens }} - 1) * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
+    t3 = tl.load({{ call.topk }} + tl.minimum(q0 + 3, {{ call.tokens }} - 1) * {{ call.topk_strides[0] }} + (lane * 4) * {{ call.topk_strides[1] }})
+    g2 = tl.where(v2 & (t2 >= 0), t2 // 4, -1)
+    g3 = tl.where(v3 & (t3 >= 0), t3 // 4, -1)
     gt2 = tl.where(v2, (base + q0 + 2) // 4, -1)
     gt3 = tl.where(v3, (base + q0 + 3) // 4, -1)
+{% endif %}
     total = tl.zeros((), tl.int32)
     max_g = (end + 3) // 4
     for win_start in range(0, max_g, 4096):
@@ -47,40 +162,52 @@ def {{ call.symbol }}({{ call.signature }}):
         tl.atomic_or(smem_ptr + rel0, 1, mask=(rel0 >= 0) & (rel0 < 4096))
         rel1 = g1 - win_start
         tl.atomic_or(smem_ptr + rel1, 2, mask=(rel1 >= 0) & (rel1 < 4096))
-        rel2 = g2 - win_start
-        tl.atomic_or(smem_ptr + rel2, 4, mask=(rel2 >= 0) & (rel2 < 4096))
-        rel3 = g3 - win_start
-        tl.atomic_or(smem_ptr + rel3, 8, mask=(rel3 >= 0) & (rel3 < 4096))
         if (gt0 >= win_start) & (gt0 < win_start + 4096):
             tl.atomic_or(smem_ptr + (gt0 - win_start), 1)
         if (gt1 >= win_start) & (gt1 < win_start + 4096):
             tl.atomic_or(smem_ptr + (gt1 - win_start), 2)
+{% if not pair %}
+        rel2 = g2 - win_start
+        tl.atomic_or(smem_ptr + rel2, 4, mask=(rel2 >= 0) & (rel2 < 4096))
+        rel3 = g3 - win_start
+        tl.atomic_or(smem_ptr + rel3, 8, mask=(rel3 >= 0) & (rel3 < 4096))
         if (gt2 >= win_start) & (gt2 < win_start + 4096):
             tl.atomic_or(smem_ptr + (gt2 - win_start), 4)
         if (gt3 >= win_start) & (gt3 < win_start + 4096):
             tl.atomic_or(smem_ptr + (gt3 - win_start), 8)
+{% endif %}
         tl.debug_barrier()
         m = tl.load(smem_ptr + w_idx)
         live = m != 0
         cnt = tl.sum(live.to(tl.int32), axis=0)
         if cnt > 0:
             pos = total + tl.cumsum(live.to(tl.int32), axis=0) - 1
-            keep_pos = live & (pos < 2048)
-            tl.store({{ call.union_blocks }} + tile * 2048 + pos, win_start + w_idx, mask=keep_pos)
-            tl.store({{ call.union_masks }} + tile * 2048 + pos, m.to(tl.uint8), mask=keep_pos)
-            total = tl.minimum(total + cnt, 2048)
+            keep_pos = live & (pos < {{ union_stride }})
+            tl.store({{ call.union_blocks }} + tile * {{ union_stride }} + pos, win_start + w_idx, mask=keep_pos)
+            tl.store({{ call.union_masks }} + tile * {{ union_stride }} + pos, m.to(tl.uint8), mask=keep_pos)
+            total = tl.minimum(total + cnt, {{ union_stride }})
         tl.debug_barrier()
-    tl.store({{ call.union_counts }} + tile, total)
+    tl.store(counts + tile, total)
+{% endif %}
 {% else %}
 @triton.jit
-def {{ call.symbol }}__cache(cache, table, layer, head, positions, d, valid):
+def {{ call.symbol }}__cache(cache, table, layer, head, positions, d, valid{% if split_kv %}, VALUE: tl.constexpr{% endif %}{% if split_d %}, HALF: tl.constexpr{% endif %}):
     page = tl.load(table + positions // {{ call.block_size }}, valid, 0).to(tl.int64)
     tok_in_pg = (positions % {{ call.block_size }}).to(tl.int64)
     plane_base = page * {{ call.cache_strides[0] }} + layer * {{ call.cache_strides[1] }}
 {% if call.kv_quant == "int8_g64" %}
     row_off = tok_in_pg * {{ call.cache_strides[3] }} + head * {{ call.cache_strides[4] }}
-    sc_idx = tl.arange(0, 4)
+    sc_idx = {{ "HALF * 2 + tl.arange(0, 2)" if split_d else "tl.arange(0, 4)" }}
     sc_row = (tok_in_pg * 2 + head) * 4
+{% if split_kv %}
+    plane_base += {{ call.cache_strides[2] }} if VALUE else 0
+    address = (plane_base + row_off)[:, None] + d[None, :]{{ " + HALF * 128" if split_d else "" }}
+    codes = tl.load(cache + address, valid[:, None], 0).to(tl.int8, bitcast=True)
+    scales = tl.load((cache + plane_base[:, None] + {{ call.scales_offset }}).to(tl.pointer_type(tl.float16))
+                     + sc_row[:, None] + sc_idx[None, :], valid[:, None], 0.0).to(tl.bfloat16)
+    return (codes.reshape(64, {{ 2 if split_d else 4 }}, 64).to(tl.bfloat16)
+            * scales[:, :, None]).reshape(64, {{ 128 if split_d else 256 }})
+{% else %}
     k_codes = tl.load(cache + (plane_base + row_off)[:, None] + d[None, :], valid[:, None], 0).to(tl.int8, bitcast=True)
     k_sc = tl.load((cache + plane_base[:, None] + {{ call.scales_offset }}).to(tl.pointer_type(tl.float16)) + sc_row[:, None] + sc_idx[None, :], valid[:, None], 0.0).to(tl.bfloat16)
     key = (k_codes.reshape(64, 4, 64).to(tl.bfloat16) * k_sc[:, :, None]).reshape(64, 256)
@@ -89,6 +216,7 @@ def {{ call.symbol }}__cache(cache, table, layer, head, positions, d, valid):
     v_sc = tl.load((cache + v_plane[:, None] + {{ call.scales_offset }}).to(tl.pointer_type(tl.float16)) + sc_row[:, None] + sc_idx[None, :], valid[:, None], 0.0).to(tl.bfloat16)
     value = (v_codes.reshape(64, 4, 64).to(tl.bfloat16) * v_sc[:, :, None]).reshape(64, 256)
     return key, value
+{% endif %}
 {% else %}
     offset = plane_base + tok_in_pg * {{ call.cache_strides[3] }} + head * {{ call.cache_strides[4] }}
     address = cache + offset[:, None] + d[None, :] * {{ call.cache_dim_stride }}
@@ -99,11 +227,24 @@ def {{ call.symbol }}__cache(cache, table, layer, head, positions, d, valid):
 
 
 @triton.jit
-def {{ call.symbol }}__store(result, gate, row, head, d, output, live):
+def {{ call.symbol }}__store(result, gate, row, head, d, output, live{% if call.q8_head_width is defined %}, q8_words, q8_scales{% endif %}):
     gate_offset = row * {{ call.gate_strides[0] }} + head * {{ call.gate_strides[1] }} + d * {{ call.gate_strides[2] }}
     gate_value = tl.load(gate + gate_offset, live, 0).to(tl.float32)
     result_offset = row * {{ call.result_strides[0] }} + head * {{ call.result_strides[1] }} + d * {{ call.result_strides[2] }}
-    tl.store(result + result_offset, output * tl.sigmoid(gate_value), live)
+    value = output * tl.sigmoid(gate_value)
+    tl.store(result + result_offset, value, live)
+{% if call.q8_head_width is defined %}
+    if len(value.shape) == 1:
+        width: tl.constexpr = value.shape[0]
+        _store_q8_1_rows_m8(value[None, :], q8_words, q8_scales, tl.full((1,), row, tl.int32),
+                           head * {{ call.q8_head_width }} + tl.min(d, 0), tl.full((1,), True, tl.int1), 1, width, {{ call.q8_width }})
+    else:
+        rows: tl.constexpr = value.shape[0]
+        width: tl.constexpr = value.shape[1]
+        heads = tl.broadcast_to(head, (rows, 1))
+        _store_q8_1_rows_m8(value, q8_words, q8_scales, row.reshape(rows),
+                           heads * {{ call.q8_head_width }}, live.reshape(rows), rows, width, {{ call.q8_width }})
+{% endif %}
 
 
 {{ entry.kernel_decorator(call) }}
@@ -114,50 +255,277 @@ def {{ call.symbol }}({{ call.signature }}):
     base = tl.load({{ call.position }}).to(tl.int32)
     end = base + {{ call.tokens }}
     layer = {{ call.layer }}
-{% if call.has_union_sparse | default(false) %}
-    tile = pid // 2
+{% if long_prefill %}
+    if base < {{ quad_start if cascade else call.prefill_query_start }}:
+        return
+{% elif call.prefill_query_start is defined and not (quad or (pair and pair_fallback)) %}
+    if base >= {{ call.prefill_query_start }}:
+        return
+{% endif %}
+{% if quad %}
+    if base < {{ quad_start }}:
+        return
+{% elif pair %}
+    if base < {{ call.prefill_pair_start }}:
+        return
+{% elif phase == "core" and call.prefill_pair_start is defined %}
+    if base >= {{ call.prefill_pair_start }}:
+        return
+{% endif %}
+{% if call.flash_phase | default("core") == "dense" %}
+    if base >= 2048 or {{ call.tokens }} < 256:
+        return
     kv_head = pid % 2
-    q0 = tile * 4
+    q0 = pid // 2 * {{ call.dense_query_tile }}
+    if base + q0 >= 2048 or q0 >= {{ call.tokens }}:
+        return
+    rows: tl.constexpr = {{ call.dense_query_tile }} * 8
+    lane = tl.arange(0, rows)
+    token = q0 + lane // 8
+    head = kv_head * 8 + lane % 8
+    live = (token < {{ call.tokens }}) & (base + token < 2048)
+    last = base + tl.minimum(token, {{ call.tokens }} - 1)
+    q_offset = token[:, None] * {{ call.query_strides[0] }} + head[:, None] * {{ call.query_strides[1] }} + d[None, :] * {{ call.query_strides[2] }}
+    q = tl.load({{ call.query }} + q_offset, live[:, None], 0)
+    q = (q.to(tl.float32) * {{ call.scale_log2 }}).to(tl.bfloat16)
+    maximum = tl.full((rows,), -float("inf"), tl.float32)
+    mass = tl.zeros((rows,), tl.float32)
+    output = tl.zeros((rows, 256), tl.float32)
+    for offset in tl.range(0, tl.minimum(end, base + q0 + {{ call.dense_query_tile }}), 64, num_stages=1):
+        pos = offset + tl.arange(0, 64)
+        key, value = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer,
+                                            kv_head, pos, d, pos < end)
+        keep = (pos[None, :] <= last[:, None]) & (pos[None, :] < end)
+        score = tl.dot(q, tl.trans(key), out_dtype=tl.float32)
+        score = tl.where(keep, score, -float("inf"))
+        updated = tl.maximum(maximum, tl.max(score, 1))
+        correction = tl.exp2(maximum - updated)
+        probability = tl.exp2(score - updated[:, None])
+        mass = mass * correction + tl.sum(probability, 1)
+        output = tl.dot(probability.to(tl.bfloat16), value, output * correction[:, None], out_dtype=tl.float32)
+        maximum = updated
+    {{ call.symbol }}__store({{ call.result }}, {{ call.gate }}, token[:, None], head[:, None], d[None, :],
+                            output / tl.where(live, mass, 1.0)[:, None], live[:, None]{% if call.q8_head_width is defined %}, {{ call.q8_words }}, {{ call.q8_scales }}{% endif %})
+{% else %}
+{% if call.has_union_sparse | default(false) %}
+{% set partials = phase in ("kv_maximum", "kv_partials") %}
+{% if partials %}
+    split = pid % 8
+    pid = pid // 8
+{% endif %}
+    kv_head = pid % 2
+{% if call.verify_query_prefix | default(false) %}
+    query = pid // 2
+    if query >= {{ call.tokens }}:
+        return
+{% if long_prefill and pair_fallback %}
+    pair_counts = ({{ call.union_counts }}).to(tl.pointer_type(tl.int16))
+    if {{ 'tl.load(pair_counts + query // 2) != -1' if cascade else 'tl.load(pair_counts + query // 2) >= 0' }}:
+        return
+{% endif %}
+    query_rows: tl.constexpr = 16
+    row = tl.arange(0, query_rows)
+    live = row < 8
+    out_q = tl.full((query_rows,), query, tl.int32)
+    length = base + query + 1
+{% if call.verify_kv_partials is defined %}
+    splits = tl.where({{ call.tokens }} <= 4, 8, 4)
+    partial_base = {{ call.verify_kv_partials }} + (query * 2 + kv_head) * (8 * 8 * 258)
+{% if partials %}
+    if length < 1024 or split >= splits:
+        return
+{% else %}
+    if length >= 1024:
+        maximum = tl.full((query_rows,), -float("inf"), tl.float32)
+        mass = tl.zeros((query_rows,), tl.float32)
+        output = tl.zeros((query_rows, 256), tl.float32)
+        for shard in range(8):
+            src = partial_base + shard * (8 * 258)
+            shard_max = tl.load(src + 8 * 256 + row, live, -float("inf"))
+            shard_mass = tl.load(src + 8 * 257 + row, live, 0.0)
+            shard_output = tl.load(src + row[:, None] * 256 + d[None, :], live[:, None], 0.0)
+            updated = tl.maximum(maximum, shard_max)
+            safe_max = tl.where(updated == -float("inf"), 0.0, updated)
+            old_scale = tl.exp2(maximum - safe_max)
+            mass = mass * old_scale + shard_mass
+            output = output * old_scale[:, None] + shard_output
+            maximum = updated
+        out_h = kv_head * 8 + row % 8
+        {{ call.symbol }}__store({{ call.result }}, {{ call.gate }}, out_q[:, None], out_h[:, None], d[None, :],
+                                output / tl.where(mass > 0, mass, 1.0)[:, None], live[:, None]{% if call.q8_head_width is defined %}, {{ call.q8_words }}, {{ call.q8_scales }}{% endif %})
+        return
+{% endif %}
+{% endif %}
+{% if long_prefill %}
+    sparse: tl.constexpr = True
+{% else %}
+    pooled = length // 4
+    sparse = pooled > 512
+{% endif %}
+    current_group = (length - 1) // 4
+    append_current = length % 4 != 0
+    if sparse:
+        last_selected = tl.load({{ call.topk }} + query * {{ call.topk_strides[0] }}
+                                + 2044 * {{ call.topk_strides[1] }}) // 4
+        append_current |= last_selected != current_group
+    ucnt = {{ "512" if long_prefill else "tl.minimum(pooled, 512)" }} + append_current.to(tl.int32)
+{% else %}
+{% if call.parameters.verify_query_rows | default(false) %}
+    # Each query uses the original four-query union and its original mask bit.
+    # Keep the KV block traversal and online-softmax reduction order.
+    tile = pid // 8
+    query_rows: tl.constexpr = 16
+    row = tl.arange(0, query_rows)
+    q_local = tl.full((query_rows,), (pid // 2) % 4, tl.int32)
+    live = (row < 8) & (tile * 4 + q_local < {{ call.tokens }})
+{% else %}
+    tile = pid // 2
+    query_rows: tl.constexpr = {{ query_tile * 8 }}
+    row = tl.arange(0, query_rows)
+    q_local = row // 8
+    live = tile * {{ query_tile }} + q_local < {{ call.tokens }}
+{% endif %}
+    q0 = tile * {{ query_tile }}
     if q0 >= {{ call.tokens }}:
         return
-    row32 = tl.arange(0, 32)
-    q_local = row32 // 8
     q_causal = base + tl.minimum(q0 + q_local, {{ call.tokens }} - 1)
     q_bit = (1 << q_local).to(tl.uint8)
-    m_i = tl.full((32,), -float("inf"), tl.float32)
-    l_i = tl.zeros((32,), tl.float32)
-    acc = tl.zeros((32, 256), tl.float32)
+    out_q = q0 + q_local
+{% if call.dense_query_tile | default(0) %}
+    if {{ call.tokens }} >= 256:
+        if base + tl.minimum(q0 + {{ query_tile }}, {{ call.tokens }}) <= 2048:
+            return
+        live = live & (base + out_q >= 2048)
+{% endif %}
+    counts = ({{ call.union_counts }}){{ ".to(tl.pointer_type(" ~ pair_count_dtype ~ "))" if pair or quad else "" }}
+{% if quad %}
+    ucnt = -2 - tl.load(counts + 2 * tile).to(tl.int32)
+    if ucnt <= 0:
+        return
+{% else %}
+    ucnt = tl.load(counts + tile).to(tl.int32)
+{% if pair and pair_fallback %}
+    if ucnt < 0:
+        return
+{% endif %}
+{% endif %}
+{% endif %}
     q_tile = (tl.load(
-        {{ call.query }} + (q0 + q_local[:, None]) * {{ call.query_strides[0] }}
-        + (kv_head * 8 + row32[:, None] % 8) * {{ call.query_strides[1] }} + d[None, :] * {{ call.query_strides[2] }},
-        ((q0 + q_local) < {{ call.tokens }})[:, None], 0.0,
+        {{ call.query }} + out_q[:, None] * {{ call.query_strides[0] }}
+        + (kv_head * 8 + row[:, None] % 8) * {{ call.query_strides[1] }} + d[None, :] * {{ call.query_strides[2] }},
+        live[:, None], 0.0,
     ).to(tl.float32) * {{ call.scale_log2 }}).to(tl.bfloat16)
-    ucnt = tl.load({{ call.union_counts }} + tile)
+{% if split_d %}
+    d_half = tl.max_contiguous(tl.arange(0, 128), 16)
+    q0_tile, q1_tile = tl.split(q_tile.reshape(query_rows, 2, 128).permute(0, 2, 1))
+{% endif %}
     g_off = tl.arange(0, 16)
     sub = tl.arange(0, 4)
-    for u_start in tl.range(0, ucnt, 16, num_stages=1):
+{% macro scan_shard() %}
+{% if phase == "kv_partials" %}
+    # All widths keep the same logical shard boundaries and the serial BF16
+    # probability rounding. Wide batches visit two logical shards per CTA.
+    shard_ids = tl.arange(0, 8)
+    earlier = tl.load(partial_base + shard_ids[None, :] * (8 * 258) + 8 * 256 + row[:, None],
+                      live[:, None] & (shard_ids[None, :] < shard), -float("inf"))
+    m_i = tl.max(earlier, 1)
+{% else %}
+    m_i = tl.full((query_rows,), -float("inf"), tl.float32)
+{% endif %}
+{% if phase != "kv_maximum" %}
+    l_i = tl.zeros((query_rows,), tl.float32)
+{% if split_d %}
+    acc0 = tl.zeros((query_rows, 128), tl.float32)
+    acc1 = tl.zeros((query_rows, 128), tl.float32)
+{% else %}
+    acc = tl.zeros((query_rows, 256), tl.float32)
+{% endif %}
+{% endif %}
+{% if partials %}
+    tiles = tl.cdiv(ucnt, 16)
+    first_group = shard * tiles // 8 * 16
+    last_group = (shard + 1) * tiles // 8 * 16
+{% endif %}
+{% set load_stages = 1 if pair or quad or split_kv else call.parameters.sparse_num_stages | default(1) %}
+    for u_start in tl.range({{ "first_group, last_group" if partials else "0, ucnt" }}, 16, num_stages={{ load_stages }}):
         u_pos = u_start + g_off
         u_valid = u_pos < ucnt
-        blk_ids = tl.load({{ call.union_blocks }} + tile * 2048 + u_pos, u_valid, 0)
-        blk_mask = tl.load({{ call.union_masks }} + tile * 2048 + u_pos, u_valid, 0)
+{% if call.verify_query_prefix | default(false) %}
+        # The ranker emits selected groups in index order. Pack each query's
+        # own groups so future queries cannot change its softmax tile boundaries.
+        blk_ids = u_pos
+        if sparse:
+            first = tl.load({{ call.topk }} + query * {{ call.topk_strides[0] }}
+                            + u_pos * 4 * {{ call.topk_strides[1] }}, u_valid & (u_pos < 512), 0)
+            blk_ids = tl.where(u_pos < 512, first // 4, current_group)
+        tok_pos = (blk_ids[:, None] * 4 + sub[None, :]).reshape(64)
+        tok_valid = tl.broadcast_to(u_valid[:, None], (16, 4)).reshape(64) & (tok_pos < length)
+        keep = live[:, None] & tok_valid[None, :]
+{% else %}
+        blk_ids = tl.load({{ call.union_blocks }} + tile * {{ union_stride }} + u_pos, u_valid, 0)
+        blk_mask = tl.load({{ call.union_masks }} + tile * {{ union_stride }} + u_pos, u_valid, 0)
         tok_pos = (blk_ids[:, None] * 4 + sub[None, :]).reshape(64)
         tok_valid = tl.broadcast_to(u_valid[:, None], (16, 4)).reshape(64) & (tok_pos < end)
         tok_mask8 = tl.broadcast_to(blk_mask[:, None], (16, 4)).reshape(64)
         keep = tok_valid[None, :] & ((tok_mask8[None, :] & q_bit[:, None]) != 0) & (tok_pos[None, :] <= q_causal[:, None])
+{% endif %}
+{% if split_d %}
+        key0 = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer, kv_head, tok_pos, d_half, tok_valid, False, 0)
+        scores = tl.dot(q0_tile, tl.trans(key0), out_dtype=tl.float32)
+        key1 = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer, kv_head, tok_pos, d_half, tok_valid, False, 1)
+        scores = tl.dot(q1_tile, tl.trans(key1), scores, out_dtype=tl.float32)
+{% else %}
+{% if split_kv %}
+        key = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer, kv_head, tok_pos, d, tok_valid, False)
+{% else %}
         key, value = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer, kv_head, tok_pos, d, tok_valid)
+{% endif %}
         scores = tl.dot(q_tile, tl.trans(key), out_dtype=tl.float32)
+{% endif %}
         scores = tl.where(keep, scores, -float("inf"))
         m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+{% if phase != "kv_maximum" %}
         safe_m = tl.where(m_new == -float("inf"), 0.0, m_new)
         corr = tl.exp2(m_i - safe_m)
         p = tl.where(keep, tl.exp2(scores - safe_m[:, None]), 0.0)
         l_i = l_i * corr + tl.sum(p, axis=1)
+{% if split_d %}
+        probability = p.to(tl.bfloat16)
+        value0 = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer, kv_head, tok_pos, d_half, tok_valid, True, 0)
+        acc0 = tl.dot(probability, value0, acc0 * corr[:, None], out_dtype=tl.float32)
+        value1 = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer, kv_head, tok_pos, d_half, tok_valid, True, 1)
+        acc1 = tl.dot(probability, value1, acc1 * corr[:, None], out_dtype=tl.float32)
+{% else %}
+{% if split_kv %}
+        value = {{ call.symbol }}__cache({{ call.cache }}, {{ call.table }}, layer, kv_head, tok_pos, d, tok_valid, True)
+{% endif %}
         acc = tl.dot(p.to(tl.bfloat16), value, acc * corr[:, None], out_dtype=tl.float32)
+{% endif %}
+{% endif %}
         m_i = m_new
-    out_q = q0 + row32 // 8
-    out_h = kv_head * 8 + row32 % 8
+{% if split_d %}
+    acc = tl.join(acc0, acc1).permute(0, 2, 1).reshape(query_rows, 256)
+{% endif %}
+{% if partials %}
+    dst = partial_base + shard * (8 * 258)
+{% if phase == "kv_maximum" %}
+    tl.store(dst + 8 * 256 + row, m_i, live)
+{% else %}
+    tl.store(dst + row[:, None] * 256 + d[None, :], acc, live[:, None])
+    tl.store(dst + 8 * 257 + row, l_i, live)
+{% endif %}
+{% else %}
+    out_h = kv_head * 8 + row % 8
     {{ call.symbol }}__store({{ call.result }}, {{ call.gate }}, out_q[:, None], out_h[:, None], d[None, :],
-                            acc / tl.where(l_i > 0, l_i, 1.0)[:, None], (out_q < {{ call.tokens }})[:, None])
+                            acc / tl.where(l_i > 0, l_i, 1.0)[:, None], live[:, None]{% if call.q8_head_width is defined %}, {{ call.q8_words }}, {{ call.q8_scales }}{% endif %})
+{% endif %}
+{% endmacro %}
+{% if partials %}
+    for shard in range(split, 8, splits):
+{{ scan_shard() | indent(4, true) }}
+{% else %}
+{{ scan_shard() }}
+{% endif %}
 {% else %}
     if end <= 2048:
         head = pid % 16
@@ -186,7 +554,7 @@ def {{ call.symbol }}({{ call.signature }}):
             output = tl.dot(probability.to(tl.bfloat16), value, output * correction[:, None])
             maximum = updated
         {{ call.symbol }}__store({{ call.result }}, {{ call.gate }}, token[:, None], head, d[None, :],
-                                output / denominator[:, None], live[:, None])
+                                output / denominator[:, None], live[:, None]{% if call.q8_head_width is defined %}, {{ call.q8_words }}, {{ call.q8_scales }}{% endif %})
     else:
         head = pid % 16
         start = pid // 16 * 64
@@ -267,9 +635,10 @@ def {{ call.symbol }}({{ call.signature }}):
                     factor = tl.exp2(tl.load(stat_ptr + split) - origin)
                     total = tl.fma(factor, mass, total)
                 result = tl.sum(acc * weight[:, None], 0) / tl.sum(total, 0)
-                {{ call.symbol }}__store({{ call.result }}, {{ call.gate }}, sparse_token, head, chunk * 64 + merge_d, result, True)
+                {{ call.symbol }}__store({{ call.result }}, {{ call.gate }}, sparse_token, head, chunk * 64 + merge_d, result, True{% if call.q8_head_width is defined %}, {{ call.q8_words }}, {{ call.q8_scales }}{% endif %})
                 tl.debug_barrier()
 {% endif %}
 {% endif %}
 
+{% endif %}
 {% endfor %}

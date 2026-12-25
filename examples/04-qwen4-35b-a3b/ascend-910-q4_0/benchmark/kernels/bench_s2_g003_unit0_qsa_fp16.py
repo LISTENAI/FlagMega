@@ -96,13 +96,14 @@ def build_artifact(directory, cache_dtype):
         "FLAGMEGA_IR_VERSION = 1\nDIALECT = 'high_level'\nSTAGE = 'imported'\n"
         f"MODULE = run_path({str(Path(__file__).resolve())!r})['build_graph']({cache_dtype!r})[0]\n"
     )
-    command(directory / "verify-imported.json", "flagmega", "verify", imported,
+    cli = (sys.executable, "-m", "flagmega")
+    command(directory / "verify-imported.json", *cli, "verify", imported,
             "--expect-stage", "imported", "--expect-dialect", "high_level", "--json")
-    command(directory / "compile.json", "flagmega", "resume", "--input", imported, "--output", artifact,
+    command(directory / "compile.json", *cli, "resume", "--input", imported, "--output", artifact,
             "--target", TARGET, "--emit-executable", "--dump-stages", "none", "--json")
-    command(directory / "verify-bufferized.json", "flagmega", "verify", artifact / "ir/final.py",
+    command(directory / "verify-bufferized.json", *cli, "verify", artifact / "ir/final.py",
             "--expect-stage", "bufferized_tir", "--expect-dialect", "bufferized_tir", "--json")
-    command(directory / "verify-artifact.json", "flagmega", "artifact", "verify", artifact, "--json")
+    command(directory / "verify-artifact.json", *cli, "artifact", "verify", artifact, "--json")
     return artifact
 
 
@@ -312,7 +313,8 @@ def benchmark(evidence, candidate, baseline, runs):
     evidence.mkdir(parents=True, exist_ok=True)
     for label, artifact in (("baseline", baseline), ("candidate", candidate)):
         if artifact is not None:
-            command(evidence / f"verify-{label}.json", "flagmega", "artifact", "verify", artifact, "--json")
+            command(evidence / f"verify-{label}.json", sys.executable, "-m", "flagmega",
+                    "artifact", "verify", artifact, "--json")
     env = environment()
     assert env["gpu"] == "Ascend910_9382", env
     profiles = []

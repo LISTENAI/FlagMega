@@ -51,7 +51,10 @@ def _sm90_implementation_model(*, hopper_decode=True):
         SM90_PHASED_IMPLEMENTATIONS,
         SM90_WHOLE_HEAD_IMPLEMENTATIONS,
     )
-    from flagmega.codegen.triton.catalogs.residual.gated_residual_inject import INJECT_IMPLEMENTATIONS
+    from flagmega.codegen.triton.catalogs.residual.gated_residual_inject import (
+        INJECT_IMPLEMENTATIONS,
+        PRECOMPUTED_IMPLEMENTATION,
+    )
     from flagmega.codegen.triton.implementation import TritonImplementation
     base = _ordinary_portable_model()
     pdl_gemv = sm90_pdl_gemv_implementations() if hopper_decode else ()
@@ -213,7 +216,7 @@ def _sm90_implementation_model(*, hopper_decode=True):
         *experts, *split_glu, *split_n, *routing,
         Q6_K_Q8_PREPARE, *row_tasks,
         *SM90_WHOLE_HEAD_IMPLEMENTATIONS, *ROUTED_GATE_UP, *ROUTED_BANK_DOWN,
-        *SWIGLU_IMPLEMENTATIONS, *INJECT_IMPLEMENTATIONS,
+        *SWIGLU_IMPLEMENTATIONS, *INJECT_IMPLEMENTATIONS, PRECOMPUTED_IMPLEMENTATION,
         SM90_DSA_GQA_SPLIT_KV, SM90_RMS_NORM_ROPE,
         SM90_PDL_RMS_QKV_IMPLEMENTATION, SM90_PDL_ROPE_KV_GQA_IMPLEMENTATION,
     ), preferences=preferences, _cost_model_preferences=None)

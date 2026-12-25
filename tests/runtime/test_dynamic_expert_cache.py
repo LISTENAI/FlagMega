@@ -3,6 +3,7 @@
 """Validate NVFP4 cache shadows, eviction and graph replay on the original bank ABI."""
 
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +11,34 @@ from flagmega.artifacts.source_layout import nvfp4_bank_tables
 from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout
 from flagmega.errors import ArtifactError
 from flagmega.runtime.memory.expert_cache import CACHE_HEADER, HAND, MAX_SLOTS, cache_tables, extend_resident_experts
+
+
+def test_compact_first_bucket_loads_clock_table(monkeypatch):
+    from flagmega.runtime.memory import source_rdata
+    from flagmega.runtime.programs.call_graph_runtime import BaseCallGraphRuntime
+
+    offset_root = object()
+    bank = object()
+    runtime = object.__new__(BaseCallGraphRuntime)
+    runtime.artifact = None
+    runtime.manifest = {"expert_bank": {}}
+    runtime._expert_bank = bank
+    runtime._trust_verified = True
+    runtime.ir_module = SimpleNamespace(metadata={"nvfp4_dynamic_slots": 64})
+    runtime.codegen = {"kernels": [{"fork_gather": True}]}
+    runtime.runtime_binding = {"pools": [
+        {"name": "offsets", "storage": "expert_offsets", "expert_bank": {}},
+    ]}
+
+    def load(artifact, descriptor, layout, *, dynamic_cache, dynamic_slots, **options):
+        assert layout is bank
+        assert dynamic_cache and dynamic_slots == 64
+        return {"expert_offsets": offset_root}, None
+
+    monkeypatch.setattr(source_rdata, "load_expert_bank", load)
+    shared = {}
+    assert runtime._load_bank_pools("cuda:0", shared) == {"offsets": offset_root}
+    assert shared["expert_offsets"] is offset_root
 
 
 def test_cache_shadows_preserve_verified_bank_and_skip_small_layers():

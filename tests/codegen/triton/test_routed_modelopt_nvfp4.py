@@ -281,16 +281,17 @@ def test_grouped_route_count_excludes_padding(tokens):
     assert torch.equal(counts.sum(1), torch.bincount(ids, minlength=experts))
 
 
-def test_grouped_qwen4_projections_use_256_wide_k_tiles():
+def test_grouped_prefill_uses_shared_activation_gate_tiles():
     from flagmega.codegen.triton.renderers.moe.routed_grouped import grouped_phases
 
     phases = grouped_phases(tokens=2048, top_k=8, experts=256, hidden=2048, intermediate=512, layer=1)
     project = {constants["GATE_UP"]: constants for _, entry, _, constants, _ in phases
                if entry == "grouped_project"}
-    assert project[True]["BK"] == 256
-    assert project[True]["STAGES"] == 1
-    assert project[True]["WARPS_M"] == 1
-    assert project[False]["BK"] == 256
+    assert (project[True]["BM"], project[True]["BN"], project[True]["BK"]) == (64, 32, 256)
+    assert (project[True]["WARPS_M"], project[True]["WARPS_N"], project[True]["STAGES"]) == (2, 2, 2)
+    assert project[True]["PAIRED_GATE"] is True
+    assert (project[False]["BM"], project[False]["BN"], project[False]["BK"]) == (64, 128, 256)
+    assert (project[False]["WARPS_M"], project[False]["WARPS_N"], project[False]["STAGES"]) == (2, 2, 1)
 
 
 @pytest.mark.gpu

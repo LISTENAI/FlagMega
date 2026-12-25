@@ -70,3 +70,27 @@ def gated_residual_inject(
         if ROUND_OUTPUT_BF16:
             out = out.to(tl.bfloat16).to(tl.float32)
         tl.store(result + index, out, active)
+
+
+
+@triton.jit
+def combine_cpu_gated_delta(
+    parts, scores, logit, down, cold_delta, output, WIDTH: tl.constexpr, ROUTES: tl.constexpr, TILE: tl.constexpr,
+):
+    tiles: tl.constexpr = triton.cdiv(WIDTH, TILE)
+    task = tl.program_id(0)
+    token = task // tiles
+    col = task % tiles * TILE + tl.arange(0, TILE)
+    live = col < WIDTH
+    routed = tl.full((TILE,), 0.0, tl.float32)
+    part = parts + token * ROUTES * WIDTH + col
+    if parts.dtype.element_ty == tl.float32:
+        routed = mul_rn(tl.load(part, live, 0), tl.load(scores + token * ROUTES))
+    start: tl.constexpr = 1 if parts.dtype.element_ty == tl.float32 else 0
+    for route in range(start, ROUTES):
+        value = tl.load(part + route * WIDTH, live, 0).to(tl.float32)
+        routed = _add_rn(routed, mul_rn(value, tl.load(scores + token * ROUTES + route)))
+    offset = token * WIDTH + col
+    routed = _add_rn(routed, tl.load(cold_delta + offset, live, 0))
+    shared = mul_rn(tl.sigmoid(tl.load(logit + token)), tl.load(down + offset, live, 0))
+    tl.store(output + offset, _add_rn(shared, routed), live)

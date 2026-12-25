@@ -19,32 +19,40 @@
   },
   "backend": "triton-tle",
   "performance": {
-    "metric": "Median prefill throughput",
-    "value": "4,662.61",
+    "metric": "Median P=1024 prefill throughput (DFlash2 unified 256K artifact)",
+    "value": "6,863.4",
     "unit": "tokens/s",
-    "boundary": "Host-visible batch-1 greedy prefill + decode without MTP or prompt cache, excluding model load, JIT, graph capture, and warmup. The primary workload uses `prompt_len = 1024` and `gen_len = 64`.",
+    "boundary": "Host-visible batch-1 greedy prefill + decode with DFlash2 (`--spec 8 --suffix-draft 0`, no prompt cache), `gen_len = 128` (`127` timed decode intervals), excluding model load, JIT, CUDA Graph capture, and warmup.",
     "flagtree_ref": "649f646c0dc5ef4c563f153425113215be359304",
-    "workload": "Prompt 1024 (3 runs, 256K INT8 KV)",
+    "workload": "Prompt 1024 + DFlash2 13-workload suite (32-256K, 256K INT8 KV)",
     "baseline": {
-      "name": "Basalt base-q8ple@8a71034",
-      "value": "3,440.68",
-      "speedup": "+35.51%"
+      "name": "Basalt@8a71034 (DFlash2, P=1024 prefill)",
+      "value": "4,260.1",
+      "speedup": "+61.1%"
     },
     "additional_baselines": [
       {
-        "name": "FlagMega Single-Token Scan Baseline (baseline-6d2c95)",
-        "value": "119.17",
-        "speedup": "39.13x"
+        "name": "llama.cpp@e0c4891 (DFlash2, P=1024 prefill)",
+        "value": "1,310.4",
+        "speedup": "5.24×"
+      },
+      {
+        "name": "FlagMega g019 tri-bucket prefill (P=1024)",
+        "value": "4,662.61",
+        "speedup": "+47.2%"
       }
     ]
   },
   "commands": {
-    "setup": "export CUDA_VISIBLE_DEVICES=0\nWORK_DIR=\"examples/04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4\"\nCHECKPOINT=\"/path/to/RadixArk-Qwen4-35B-A3B-NVFP4\"\nEXPERT_PROFILE=\"/path/to/qwen4exp-40x256.prof\"\nOUT_ROOT=\"/path/to/scratch-volume\"",
-    "compile": "FLAGMEGA_QWEN4_KV_QUANT=int8_g64 \\\nFLAGMEGA_QWEN4_MAX_CONTEXT=262400 \\\nFLAGMEGA_QWEN4_PREFILL_MAX_TOKENS=8192 \\\nFLAGMEGA_HOST_Q8_CACHE_DIR=\"$OUT_ROOT/host-q8-tables\" \\\n  python3 \"$WORK_DIR/compile.py\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --expert-profile \"$EXPERT_PROFILE\" \\\n  --hybrid-q6k-q8 \\\n  --enable-prefill \\\n  --prefill-short-max 256 \\\n  --screen-dp4a3 \\\n  --output \"$OUT_ROOT/qwen4-sm120-256k\"\n\npython3 -m flagmega artifact verify \"$OUT_ROOT/qwen4-sm120-256k\" --json",
-    "run": "FLAGMEGA_EXPERT_PROFILE=\"$EXPERT_PROFILE\" \\\n  python3 \"$WORK_DIR/benchmark/benchmark_prefill.py\" \\\n  \"$OUT_ROOT/qwen4-sm120-256k\" \\\n  --device cuda:0 \\\n  --runs 3 \\\n  --output \"$OUT_ROOT/benchmark.json\" \\\n  --runs-json \"$OUT_ROOT/runs.json\""
+    "setup": "export CUDA_VISIBLE_DEVICES=0\nWORK_DIR=\"examples/04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4\"\nCHECKPOINT=\"/path/to/RadixArk-Qwen4-35B-A3B-NVFP4\"\nDRAFTER=\"/path/to/RadixArk-Qwen4-35B-A3B-Dflash2\"\nEXPERT_PROFILE=\"/path/to/qwen4exp-40x256.prof\"\nOUT_ROOT=\"/path/to/scratch-volume\"",
+    "compile": "FLAGMEGA_QWEN4_KV_QUANT=int8_g64 \\\nFLAGMEGA_QWEN4_MAX_CONTEXT=262400 \\\nFLAGMEGA_QWEN4_PREFILL_MAX_TOKENS=16384 \\\nFLAGMEGA_HOST_Q8_CACHE_DIR=\"$OUT_ROOT/host-q8-tables\" \\\n  python3 \"$WORK_DIR/compile.py\" \\\n  --checkpoint \"$CHECKPOINT\" \\\n  --expert-profile \"$EXPERT_PROFILE\" \\\n  --hybrid-q6k-q8 \\\n  --enable-dflash2-verify \\\n  --screen-dp4a3 \\\n  --output \"$OUT_ROOT/qwen4-sm120-256k\"\n\npython3 -m flagmega artifact verify \"$OUT_ROOT/qwen4-sm120-256k\" --json",
+    "run": "FLAGMEGA_PLE_RAM=1 \\\nFLAGMEGA_PREFILL_LOOKAHEAD_THRESHOLD=8192 \\\nFLAGMEGA_PREFILL_ADMIT_MAX_TOKENS=512 \\\nFLAGMEGA_PREFILL_CPU_COLD_SHARE=0 \\\nFLAGMEGA_PREFILL_CLOCK_WARMUP=0 \\\nFLAGMEGA_VERIFY_PREFILL_MAX_TOKENS=19 \\\nFLAGMEGA_DFLASH2_ADAPTIVE_WINDOW=1 \\\nFLAGMEGA_DFLASH2_DEFER_COMMIT=1 \\\nFLAGMEGA_DFLASH2_PDL=1 \\\nFLAGMEGA_SMALL_T_CPU_COLD=0 \\\nFLAGMEGA_EXPERT_PROFILE=\"$EXPERT_PROFILE\" \\\n  python3 \"$WORK_DIR/dflash2/benchmark_dflash2.py\" \\\n  \"$OUT_ROOT/qwen4-sm120-256k\" \\\n  --drafter \"$DRAFTER\" \\\n  --prompts \"$WORK_DIR/dflash2/prompts_dflash2.json\" \\\n  --strict-first-to-last \\\n  --device cuda:0 \\\n  --runs 2 \\\n  --output \"$OUT_ROOT/dflash2-strict.json\""
   },
   "figures": [
-    "figures/comparison.svg",
+    "figures/comparison-prefill.svg",
+    "figures/comparison-decode.svg",
+    "figures/comparison-longctx-prefill.svg",
+    "figures/comparison-longctx-decode.svg",
     "figures/history.svg",
     "figures/operator-latency.svg",
     "figures/graph-trace.svg",

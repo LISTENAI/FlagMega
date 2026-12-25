@@ -1,0 +1,17 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: fp32_router_logits/warp_fma platform=nvidia architecture=sm120
+from flagmega.codegen.triton.microkernels.moe.platforms.nvidia.sm120.router_warp_fma import (
+    router_warp_fma as _flagmega_router_warp_fma,
+)
+
+{% for call in render_calls if call.family == "fp32_router_logits" and call.variant == "warp_fma" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _flagmega_router_warp_fma(
+        {{ call.activation }}, {{ call.weights }}, {{ call.result }}, {{ call.active_rows }}, {{ call.n }}, {{ call.k }},
+        {{ call.parameters.tile_n }}, {{ call.parameters.tile_k }}, {{ call.parameters.load_vector }},
+        {{ call.parameters.tile_m }}, {{ handles_pdl | default(false) }},
+        ({% for pointer, _, _ in call.verify_splits %}{{ pointer }}, {% endfor %}),
+        ({% for _, start, end in call.verify_splits %}({{ start }}, {{ end }}), {% endfor %}),
+    )
+{% endfor %}

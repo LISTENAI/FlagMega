@@ -43,10 +43,11 @@ Jobs measure on the task device, and `flagmega opt measure` records the numbers.
 
 Dispatch deterministic runs of existing commands with `flagmega opt dispatch
 --kind command`, including measurements, `opt profile capture`, and `opt kernel
-trace`. Run targeted tests during kernel iteration. Run the full non-GPU CPU
-`pytest` suite once on the final `INTEGRATE` diff, and only when it changes
-`src/flagmega/`. Jobs limited to `examples/` and intermediate kernel attempts
-use targeted tests.
+trace`. Run targeted tests during kernel and multi-wave iteration (even while the state
+machine is in `INTEGRATE`). Run the full non-GPU CPU `pytest` suite **once** at
+final closure / handoff before submitting, and only when the final diff changes
+`src/flagmega/`. Jobs limited to `examples/` and intermediate optimization waves
+or kernel attempts must use targeted tests only.
 
 Follow the [L0–L6 placement rules](references/workflow.md#source-placement-and-verification).
 Refresh changed op stubs with `python scripts/generate_op_stubs.py --write`
@@ -124,12 +125,11 @@ flagmega opt figures publish     # clean self-contained bundle in DIR/figures/ (
 flagmega opt artifact publish    # lightweight IR/TIR + generated_kernels.py in DIR/artifacts/ (no .bin weights)
 ```
 
-`flagmega opt figures collect` compares backends across scenarios. When both phases
-are recorded, it emits `comparison-prefill.svg` and `comparison-decode.svg` in tokens/s.
-In `DONE`, profile the final best artifact if the closing
-loop changed it, run `flagmega opt artifact publish`, then `flagmega opt report
---file README.md` (which refreshes and cleans `DIR/figures/` and verifies every
-embedded `figures/*.svg` link) and `flagmega opt gate --stage done`.
+`flagmega opt figures collect` compares backends across scenarios; when both phases are
+recorded, it emits `comparison-prefill.svg` and `comparison-decode.svg` in tokens/s. In `DONE`,
+profile the final best artifact if the closing loop changed it, run `flagmega opt artifact publish`,
+then `flagmega opt report --file README.md` (which refreshes and cleans `DIR/figures/` and verifies
+every embedded `figures/*.svg` link) and `flagmega opt gate --stage done`.
 
 ## When something is wrong
 `flagmega opt brief` names the next action; `flagmega opt status --json` has

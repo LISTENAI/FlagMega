@@ -8,10 +8,11 @@ import hashlib
 import json
 import os
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from flagmega.artifacts.manifest import resolve_artifact_path
@@ -27,6 +28,7 @@ PRECOMPILED_CUBIN_SCHEMA = "flagmega.precompiled-kernels/v1"
 CUBIN_DIR_REL = "assets/cubins"
 CUBIN_MANIFEST_NAME = "manifest.json"
 CUBIN_BLOB_NAME = "kernels.bin"
+HELPER_BUCKET_NAMESPACE = "__flagmega_helper__"
 
 _DIRECT_LAUNCH_OPTION_KEYS = (
     "num_warps",
@@ -344,11 +346,13 @@ class PrecompiledCubinBundle:
         self._blob_handle = blob_path.open("rb") if blob_path is not None and blob_path.is_file() else None
         self.hits = 0
         self.misses = 0
+        self._direct_sessions: dict[tuple[str, int], tuple[Any, Any]] = {}
 
     def close(self) -> None:
         if self._blob_handle is not None:
             self._blob_handle.close()
             self._blob_handle = None
+        self._direct_sessions.clear()
 
     @classmethod
     def load_if_present(
@@ -423,6 +427,8 @@ class PrecompiledCubinBundle:
                 )
             arg_names_map = bucket_meta.get("kernel_arg_names") or {}
             cold_stages = bucket_meta.get("cold_stages") or {}
+            stage_grids = bucket_meta.get("stage_grids") or {}
+            packed_activations = set(bucket_meta.get("packed_activations") or ())
             fn_offset_sha = str(bucket_meta.get("function_offset_tables_sha256") or "")
             codegen = bucket_manifest.get("codegen") or {}
             raw_kernels = codegen.get("kernels")
@@ -440,12 +446,17 @@ class PrecompiledCubinBundle:
                         function_offset_tables_sha256=fn_offset_sha,
                     )
                     proxies_by_entry[entry_sym] = proxy
+                    sg = stage_grids.get(entry_sym)
+                    if isinstance(sg, Sequence) and not isinstance(sg, (str, bytes)):
+                        proxy.flagmega_stage_grid = tuple(int(v) for v in sg)
+                    if entry_sym in packed_activations:
+                        proxy.flagmega_packed_activation = True
                     cs = cold_stages.get(entry_sym)
                     if isinstance(cs, Sequence) and len(cs) == 5:
                         phase, layer, experts, s1, s2 = cs
                         proxy.flagmega_cold_stage = (
                             int(phase),
-                            int(layer),
+                            layer if isinstance(layer, str) else int(layer),
                             int(experts),
                             get_proxy(str(s1)) if s1 is not None else None,
                             get_proxy(str(s2)) if s2 is not None else None,
@@ -528,6 +539,78 @@ class PrecompiledCubinBundle:
             )
         return None
 
+    def launch_direct_helper(
+        self,
+        symbol: str,
+        grid: tuple[int, ...],
+        arguments: Sequence[object],
+        launch_options: Mapping[str, object],
+        *,
+        namespace: str = HELPER_BUCKET_NAMESPACE,
+        device: object = None,
+    ) -> bool:
+        """Launch a precompiled helper kernel directly via libcuda.so.1 without importing Triton."""
+        if not self.direct_launch or not self.direct_index:
+            return False
+        if os.environ.get("FLAGMEGA_DISABLE_DIRECT_CUBIN") == "1":
+            return False
+        dkey = compute_direct_key(namespace, symbol, arguments, launch_options)
+        candidates = self.direct_index.get(dkey, ())
+        if not candidates:
+            return False
+        device_idx = _resolve_device_index(device)
+        for entry_key in candidates:
+            entry = self.entries.get(entry_key)
+            if not isinstance(entry, Mapping) or not entry.get("direct_supported"):
+                continue
+            if not _direct_preconditions_met(entry, arguments):
+                continue
+            cache_key = (entry_key, device_idx)
+            cached = self._direct_sessions.get(cache_key)
+            if cached is None:
+                bin_bytes, meta_bytes = self._read_entry_bytes(symbol, entry_key, entry)
+                try:
+                    metadata = json.loads(meta_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as error:
+                    raise ArtifactError(
+                        f"Malformed precompiled kernel metadata for {symbol!r} ({entry_key[:12]}): {error}"
+                    ) from error
+                params = [(int(idx), str(ty)) for idx, ty in entry.get("params", ())]
+                pointer_alignments = {int(k): int(v) for k, v in entry.get("pointer_alignments", {}).items()}
+                compiled = DirectCudaCompiledKernel(
+                    cubin_bytes=bin_bytes,
+                    cubin_sha256=str(entry["binary_sha256"]),
+                    metadata=metadata,
+                    params=params,
+                    pointer_alignments=pointer_alignments,
+                    device_index=device_idx,
+                    driver=self._cuda_driver,
+                )
+                scratch = None
+                scratch_size = int(getattr(compiled.metadata, "global_scratch_size", 0) or 0)
+                if scratch_size > 0:
+                    import torch
+
+                    scratch = SimpleNamespace(
+                        buffer=torch.empty(scratch_size, dtype=torch.uint8, device=f"cuda:{device_idx}")
+                    )
+                session = compiled.bind_session(
+                    arguments, tuple(range(len(arguments))), scratch,
+                )
+                cached = (session, scratch)
+                self._direct_sessions[cache_key] = cached
+            session, _ = cached
+            import torch
+
+            stream_ptr = int(torch.cuda.current_stream(device_idx).cuda_stream)
+            gx = int(grid[0]) if len(grid) >= 1 else 1
+            gy = int(grid[1]) if len(grid) >= 2 else 1
+            gz = int(grid[2]) if len(grid) >= 3 else 1
+            session.launch(arguments, (gx, gy, gz), stream_ptr)
+            self.hits += 1
+            return True
+        return False
+
     def load_compiled(
         self,
         kernel: Any,
@@ -597,22 +680,37 @@ class PrecompiledCubinRecorder:
                 "function_offset_tables_sha256": canonical_function_offset_sha256(function_offset_specs),
                 "kernel_arg_names": {},
                 "cold_stages": {},
+                "stage_grids": {},
+                "packed_activations": [],
             },
         )
         arg_names_map: dict[str, list[str]] = bucket_entry["kernel_arg_names"]
         cold_stages: dict[str, list[Any]] = bucket_entry["cold_stages"]
+        stage_grids: dict[str, list[int]] = bucket_entry.setdefault("stage_grids", {})
+        packed_activations: list[str] = bucket_entry.setdefault("packed_activations", [])
 
         def register_kernel(k: Any) -> None:
             sym = _kernel_symbol(k)
             names = getattr(k, "arg_names", None)
             if names is not None and sym not in arg_names_map:
                 arg_names_map[sym] = [str(n) for n in names]
+            sg = getattr(k, "flagmega_stage_grid", None)
+            if isinstance(sg, Sequence) and not isinstance(sg, (str, bytes)) and sym not in stage_grids:
+                stage_grids[sym] = [int(v) for v in sg]
+            if getattr(k, "flagmega_packed_activation", False) and sym not in packed_activations:
+                packed_activations.append(sym)
             marker = getattr(k, "flagmega_cold_stage", None)
             if isinstance(marker, tuple) and len(marker) == 5 and sym not in cold_stages:
                 phase, layer, experts, s1, s2 = marker
                 s1_sym = _kernel_symbol(s1) if s1 is not None else None
                 s2_sym = _kernel_symbol(s2) if s2 is not None else None
-                cold_stages[sym] = [int(phase), int(layer), int(experts), s1_sym, s2_sym]
+                cold_stages[sym] = [
+                    int(phase),
+                    layer if isinstance(layer, str) else int(layer),
+                    int(experts),
+                    s1_sym,
+                    s2_sym,
+                ]
                 if s1 is not None:
                     register_kernel(s1)
                 if s2 is not None:
@@ -649,6 +747,41 @@ class PrecompiledCubinRecorder:
             return
         direct_abi = _extract_direct_abi(kernel, signature, constexprs, attrs, binary_ext)
         self._captured[key] = (symbol, binary_ext, bytes(binary_bytes), meta_src.read_bytes(), direct_abi)
+
+    def record_helper(
+        self,
+        namespace: str,
+        symbol: str,
+        kernel: Any,
+        arguments: Sequence[object],
+        launch_options: Mapping[str, object],
+        compiled: Any,
+    ) -> None:
+        previous_bucket = getattr(_STATE, "bucket_semantic_hash", "")
+        _STATE.bucket_semantic_hash = str(namespace)
+        try:
+            spec = _kernel_specialization(kernel, arguments, launch_options)
+            if spec is None or compiled is None:
+                return
+            key, _, backend, _, signature, constexprs, attrs = spec
+            binary_ext = getattr(backend, "binary_ext", "cubin")
+            dkey = compute_direct_key(namespace, symbol, arguments, launch_options)
+            bucket_list = self._direct_index.setdefault(dkey, [])
+            if key not in bucket_list:
+                bucket_list.append(key)
+            if key in self._captured:
+                return
+            binary_bytes = getattr(compiled, "kernel", None)
+            if not isinstance(binary_bytes, (bytes, bytearray)):
+                return
+            metadata_group = getattr(compiled, "metadata_group", None) or {}
+            meta_src = next((Path(p) for name, p in metadata_group.items() if str(name).endswith(".json")), None)
+            if meta_src is None or not meta_src.is_file():
+                return
+            direct_abi = _extract_direct_abi(kernel, signature, constexprs, attrs, binary_ext)
+            self._captured[key] = (symbol, binary_ext, bytes(binary_bytes), meta_src.read_bytes(), direct_abi)
+        finally:
+            _STATE.bucket_semantic_hash = previous_bucket
 
     def finalize(self) -> PrecompileCaptureSummary:
         blob_path = self.bundle_dir / CUBIN_BLOB_NAME
@@ -709,6 +842,47 @@ def active_cubin_recorder() -> PrecompiledCubinRecorder | None:
 
 
 @contextmanager
+def bind_cubin_bundle(bundle: PrecompiledCubinBundle | None) -> Iterator[PrecompiledCubinBundle | None]:
+    """Bind an already-loaded precompiled cubin bundle to the current thread without reloading."""
+    if active_cubin_recorder() is not None:
+        yield None
+        return
+    previous = getattr(_STATE, "bundle", None)
+    if bundle is not None:
+        _STATE.bundle = bundle
+    try:
+        yield active_cubin_bundle()
+    finally:
+        _STATE.bundle = previous
+
+
+def launch_helper_kernel(
+    symbol: str,
+    kernel_loader: Callable[[], Any],
+    grid: tuple[int, ...],
+    arguments: Sequence[object],
+    launch_options: Mapping[str, object] | None = None,
+    *,
+    device: object = None,
+    bundle: PrecompiledCubinBundle | None = None,
+    namespace: str = HELPER_BUCKET_NAMESPACE,
+) -> Any:
+    """Launch a runtime helper kernel via direct cubin if bundled, else Triton (recording if active)."""
+    options = dict(launch_options or {})
+    recorder = active_cubin_recorder()
+    active = None if recorder is not None else (bundle or active_cubin_bundle())
+    if active is not None and active.launch_direct_helper(
+        symbol, grid, arguments, options, namespace=namespace, device=device,
+    ):
+        return None
+    kernel = kernel_loader()
+    compiled = kernel[grid](*arguments, **options)
+    if recorder is not None:
+        recorder.record_helper(namespace, symbol, kernel, arguments, options, compiled)
+    return compiled
+
+
+@contextmanager
 def use_precompiled_cubins(
     artifact: str | Path | None,
     *,
@@ -754,6 +928,7 @@ __all__ = [
     "CUBIN_BLOB_NAME",
     "CUBIN_DIR_REL",
     "CUBIN_MANIFEST_NAME",
+    "HELPER_BUCKET_NAMESPACE",
     "PRECOMPILED_CUBIN_SCHEMA",
     "DirectCubinKernelProxy",
     "PrecompileCaptureSummary",
@@ -762,9 +937,11 @@ __all__ = [
     "active_cubin_bundle",
     "active_cubin_recorder",
     "artifact_semantic_hash_of",
+    "bind_cubin_bundle",
     "canonical_function_offset_sha256",
     "capture_precompiled_cubins",
     "compute_direct_key",
     "cubin_bundle_dir",
+    "launch_helper_kernel",
     "use_precompiled_cubins",
 ]

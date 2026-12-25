@@ -21,6 +21,8 @@ from flagmega.ir.schemas.execution_mesh import (
 )
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.schemas.states.paged_attention import is_ragged_paged_type, paged_attention_state_config_from_type
+from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T, is_transactional_verify
+from flagmega.ir.types.dim_expr import is_bounded_rows
 from flagmega.ir.types.distributed_inference import tensor_of
 
 
@@ -201,7 +203,26 @@ def _propose_sm120_prefill(node, context):
     if (family is not None and effective_execution_mesh(context.module, node) == ExecutionMesh.dynamic()
             and (prefill := context.implementations(family, node=node, mode="prefill"))
             and (work := prefill[0].prefill_task_work(node, context.module))):
-        return propose_ragged(node, context, family, work[0], tile=work[1], implementations=prefill)
+        params = {}
+        if (family in ("qsa_indexer", "update_paged_attention_kv_cache", "update_paged_attention_kv_cache_pair")
+                and is_transactional_verify(context.module.metadata)
+                and is_bounded_rows(
+                    tensor_of(context.module.node_map[node.inputs[0]].type).shape[0], max_rows=MAX_SMALL_T,
+                )):
+            params["verify_parallel_rows"] = True
+        if family == "dsa_paged_attention":
+            tokens = tensor_of(context.module.node_map[node.inputs[0]].type).shape[0]
+            config = paged_attention_state_config_from_type(context.module.node_map[node.inputs[2]].type)
+            if config.max_sequence_length > 2048:
+                if is_transactional_verify(context.module.metadata) and is_bounded_rows(tokens, max_rows=MAX_SMALL_T):
+                    params.update(sparse_num_stages=1, verify_query_rows=True, verify_kv_splits=8)
+                elif tokens.maximum >= 256:
+                    params.update(dense_query_tile=8, sparse_num_stages=2)
+                    if config.cache_dtype.value == "uint8" and config.max_sequence_length > 32768:
+                        params.update(prefill_pair_start=8192, prefill_query_start=32768,
+                                      prefill_pair_overflow_fallback=True, prefill_quad_cap=1024)
+        return propose_ragged(node, context, family, work[0], tile=work[1], implementations=prefill,
+                              semantic_parameters=params)
     return None
 
 
@@ -217,6 +238,45 @@ def _corex_dsa_decode_work(node, module):
     return None
 
 
+def _dsa_paged_attention_work(node, module, inputs, shape, tokens, config, attrs, *, corex):
+    topk = tensor_of(inputs[1])
+    lanes = getattr(tensor_of(inputs[0]).dtype, "lane_count", 1)
+    if corex:
+        if (node.op != "nn.dsa_paged_attention" or config.head_dim not in (64, 128, 256)
+                or shape[-1].fixed_value * lanes != config.head_dim or topk.shape[0] != tokens
+                or attrs.get("index_traversal", "slots") != "slots"):
+            return None
+        return tokens * shape[1].fixed_value
+    if ((config.num_kv_heads, config.head_dim) != (2, 256) or shape[1].fixed_value != 16
+            or shape[-1].fixed_value * lanes != 256 or topk.shape[0] != tokens
+            or topk.shape[1].fixed_value != 2051
+            or not attrs.get("prefix_topk") or attrs.get("index_traversal", "slots") != "slots"):
+        return None
+    from flagmega.ir.types.dim_expr import ceil_div
+
+    if (config.max_sequence_length > 2048 and is_transactional_verify(module.metadata)
+            and is_bounded_rows(tokens, max_rows=MAX_SMALL_T)):
+        return tokens * 2
+    return ceil_div(tokens, 4) * 2 if config.max_sequence_length > 2048 else ceil_div(tokens, 64) * 16
+
+
+def _qsa_indexer_work(shape, tokens, config, attrs, *, corex):
+    if corex:
+        # The unpooled kernel indexes one rank workspace per query row.
+        ratio, budget = attrs["compress_ratio"], attrs["token_budget"]
+        if (config.num_kv_heads != 1 or shape[1].fixed_value not in (2, 4)
+                or config.head_dim not in (64, 128) or ratio not in (2, 4)
+                or budget % ratio or not ratio <= budget <= 2048
+                or config.max_sequence_length // ratio > 8192):
+            return None
+        return tokens
+    if ((config.num_kv_heads, config.head_dim) != (1, 128)
+            or shape[1].fixed_value != 4 or attrs["compress_ratio"] != 4
+            or attrs["token_budget"] != 2048):
+        return None
+    return tokens
+
+
 def attention_prefill_work(node, module, *, corex=False):
     family = _PREFILL_FAMILIES[node.op]
     inputs = tuple(module.node_map[i].type for i in node.inputs)
@@ -228,56 +288,29 @@ def attention_prefill_work(node, module, *, corex=False):
 
     if family == "rms_norm_rope":
         heads = shape[-2].fixed_value
-        if heads is None:
-            return None
-        work = tokens * heads
+        return None if heads is None else (tokens * heads, 1)
+    state = inputs[2 if family == "dsa_paged_attention" else 1]
+    if not isinstance(state, RefType) or is_ragged_paged_type(state):
+        return None
+    config = paged_attention_state_config_from_type(state)
+    if config.cache_dtype not in (DType.BFLOAT16, DType.UINT8) or config.block_size != 256:
+        return None
+    if corex and (config.cache_dtype != DType.BFLOAT16 or config.pooled_ratio is not None):
+        return None
+    if (config.pooled_ratio == 4 and is_transactional_verify(module.metadata)
+            and family in ("qsa_indexer", "update_paged_attention_kv_cache")):
+        if is_bounded_rows(tokens, max_rows=MAX_SMALL_T):
+            return (2 if family == "qsa_indexer" else tokens), 1
+        return 1, 1
+    if family == "rotary_embedding":
+        return tokens * (attrs["head_dim"] // (2 if attrs.get("compact") else 1)), 128
+    if family == "dsa_paged_attention":
+        work = _dsa_paged_attention_work(node, module, inputs, shape, tokens, config, attrs, corex=corex)
+    elif family == "qsa_indexer":
+        work = _qsa_indexer_work(shape, tokens, config, attrs, corex=corex)
     else:
-        state = inputs[2 if family == "dsa_paged_attention" else 1]
-        if not isinstance(state, RefType) or is_ragged_paged_type(state):
-            return None
-        config = paged_attention_state_config_from_type(state)
-        if config.cache_dtype not in (DType.BFLOAT16, DType.UINT8) or config.block_size != 256:
-            return None
-        if corex and (config.cache_dtype != DType.BFLOAT16 or config.pooled_ratio is not None):
-            return None
-        if family == "rotary_embedding":
-            work = tokens * (attrs["head_dim"] // (2 if attrs.get("compact") else 1))
-            return work, 128
-        if family == "dsa_paged_attention":
-            topk = tensor_of(inputs[1])
-            lanes = getattr(tensor_of(inputs[0]).dtype, "lane_count", 1)
-            if corex:
-                if (node.op != "nn.dsa_paged_attention" or config.head_dim not in (64, 128, 256)
-                        or shape[-1].fixed_value * lanes != config.head_dim or topk.shape[0] != tokens
-                        or attrs.get("index_traversal", "slots") != "slots"):
-                    return None
-                return tokens * shape[1].fixed_value, 1
-            if ((config.num_kv_heads, config.head_dim) != (2, 256) or shape[1].fixed_value != 16
-                    or shape[-1].fixed_value * lanes != 256 or topk.shape[0] != tokens
-                    or topk.shape[1].fixed_value != 2051
-                    or not attrs.get("prefix_topk") or attrs.get("index_traversal", "slots") != "slots"):
-                return None
-            from flagmega.ir.types.dim_expr import ceil_div
-
-            work = ceil_div(tokens, 4) * 2 if config.max_sequence_length > 2048 else ceil_div(tokens, 64) * 16
-        elif family == "qsa_indexer":
-            if corex:
-                # The unpooled kernel indexes one rank workspace per query row.
-                ratio, budget = attrs["compress_ratio"], attrs["token_budget"]
-                if (config.num_kv_heads != 1 or shape[1].fixed_value not in (2, 4)
-                        or config.head_dim not in (64, 128) or ratio not in (2, 4)
-                        or budget % ratio or not ratio <= budget <= 2048
-                        or config.max_sequence_length // ratio > 8192):
-                    return None
-                return tokens, 1
-            if ((config.num_kv_heads, config.head_dim) != (1, 128)
-                    or shape[1].fixed_value != 4 or attrs["compress_ratio"] != 4
-                    or attrs["token_budget"] != 2048):
-                return None
-            work = tokens
-        else:
-            work = tokens
-    return work, 1
+        work = tokens
+    return None if work is None else (work, 1)
 
 
 def ple_task_recipe(family, first_input_type, parameters):

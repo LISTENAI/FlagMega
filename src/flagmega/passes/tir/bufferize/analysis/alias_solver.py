@@ -20,6 +20,7 @@ from flagmega.ir.bufferization import (
     PhysicalBuffer,
 )
 from flagmega.ir.core.model import DistributedType, Function, RefType, TensorType, logical_type
+from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
 from flagmega.ir.types.distributed_storage import DistributedBufferStorageKind
 from flagmega.ir.types.distributed_type import (
     block_owner_count,
@@ -354,6 +355,11 @@ class AliasSolver:
         if result_index is None and not isinstance(logical_type(node.type), TensorType):
             return None
         requested_space = self._temporary_memory_space(node)
+        semantic_op = self._semantic_op(node)
+        if semantic_op == "nn.hyper_inject":
+            rows = logical_type(node.type).shape[0]
+            if rows.minimum is None or rows.minimum < 2:
+                return None
         for input_id in self._named_inplace_inputs(node, result_index):
             values = self.bindings.get(input_id, ())
             if last_use.get(input_id) == index and len(values) == 1:
@@ -366,6 +372,13 @@ class AliasSolver:
                 if not _descriptor_matches_type(source, result_type):
                     continue
                 if self._shares_residual_across_stats_owners(node, source):
+                    continue
+                if semantic_op in {"nn.hc_pre_norm", "nn.hyper_inject", "nn.ple_gated_short_conv"} and any(
+                    self.descriptors[other].mem_span.may_alias(source.mem_span)
+                    for value in self._cross_tile_alias_reads(node, semantic_op)
+                    for other in self.bindings.get(value, ())
+                ):
+                    # Other CTAs may still be reading these operands.
                     continue
                 if (node.id in output_leaf_ids or (result_index is not None
                                                    and f"{node.id}.{result_index}" in output_leaf_ids)) and any(
@@ -397,10 +410,43 @@ class AliasSolver:
                     and source.mem_span.buffer.id not in self.non_consumable_physical_buffers
                 )
                 if writable and self._alias_group_is_dead_after(
-                    function.name, source, index, last_use
+                    function.name, source, index, last_use,
+                    projected_tuple_fields=semantic_op == "nn.gdn_convolution",
                 ):
                     return source.id
         return None
+
+    def _dead_parameter_result_alias(self, function, node, index, last_use, output_leaf_ids, result_index=None):
+        """Donate a dead caller-owned tensor to a reusable function's result."""
+        # Transactional execution can launch dependent kernels before an
+        # earlier CTA has finished reading a parameter. SSA order alone does
+        # not prove those readers have retired.
+        output_id, value_type = ((node.id, node.type) if result_index is None
+                                 else (f"{node.id}.{result_index}", node.type.fields[result_index]))
+        result_type = logical_type(value_type)
+        if (function.name == self.module.entry or output_id not in output_leaf_ids
+                or is_transactional_verify(self.module.metadata)
+                or not isinstance(result_type, TensorType) or result_type.rank != 2
+                or result_type.shape[0].is_fixed or self._temporary_memory_space(node) is not None
+                or not node.effect.is_pure):
+            return None
+        for parameter in function.parameters:
+            bindings = self.bindings.get(parameter, ())
+            if len(bindings) != 1 or last_use.get(parameter, index) >= index:
+                continue
+            source = self.descriptors[bindings[0]]
+            if (source.storage == "parameter"
+                    and source.physical_id not in self.non_consumable_physical_buffers
+                    and _descriptor_matches_type(source, value_type)
+                    and self._alias_group_is_dead_after(function.name, source, index - 1, last_use)):
+                return source.id
+        return None
+
+    @staticmethod
+    def _cross_tile_alias_reads(node, semantic_op):
+        if semantic_op == "nn.ple_gated_short_conv":
+            return node.inputs[:-1]
+        return node.inputs[1:]
 
     def _shares_residual_across_stats_owners(self, node, source):
         if self._semantic_op(node) not in {"ftt.matmul_norm_stats", "ftt.add_norm_stats"}:
@@ -467,6 +513,8 @@ class AliasSolver:
         source: BufferDescriptor,
         index: int,
         last_use: Mapping[str, int],
+        *,
+        projected_tuple_fields: bool = False,
     ) -> bool:
         """Return whether a destructive write can consume ``source``.
 
@@ -496,6 +544,10 @@ class AliasSolver:
         # destructive consumer must preserve all of those names as well.
         for value_id, buffer_ids in self.bindings.items():
             if int(last_use.get(value_id, index)) <= index:
+                continue
+            if projected_tuple_fields and len(buffer_ids) > 1 and value_id not in self.full_value_reads:
+                # A projected-only tuple keeps each field live through its own
+                # bindings. The tuple's aggregate endpoint is not a read.
                 continue
             for buffer_id in buffer_ids:
                 descriptor = self.descriptors[buffer_id]

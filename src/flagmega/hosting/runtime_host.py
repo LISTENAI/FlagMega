@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compose device HALs and executable package adapters."""
 
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -59,7 +60,63 @@ class RuntimeHost:
         raise ArtifactError(f"Runtime has no device HAL for target {target!r}.")
 
     def load(self, path: str | Path, *, device: str | None = None, **kwargs):
-        return load_with_registry(path, self.packages, self.resolve_hal, device=device, **kwargs)
+        runtime = load_with_registry(path, self.packages, self.resolve_hal, device=device, **kwargs)
+        if getattr(runtime, "has_dflash2_verify", False):
+            head = _verification_head(runtime)
+            runtime.bind_verify_head(head, head.compute_logits)
+        return runtime
+
+
+def _verification_head(runtime):
+    import torch
+
+    from flagmega.hosting.verify_head import (
+        head_m8_workspace,
+        head_plane_views,
+        launch_screened_head_m8,
+        materialize_verify_logits,
+    )
+
+    resources = None
+    graph = captured = None
+
+    def weights(hidden):
+        nonlocal resources
+        if resources is None:
+            packed, scales = runtime.verify_head_weights()
+            resources = (head_plane_views(packed), scales, head_m8_workspace(hidden, scales.shape[0]))
+        return resources
+
+    def compute_logits(hidden, output):
+        planes, scales, _ = weights(hidden)
+        materialize_verify_logits(hidden, planes, scales, output)
+
+    def run(hidden, preseed_ids, output):
+        nonlocal graph, captured
+        planes, scales, workspace = weights(hidden)
+        stream = torch.cuda.current_stream(hidden.device)
+        bindings = (hidden, preseed_ids, output)
+
+        def launch():
+            launch_screened_head_m8(hidden, planes, scales, preseed_ids, workspace, result_out=output)
+
+        if os.environ.get("FLAGMEGA_DISABLE_CUDA_GRAPH") == "1" or torch.cuda.is_current_stream_capturing():
+            launch()
+            return
+        if captured is None or any(a is not b for a, b in zip(captured, bindings, strict=True)):
+            launch()
+            captured = bindings
+            graph = None
+            return
+        if graph is None:
+            pending_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(pending_graph, stream=stream, capture_error_mode="thread_local"):
+                launch()
+            graph = pending_graph
+        graph.replay()
+
+    run.compute_logits = compute_logits
+    return run
 
 
 @lru_cache(maxsize=1)

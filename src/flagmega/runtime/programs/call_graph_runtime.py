@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import RLock
 from typing import NamedTuple
@@ -21,6 +21,7 @@ from flagmega.abi.package.runtime_binding import (
 from flagmega.artifacts.rdata import read_rdata_index, verify_rdata
 from flagmega.errors import ArtifactError, IRVerificationError, RuntimeContractError
 from flagmega.ir import RefType, VectorType, verify_buffer_plan
+from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
 from flagmega.ir.types.dim_expr import Dimension
 from flagmega.runtime.core.device_backend import device_namespace
 from flagmega.runtime.core.lifecycle import RuntimeModule, RuntimeState
@@ -244,6 +245,7 @@ class _CapturedCallGraph(NamedTuple):
     stream: object
     pre_graph: object = None
     post_graph: object = None
+    native_graph: object = None
 
 
 class BaseCallGraphRuntime(RuntimeModule):
@@ -326,6 +328,12 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._program_dag = None
         self._bank_gather_stream = None
         self._bank_gather_schedule = ()
+        self._bank_gather_events = None
+        self._bank_gather_input_ready = None
+        self._bank_gather_input_publishers = frozenset()
+        self._bank_shared_stream = None
+        self._bank_shared_events = None
+        self._bank_shared_schedule = ()
         self._step_graphs = OrderedDict()
         self._seen_step_graph_keys = OrderedDict()
         self._step_graph_stream = None
@@ -341,7 +349,7 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._function_offset_last_dims: list[int | None] = []
         self.prepare_count = 0
         self.graph_replay_count = 0
-        self._fixed_graph_stream = None
+        self._fixed_graph_stream = self._graph_pool = None
 
         arguments = tuple(binding.get("arguments", ()))
         pools = tuple(binding.get("pools", ()))
@@ -506,8 +514,9 @@ class BaseCallGraphRuntime(RuntimeModule):
         return self._pool_values[name]
 
     def _load_bucket_pools(self, device, *, shared_rdata, workspace_pools, graph_stream=None,
-                           shared_expert_bank=None):
+                           shared_expert_bank=None, graph_pool=None):
         self._fixed_graph_stream = graph_stream
+        self._graph_pool = graph_pool
         return self._load(device, shared_rdata=shared_rdata, workspace_pools=workspace_pools,
                           shared_expert_bank=shared_expert_bank)
 
@@ -663,8 +672,10 @@ class BaseCallGraphRuntime(RuntimeModule):
     def _load_bank_pools(self, device, shared_expert_bank):
         from flagmega.runtime.memory.source_rdata import load_expert_bank
 
-        dynamic_cache = any(spec.get("expert_cache_phase") == "plan"
-                            for spec in self.codegen.get("kernels", ()))
+        dynamic_cache = any(
+            spec.get("expert_cache_phase") == "plan" or spec.get("fork_gather")
+            for spec in self.codegen.get("kernels", ())
+        )
         values = shared_expert_bank
         if values is None or not values:
             kv_reserve_bytes = 0
@@ -700,6 +711,7 @@ class BaseCallGraphRuntime(RuntimeModule):
             if shared_expert_bank is not None:
                 shared_expert_bank.update(values)
         self._tail_borrow = values.get("_tail_borrow")
+        self._resident_expert_count = values.get("_resident_expert_count")
         return {pool["name"]: values[pool["storage"]] for pool in self.runtime_binding["pools"]
                 if pool.get("expert_bank") is not None}
 
@@ -893,7 +905,10 @@ class BaseCallGraphRuntime(RuntimeModule):
                 raise RuntimeContractError("Expert bank context is already prepared.")
             torch = _torch()
             with torch.cuda.device(self._device):
-                stream = torch.cuda.Stream(device=self._device)
+                # Keep verification and inline prefix commits ordered on the same stream.
+                stream = self._fixed_graph_stream if is_transactional_verify(self.ir_module.metadata) else None
+                if stream is None:
+                    stream = torch.cuda.Stream(device=self._device)
                 self._prepare_backend(external_arguments)
                 schedule = tuple(
                     (spec.get("stream_index", 0), spec.get("fork_gather", False), spec.get("join_gather", False))
@@ -901,7 +916,21 @@ class BaseCallGraphRuntime(RuntimeModule):
                 )
                 if any(fork for _, fork, _ in schedule):
                     self._bank_gather_stream = torch.cuda.Stream(device=self._device)
+                    self._bank_gather_events = torch.cuda.Event(), torch.cuda.Event()
                     self._bank_gather_schedule = schedule
+                    self._bank_gather_input_publishers = frozenset(
+                        index for index, spec in enumerate(self.codegen["kernels"]) if spec.get("publish_gather_inputs")
+                    )
+                    if self._bank_gather_input_publishers:
+                        self._bank_gather_input_ready = torch.cuda.Event()
+                shared = tuple(
+                    (spec.get("fork_shared", False), spec.get("join_shared", False))
+                    for spec in self.codegen["kernels"]
+                )
+                if any(fork for fork, _ in shared):
+                    self._bank_shared_stream = torch.cuda.Stream(device=self._device)
+                    self._bank_shared_events = torch.cuda.Event(), torch.cuda.Event()
+                    self._bank_shared_schedule = shared
             self._bank_stream = stream
 
     def _launch_external_eager(self, external_arguments: tuple[object, ...], *, stream=None) -> None:
@@ -939,50 +968,75 @@ class BaseCallGraphRuntime(RuntimeModule):
 
     @staticmethod
     def _step_graph_key(torch, stream, arguments):
-        return (stream.cuda_stream, tuple(
-            (value.data_ptr(), value.dtype, tuple(value.shape), tuple(value.stride()))
-            if isinstance(value, torch.Tensor) else (type(value), repr(value))
-            for value in arguments
-        ))
+        keys = []
+        for value in arguments:
+            if isinstance(value, torch.Tensor):
+                key = (value.data_ptr(), value.dtype, tuple(value.shape), tuple(value.stride()))
+            elif callable(getattr(value, "data_ptr", None)) and hasattr(value, "dtype"):
+                key = (value.data_ptr(), value.dtype)
+            else:
+                key = (type(value), repr(value))
+            keys.append(key)
+        return stream.cuda_stream, tuple(keys)
 
 
     def _step_graph_enabled(self):
         return os.environ.get("FLAGMEGA_DISABLE_CUDA_GRAPH") != "1" and self._can_capture_backend()
+
+    def _bank_graph_key(self, torch, stream, arguments):
+        tensors = self._step_graph_key(torch, stream, arguments)
+        if getattr(self, "_runtime_dim_names", None):
+            active = self._runtime_dims_for_arguments(arguments)
+            return tuple(active.items()), tensors
+        return tensors
+
+    def _bank_graph_capacity(self):
+        bounds = getattr(self, "runtime_binding", {}).get("dim_bounds", {}).get("tokens")
+        return max(8, 2 * (bounds[1] - bounds[0] + 1)) if bounds else 8
+
+    def _workspace_capture_guard(self):
+        tail_borrow = getattr(self, "_tail_borrow", None)
+        return nullcontext() if tail_borrow is None else tail_borrow.workspace_capture_guard()
 
     def _replay_bank_step_graph(self, arguments) -> bool:
         if not self._step_graph_enabled():
             return False
         torch = _torch()
         stream = self._bank_stream
-        key = self._step_graph_key(torch, stream, arguments)
+        key = self._bank_graph_key(torch, stream, arguments)
         cached = self._step_graphs.get(key)
         if cached is None:
             if key not in self._seen_step_graph_keys:
                 self._enqueue_bank_eager(arguments)
                 self._seen_step_graph_keys[key] = None
-                if len(self._seen_step_graph_keys) > 8:
+                if len(self._seen_step_graph_keys) > self._bank_graph_capacity():
                     self._seen_step_graph_keys.popitem(last=False)
                 return True
+            if getattr(self, "_runtime_dim_names", None):
+                self._sync_function_offset_tables(dict(key[0]))
             descriptors = self._materialize_dynamic_tensor_descriptors(arguments)
+            pool = getattr(self, "_graph_pool", None)
+            capture_options = {} if pool is None else {"pool": pool}
             split_plan = getattr(self, "_bank_graph_split_plan", None)
             if split_plan is not None:
                 pre_indices, post_indices = split_plan
                 pre_graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(pre_graph, stream=stream):
+                with self._workspace_capture_guard(), torch.cuda.graph(pre_graph, stream=stream, **capture_options):
                     self._enqueue_external(
                         arguments, stream=stream.cuda_stream, dynamic_descriptors=descriptors,
                         kernel_indices=pre_indices,
                     )
                 post_graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(post_graph, stream=stream):
+                with self._workspace_capture_guard(), torch.cuda.graph(post_graph, stream=stream, **capture_options):
                     self._enqueue_external(
                         arguments, stream=stream.cuda_stream, dynamic_descriptors=descriptors,
                         kernel_indices=post_indices,
                     )
                 graph = None
             else:
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream):
+                native_verify = is_transactional_verify(getattr(getattr(self, "ir_module", None), "metadata", {}))
+                graph = torch.cuda.CUDAGraph(keep_graph=True) if native_verify else torch.cuda.CUDAGraph()
+                with self._workspace_capture_guard(), torch.cuda.graph(graph, stream=stream, **capture_options):
                     self._enqueue_external(arguments, stream=stream.cuda_stream, dynamic_descriptors=descriptors)
                 pre_graph = post_graph = None
             entry = _CapturedCallGraph(
@@ -992,17 +1046,60 @@ class BaseCallGraphRuntime(RuntimeModule):
             del self._seen_step_graph_keys[key]
         else:
             entry = cached
+        self._replay_bank_graph_entry(key, entry)
+        return True
+
+    def _replay_bank_graph_entry(self, key, entry):
+        if getattr(self, "_runtime_dim_names", None):
+            self._sync_function_offset_tables(dict(key[0]))
         if entry.graph is not None:
             self._replay_cached_bank_graph(key, entry.graph)
         else:
             self._replay_cached_bank_graph(key, entry.pre_graph)
             entry.post_graph.replay()
-        return True
+        self.graph_replay_count += 1
 
+    def _prebound_bank_graph(self, arguments, stream):
+        # Transactional verification stages its inputs on the fixed bank stream.
+        if (getattr(self, "_bank_lock", None) is None or self._bank_stream is not stream
+                or not self._step_graph_compatible):
+            return None
+        with self._bank_lock:
+            key = self._bank_graph_key(_torch(), stream, arguments)
+            return key if key in self._step_graphs else None
+
+    def _replay_prebound_bank_graph(self, key):
+        with self._bank_lock:
+            entry = self._step_graphs.get(key)
+            if entry is None or not self._step_graph_enabled():
+                return False
+            if _torch().cuda.is_current_stream_capturing():
+                raise RuntimeContractError("Use capture_expert_bank for capture of mapped expert roots.")
+            with self._bank_step_context():
+                self._replay_bank_graph_entry(key, entry)
+            return True
+
+    @contextmanager
+    def _prebound_native_verify_graph(self, key):
+        """Borrow the executable of a captured single-graph verification."""
+        with self._bank_lock:
+            entry = self._step_graphs.get(key)
+            if (entry is None or entry.graph is None or not self._step_graph_enabled()
+                    or _torch().cuda.is_current_stream_capturing()):
+                yield None
+                return
+            if entry.native_graph is None:
+                from flagmega.runtime.hal.nvidia.async_submit import cuda_async_submit
+
+                entry = entry._replace(native_graph=cuda_async_submit().instantiate(entry.graph))
+                self._step_graphs[key] = entry
+            self._sync_function_offset_tables(dict(key[0]))
+            self._step_graphs.move_to_end(key)
+            yield entry.native_graph
 
     def _replay_cached_bank_graph(self, key, graph):
         self._step_graphs.move_to_end(key)
-        if len(self._step_graphs) > 8:
+        if len(self._step_graphs) > self._bank_graph_capacity():
             self._bank_stream.synchronize()
             self._step_graphs.popitem(last=False)
         graph.replay()
@@ -1063,7 +1160,9 @@ class BaseCallGraphRuntime(RuntimeModule):
                     if capture.cuda_stream != caller.cuda_stream:
                         capture.wait_stream(caller)
                     graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, stream=capture):
+                    pool = self._graph_pool
+                    capture_options = {} if pool is None else {"pool": pool}
+                    with self._workspace_capture_guard(), torch.cuda.graph(graph, stream=capture, **capture_options):
                         self._enqueue_external(arguments, stream=capture.cuda_stream, dynamic_descriptors=descriptors)
                     # Each graph owns its descriptor addresses even when another
                     # binding replaces the corresponding descriptor cache entries.
@@ -1145,11 +1244,15 @@ class BaseCallGraphRuntime(RuntimeModule):
             if join and (not skip_idle_wait or not stream.query()):
                 self._bank_stream.wait_stream(stream)
             try:
-                with torch.cuda.stream(self._bank_stream):
+                with torch.cuda.stream(self._bank_stream), self._bank_step_context():
                     yield
             finally:
                 if join:
                     stream.wait_stream(self._bank_stream)
+
+    @contextmanager
+    def _bank_step_context(self):
+        yield
 
     def capture_expert_bank(self, *external_arguments):
         """Capture a prepared bank invocation and retain all referenced addresses."""
@@ -1166,7 +1269,7 @@ class BaseCallGraphRuntime(RuntimeModule):
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeContractError("Expert bank capture requires an independent CUDA graph.")
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=self._bank_stream):
+                with self._workspace_capture_guard(), torch.cuda.graph(graph, stream=self._bank_stream):
                     self._enqueue_external(args, stream=self._bank_stream.cuda_stream)
             self._bank_capture = _ExpertBankCapture(self, graph, args)
             return self._bank_capture
@@ -1432,7 +1535,7 @@ class BaseCallGraphRuntime(RuntimeModule):
         self._clear_step_graphs()
         self._step_graph_compatible = False
         self._step_graph_stream = None
-        self._fixed_graph_stream = None
+        self._fixed_graph_stream = self._graph_pool = None
         if getattr(self, "_expert_bank", None) is not None:
             if self._device is not None:
                 _torch().cuda.synchronize(self._device)
@@ -1440,23 +1543,29 @@ class BaseCallGraphRuntime(RuntimeModule):
                 self._bank_capture._reset()
                 self._bank_capture = None
             self._prepared = None
-            if self._bank_mapping is not None:
-                device = self._device
-                if device is None:
-                    self._bank_mapping.close()
-                else:
-                    with _torch().cuda.device(device):
-                        self._bank_mapping.close()
-                self._bank_mapping = None
             self._bank_stream = None
             self._bank_gather_stream = None
             self._bank_gather_schedule = ()
+            self._bank_gather_events = None
+            self._bank_gather_input_ready = None
+            self._bank_gather_input_publishers = frozenset()
+            self._bank_shared_stream = None
+            self._bank_shared_events = None
+            self._bank_shared_schedule = ()
             self._bank_launch_specs = None
         tail_borrow = getattr(self, "_tail_borrow", None)
         if tail_borrow is not None:
             tail_borrow.close()
+        # The restore worker reads pinned weight views until it stops.
+        if getattr(self, "_bank_mapping", None) is not None:
+            device = self._device
+            if device is None:
+                self._bank_mapping.close()
+            else:
+                with _torch().cuda.device(device):
+                    self._bank_mapping.close()
+            self._bank_mapping = None
         self._tail_borrow = None
-        self._cold_stager = None
         self._borrowed_cold_staging = None
         self._active_cold_staging = None
         self._expert_bank = None

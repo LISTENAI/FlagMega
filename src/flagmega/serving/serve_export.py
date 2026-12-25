@@ -27,7 +27,7 @@ from flagmega.runtime.backends.triton.precompiled_cubins import (
 )
 from flagmega.runtime.hal import builtin_device_hal
 from flagmega.runtime.hal.base import BaseDeviceHal
-from flagmega.runtime.memory.host_staging import HostStagedDecodeEntry
+from flagmega.runtime.memory.host_staging import HostStagedDecodeEntry, bank_graph_split_boundaries
 from flagmega.runtime.profiling.workspace_diagnostics import memory_pool_view_specs
 from flagmega.runtime.programs.kernel_programs import verified_kernel_programs
 
@@ -80,15 +80,11 @@ def _compute_bank_graph_split_plan(
     slow_calls, readonly_buffers = HostStagedDecodeEntry._ple_buffer_sets(ir_module.nodes, slow_names)
     if not slow_calls:
         return None
-    open_forks = 0
+    boundaries = set(bank_graph_split_boundaries(specs))
     first_idx = None
     for idx, spec in enumerate(specs):
-        if spec.get("fork_gather"):
-            open_forks += 1
-        if spec.get("join_gather"):
-            open_forks = max(0, open_forks - 1)
         if any(call in slow_calls for call in spec.get("calls", ())):
-            if idx > 0 and open_forks == 0 and not spec.get("fork_gather") and not spec.get("join_gather"):
+            if idx > 0 and idx in boundaries:
                 first_idx = idx
             break
     if first_idx is None:
@@ -190,6 +186,18 @@ def _resolve_bucket_facts(
         "external_writes": _compute_external_writes(ir_module, codegen.get("runtime_binding") or {}, specs),
         "zeroed_views": zeroed_views,
     }
+    if target == "nvidia-sm120":
+        from flagmega.runtime.backends.triton.cpu_nvfp4_experts import prefill_cpu_bindings
+        from flagmega.runtime.backends.triton.small_t_cpu_experts import compact_cpu_bindings
+
+        bindings = compact_cpu_bindings(specs, codegen["runtime_binding"], ir_module)
+        if bindings:
+            facts["compact_cpu_bindings"] = bindings
+        prefill_bindings = prefill_cpu_bindings(
+            range(len(specs)), specs, codegen["runtime_binding"], module=ir_module,
+        )
+        if prefill_bindings:
+            facts["prefill_cpu_bindings"] = prefill_bindings
     if is_decode:
         split = _compute_bank_graph_split_plan(ir_module, manifest, specs)
         if split is not None:
@@ -299,11 +307,15 @@ def export_serve_artifact(
             raise ArtifactError("--prefill-artifact cannot be combined with a v3 multi-bucket artifact.")
         shared = {k: manifest[k] for k in ("host_staging", "expert_bank") if k in manifest}
         for bucket in package.buckets:
+            token_bounds = bucket.spec.ranges.get("tokens")
+            is_decode = bucket.spec.id == "decode" or (
+                token_bounds is not None and int(token_bounds[0]) == 1
+            )
             bucket_facts[bucket.spec.id] = _resolve_bucket_facts(
                 {**bucket.manifest, **shared},
                 bucket.module,
                 device=device,
-                is_decode=(bucket.spec.id == "decode"),
+                is_decode=is_decode,
             )
     else:
         bucket_facts["single"] = _resolve_bucket_facts(

@@ -16,12 +16,20 @@ def {{ call.symbol }}_tile({{ call.signature }}, stream, start, token, TILE: tl.
     if SPAN:
         active = col < SPAN
         value = tl.load({{ call.value }} + ({{ call.value_offset }}), active, 0.0)
-        residual = tl.load({{ call.streams }} + ({{ call.stream_offset }}), active, 0.0)
-        tl.store({{ call.result }} + ({{ call.result_offset }}), residual + value * gate, active)
+        residual = tl.load({{ call.streams }} + ({{ call.stream_offset }}), active, 0.0).to(tl.float32)
+        summed = residual + value * gate
+{% if call.round_output_bf16 %}
+        summed = summed.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+        tl.store({{ call.result }} + ({{ call.result_offset }}), summed, active)
     else:
         value = tl.load({{ call.value }} + ({{ call.value_offset }}))
-        residual = tl.load({{ call.streams }} + ({{ call.stream_offset }}))
-        tl.store({{ call.result }} + ({{ call.result_offset }}), residual + value * gate)
+        residual = tl.load({{ call.streams }} + ({{ call.stream_offset }})).to(tl.float32)
+        summed = residual + value * gate
+{% if call.round_output_bf16 %}
+        summed = summed.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+        tl.store({{ call.result }} + ({{ call.result_offset }}), summed)
 
 
 {{ entry.kernel_decorator(call) }}

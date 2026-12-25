@@ -25,6 +25,7 @@ from flagmega.ir import (
     substitute_dim,
 )
 from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout
+from flagmega.ir.core.graph_walk import function_nodes
 from flagmega.ir.ops.core import get_definition
 from flagmega.ir.schemas.shape_bucket import (
     BINDING_KEY,
@@ -33,6 +34,7 @@ from flagmega.ir.schemas.shape_bucket import (
     DECLARATION_SCHEMA,
     DECLARATION_SCHEMA_V2,
     REFINEMENT_SCHEMA,
+    SPECULATIVE_VERIFY_ROLE,
     ShapeBucketSegment,
     ShapeBucketSpec,
     _bucket_spec_index,
@@ -48,6 +50,7 @@ from flagmega.ir.schemas.shape_bucket import (
     shape_bucket_segments,
     shape_bucket_specs,
 )
+from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
 from flagmega.ir.types.dim_expr import dim_variable_bounds
 from flagmega.rules.neutral.algebraic.fold_tensor_views import fold_tensor_views_rule
 from flagmega.rules.rewriter import DataflowRewriter
@@ -142,6 +145,42 @@ def _bind_module_types(module: IRModule, bindings: Mapping[str, int | Dimension]
         replace(module, nodes=tuple(nodes)))
 
 
+def _inline_single_token_functions(module):
+    """Expose singleton layer IDs to the decode expert-cache scheduler."""
+    bodies = {
+        fn.name: (fn, tuple(node for node in function_nodes(module, fn) if node.id not in fn.parameters))
+        for fn in module.functions if fn.attrs.get("inline_single_token")
+    }
+    if not bodies:
+        return module
+    owned = {node.id for fn, body in bodies.values() for node in body} | {
+        arg for fn, _ in bodies.values() for arg in fn.parameters
+    }
+    nodes = []
+    for call in module.nodes:
+        if call.id in owned:
+            continue
+        callee = call.attrs.get("callee") if call.op == "builtin.call" else None
+        if callee not in bodies:
+            nodes.append(call)
+            continue
+        fn, body = bodies[callee]
+        ids = dict(zip(fn.parameters, call.inputs, strict=True))
+        for node in body:
+            if node.id in fn.outputs:
+                name = call.id
+            elif node.id.startswith(callee + "_"):
+                prefix = call.metadata.get("inline_prefix", call.id)
+                name = prefix + node.id[len(callee):]
+            else:
+                name = f"{call.id}.{node.id}"
+            nodes.append(replace(node, id=name, inputs=tuple(ids[value] for value in node.inputs)))
+            ids[node.id] = name
+    return replace(module, nodes=tuple(nodes), functions=tuple(
+        fn for fn in module.functions if fn.name not in bodies
+    ))
+
+
 def _restore_singleton_expert_stages(module):
     """Recover the existing routed FP32 decode projections at a one-token point."""
     nodes = []
@@ -161,11 +200,17 @@ def _restore_singleton_expert_stages(module):
         if node.op != "nn.routed_experts_nvfp4_grouped" or logical_type(node.type).shape[0] != DimConst(1):
             nodes.append(node)
             continue
-        resident, cold, descriptors, offsets, ids, scores, hidden = node.inputs
+        resident, cold, descriptors, offsets, ids, scores, hidden, *layer_inputs = node.inputs
         width = logical_type(node.type).shape[1].fixed_value
         intermediate = node.attrs["intermediate_dim"]
         layout = NVFP4ExpertLayout(1, 1, 1, width, intermediate, 0)
-        layer = node.attrs["layer_id"]
+        layer = node.attrs.get("layer_id")
+        if layer_inputs:
+            (layer_input,) = layer_inputs
+            layer_node = values[layer_input]
+            if layer_node.op != "builtin.scalar_const":
+                raise IRSchemaError("Singleton expert dispatch requires a statically known layer ID.")
+            layer = layer_node.attrs["value"]
 
         def fresh(suffix, identity=node.id):
             name = f"{identity}.{suffix}"
@@ -209,6 +254,7 @@ def refine_shape_bucket(module: IRModule, *, bucket: int | str | None = None) ->
     binding = {
         "schema": REFINEMENT_SCHEMA,
         "bucket_id": selected.id,
+        **({"role": selected.role} if selected.role is not None else {}),
         "segment": selected.index,
         "ranges": dict(selected.ranges),
         "fix_var_map": dict(selected.fix_var_map),
@@ -237,11 +283,23 @@ def refine_shape_bucket(module: IRModule, *, bucket: int | str | None = None) ->
     refined = _bind_module_types(module, substitutions)
     tokens = substitutions.get("tokens")
     if tokens == DimConst(1):
-        refined = _restore_singleton_expert_stages(refined)
-    elif tokens is not None and tokens.minimum >= 2:
+        refined = _restore_singleton_expert_stages(_inline_single_token_functions(refined))
+    elif tokens is not None and (is_transactional_verify(metadata) or tokens.minimum >= 2):
         # Grouped expert dispatch reads both tiers directly, without a decode gather.
         metadata.pop("sm120_nvfp4_overlap_gather", None)
         metadata.pop("sm120_nvfp4_overlap_hits", None)
+    if "dflash_tap_layers" in metadata and is_transactional_verify(metadata):
+        entry = refined.function_map[refined.entry]
+        functions = tuple(replace(fn, outputs=fn.outputs[2:]) if fn is entry else fn for fn in refined.functions)
+        metadata["verify_external_head"] = True
+        refined = DataflowRewriter((), rewrite_constants=False).rewrite(replace(refined, functions=functions))
+    elif ("dflash_tap_layers" in metadata and tokens is not None and tokens.minimum >= 2
+          and not any(spec.role == SPECULATIVE_VERIFY_ROLE and spec.ranges.get("tokens", (0, 0))[0] == 1
+                      for spec in specs)):
+        entry = refined.function_map[refined.entry]
+        functions = tuple(replace(fn, outputs=fn.outputs[:-1]) if fn is entry else fn for fn in refined.functions)
+        metadata["prefill_taps_only"] = True
+        refined = replace(refined, functions=functions)
     return replace(refined, metadata=metadata)
 
 

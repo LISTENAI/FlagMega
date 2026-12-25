@@ -31,6 +31,8 @@ def _ple_short_conv_call(raw) -> dict[str, object]:
         if item["formal"] == "residuals" or item["formal"].startswith("residuals_")
         for buf in item["buffers"]
     )
+    if "epsilon" in raw["semantic_attrs"]:
+        return _ple_gated_short_conv_prefill(raw, value, history, weight, result, updated)
     if raw["variant"] == "prefill":
         return _ple_short_conv_prefill(raw, value, history, weight, result, updated, residuals)
     for binding in (value, history, weight, result, updated):
@@ -78,6 +80,7 @@ def _ple_short_conv_prefill(raw, value, history, weight, result, updated, residu
         raise CodegenError("PLE prefill requires dense, compatible token, weight and history buffers.")
     tile = raw["parameters"]["channel_tile"]
     return {
+        "transactional_verify": bool(raw["parameters"].get("transactional_verify")),
         "value": _pointer(value), "history": _pointer(history), "weight": _pointer(weight),
         "result": _pointer(result), "updated": _pointer(updated), "rows": rows, "tokens": tokens,
         "width": width, "tile": tile, "channel_tiles": (width + tile - 1) // tile, "taps": taps,
@@ -86,14 +89,40 @@ def _ple_short_conv_prefill(raw, value, history, weight, result, updated, residu
     }
 
 
+def _ple_gated_short_conv_prefill(raw, value, history, weight, result, updated):
+    tokens, group_width = dense_token_abi(value["abi"], "float32")
+    rows, width = dense_token_abi(history["abi"], "float32")
+    gate = _buffer(raw, "inputs", "gate")
+    scale = _buffer(raw, "inputs", "conv_scale")
+    residual = _buffer(raw, "inputs", "residual")
+    weight_shape = dense_token_abi(weight["abi"], "float32")
+    tap_major = len(weight_shape) == 2
+    taps = weight_shape[0] if tap_major else weight_shape[-1]
+    dilation = raw["semantic_attrs"]["dilation"]
+    groups = width // group_width
+    scale_rows, _, _ = dense_token_abi(scale["abi"], "float32")
+    return {
+        "grouped_gated": True, "width": width, "tile": _next_power_of_two(group_width),
+        "group_width": group_width, "channel_tiles": groups, "tokens": tokens, "rows": rows,
+        "tap_major": tap_major, "taps": taps, "dilation": dilation,
+        "first_tap": rows - (taps - 1) * dilation,
+        "epsilon": repr(float(raw["semantic_attrs"]["epsilon"])),
+        "scale_broadcast": scale_rows == 1,
+        "value": _pointer(value), "history": _pointer(history), "weight": _pointer(weight),
+        "gate": _pointer(gate), "scale": _pointer(scale), "residual": _pointer(residual),
+        "result": _pointer(result), "updated": _pointer(updated),
+    }
+
+
 def _ple_group_call(raw, inputs, outputs, group_shape):
     bindings = {name: _buffer(raw, "inputs", name) for name in inputs}
     bindings.update((name, _buffer(raw, "outputs", name)) for name in outputs)
     prefill = raw["variant"] == "prefill"
-    for binding in bindings.values():
+    for name, binding in bindings.items():
         abi = binding["abi"]
         if prefill:
-            dense_token_abi(abi, "float32")
+            dtype = "bfloat16" if name == "query" and abi["scalar_dtype"] == "bfloat16" else "float32"
+            dense_token_abi(abi, dtype)
             continue
         shape = _static_shape(abi, "logical_shape")
         strides = tuple(prod(shape[i + 1:]) for i in range(len(shape)))

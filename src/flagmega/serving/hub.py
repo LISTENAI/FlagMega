@@ -969,7 +969,9 @@ def download_hub_artifact(
     manifest = verify_artifact_directory(
         artifact_dest, expected_profile=profile, strict_full_verify=strict_full_verify,
     )
-    hub_client.record_download(ref.repo_id, revision=index_revision)
+    record_download = getattr(hub_client, "record_download", None)
+    if callable(record_download):
+        record_download(ref.repo_id, revision=index_revision)
     if progress is not None:
         progress("success", None, None, None)
     return DownloadedArtifact(artifact_dest, tok_dir, chosen, ref, manifest)

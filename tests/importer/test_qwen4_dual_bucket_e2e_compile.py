@@ -117,7 +117,7 @@ def test_qwen4_dual_bucket_e2e_compile(hybrid_checkpoint, tmp_path, monkeypatch)
     for feature in (
         "ENABLE_PREFILL", "PACK_DENSE_INT8", "HYBRID_Q6K_Q8", "INT8_FP32_STREAMS", "FUSE_INT8_PROJECTIONS",
         "PREACTIVATE_NVFP4", "QSA_BF16_NORMS", "OVERLAP_GATHER", "SCREEN_INT8_HEAD", "BF16_RESIDUALS",
-        "INT8_REUSE_ROWS", "SM120_DECODE_TUNING",
+        "INT8_REUSE_ROWS", "SM120_DECODE_TUNING", "PREFILL_BF16_STREAMS",
     ):
         monkeypatch.setenv(f"FLAGMEGA_QWEN4_{feature}", "1")
     profile = tmp_path / "experts.prof"
@@ -165,18 +165,28 @@ def test_qwen4_dual_bucket_e2e_compile(hybrid_checkpoint, tmp_path, monkeypatch)
         ("hc_pre_norm", "local"),
         ("hc_pre_down_gate", "local"),
         ("hc_pre_collapse", "sm120_hc8_up_collapse"),
-        ("hyper_inject", "local"),
+        ("gated_residual_inject", "local"),
         ("fp32_router_logits", "mma"),
         ("routed_experts_nvfp4_grouped", "grouped_mma"),
         ("ple_short_conv", "prefill"),
         ("ple_grouped_gate", "prefill"),
-        ("ple_gated_norm", "prefill"),
     } <= templates
+    assert ("ple_gated_norm", "prefill") not in templates
     assert ("dense_matmul", "gemv") not in templates
     cli("verify", output / "buckets/prefill/ir/final.py", "--expect-stage", "bufferized_tir",
         "--expect-dialect", "bufferized_tir")
     prefill = manifest["buckets"][1]
     source = (output / prefill["codegen"]["source"]).read_text()
+    for bucket, dtype in ((prefill, "bfloat16"), (manifest["buckets"][0], "float32")):
+        checkpoint = (output / bucket["ir_path"]).read_text()
+        for fn in ("decode_linear", "decode_qsa"):
+            assert re.search(
+                rf"'dtype': '{dtype}',\s*'field': None,\s*'function': '{fn}',\s*"
+                rf"'group_count': None,\s*'group_index': None,\s*'id': '{fn}_streams'",
+                checkpoint,
+            )
+    prefill_ir = (output / prefill["ir_path"]).read_text()
+    assert "layer_1_ple_injected.stream_bfloat16" not in prefill_ir
     assert {(int(phase), int(layer)) for phase, layer in
             re.findall(r"\.flagmega_cold_stage = \((\d+), (\d+),", source)} == {
         (phase, layer) for phase in (1, 4, 5, 6) for layer in range(2)
@@ -184,6 +194,9 @@ def test_qwen4_dual_bucket_e2e_compile(hybrid_checkpoint, tmp_path, monkeypatch)
     assert "MODE=1, ColdStaging=_fm_stage_weights" in source
     assert "MODE=2, ColdStaging=_fm_stage_weights" in source
     assert "quantize_expert_rows(" in source
+    assert not re.search(r"(?m)^(?![ \t]*def\b).*\bcombine_routes\(", source)
+    tir = (output / "buckets/prefill/ir/final.script").read_text()
+    assert len(re.findall(r"T\.Invoke\('[^']+', @kernel_gated_residual_inject_", tir)) == 2
     decode = manifest["buckets"][0]
     assert "flagmega_cold_stage" not in (output / decode["codegen"]["source"]).read_text()
     standalone = tmp_path / "standalone"
@@ -212,14 +225,17 @@ def test_qwen4_dual_bucket_e2e_compile(hybrid_checkpoint, tmp_path, monkeypatch)
     assert "MicroKernel: 'tir.block_fp8.sm120_q6_k_mma'" in tir
     assert "@kernel_dense_matmul_gemv_" not in tir
     dynamic_calls = set(hc8_calls)
-    for op in ("hc_pre_norm", "hc_pre_down_gate", "hc_pre_collapse", "hyper_inject", "fp32_router_logits",
-               "staged_routing", "ple_short_conv", "ple_grouped_gate", "ple_gated_norm"):
+    for op in ("hc_pre_norm", "hc_pre_down_gate", "hc_pre_collapse", "gated_residual_inject", "fp32_router_logits",
+               "staged_routing", "ple_short_conv", "ple_grouped_gate"):
         calls = set(re.findall(rf"T\.Invoke\('([^']+)', @kernel_{op}_", tir))
         assert calls, op
         dynamic_calls.update(calls)
+    assert "@kernel_ple_gated_norm_" not in tir
+    assert "SPLIT_RANGES=((0, 8192), (8192, 12288), )" in source
     for call in ("n36", "n37"):
-        assert f"T.Invoke('{call}', @kernel_slice_local_" in tir
-        dynamic_calls.add(call)
+        assert re.search(rf"T\.GetItem\([^\n]+name='{call}'", tir)
+        assert f"T.Invoke('{call}', @kernel_slice_local_" not in tir
+    dynamic_calls.add("decode_linear_qkvz")
     grids = {}
     for kernel in manifest["buckets"][1]["codegen"]["kernels"]:
         if kernel.get("dynamic_grid_expressions"):
@@ -309,3 +325,97 @@ def test_qwen4_longctx_int8_pooled_union_e2e(hybrid_checkpoint, tmp_path, monkey
             assert state.paged.kv_caches.shape[0] >= 13
         finally:
             rt.close()
+
+
+def test_speculative_shape_buckets_allow_short_prefill_without_changing_small_t(monkeypatch):
+    from types import SimpleNamespace
+
+    from flagmega.importer.models.qwen4_moe.importer import Qwen4MoeImporter
+
+    monkeypatch.setenv("FLAGMEGA_QWEN4_PREFILL_SHORT_MAX", "2048")
+    options = SimpleNamespace(dflash_verify=True, prefill_max_tokens=16384)
+    metadata = Qwen4MoeImporter._build_shape_bucket_metadata(options)
+    assert {item["id"]: item["ranges"]["tokens"] for item in metadata["buckets"]} == {
+        "small_t": [1, 16], "prefill_short": [17, 2048], "prefill": [2049, 16384],
+    }
+    assert metadata["buckets"][0]["role"] == "speculative_verify"
+    assert metadata["buckets"][0]["execution_mode"] == "cuda_graph"
+
+
+@pytest.mark.parametrize("ple_boundary", [False, True])
+def test_speculative_prefill_reuses_one_mlp_with_indexed_layers(
+    hybrid_checkpoint, monkeypatch, tmp_path, ple_boundary,
+):
+    from flagmega.importer.models.qwen4_moe.importer import Qwen4MoeImporter, _Qwen4MoeGraph
+    from flagmega.ir import emit_module, load_module, verify_module
+    from flagmega.ir.core.graph_walk import function_nodes
+    from flagmega.passes.core.shape_bucket import refine_shape_bucket
+
+    for feature in ("HYBRID_Q6K_Q8", "PACK_DENSE_INT8", "INT8_FP32_STREAMS", "PREACTIVATE_NVFP4"):
+        monkeypatch.setenv(f"FLAGMEGA_QWEN4_{feature}", "1")
+    monkeypatch.delenv("FLAGMEGA_QWEN4_PREFILL_SHORT_MAX", raising=False)
+    importer = Qwen4MoeImporter(hybrid_checkpoint, enable_prefill=True)
+    # The tiny checkpoint exercises the graph independently of the
+    # production-only architecture and checkpoint size checks.
+    importer.dflash_verify = True
+    importer.dflash_taps = importer.layers
+    if not ple_boundary:
+        importer.ple_layers = ()
+    original_head = _Qwen4MoeGraph._decode_head
+
+    def small_fixture_head(graph, *args, **kwargs):
+        graph._screen_head = False
+        return original_head(graph, *args, **kwargs)
+
+    monkeypatch.setattr(_Qwen4MoeGraph, "_decode_head", small_fixture_head)
+    imported = importer.import_module()
+    assert {item["id"]: tuple(item["ranges"]["tokens"])
+            for item in imported.metadata["shape_bucket"]["buckets"]} == {
+        "small_t": (1, 16), "prefill": (17, importer.prefill_max_tokens),
+    }
+    checkpoint = emit_module(imported, tmp_path / "spec-imported.py")
+    cli("verify", checkpoint, "--expect-stage", "imported", "--expect-dialect", "high_level")
+    for bucket in ("prefill", "small_t"):
+        module = verify_module(refine_shape_bucket(imported, bucket=bucket))
+        assert not any(node.op == "nn.routed_experts_gather" for node in module.nodes)
+        mlp = module.function_map["mlp_layer"]
+        assert mlp.attrs["reusable"]
+        assert len(mlp.outputs) == 1
+        assert "mlp_layer_streams" not in mlp.parameters
+        assert "mlp_layer_injection" not in mlp.parameters
+        routed, = [n for n in function_nodes(module, mlp) if n.op == "nn.routed_experts_nvfp4_grouped"]
+        assert routed.inputs[-1] == mlp.parameters[0]
+        calls = [n for n in function_nodes(module, module.function_map["main"])
+                 if n.op == "builtin.call" and n.attrs["callee"] == mlp.name]
+        assert [module.node_map[node.inputs[0]].attrs["value"] for node in calls] == [0, 1]
+
+        output = tmp_path / f"spec-{bucket}"
+        cli("compile", "--input", checkpoint, "--bucket", bucket, "--target", "nvidia-sm120",
+            "--placement", "x=1/b", "--stop-after", "fuse-shared-expert-and-inject", "--output", output)
+        boundary = output / "ir" / "final.py"
+        cli("verify", boundary, "--expect-stage", "shared_expert_and_inject_fused", "--expect-dialect", "high_level")
+        fused = load_module(boundary)
+        mlp_ops = function_nodes(fused, fused.function_map["mlp_layer"])
+        epilogue, = (node for node in mlp_ops if node.op == "nn.gated_residual_inject")
+        routed, = (node for node in mlp_ops if node.op == "nn.routed_experts_nvfp4_grouped")
+        assert epilogue.attrs["gate_reduction"] == "precomputed"
+        assert fused.node_map[epilogue.inputs[0]].op == fused.node_map[epilogue.inputs[5]].op == "builtin.none"
+        deferred = [fn for fn in fused.functions if fn.name.endswith("_deferred")]
+        if ple_boundary:
+            assert not deferred
+        else:
+            layer, = deferred
+            leading, = [node for node in function_nodes(fused, layer)
+                        if node.op == "nn.hc_pre_norm" and node.inputs[0] == layer.parameters[0]]
+            assert len(leading.inputs) == 4
+            assert leading.attrs["round_residual_product"]
+        assert epilogue.inputs[4] == routed.id
+        assert routed.attrs.get("return_parts", False) == (bucket == "prefill")
+        assert len(epilogue.inputs) == (7 if bucket == "prefill" else 6)
+        assert any(node.op == "nn.fp32_router_logits" for node in mlp_ops)
+
+    importer.dflash_verify = False
+    importer.dflash_taps = ()
+    decode = verify_module(refine_shape_bucket(importer.import_module(), bucket="decode"))
+    gathers = [node for node in decode.nodes if node.op == "nn.routed_experts_gather"]
+    assert [node.attrs["layer_id"] for node in gathers] == [0, 1]

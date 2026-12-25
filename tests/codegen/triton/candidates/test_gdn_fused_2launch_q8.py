@@ -159,10 +159,11 @@ def test_gdn_fusion_retains_separate_state_bank():
         convolution=MemoryEffect.WRITE, recurrent=MemoryEffect.WRITE)
 
 
-def test_gdn_fusion_rejects_more_than_six_rows():
+def test_gdn_fusion_bounds_static_rows():
     from flagmega.targets.nvidia.sm120.passes.fuse_gdn_q8 import fuse_sm120_gdn_q8
 
-    unsupported = _graph(rows=7)
+    assert "recurrent.fused_q8" in fuse_sm120_gdn_q8(_graph(rows=8)).node_map
+    unsupported = _graph(rows=17)
     assert fuse_sm120_gdn_q8(unsupported) is unsupported
 
 

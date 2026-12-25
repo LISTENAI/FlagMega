@@ -693,8 +693,7 @@ def _verify_function_pools(plan, function, abi, allocations):
                     or pa.symbol != pool.affine.symbol
                     or allocation.offset != pa.start_at(pool.affine.upper_bound)
                     or allocation.nbytes != pa.size_at(pool.affine.upper_bound)
-                    or pa.start_base + pa.size_base > pool.affine.fixed_bytes
-                    or pa.start_stride + pa.size_stride > pool.affine.linear_bytes
+                    or not pool.affine.contains(pa)
                 ):
                     raise IRVerificationError(
                         f"@{function.name} allocation {allocation_id!r} violates its affine "

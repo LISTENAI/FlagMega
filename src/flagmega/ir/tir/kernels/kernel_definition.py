@@ -74,7 +74,9 @@ class KernelDefinition(TIRNode):
     @property
     def runtime_return_type(self):
         types = tuple(value.type for value in self.results.values)
-        return NoneType() if not types else types[0] if len(types) == 1 else TupleType(types)
+        if self.attrs.get("tuple_result", False) or len(types) > 1:
+            return TupleType(types)
+        return types[0] if types else NoneType()
 
 
 def replace_kernel_dispatch(definition, dispatch, **changes):

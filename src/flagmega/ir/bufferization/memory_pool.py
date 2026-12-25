@@ -174,13 +174,14 @@ class ExpertBank:
 
 @dataclass(frozen=True)
 class AffinePoolSize:
-    """Symbolic affine pool size ``fixed_bytes + linear_bytes * S`` over ``[lower_bound, upper_bound]``."""
+    """Symbolic pool size with an affine bound for nested call frames."""
 
     symbol: str
     lower_bound: int
     upper_bound: int
     fixed_bytes: int
     linear_bytes: int
+    size_terms: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.symbol, str) or not self.symbol.isidentifier():
@@ -191,20 +192,41 @@ class AffinePoolSize:
                 raise IRSchemaError(f"AffinePoolSize {field_name} must be a non-negative integer.")
         if self.lower_bound >= self.upper_bound:
             raise IRSchemaError("AffinePoolSize requires lower_bound < upper_bound.")
-        if self.linear_bytes <= 0:
-            raise IRSchemaError("AffinePoolSize requires positive linear_bytes.")
+        if self.linear_bytes == 0 and not self.size_terms:
+            raise IRSchemaError("AffinePoolSize requires positive linear_bytes without size terms.")
+        for base, stride in self.size_terms:
+            if any(type(value) is not int or value < 0 for value in (base, stride)):
+                raise IRSchemaError("AffinePoolSize terms require non-negative integer coefficients.")
+            for tokens in (self.lower_bound, self.upper_bound):
+                if base + stride * tokens > self.fixed_bytes + self.linear_bytes * tokens:
+                    raise IRSchemaError("AffinePoolSize term exceeds the call frame bound.")
+        if self.nbytes_for(self.upper_bound) != self.fixed_bytes + self.linear_bytes * self.upper_bound:
+            raise IRSchemaError("AffinePoolSize upper bound differs from the call frame bound.")
 
     def nbytes_for(self, value: int) -> int:
-        return self.fixed_bytes + self.linear_bytes * int(value)
+        value = int(value)
+        return max(base + stride * value for base, stride in self.terms)
+
+    @property
+    def terms(self) -> tuple[tuple[int, int], ...]:
+        return self.size_terms or ((self.fixed_bytes, self.linear_bytes),)
+
+    def contains(self, placement: AffinePlacement) -> bool:
+        end_base = placement.start_base + placement.size_base
+        end_stride = placement.start_stride + placement.size_stride
+        return any(end_base <= base and end_stride <= stride for base, stride in self.terms)
 
     def to_data(self) -> dict[str, object]:
-        return {
+        data = {
             "symbol": self.symbol,
             "lower_bound": self.lower_bound,
             "upper_bound": self.upper_bound,
             "fixed_bytes": self.fixed_bytes,
             "linear_bytes": self.linear_bytes,
         }
+        if self.size_terms:
+            data["size_terms"] = [list(term) for term in self.size_terms]
+        return data
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any]) -> AffinePoolSize:
@@ -214,6 +236,7 @@ class AffinePoolSize:
             upper_bound=int(data["upper_bound"]),
             fixed_bytes=int(data["fixed_bytes"]),
             linear_bytes=int(data["linear_bytes"]),
+            size_terms=tuple(tuple(term) for term in data.get("size_terms", ())),
         )
 
 

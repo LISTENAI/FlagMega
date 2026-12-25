@@ -4,6 +4,7 @@
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir.schemas.program_order import program_ancestors
+from flagmega.ir.schemas.states.speculative_verify import compact_shared_expert_regions
 
 
 def program_use_ends(module, function, nodes):
@@ -22,7 +23,16 @@ def program_use_ends(module, function, nodes):
     programs = module.metadata.get("kernel_program_partition")
     ancestors = program_ancestors(programs)
     if function.name != module.entry or ancestors is None:
-        return {}
+        ends = {}
+        regions = compact_shared_expert_regions(module, nodes)
+        if regions:
+            indexes = {node.id: index for index, node in enumerate(nodes)}
+            for router, routing, shared, routed, _ in regions:
+                # Scratch and inputs in either branch can remain live until
+                # both branches reach the residual consumer.
+                for call in (router, routing, *shared, routed):
+                    ends[call] = indexes[routed]
+        return ends
     indexes = {node.id: index for index, node in enumerate(nodes)}
     by_call, ends, flat = {}, {}, []
     for program in programs:

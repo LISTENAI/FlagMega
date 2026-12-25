@@ -33,6 +33,38 @@ def _projection(rows, reduction):
     return replace(graph, stage="decomposed")
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("outputs", [64, 256])
+def test_sm120_warp_router_preserves_each_tokens_reduction_order(outputs):
+    import torch
+    import triton
+
+    from flagmega.codegen.triton.microkernels.moe.platforms.nvidia.sm120.router_warp_fma import router_warp_fma
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires NVIDIA SM120")
+    generator = torch.Generator(device="cuda").manual_seed(381)
+    k = 2048
+    x = torch.randn((16, k), device="cuda", generator=generator)
+    weights = torch.randn((outputs, k), device="cuda", dtype=torch.bfloat16, generator=generator)
+    out = torch.empty((16, outputs), device="cuda")
+    split_width = outputs // 2
+    parts = tuple(torch.empty((16, split_width), device="cuda") for _ in range(2))
+    splits = ((0, split_width), (split_width, outputs))
+    kernel = router_warp_fma[(outputs,)](
+        x, weights, out, 16, outputs, k, 4, 512, 4, 4, False, num_warps=4,
+    )
+    assert not kernel.n_spills
+    torch.testing.assert_close(out, (x.double() @ weights.double().T).float(), rtol=0, atol=5e-5)
+    for tokens in (1, 2, 3, 4, 5, 6, 7, 8, 16):
+        kernel = router_warp_fma[(outputs // 4 * triton.cdiv(tokens, 4),)](
+            x, weights, None, tokens, outputs, k, 4, 512, 4, 4, True, parts, splits, num_warps=4, launch_pdl=True,
+        )
+        assert not kernel.n_spills
+        actual = torch.cat(parts, dim=1)[:tokens]
+        assert torch.equal(actual.view(torch.int32), out[:tokens].view(torch.int32))
+
+
 def test_fp32_projection_selects_ordinary_split_n():
     module = Compiler().compile(_projection(23, 263)).module
     kernel = _dispatch(module, "dense_matmul")
@@ -77,6 +109,27 @@ def test_staged_routing_selects_complete_single_warp(extent, tile):
     program, = module.metadata["kernel_program_partition"]
     assert program["num_warps"] == 1
     assert program["program_kind"] == "ordinary"
+
+
+@pytest.mark.parametrize("platform,has_bias,reuse", (
+    ("nvidia", False, True), ("nvidia", True, False), ("ascend", False, False),
+))
+def test_staged_routing_reuses_unbiased_score(platform, has_bias, reuse):
+    from flagmega.codegen.triton.templates import TritonTemplateRegistry
+
+    template = TritonTemplateRegistry().environment.get_template("kernels/moe/staged_routing/local.py.jinja")
+    source = template.render(platform=platform, single_owner_cta_tasks=True, render_calls=[{
+        "family": "staged_routing", "variant": "local", "symbol": "route", "signature": "source, bias, values, ids",
+        "tile": 256, "capacity": 256, "rows": 8, "row_task": True,
+        "k": 8, "selected_tile": 8, "scoring": "softmax", "arithmetic": "standard",
+        "normalize": True, "scaling": "1.0", "has_bias": has_bias, "reuse_unbiased_score": True,
+        "active": "True", "outer_active": "True", "source": "source", "source_offset": "_fm_offsets",
+        "bias": "bias", "bias_offset": "_fm_offsets", "values_pointer": "values", "indices_pointer": "ids",
+        "values_offset": "_fm_selected_offsets", "indices_offset": "_fm_selected_offsets",
+        "values_active": "True", "indices_active": "True",
+    }])
+    assert ("_fm_score = tl.where(_fm_candidate_score" in source) is reuse
+    assert ("_fm_score = tl.max" in source) is not reuse
 
 
 def _runtime(tmp_path, graph, candidate=None):

@@ -96,8 +96,11 @@ def routing_call(raw):
     coordinates[axis] = "_fm_selected_offsets"
     return {
         **domain, **router,
+        "reuse_unbiased_score": raw["parameters"].get("reuse_unbiased_score", False),
         **({"row_task": True} if "task_mapping" in raw["parameters"]
-           and raw["variant"] == "local" and source["abi"].get("active_shape_data") else {}),
+           and raw["variant"] == "local" and (
+               source["abi"].get("active_shape_data") or raw["parameters"].get("verify_row_task")
+           ) else {}),
         **corex_fields,
         "k": attrs["k"], "scoring": attrs["scoring"], "normalize": attrs["normalize"],
         "scaling": repr(float(attrs["scaling"])),

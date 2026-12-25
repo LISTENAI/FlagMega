@@ -9,6 +9,7 @@ from flagmega.abi.formats.iq4_xs_q8_1.contract import ORDINARY_VARIANTS
 from flagmega.abi.package.package_plan import selected_task_recipe, verify_program_mesh
 from flagmega.abi.package.package_plan import task_recipe as task_recipe
 from flagmega.abi.programs.composition import ascend_sibling_tasks
+from flagmega.abi.programs.contracts import is_bounded_pdl_bucket
 from flagmega.abi.programs.routed_experts import NATIVE_FAMILIES, launch_grid
 from flagmega.dialects.hardware.nvidia.sm120.ops.gdn_programs import VARIANTS
 from flagmega.dialects.hardware.nvidia.sm120.ops.norm_q8_symbols import native_norm_entry
@@ -443,6 +444,11 @@ def plan_execution_programs(module, target, kernels):
     Requests are attached before buffer planning so memory lifetimes and
     synchronization see the same launch boundaries as the renderer.
     """
+    capability = getattr(getattr(target, "machine", None), "capability", None)
+    if (getattr(target, "codegen_platform", None) == "nvidia" and getattr(capability, "supports_pdl", False)
+            and getattr(capability, "compute_major", 0) >= 9
+            and is_bounded_pdl_bucket(module.metadata)):
+        module = replace(module, metadata={**module.metadata, "nvidia_pdl": True})
     if 'kernel_program_partition' in module.metadata:
         return _tile_one_owner_programs(module, target, kernels)
     ordinary_decode = getattr(target, "ordinary_decode", False)

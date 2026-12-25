@@ -290,6 +290,22 @@ class DimExpr(Dimension):
 DimensionLike = int | str | Dimension
 
 
+def dim_lower_bound(dim: Dimension) -> int | None:
+    """Return the proven minimum extent, if any."""
+    return dim.fixed_value if dim.is_fixed else dim.minimum
+
+
+def dim_upper_bound(dim: Dimension) -> int | None:
+    """Return the proven maximum extent, if any."""
+    return dim.fixed_value if dim.is_fixed else dim.maximum
+
+
+def is_bounded_rows(dim: Dimension, *, min_rows: int = 1, max_rows: int | None = None) -> bool:
+    """Check that every possible row count is in the requested interval."""
+    lower, upper = dim_lower_bound(dim), dim_upper_bound(dim)
+    return lower is not None and lower >= min_rows and (max_rows is None or upper is not None and upper <= max_rows)
+
+
 def dim(value: DimensionLike, minimum: int | None = None, maximum: int | None = None) -> Dimension:
     if isinstance(value, Dimension):
         if minimum is not None or maximum is not None:
@@ -872,6 +888,7 @@ __all__ = [
     "dim_add",
     "dim_clamp",
     "dim_expr",
+    "dim_lower_bound",
     "dim_max",
     "dim_min",
     "dim_mod",
@@ -880,8 +897,10 @@ __all__ = [
     "dim_positive",
     "dim_select",
     "equivalent_dim",
+    "dim_upper_bound",
     "evaluate_dim",
     "floor_div",
+    "is_bounded_rows",
     "simplify_dim",
     "substitute_dim",
     "try_div_exactly",

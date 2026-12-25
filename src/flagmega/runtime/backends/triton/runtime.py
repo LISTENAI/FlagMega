@@ -4,14 +4,19 @@
 
 from __future__ import annotations
 
+import os
+from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import nullcontext, suppress
 
-from flagmega.errors import ArtifactError
+from flagmega.artifacts.manifest import resolve_artifact_path
+from flagmega.errors import ArtifactError, RuntimeContractError
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.runtime.backends.triton.cold_expert_prefill import (
     ColdExpertPrefillStager,
     cold_stage_enabled,
     cold_stage_groups,
+    prefill_cpu_share,
 )
 from flagmega.runtime.backends.triton.mr100 import prepare_native_prefill
 from flagmega.runtime.core.prepared import _BASE_PREPARED_LAUNCH, PreparedKernel, prepare_jit_kernel
@@ -201,10 +206,37 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
         # Device HALs registered before the per-program hooks use the base defaults.
         return getattr(BaseDeviceHal, name).__get__(self._device_hal)
 
+    def _load_pools(self, device, shared_rdata, workspace, workspace_pools, shared_expert_bank):
+        from flagmega.runtime.backends.triton.cpu_nvfp4_experts import NativeExpertFallback
+
+        result = super()._load_pools(device, shared_rdata, workspace, workspace_pools, shared_expert_bank)
+        self._native_expert_fallback = (
+            NativeExpertFallback() if shared_expert_bank is None
+            else shared_expert_bank.setdefault("_native_expert_fallback", NativeExpertFallback())
+        )
+        bank = getattr(self, "_expert_bank", None)
+        if bank is None:
+            return result
+        source = self._native_expert_source()
+        binding = self.ir_module.metadata.get("shape_bucket_binding", {})
+        _, max_rows = binding.get("ranges", {}).get("tokens", (1, 1))
+        self._prefill_cpu_expected = bool(
+            max_rows > 1 and binding.get("role") != "speculative_verify" and prefill_cpu_share(max_rows)
+        )
+        verify_cpu_expected = (binding.get("role") == "speculative_verify"
+                               and os.environ.get("FLAGMEGA_SMALL_T_CPU_COLD") == "1")
+        if source is not None or (
+            getattr(self.ir_module, "is_serve_artifact", False) and bank is not None and bank.nvfp4 is not None
+            and bank.cold_bytes and (self._prefill_cpu_expected or verify_cpu_expected)
+        ):
+            self._native_expert_fallback.available(source)
+        return result
+
     def _create_cold_stager(self, specs):
         bank = getattr(self, "_expert_bank", None)
         if (bank is None or bank.nvfp4 is None or not bank.cold_bytes
-                or self.manifest.get("target") != "nvidia-sm120" or not cold_stage_enabled()
+                or self.manifest.get("target") != "nvidia-sm120"
+                or not cold_stage_enabled()
                 or getattr(self, "_frozen_native", None) is not None or self._diagnostic_resources is not None):
             return None
         mapped = next(self._pool_values[pool["name"]] for pool in self.runtime_binding["pools"]
@@ -216,6 +248,7 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
         layer_desc = next((self._pool_values[pool["name"]] for pool in self.runtime_binding["pools"]
                            if pool["storage"] == "layer_desc"), None)
         groups = cold_stage_groups(self.kernels, specs, mapped.cold_slot_sources, bank.nvfp4.num_experts)
+        expects_cpu = getattr(self.ir_module, "is_serve_artifact", False) and self._prefill_cpu_expected
         if groups:
             first_group = min(groups)
             fixed_tokens = specs[first_group + 2]["grid"][0] if first_group + 2 < len(specs) else None
@@ -226,14 +259,43 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
                 staging_buffer, num_banks, stage_slots = borrowed
                 extra.update(staging_buffer=staging_buffer, num_banks=num_banks, stage_slots=stage_slots)
             try:
-                return ColdExpertPrefillStager(
+                stager = ColdExpertPrefillStager(
                     torch, self._device, mapped, bank.nvfp4, groups,
                     expert_offsets=expert_offsets, fixed_tokens=fixed_tokens,
                     resident_base=resident_base, layer_desc=layer_desc,
                     original_cold_bytes=bank.cold_bytes, **extra,
                 )
-            except torch.OutOfMemoryError:
+                from flagmega.runtime.backends.triton.cpu_nvfp4_experts import PrefillCpuOffload, prefill_cpu_bindings
+
+                source_path = self._native_expert_source()
+                if (getattr(self.ir_module, "is_serve_artifact", False)
+                        and (source_path is not None or self._prefill_cpu_expected)
+                        and not self._native_expert_fallback.available(source_path)):
+                    return stager
+
+                if getattr(self.ir_module, "is_serve_artifact", False):
+                    raw_bindings = self.codegen.get("prefill_cpu_bindings") or {}
+                    bindings = {
+                        int(i): (item[0], item[1])
+                        for i, item in raw_bindings.items()
+                        if int(i) in groups
+                    }
+                else:
+                    bindings = prefill_cpu_bindings(groups, specs, self.runtime_binding, module=self.ir_module)
+                if bindings:
+                    stager.bind_cpu(PrefillCpuOffload(
+                        torch, self._device, mapped.host_address, bank.nvfp4, bindings,
+                        source_path=source_path,
+                    ))
+                elif expects_cpu:
+                    self._native_expert_fallback.warn("artifact has no compatible CPU prefill buffer bindings")
+                return stager
+            except torch.OutOfMemoryError as error:
+                if expects_cpu:
+                    self._native_expert_fallback.warn(error)
                 return None
+        if expects_cpu and any(mapped.cold_slot_sources):
+            self._native_expert_fallback.warn("artifact has no compatible grouped prefill launches")
         return None
 
     @staticmethod
@@ -241,6 +303,88 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
         if native_adapter is None:
             return entry
         return native_adapter.wrap(index, entry)
+
+    def _native_expert_source(self):
+        if not getattr(self.ir_module, "is_serve_artifact", False):
+            return None
+        source = self.manifest.get("host_kernels", {}).get("nvfp4_experts")
+        return resolve_artifact_path(self.artifact, source) if source is not None else None
+
+    def _prepare_small_t_cpu_experts(self, specs, arguments, *, enabled):
+        bank = getattr(self, "_expert_bank", None)
+        layout = bank.nvfp4 if bank is not None else None
+        if (not enabled or os.environ.get("FLAGMEGA_SMALL_T_CPU_COLD", "0") != "1"
+                or layout is None or not bank.cold_bytes
+                or self.manifest.get("target") != "nvidia-sm120"
+                or self.ir_module.metadata.get("nvfp4_dynamic_slots", 0) > 128
+                or self._diagnostic_resources is not None or getattr(self, "_frozen_native", None) is not None):
+            return
+        symbols = tuple(self._runtime_dim_names)
+        bounds = self.runtime_binding.get("dim_bounds", {}).get("tokens")
+        if symbols and (symbols != ("tokens",) or bounds is None or not 1 <= bounds[0] <= bounds[1] <= 16):
+            return
+        from flagmega.runtime.backends.triton.small_t_cpu_experts import (
+            SmallTCpuExperts,
+            compact_cpu_bindings,
+            compact_cpu_groups,
+        )
+
+        if getattr(self.ir_module, "is_serve_artifact", False):
+            available = set(compact_cpu_groups(specs))
+            groups = {int(i): item for i, item in self.codegen.get("compact_cpu_bindings", {}).items()
+                      if int(i) in available and "cold_dest" in item[1]}
+        else:
+            groups = compact_cpu_bindings(specs, self.runtime_binding, self.ir_module)
+        source_path = self._native_expert_source()
+        if not groups:
+            self._native_expert_fallback.warn("artifact has no compatible compact expert launch groups")
+            return
+        if not self._native_expert_fallback.available(source_path):
+            return
+        rows = {int(specs[index + 2]["grid"][0]) for index in groups}
+        if len(rows) != 1:
+            self._native_expert_fallback.warn("compact expert groups disagree on token rows")
+            return
+        max_tokens, = rows
+        if not 1 <= max_tokens <= 16 or symbols and max_tokens != bounds[1]:
+            self._native_expert_fallback.warn("compact expert capacity differs from the runtime token bound")
+            return
+        roots = {pool["storage"]: self._pool_values[pool["name"]] for pool in self.runtime_binding["pools"]
+                 if pool.get("expert_bank") is not None}
+        mapped = roots["cold_mapped_base"]
+        offload = None
+        try:
+            offload = SmallTCpuExperts(_torch(), self._device, mapped, layout, max_tokens, source_path=source_path)
+        except (OSError, ValueError, RuntimeError, RuntimeContractError) as error:
+            if offload is not None:
+                offload.close()
+            self._native_expert_fallback.warn(error)
+            return
+
+        def contract(warps):
+            return self._device_hal.build_resource_contract(
+                {**self.codegen, "num_warps": warps}, self.manifest["target"],
+                device=self._device, capability_snapshot=self._capability_snapshot,
+            )
+
+        try:
+            with self._device_hal.compilation_knobs(self.manifest["target"]):
+                self._small_t_cpu_entries = offload.prepare(
+                    groups, specs, arguments, self.codegen, self._device, contract,
+                    token_symbol=symbols[0] if symbols else None,
+                )
+        except ImportError as error:
+            offload.close()
+            self._native_expert_fallback.warn(error)
+            return
+        except BaseException:
+            offload.close()
+            raise
+        self._small_t_cpu = offload
+
+    def _bank_step_context(self):
+        offload = getattr(self, "_small_t_cpu", None)
+        return offload.step(self._bank_stream) if offload is not None else nullcontext()
 
     def _prepare_backend(self, external_arguments: tuple[object, ...]) -> None:
         self._clear_step_graphs()
@@ -403,18 +547,21 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
                 )
             self._runtime_grids = tuple(grid_functions)
             self._prepared = tuple(prepared)
+            self._release_backend()
             self._cold_stager = stager
             self._mr100_native = mr100_adapter
             if stager is not None:
                 stager.bind_prepared(staged_entries)
             self._step_graph_compatible = (
-                stager is None and not self.runtime_binding.get("runtime_dim_symbols")
+                stager is None and (not self.runtime_binding.get("runtime_dim_symbols")
+                                    or self._fixed_graph_stream is not None)
                 and self._triton_hal_method("supports_triton_step_graph")(self._device)
                 and self._program_dag is None and not self._needs_device_dptr
                 and (len(prepared) > 1 or self._fixed_graph_stream is not None)
                 and all(self._step_graph_kernel_compatible(kernel) for kernel in prepared)
             )
 
+        self._prepare_small_t_cpu_experts(specs, arguments, enabled=recorder is None and stager is None)
         self.prepare_count += 1
         self._mark_prepared()
 
@@ -450,7 +597,8 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
             )
             alternative = prepare_jit_kernel(
                 variant, (*arguments, *stage_args), dyn_indices,
-                grid=stage_grid, contract=contract, allocation_device=self._device, **options,
+                grid=getattr(variant, "flagmega_stage_grid", stage_grid), contract=contract,
+                allocation_device=self._device, **options,
             )
             if not getattr(self.ir_module, "is_serve_artifact", False):
                 self._triton_hal_method("verify_triton_program_resources")(spec, alternative, program_context)
@@ -546,23 +694,66 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
             return
         indices = range(len(self._prepared)) if kernel_indices is None else kernel_indices
         if self._bank_gather_schedule:
-            caller = self._bank_stream
-            gather = self._bank_gather_stream
-            for index in indices:
-                prepared = self._prepared[index]
-                stream_index, fork, join = self._bank_gather_schedule[index]
-                if fork:
-                    gather.wait_stream(caller)
-                if join:
-                    caller.wait_stream(gather)
-                prepared.launch(
-                    *external_arguments, *dynamic_descriptors,
-                    stream=(gather if stream_index == 1 else caller).cuda_stream)
+            self._launch_prepared_gather(indices, (*external_arguments, *dynamic_descriptors), grids)
             return
         for index in indices:
             prepared = self._prepared[index]
             options = {"grid": grids[index]} if grids is not None and grids[index] is not None else {}
             prepared.launch(*external_arguments, *dynamic_descriptors, stream=stream, **options)
+
+    def _launch_prepared_gather(self, indices, arguments, grids):
+        caller = self._bank_stream
+        gather = self._bank_gather_stream
+        fork_ready, gather_done = self._bank_gather_events
+        shared = self._bank_shared_stream
+        shared_schedule = self._bank_shared_schedule
+        streams = (caller, gather, shared)
+        replacements = getattr(self, "_small_t_cpu_entries", {})
+        publishers = getattr(self, "_bank_gather_input_publishers", ())
+        deferred_gather = False
+        for index in indices:
+            prepared = replacements.get(index, self._prepared[index])
+            if prepared is None:
+                continue
+            stream_index, fork, join = self._bank_gather_schedule[index]
+            replacement = index in replacements
+            if replacement and not fork:
+                # CPU publication and combine use the resident compute stream.
+                stream_index, join = 0, False
+            if shared_schedule:
+                fork_shared, join_shared = shared_schedule[index]
+                shared_fork, shared_done = self._bank_shared_events
+                if fork_shared:
+                    shared_fork.record(caller)
+                    shared.wait_event(shared_fork)
+                if join_shared:
+                    shared_done.record(shared)
+                    caller.wait_event(shared_done)
+            if fork:
+                fork_ready.record(caller)
+                gather.wait_event(fork_ready)
+            if fork and replacement:
+                deferred_gather = True
+            if join and stream_index == 0:
+                gather_done.record(gather)
+                caller.wait_event(gather_done)
+                deferred_gather = False
+            grid = grids[index] if grids is not None and not replacement else None
+            options = {"grid": grid} if grid is not None else {}
+            prepared.launch(
+                *arguments,
+                stream=streams[stream_index].cuda_stream, **options,
+            )
+            if index in publishers and not replacement:
+                ready = self._bank_gather_input_ready
+                ready.record(caller)
+                gather.wait_event(ready)
+            if join and stream_index == 1:
+                gather_done.record(gather)
+                caller.wait_event(gather_done)
+        if deferred_gather:
+            gather_done.record(gather)
+            caller.wait_event(gather_done)
 
     def _launch_cold_staged(self, stager, arguments, stream, grids, *, active_tokens=None):
         active_staging = getattr(self, "_active_cold_staging", None)
@@ -583,13 +774,33 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
 
         compute = self._bank_stream
         schedule = self._bank_gather_schedule
-        stager.begin_prefill(compute, active_tokens)
+        graphs = self._cold_prefill_graphs(compute, arguments, grids, stream, active_tokens, schedule)
         try:
+            warmup_prompt_tokens = getattr(self, "_prefill_clock_tokens", 0)
+            if warmup_prompt_tokens:
+                stager.begin_prefill(compute, active_tokens, warmup_prompt_tokens=warmup_prompt_tokens)
+            else:
+                stager.begin_prefill(compute, active_tokens)
+            stager.begin_cpu(
+                self._pool_values, self.codegen.get("signature_arguments", self.runtime_binding["signature"]),
+                self.codegen["dynamic_argument_indices"], arguments,
+            )
             index = 0
             while index < len(self._prepared):
                 if index in stager.groups:
-                    stager.launch(index, compute, launch)
-                    index += 6
+                    combined = stager.launch(index, compute, launch)
+                    index += 3 + len(stager.groups[index][2]) + int(bool(combined))
+                    continue
+                if graphs is not None:
+                    end = index + 1
+                    while (end < len(self._prepared) and end not in stager.groups
+                           and not stager.captures_cpu_hidden(end - 1)):
+                        end += 1
+                    if end == index + 1 or not _replay_dense_segment(graphs, compute, index, end, launch):
+                        for entry in range(index, end):
+                            launch(entry)
+                    stager.capture_cpu_hidden(end - 1, compute)
+                    index = end
                     continue
                 if schedule:
                     gather = self._bank_gather_stream
@@ -601,13 +812,73 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
                     launch(index, stream=(gather if stream_index == 1 else compute).cuda_stream)
                 else:
                     launch(index)
+                stager.capture_cpu_hidden(index, compute)
                 index += 1
+        except BaseException:
+            with suppress(Exception):
+                stager.drain_prefill()
+            raise
         finally:
             stager.end_prefill()
 
+    def _cold_prefill_graphs(self, compute, arguments, grids, stream, active_tokens, schedule):
+        if (active_tokens is None or compute is None or schedule or stream != compute.cuda_stream
+                or os.environ.get("FLAGMEGA_DISABLE_BATCH_LAUNCH") == "1" or not self._step_graph_enabled()):
+            return None
+
+        try:
+            from triton import knobs
+        except ImportError:
+            knobs = None
+        if knobs is not None:
+            hooks = (knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook)
+            if any(getattr(hook, "calls", hook) for hook in hooks):
+                return None
+        torch = _torch()
+        if any(not isinstance(value, torch.Tensor) and type(value) not in (bool, int) for value in arguments):
+            return None
+        cache = self._cold_dense_graphs
+        key = (active_tokens, grids, self._step_graph_key(torch, compute, arguments))
+        if key not in cache:
+            cache[key] = {}
+            if len(cache) > 16:
+                cache.popitem(last=False)
+            # Let each binding run eagerly once before attempting capture.
+            return None
+        cache.move_to_end(key)
+        return cache[key]
+
     def _release_backend(self):
+        offload = getattr(self, "_small_t_cpu", None)
+        if offload is not None:
+            offload.close()
+        self._small_t_cpu = None
+        self._small_t_cpu_entries = {}
+        self._cold_dense_graphs = OrderedDict()
+        stager = getattr(self, "_cold_stager", None)
+        if stager is not None:
+            stager.close()
         self._cold_stager = None
         self._mr100_native = None
+
+    def _abort_small_t_cpu(self):
+        offload = getattr(self, "_small_t_cpu", None)
+        if offload is not None:
+            offload.abort()
+
+    def _release_resources(self):
+        # Release any device-side wait before the base class synchronizes or unmaps the expert bank.
+        self._abort_small_t_cpu()
+        super()._release_resources()
+
+    def close(self, *, synchronize=True):
+        self._abort_small_t_cpu()
+        return super().close(synchronize=synchronize)
+
+    def __del__(self):
+        if getattr(self, "_small_t_cpu", None) is not None:
+            with suppress(Exception):
+                self.close()
 
     def _can_capture_backend(self) -> bool:
         return PreparedKernel.launch is _BASE_PREPARED_LAUNCH
@@ -617,6 +888,32 @@ class TritonCallGraphRuntime(BaseCallGraphRuntime):
 
     def _transform_readonly_pool(self, pool):
         return _triton_readonly_device_pool(pool, self.codegen, self.ir_module)
+
+
+def _replay_dense_segment(graphs, stream, begin, end, launch):
+    key = (begin, end)
+    if key not in graphs:
+        cuda = _torch().cuda
+        graph = cuda.CUDAGraph()
+        try:
+            # Scratch, argument bindings and grids are already prepared.
+            # Capture directly to avoid the graph context's device-wide sync.
+            with cuda.stream(stream):
+                graph.capture_begin(capture_error_mode="thread_local")
+                try:
+                    for index in range(begin, end):
+                        launch(index)
+                finally:
+                    graph.capture_end()
+        except RuntimeError:
+            graphs[key] = None
+        else:
+            graphs[key] = graph
+    graph = graphs[key]
+    if graph is None:
+        return False
+    graph.replay()
+    return True
 
 
 class _DynamicWeightStagedProgram:

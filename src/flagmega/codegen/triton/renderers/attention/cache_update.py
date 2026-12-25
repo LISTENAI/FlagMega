@@ -82,10 +82,22 @@ def _cache_update_call(raw) -> dict[str, object]:
     cache_strides = tuple(int(v) for v in state[0]["abi"]["scalar_storage_strides"])
     round_cache = (raw.get("platform") == "ascend" and slots_abi["scalar_dtype"] == "float32"
                    and cache_dtype in ("bfloat16", "float16"))
+    transactional = bool(raw["parameters"].get("transactional_verify"))
+    parallel_rows = transactional and raw["parameters"].get("verify_parallel_rows", False)
+    fused_metadata = parallel_rows and kv_quant == "int8_g64"
+    trace = {}
+    if transactional and pooled_ratio:
+        trace = {name: _pointer(_buffer(raw, "inputs", "state", part)) for part, name in
+                 enumerate(("verify_index_tail", "verify_index_raw", "verify_index_base"), 5)}
+        trace["trace_tokens"] = _buffer(raw, "inputs", "state", 6)["abi"]["local_capacity_shape"][-2]
     return {
+        **trace,
+        "transactional_verify": transactional,
         "slots": _pointer(slots),
         **({
-            "prefill_cache_update": True,
+            "prefill_cache_update": not (fused_metadata or (transactional and pooled_ratio)),
+            "verify_parallel_rows": parallel_rows,
+            "verify_fused_metadata": fused_metadata,
             "tokens": emit_active_extent(slots_abi, seq_axis),
             "slot_strides": tuple(int(v) for v in slots_abi["scalar_storage_strides"]),
             "slot_dim_stride": int(slots_abi["scalar_storage_strides"][-1]) // lane_count,

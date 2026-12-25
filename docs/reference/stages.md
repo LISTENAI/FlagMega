@@ -28,13 +28,23 @@ extension can insert a stage on a branch (marked **ext**).
 | `form-parallel-ple` **(ext)** | `dense_routing_formed → dense_routing_formed` | Form parallel per-layer embedding operations. |
 | `insert-iq4-q8-preparation` **(ext)** | `dense_routing_formed → iq4_q8_prepared` | Prepare IQ4 weights / Q8 activations for the quantized path. |
 | `form-hyper-inject` **(ext)** | `dense_routing_formed → hyper_inject_formed` | Fuse gated stream updates and replace repeated concatenations with broadcasts. Also accepts decomposed, IQ4/Q8 prepared, dense-linear formed, and routed-bank fused checkpoints. |
-| `form-dsa-attention` **(ext)** | `decomposed → dsa_attention_formed` | Fuse decode query normalization, rotary embedding, and attention gating. Ascend c220 also fuses private head slices and casts into BF16 and FP16 cache paths. |
+| `form-dsa-attention` **(ext)** | `decomposed → dsa_attention_formed` | Fuse query normalization and rotary embedding. Fuse decode attention gating on the single-row path. Ascend c220 also fuses private head slices and casts into BF16 and FP16 cache paths. |
 | `form-interleaved-projection` **(ext)** | `dense_routing_formed → interleaved_projection_formed` | Fuse complementary head-interleaved views into their projection. |
 | `form-dense-linear` **(ext)** | `decomposed → dense_linear_formed` | Form dense linear operations from compatible projection primitives. |
 | `fuse-routed-expert-banks` **(ext)** | `dense_routing_formed → routed_expert_banks_fused` | Fuse complete routed projection groups where the target provides a legal lowering. |
 | `form-hc-pre` **(ext)** | `decomposed → hc_pre_formed` | Form hyper-connection prologue operations. Eligible Ascend c220 Q4_0 prologues use a separate projection and normalization by default. Set module metadata `hc_prologue_cofusion=True` to select the co-fused path on a target that supports it. |
-| `fuse-shared-expert-and-inject` **(ext)** | `routed_expert_banks_fused → shared_expert_and_inject_fused` | Fuse shared-expert SwiGLU and the gated residual stream update on SM90 with IQ4_XS and on Ascend c220 with readonly Q4_0. On c220 the stream update also computes the down projection. Also accepts `hc_pre_formed`. |
+| `fuse-shared-expert-and-inject` **(ext)** | `routed_expert_banks_fused → shared_expert_and_inject_fused` | Fuse shared-expert SwiGLU and the gated residual stream update on SM90 with IQ4_XS and on Ascend c220 with readonly Q4_0. On c220 the stream update also computes the down projection. SM120 also fuses batched shared-expert stream updates. Also accepts `hc_pre_formed`. |
 | `hoist-call-invariants` | `dense_routing_formed → call_invariants_hoisted` | Pack compatible sibling projections on Ascend Triton, then hoist call-invariant expressions. |
+
+On SM120, batched RMSNorm and RoPE can use the token-by-head prefill grid.
+The decode attention gate rewrite requires a single query row. Batched QSA
+gating uses the prefix-top-k prefill implementation and its cache contract.
+
+Batched gated residual injection keeps the shared gate projection as a
+materialized FP32 tensor. For symbolic SM120 NVFP4 prefill with a private
+grouped projection, the down projection publishes BF16 route parts and the
+residual kernel combines them with the original FP32 scores. Static verify
+uses its compact projection schedule.
 
 ### Vectorization and packing
 
@@ -95,6 +105,12 @@ requirements again when resuming an edited checkpoint.
 | `freeze-constants` | `constant_parameters_lifted → frozen_constants` | Freeze constant islands. |
 | `fuse-distributed-ops` | `frozen_constants → distributed_ops_fused` | Fuse distributed ops, including the paged-attention gated combine. |
 | `lower-tuple-boxing` | `distributed_ops_fused → tuple_boxing_lowered` | Lower tuple boxing. |
+
+The SM120 RMSNorm/Q8 and fused GDN/Q8 kernels accept short static batches.
+The production tuning geometries can select different tile sizes within the
+supported shapes. These fusions consume the BF16 input form of
+`math.q8_1_prepare`. The FP32 `math.q6_k_q8_1_prepare` writes a different
+packed layout and uses its own lowering.
 
 ### TIR
 

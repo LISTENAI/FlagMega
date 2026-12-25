@@ -39,7 +39,7 @@ class Fp32RouterLogits(OpDefinition):
         hidden = hidden_dim.fixed_value
         experts, weight_hidden = (dim.fixed_value for dim in weight.shape)
         if (rows.minimum is None or rows.minimum < 1 or rows.maximum is None
-                or (rows.value != 1 and (source.dtype != DType.FLOAT32 or weight.dtype != DType.BFLOAT16))
+                or (rows.value != 1 and weight.dtype != DType.BFLOAT16)
                 or hidden < 2 or hidden % 2 or experts < 1 or weight_hidden != hidden
                 or source != tensor_type(source.dtype, (rows, hidden))
                 or weight != tensor_type(weight.dtype, (experts, hidden))):

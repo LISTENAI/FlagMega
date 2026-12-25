@@ -139,10 +139,15 @@ readonly layouts, offsets, and constant recipe fingerprints against the anchor.
 `flagmega.runtime.load` returns a `MultiBucketCallGraphRuntime` for v3. Pass tensors in
 entry parameter order to `run(*inputs)`, which returns a tuple of outputs. Use
 `run_into(*inputs, *outputs)` to supply output buffers. Shapes select the matching bucket
-and set its runtime dimensions. For a singleton bucket in CUDA Graph mode, reuse the same
-input and output allocations with `run_into` to replay the captured launch. The children
+and set its runtime dimensions. CUDA Graph mode supports static buckets and bounded
+dynamic buckets with a single `tokens` dimension whose upper bound is at most 64.
+Replay uses the same token count and argument addresses as capture. The children
 share one device readonly image and one scratch allocation sized to the largest bucket's
 combined workspace pools.
+
+The SM120 DFlash2 profile uses the transactional `small_t` bucket for 1–16 tokens and
+eager `prefill` for 17–2048 tokens. A legacy eight-token verification point covered by
+another bucket remains available for explicit verification.
 
 ## Read-only data
 

@@ -324,7 +324,12 @@ def write_multi_bucket_artifact(
             "schema": DECLARATION_SCHEMA_V2, "enable": False,
             "buckets": [{"id": anchor.spec.id, "ranges": anchor_descriptor["ranges"]}],
         }
-    contract = external_shape_contract(source, anchor.module, anchor_descriptor["codegen"])
+    contract_module, contract_codegen = anchor.module, anchor_descriptor["codegen"]
+    if anchor.module.metadata.get("prefill_taps_only") is True:
+        decode, = (bucket for bucket in result.buckets if bucket.spec.ranges.get("tokens", (0, 0))[0] == 1)
+        decode_descriptor, = (item for item in descriptors if item["id"] == decode.spec.id)
+        contract_module, contract_codegen = decode.module, decode_descriptor["codegen"]
+    contract = external_shape_contract(source, contract_module, contract_codegen)
     for bucket, descriptor in zip(result.buckets, descriptors, strict=True):
         verify_external_shape_contract(contract, bucket.spec, bucket.module, descriptor["codegen"])
 

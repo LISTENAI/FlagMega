@@ -15,17 +15,17 @@ from flagmega.targets import H800_SXM_132SM, RTX_5060TI_36SM, RTX_5090_170SM, Nv
 
 def attention_graph(*, heads=12, kv_heads=2, dim=128, width=512, split_norm=True,
                     packed=True, extra_query_use=False, unrelated=False, gated=True,
-                    output_norm=False):
+                    output_norm=False, rows=1):
     config = PagedAttentionStateConfig(1, kv_heads, dim, cache_dtype=ir.DType.FLOAT16)
 
     class Graph(ir.Module):
         def forward(self):
-            q = self.input("query", ir.tensor_type("float32", (1, heads, dim)))
+            q = self.input("query", ir.tensor_type("float32", (rows, heads, dim)))
             weight = self.input("weight", ir.tensor_type("float32", (dim,)))
             bias = self.input("bias", ir.tensor_type("float32", (dim,)))
             cos = self.input("cos", ir.tensor_type("float32", (1, 1, dim // 2)))
             sin = self.input("sin", cos.type)
-            topk = self.input("topk", ir.tensor_type("int32", (1, width)))
+            topk = self.input("topk", ir.tensor_type("int32", (rows, width)))
             state = self.input("state", config.ref_type)
             gate = self.input("gate", q.type)
             layer = ir.F.builtin.scalar_const(ir.tensor_type("int32", ()), 0)
@@ -120,3 +120,14 @@ def test_split_kv_respects_sm120_shared_memory():
     bounded = dsa_gqa_split_kv_geometry(**geometry, shared_memory_bytes=101376)
     assert bounded.tokens_per_split <= 64
     assert bounded.num_splits * bounded.tokens_per_split >= geometry["topk_width"]
+
+
+@pytest.mark.parametrize("rows", [8, ir.DimVar("small_t", 1, 16), ir.DimVar("prefill", 2, 2048)])
+def test_batched_qsa_fuses_query_norm_rope_with_prefill_lowering(rows):
+    from flagmega.passes.graph.attention.form_dsa_attention import form_dsa_attention_blocks
+
+    module, _ = attention_graph(rows=rows)
+    fused = form_dsa_attention_blocks(module, batched_query=True)
+    assert fused.node_map["query_packed"].op == "nn.rms_norm_rope"
+    assert fused.node_map["attention"].op == "nn.dsa_paged_attention"
+    assert fused.node_map["gated"].op == "math.mul"

@@ -52,6 +52,7 @@ flagmega = [
     "optimize/assets/**/*",
     "runtime/device/hexagon_host/**/*",
     "runtime/native/**/*",
+    "runtime/backends/triton/cpu_nvfp4_experts.c",
 ]
 
 [tool.pytest.ini_options]

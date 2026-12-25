@@ -13,6 +13,70 @@ from flagmega.targets import H800_SXM_132SM, NvidiaSm90Target
 from tests.passes.test_execution_domain_generalization import TOPOLOGIES, _projection
 
 
+def test_bf16_injection_and_fused_norm_preserve_rounding_boundary():
+    f = ir.F
+
+    class Residual(ir.Module):
+        def forward(self):
+            streams = self.input("streams", ir.tensor_type("bfloat16", (2, 8)))
+            delta = self.input("delta", ir.tensor_type("float32", (2, 4)))
+            gate = self.input("gate", ir.tensor_type("float32", (2, 2)))
+            weight = self.input("weight", ir.tensor_type("bfloat16", (8,)))
+            injected = f.nn.hyper_inject(streams, delta, gate)
+            fused = f.nn.hc_pre_norm(streams, delta, weight, gate, hc_count=2, epsilon=1e-6)
+            updated, norm = f.tensors.get_items(fused, 0, 1)
+            reference = f.nn.hc_pre_norm(injected, None, weight, hc_count=2, epsilon=1e-6)
+            self.function("main", (streams, delta, gate, weight), (injected, updated, norm, reference))
+
+    module = Residual(dialect="high_level", stage="decomposed", entry="main").build()
+    generator = torch.Generator().manual_seed(841)
+    values = dict(
+        streams=torch.randn((2, 8), generator=generator).bfloat16(),
+        delta=torch.randn((2, 4), generator=generator),
+        gate=torch.randn((2, 2), generator=generator),
+        weight=torch.randn((8,), generator=generator).bfloat16(),
+    )
+    injected, updated, norm, reference = TorchEvaluator(DictWeightResolver({})).run(module, values)
+    expected = (values["streams"].float() + (
+        values["gate"][:, :, None] * values["delta"][:, None, :]
+    ).reshape(2, 8)).bfloat16()
+    torch.testing.assert_close(injected, expected, rtol=0, atol=0)
+    torch.testing.assert_close(updated, expected, rtol=0, atol=0)
+    torch.testing.assert_close(norm, reference, rtol=0, atol=0)
+
+
+def test_hc_inverse_rms_reconstructs_bf16_norm_without_residual():
+    f = ir.F
+
+    class Residual(ir.Module):
+        def forward(self):
+            streams = self.input("streams", ir.tensor_type("bfloat16", (2, 2, 4)))
+            affine = self.input("affine", ir.tensor_type("bfloat16", (8,)))
+            head = self.input("head", ir.tensor_type("float32", (2, 32)))
+            up = self.input("up", ir.tensor_type("uint8", (8, 32)))
+            scale = self.input("scale", ir.tensor_type("float16", (8, 1)))
+            norm_attrs = dict(hc_count=2, epsilon=1e-6, weight_bias=0.5, output_dtype="bfloat16")
+            norm = f.nn.hc_pre_norm(streams, None, affine, **norm_attrs)
+            inverse = f.nn.hc_pre_norm(streams, None, affine, emit_inv_rms=True, **norm_attrs)
+            dense = f.nn.hc8_up_collapse(norm, head, up, scale, hc_count=2, stream_scale=0.5)
+            rebuilt = f.nn.hc8_up_collapse(
+                streams, head, up, scale, inverse, affine, hc_count=2, stream_scale=0.5, weight_bias=0.5,
+            )
+            self.function("main", (streams, affine, head, up, scale), (inverse, dense, rebuilt))
+
+    module = Residual(dialect="high_level", stage="decomposed", entry="main").build()
+    rng = torch.Generator().manual_seed(146)
+    inverse, dense, rebuilt = TorchEvaluator(DictWeightResolver({})).run(module, {
+        "streams": torch.randn(2, 2, 4, generator=rng).bfloat16(),
+        "affine": torch.randn(8, generator=rng).bfloat16(),
+        "head": torch.randn(2, 32, generator=rng),
+        "up": torch.randint(0, 256, (8, 32), dtype=torch.uint8, generator=rng),
+        "scale": torch.full((8, 1), 0.01, dtype=torch.float16),
+    })
+    assert inverse.shape == (2, 2) and inverse.dtype == torch.float32
+    assert torch.equal(dense, rebuilt)
+
+
 def hc_graph(count, width, rank, encoding, residual, dtype, bias, *, raw_inject=False, shared_gate=None):
     f = ir.F
 

@@ -7,7 +7,14 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir.bufferization.memory_pool import NVFP4_GROUP_SIZE, STAGE_SLOT_BYTES, NVFP4ExpertLayout
 from flagmega.ir.core.memory_effect import MemoryEffect
 from flagmega.ir.core.model import DistributedType, DType, logical_type, tensor_type
-from flagmega.ir.ops.core import OpDefinition, attribute_parameter, input_parameter, op_definition
+from flagmega.ir.ops.core import (
+    OpDefinition,
+    attribute_parameter,
+    input_parameter,
+    op_definition,
+    variadic_input_parameter,
+)
+from flagmega.ir.types.dim_expr import is_bounded_rows
 from flagmega.ir.types.distributed_inference import all_broadcast, broadcast_ir_type
 from flagmega.ir.types.type_pattern import is_tensor
 
@@ -18,6 +25,7 @@ DOWN_ENCODINGS = ("IQ4_XS", "Q6_K")
 BLOCK_K = 256
 PACKET_K = 32
 PACKET_BYTES = 36
+ROUTED_ACC_SCALE = 2**18
 STAGE_ALIGNMENT = 128
 GATHER_TILE_BYTES = 4096
 
@@ -101,7 +109,7 @@ class _RoutedStage(OpDefinition):
                                and all_broadcast(value) for value in types)):
                 raise IRSchemaError(f"{cls.op_name} requires one complete buffer owner.")
         shapes = []
-        for parameter, (dtype, pattern, _) in zip(cls.input_parameters, cls.operands, strict=True):
+        for parameter, (dtype, pattern, _) in zip(cls.input_parameters[:len(cls.operands)], cls.operands, strict=True):
             value = logical_type(parameter.type_of(inputs))
             dimensions = getattr(value, "shape", ())
             dynamic = cls.dynamic_tokens and parameter.name in {"ids", "scores", "hidden"}
@@ -112,6 +120,8 @@ class _RoutedStage(OpDefinition):
             ):
                 raise IRSchemaError(f"{cls.op_name} requires a valid shape for {parameter.name}.")
             shape = tuple(d.fixed_value if d.is_fixed else d for d in dimensions)
+            if cls.dynamic_tokens and parameter.name == "hidden" and value.dtype == DType.BFLOAT16:
+                dtype = DType.BFLOAT16
             if value != tensor_type(dtype, shape) or any(
                 fixed is not None and dim != fixed for dim, fixed in zip(shape, pattern, strict=True)
             ):
@@ -302,11 +312,49 @@ class RoutedExpertsCombine(_RoutedStage):
     operands = (PARTS, (DType.FLOAT32, (1, None), 4))
     result_dtype = DType.FLOAT32
 
-    @staticmethod
-    def result_shape(parts, scores):
-        if parts[0] != scores[1]:
-            raise IRSchemaError("Routed combine requires one score per route.")
-        return 1, parts[1]
+    @classmethod
+    def infer_type(cls, inputs, attrs):
+        parts, scores = (logical_type(node.type) for node in inputs)
+        if parts.dtype not in (DType.FLOAT32, DType.BFLOAT16):
+            raise IRSchemaError("Routed combine requires FP32 or BF16 parts.")
+        shape = routed_parts_shape(parts, scores, parts_dtype=parts.dtype)
+        if isinstance(inputs[0].type, DistributedType) or isinstance(inputs[1].type, DistributedType):
+            lhs, rhs = (node.type for node in inputs)
+            if (not all(isinstance(value, DistributedType) and all_broadcast(value) for value in (lhs, rhs))
+                    or lhs.placement != rhs.placement or lhs.placement.size != 1):
+                raise IRSchemaError("Routed combine requires one complete buffer owner.")
+            return broadcast_ir_type(tensor_type(DType.FLOAT32, shape), lhs.placement)
+        return tensor_type(DType.FLOAT32, shape)
+
+
+def routed_parts_shape(parts, scores, *, parts_dtype=DType.FLOAT32):
+    if scores.rank != 2 or parts.rank not in (2, 3):
+        raise IRSchemaError("Routed combine requires rank-two scores and flat or rank-three parts.")
+    tokens, routes = scores.shape
+    width = parts.shape[-1]
+    if (not is_bounded_rows(tokens) or not routes.fixed_value or not width.fixed_value
+            or parts.shape not in ((tokens * routes, width), (tokens, routes, width))
+            or parts != tensor_type(parts_dtype, parts.shape)
+            or scores != tensor_type(DType.FLOAT32, (tokens, routes))):
+        raise IRSchemaError("Routed combine requires contiguous parts and one FP32 score per token and route.")
+    return tokens, width
+
+
+def ordered_combine(parts, scores=None, *, zero_start=False):
+    if scores is not None:
+        rows, routes = scores.shape
+        parts = parts.reshape(rows, routes, parts.shape[-1])
+    result = parts[:, 0, :]
+    if scores is not None:
+        result = result * scores[:, 0:1]
+    if zero_start:
+        result = 0.0 + result
+    for route in range(1, parts.shape[1]):
+        part = parts[:, route, :]
+        if scores is not None:
+            part = part * scores[:, route:route + 1]
+        result = result + part
+    return result
 
 
 @op_definition("nn.routed_experts_nvfp4_grouped", namespace="nn", functional_name="routed_experts_nvfp4_grouped")
@@ -318,27 +366,67 @@ class RoutedExpertsNVFP4Grouped(_RoutedStage):
     ids = _read()
     scores = _read()
     hidden = _read()
-    layer_id = attribute_parameter()
+    layer_index = variadic_input_parameter(is_tensor())
+    functional_optional_operand = "layer_index"
+    layer_id = attribute_parameter(default=None)
     intermediate_dim = attribute_parameter()
     preactivated = attribute_parameter(default=False)
+    return_parts = attribute_parameter(default=False)
+    preweighted_parts = attribute_parameter(default=False)
+    fixed_point = attribute_parameter(default=False)
     operands = (ARENA, ARENA, LAYERS, OFFSETS, (DType.INT32, (None, None), 4),
                 (DType.FLOAT32, (None, None), 4), (DType.FLOAT32, (None, None), 4))
     result_dtype = DType.FLOAT32
     dynamic_tokens = True
 
+    @classmethod
+    def infer_type(cls, inputs, attrs):
+        layer_inputs = inputs[len(cls.operands):]
+        layer_id = attrs.get("layer_id")
+        if layer_inputs:
+            if (len(layer_inputs) != 1 or layer_id is not None
+                    or logical_type(layer_inputs[0].type) != tensor_type(DType.INT32, ())):
+                raise IRSchemaError("Grouped NVFP4 requires one scalar int32 layer operand.")
+        elif layer_id is None:
+            raise IRSchemaError("Grouped NVFP4 requires a layer ID.")
+        result = super().infer_type(inputs, attrs)
+        if attrs.get("fixed_point"):
+            accumulation = tensor_type(DType.INT32, logical_type(result).shape)
+            return (broadcast_ir_type(accumulation, result.placement)
+                    if isinstance(result, DistributedType) else accumulation)
+        if not attrs.get("return_parts"):
+            return result
+        tokens, routes = logical_type(inputs[4].type).shape
+        width = logical_type(result).shape[1]
+        parts = (tensor_type(DType.FLOAT32, (tokens, routes, width)) if attrs.get("preweighted_parts")
+                 else tensor_type(DType.BFLOAT16, (tokens * routes, width)))
+        return broadcast_ir_type(parts, result.placement) if isinstance(result, DistributedType) else parts
+
+    @classmethod
+    def ir_attrs(cls, attrs):
+        flags = ("return_parts", "preweighted_parts", "fixed_point")
+        return {key: value for key, value in attrs.items() if key not in flags or value}
+
     @staticmethod
     def result_shape(_resident, _cold, layers, offsets, ids, scores, hidden, *, layer_id,
-                     intermediate_dim, preactivated=False):
-        if type(preactivated) is not bool:
-            raise IRSchemaError("NVFP4 preactivated must be boolean.")
-        _route_shapes(layers, offsets, ids, layer_id)
+                     intermediate_dim, preactivated=False, return_parts=False, preweighted_parts=False,
+                     fixed_point=False):
+        if (any(type(flag) is not bool for flag in (preactivated, return_parts, preweighted_parts, fixed_point))
+                or preweighted_parts and not return_parts or fixed_point and return_parts):
+            raise IRSchemaError("Grouped NVFP4 projection flags must be boolean.")
+        _route_shapes(layers, offsets, ids, 0 if layer_id is None else layer_id)
         _require_multiple(intermediate_dim, 128, "Grouped NVFP4 intermediate width")
         _require_multiple(hidden[1], 128, "Grouped NVFP4 hidden width")
         tokens = tensor_type(DType.INT32, (ids[0],)).shape[0]
-        if (ids != scores or ids[0] != hidden[0] or not 1 <= tokens.minimum <= tokens.maximum <= 8192
+        if (ids != scores or ids[0] != hidden[0] or not 1 <= tokens.minimum <= tokens.maximum <= 65536
                 or offsets[1] > 256 or ids[1] > 8
                 or hidden[1] & (hidden[1] - 1) or intermediate_dim & (intermediate_dim - 1)):
             raise IRSchemaError("Grouped NVFP4 requires matching token and route axes and power-of-two widths.")
+        if tokens.maximum * ids[1] * max(hidden[1], intermediate_dim) > 1 << 31:
+            raise IRSchemaError("Grouped NVFP4 route buffers exceed signed int32 element indexing.")
+        if fixed_point and (tokens.minimum < 17 or (ids[1], offsets[1], hidden[1], intermediate_dim)
+                            != (8, 256, 2048, 512)):
+            raise IRSchemaError("Fixed-point routed accumulation requires prefill with eight NVFP4 routes.")
         return hidden
 
 

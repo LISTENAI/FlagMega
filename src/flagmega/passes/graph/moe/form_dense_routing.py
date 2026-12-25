@@ -9,6 +9,7 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir import DType, IRModule, Node, TensorType, get_definition, verify_module
 from flagmega.ir.core.graph_walk import function_nodes
 from flagmega.ir.types.axis import normalize_axis
+from flagmega.ir.types.dim_expr import dim_upper_bound
 from flagmega.rules.rewriter import DataflowRewriter
 
 
@@ -112,7 +113,7 @@ def _renormalized(scores, users, nodes, protected, private_to):
 
 def _prefill_router_projection(logits, nodes):
     attrs = logits.attrs
-    if (logits.op != "math.matmul" or logits.type.rank != 2 or logits.type.shape[0].is_fixed
+    if (logits.op != "math.matmul" or logits.type.rank != 2 or dim_upper_bound(logits.type.shape[0]) == 1
             or attrs.get("transpose_a") or not attrs.get("transpose_b") or attrs.get("round_product")
             or attrs.get("pre_ops") or attrs.get("post_ops") or attrs.get("reduction_order", "relaxed") != "relaxed"):
         return logits

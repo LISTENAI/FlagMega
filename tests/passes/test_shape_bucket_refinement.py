@@ -13,6 +13,7 @@ from flagmega.ir.schemas.decode_geometry import entry_token_dimension
 from flagmega.ir.schemas.shape_bucket import (
     DECLARATION_SCHEMA_V2,
     REFINEMENT_SCHEMA,
+    SPECULATIVE_VERIFY_ROLE,
     ShapeBucketSpec,
     bucket_cost_bindings,
     bucket_index_for,
@@ -176,6 +177,29 @@ def test_dispatch_uses_first_match_and_rejects_out_of_range_or_missing_values(de
             bucket_index_for(specs, values={**dims, **change})
     with pytest.raises(IRSchemaError, match="Missing.*num_seqs"):
         bucket_index_for(specs, values={"tokens": 7, "logits_rows": 2})
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_transactional_bucket_dispatch(legacy):
+    verify = {"id": "transaction", "ranges": {"tokens": [8, 8] if legacy else [1, 16]},
+              "execution_mode": "cuda_graph", "role": SPECULATIVE_VERIFY_ROLE}
+    prefill = {"id": "prefill", "ranges": {"tokens": [2 if legacy else 17, 2048]}}
+    decode = {"id": "decode", "ranges": {"tokens": [1, 1]}}
+    specs = shape_bucket_specs({
+        "schema": DECLARATION_SCHEMA_V2, "enable": True,
+        "buckets": [verify, decode, prefill] if legacy else [verify, prefill],
+    })
+    expected = {1: 1, 8: 2, 16: 2, 17: 2, 2048: 2} if legacy else {1: 0, 8: 0, 16: 0, 17: 1, 2048: 1}
+    for tokens, index in expected.items():
+        assert bucket_index_for(specs, tokens) == index
+
+
+def test_dynamic_cuda_graph_bucket_requires_bounded_tokens():
+    declaration = {"schema": DECLARATION_SCHEMA_V2, "enable": True, "buckets": [
+        {"id": "oversized", "ranges": {"tokens": [1, 65]}, "execution_mode": "cuda_graph"},
+    ]}
+    with pytest.raises(IRSchemaError, match="CUDA Graph"):
+        parse_shape_bucket(declaration)
 
 
 def test_refinement_narrows_symbols_and_folds_only_static_extents(declaration):

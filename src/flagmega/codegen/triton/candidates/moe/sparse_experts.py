@@ -5,6 +5,13 @@
 from itertools import product
 
 from flagmega.abi.programs import g32_decode
+from flagmega.abi.programs.routed_experts import (
+    COMPACT_GATHER_CTAS,
+    COMPACT_PAIRED_GATE_MAXNREG,
+    COMPACT_PAIRED_GATE_SCHEDULE,
+    COMPACT_PIPELINED_DOWN_SCHEDULE,
+    GROUPED_FAMILY,
+)
 from flagmega.codegen.triton.candidates.core import TritonCandidateProposal
 from flagmega.codegen.triton.candidates.matmul.dense_matmul import _supports_reduction_order
 from flagmega.codegen.triton.layout.single_owner import corex_g32_diagnostic
@@ -21,6 +28,9 @@ from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, DType, VectorType, local_shard_descriptor, local_tensor_type, logical_type
 from flagmega.ir.ops.core import get_definition
 from flagmega.ir.ops.nn.moe.routed_experts import ROUTED_STAGES
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T, is_transactional_verify
+from flagmega.ir.types.dim_expr import is_bounded_rows
 from flagmega.ir.types.distributed_inference import tensor_of
 
 
@@ -44,7 +54,29 @@ class SparseExpertsCandidateProvider:
             matches = context.implementations(family, node=node, encoding=encoding)
             if len(matches) != 1:
                 raise CodegenError(f"{node.op} requires one SM120 native implementation for {encoding!r}.")
-            candidate = context.configure_implementation(matches[0])
+            params = {}
+            tokens = tensor_of(node.type).shape[0]
+            if (family == GROUPED_FAMILY and is_transactional_verify(context.module.metadata)
+                    and is_bounded_rows(tokens, max_rows=MAX_SMALL_T)):
+                if not tokens.is_fixed:
+                    params["compact_tokens"] = tokens.maximum
+                params.update(compact_gate_schedule=COMPACT_PAIRED_GATE_SCHEDULE,
+                              compact_down_schedule=COMPACT_PIPELINED_DOWN_SCHEDULE,
+                              compact_gather_ctas=COMPACT_GATHER_CTAS,
+                              compact_paired_gate_maxnreg=COMPACT_PAIRED_GATE_MAXNREG)
+                if context.module.metadata.get("sm120_decode_tuning"):
+                    params.update(compact_resident_ctas=(432, 144), compact_histogram_victims=True,
+                                  compact_match_residency=True, compact_resident_down_prefetch=True)
+                    # The mapped CPU expert ring uses the earlier promotion schedule.
+                    if context.module.metadata.get("nvfp4_dynamic_slots", 0) > 64:
+                        params.update(compact_overlap_cold=True, compact_gather_warps=8, compact_flat_gather=True)
+            if family == "routed_experts_combine":
+                tokens, width = tensor_of(node.type).shape
+                if not tokens.is_fixed:
+                    params["task_mapping"] = TaskLaunchRecipe(
+                        tokens * (-(-width.fixed_value // 128)), 1, "ordinary",
+                    ).to_data()
+            candidate = context.configure_implementation(matches[0], semantic_parameters=params)
             return TritonCandidateProposal((candidate,), candidate.id)
         family = {
             "ftt.dispatched_experts_gate_up": "sparse_experts_gate_up",

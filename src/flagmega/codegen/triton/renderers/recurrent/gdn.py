@@ -110,7 +110,17 @@ def _gdn_convolution_call(raw) -> dict[str, object]:
     attrs = raw.get("semantic_attrs", {})
     kernel = int(attrs["conv_kernel_size"])
     if raw["variant"] == "sm120_prefill":
+        trace = {}
+        if raw["parameters"].get("transactional_verify"):
+            binding = _buffer(raw, "inputs", "state", 2)
+            trace["verify_conv_trace"] = _pointer(binding)
+            trace["trace_tokens"] = binding["abi"]["local_capacity_shape"][-2]
+        if raw["parameters"].get("conv_inplace"):
+            trace["conv_inplace"] = True
+        if rows := raw["parameters"].get("conv_parallel_rows"):
+            trace.update(conv_parallel_rows=rows, channel_tiles=local_shape[1] // raw["parameters"]["tile_channels"])
         return {
+            **trace,
             "qkv": _pointer(qkv), "state": _pointer(state), "weight": _pointer(weight),
             "result": _pointer(result), "tokens": emit_active_extent(result_abi, 0),
             "source_strides": qkv["abi"]["scalar_storage_strides"],
@@ -213,16 +223,32 @@ def _gdn_prefill_call(raw):
         ("a_log", "a_log"), ("dt_bias", "dt_bias"), ("norm", "norm_weight"),
     )}
     inputs["state"] = _buffer(raw, "inputs", "state", 1)
+    if raw["parameters"].get("transactional_verify"):
+        inputs.update((name, _buffer(raw, "inputs", "state", part)) for part, name in
+                      enumerate(("verify_trace_k", "verify_trace_delta", "verify_trace_decay"), 3))
     variant = raw["variant"]
     if variant == "sm120_chunked_wy":
         inputs["core"] = _buffer(raw, "workspaces", "core_scratch")
         inputs["wy"] = _buffer(raw, "workspaces", "wy_scratch")
-    inputs["result"] = _buffer(raw, "outputs", "result_0")
+        if raw["parameters"].get("wy_shared_qk"):
+            inputs["wy_qk"] = _buffer(raw, "workspaces", "wy_qk")
+    q8_index = raw["parameters"].get("verify_q8_output")
+    output = _buffer(raw, "outputs", "result_0")
+    q8 = {}
+    if q8_index is not None:
+        from flagmega.codegen.triton.renderers.common import verify_q8_planes
+
+        q8 = verify_q8_planes(_buffer(raw, "outputs", f"result_{q8_index}"), 4096)
+    if q8_index != 0:
+        inputs["result"] = output
     attrs = raw["semantic_attrs"]
     return {
+        "result": "None", "result_strides": (4096, 1), **q8,
         **{name: _pointer(binding) for name, binding in inputs.items()},
         **{f"{name}_strides": binding["abi"]["scalar_storage_strides"] for name, binding in inputs.items()},
-        "tokens": emit_active_extent(inputs["result"]["abi"], 0),
+        "tokens": emit_active_extent(output["abi"], 0),
+        **({"trace_tokens": inputs["verify_trace_decay"]["abi"]["local_capacity_shape"][-2]}
+           if "verify_trace_decay" in inputs else {}),
         "value_tile": raw["parameters"]["tile_state"][1],
         "epsilon": repr(float(attrs["epsilon"])),
         "qk_epsilon": repr(float(attrs["qk_norm_epsilon"])),

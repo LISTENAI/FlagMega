@@ -166,6 +166,7 @@ class FttDistributionPolicy:
                     "nn.hc_pre_down_gate",
                     "nn.hc_pre_collapse",
                     "nn.hc8_up_collapse",
+                    "nn.hc8_pre_mix",
                     "nn.hc_norm_down_gate",
                     "nn.hc_up_collapse",
                     "nn.hc_up_collapse_rows",
@@ -227,6 +228,7 @@ class FttDistributionPolicy:
         registry.add(BroadcastCandidateProvider(image_primitives.OP_NAMES | nvfp4_op_names))
         registry.add(BroadcastCandidateProvider(frozenset({"tensors.swap_nibbles", "tensors.unswizzle_block_scale"})))
         registry.add(BroadcastCandidateProvider(frozenset(ROUTED_STAGES)))
+        registry.add(BroadcastCandidateProvider(frozenset({"nn.ple_gated_short_conv"})))
         registry.add(BroadcastCandidateProvider(frozenset({
             "nn.fp32_router_logits",
             # The mHC stages contract the hidden axis inside the Sinkhorn

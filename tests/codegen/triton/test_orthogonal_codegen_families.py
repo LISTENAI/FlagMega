@@ -170,6 +170,7 @@ def test_routed_expert_program_uses_connected_shapes():
         return {"formal": name, "buffers": [{"runtime_argument": node.id, "abi": {
             "local_capacity_shape": shape, "logical_shape": shape,
             "active_shape_expressions": tuple(map(str, shape)), "scalar_dtype": dtype.value,
+            "storage_coordinate_expressions": tuple(f"local_coord_{i}" for i in range(len(shape))),
             "scalar_itemsize": dtype.itemsize, "scalar_lane_count": 1, "alignment_bytes": 128,
             "scalar_storage_strides": tuple(prod(shape[i + 1:]) for i in range(len(shape))),
         }}]}

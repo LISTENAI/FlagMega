@@ -78,5 +78,7 @@ def broadcast_to_call(raw):
         "active":
         domain["active"],
         "tile":
-        int(raw["parameters"]["elements_per_program"]),
+        raw["parameters"].get("task_mapping", {}).get(
+            "tile_size", int(raw["parameters"]["elements_per_program"]),
+        ),
     }

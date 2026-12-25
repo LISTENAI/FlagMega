@@ -1,12 +1,29 @@
 # flagmega-kernel: block_fp8/prefill_mma platform=nvidia architecture=sm120
+{% if render_calls | selectattr("q6_verify_m8", "defined") | list %}
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.verify_dense_m8 import (
+    q6_k_dp4a_m8, q6_k_q8_1_prepare_m8,
+)
+{% endif %}
 {% include "microkernels/quantized/platforms/nvidia/sm120/q6_k_mma.py" %}
 {% for call in render_calls if call.family == "block_fp8" and call.variant == "prefill_mma" %}
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):
-{% if call.q6_k_unpack | default(false) %}
+{% if call.verify_prepare | default(false) %}
+    scales = ({{ call.q8_scales }}).to(tl.pointer_type(tl.float16))
+    q6_k_q8_1_prepare_m8({{ call.value }}, {{ call.q8_words }}, scales, {{ call.k }}, tokens={{ call.verify_tokens }}, GROUPS={{ call.verify_groups }})
+{% elif call.q6_verify_m8 | default(false) %}
+    q6_k_dp4a_m8({{ call.q8_words }}, {{ call.q8_scales }}, {{ call.weight }},
+                 {{ call.result }}, {{ call.k }}, {{ call.n }}, {{ call.paired_swiglu }}, {{ call.q6_tile_n }},
+                 ({% for pointer, _, _ in call.verify_splits %}{{ pointer }}, {% endfor %}),
+                 ({% for _, start, end in call.verify_splits %}({{ start }}, {{ end }}), {% endfor %}){% if call.out_q8_words is defined %},
+                 Q8_WORDS={{ call.out_q8_words }}, Q8_SCALES={{ call.out_q8_scales }}, WARPS={{ call.q6_warps }}{% if call.q6_token_quads %},
+                 TOKEN_QUADS=True{% endif %}{% endif %},
+                 tokens={{ call.verify_tokens }}, GROUPS={{ call.verify_groups }}{% if call.q6_unroll | default(none) is not none %},
+                 UNROLL={{ call.q6_unroll }}{% endif %}{% if call.q6_preload %}, PRELOAD=True{% endif %}{% if handles_pdl | default(false) %}, PDL=True{% endif %})
+{% elif call.q6_k_unpack | default(false) %}
     q6_k_unpack({{ call.value }}, {{ call.weight }}, {{ call.dense_value }}, {{ call.dense_weight }},
                 {{ call.active_rows }}, {{ call.n }}, {{ call.k }}, {{ call.paired_swiglu }}, {{ call.unpack_rows }}, {{ call.cast_block }}{% if call.q6_k_affine | default(false) %},
-                AFFINE=True, MAX_TOKENS={{ call.q6_k_max_rows }}{% endif %})
+                AFFINE=True, MAX_TOKENS={{ call.q6_k_max_rows }}, DIRECT_BF16={{ call.q6_k_direct_bf16 }}{% endif %})
 {% else %}
     q6_k_mma(
         {{ call.dense_value }}, {{ call.dense_weight }}, {{ call.result }}, {{ call.active_rows }}, tl.program_id(0),
@@ -14,6 +31,13 @@ def {{ call.symbol }}({{ call.signature }}):
         {{ call.prefill_tile | join(", ") }},
         {{ call.prefill_stages }}, {{ call.parameters.group_m }},{% if call.q6_k_affine | default(false) %}
         AFFINE=True, MAX_TOKENS={{ call.q6_k_max_rows }},{% endif %}
+{% if call.q6_k_direct_bf16 | default(false) %}
+        BF16_SOURCE={{ call.value }},
+{% endif %}
+{% if call.splits %}
+        SPLIT_OUTPUTS=({% for pointer, _, _ in call.splits %}{{ pointer }}, {% endfor %}),
+        SPLIT_RANGES=({% for _, start, end in call.splits %}({{ start }}, {{ end }}), {% endfor %}),
+{% endif %}
     )
 {% endif %}
 {% endfor %}

@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import importlib
 import json
+import os
 import re
 import runpy
 import subprocess
@@ -22,10 +23,13 @@ REPO = Path(__file__).resolve().parents[2]
 EXAMPLE = REPO / "examples" / "04-qwen4-35b-a3b" / "nvidia-rtx5060ti-nvfp4"
 ARTIFACTS = EXAMPLE / "artifacts"
 FIGURES = EXAMPLE / "figures"
-MEASURED_ARTIFACT_SHA256 = "d2092943672d3be4eee113b32a1e8061788a60b9f6e1782c52abcbf97413ea5a"
-MEASURED_KERNELS_SHA256 = "0c3f66020da4bc3cfb2ed4511980a985bafd4af5c52a4b8a7f1190af817b0dc6"
+MEASURED_ARTIFACT_SHA256 = "68f44e75ede8a375bcaf12122de3460b9200d33cce1090a4b349c49c3277fcdc"
+MEASURED_KERNELS_SHA256 = "783e3456f8962c4819e2615524446e7b645cf71c7b01e2b5a82ac2ac3c59bca6"
 COMMITTED_FIGURES = (
-    "comparison",
+    "comparison-prefill",
+    "comparison-decode",
+    "comparison-longctx-prefill",
+    "comparison-longctx-decode",
     "history",
     "operator-latency",
     "graph-trace",
@@ -51,10 +55,10 @@ def published_bundle() -> Path:
 
 def test_example_files_contain_no_machine_specific_paths() -> None:
     forbidden = re.compile(r"/mnt/home-nas|/home/sunnycase")
-    scripts = [
-        path for path in EXAMPLE.rglob("*.py")
-        if ".local" not in path.parts and "artifacts" not in path.parts
-    ]
+    scripts = []
+    for directory, subdirs, filenames in os.walk(EXAMPLE):
+        subdirs[:] = [name for name in subdirs if name not in {".local", "artifacts"}]
+        scripts.extend(Path(directory) / name for name in filenames if name.endswith(".py"))
     assert scripts
     for script in scripts:
         text = script.read_text(encoding="utf-8")
@@ -84,7 +88,7 @@ def test_model_catalog_and_published_manifest_are_consistent() -> None:
 
     for rel in (
         "ir/bufferized_tir/final.script",
-        "ir/buckets/decode/bufferized_tir/final.script",
+        "ir/buckets/small_t/bufferized_tir/final.script",
         "ir/buckets/prefill_short/bufferized_tir/final.script",
         "ir/buckets/prefill/bufferized_tir/final.script",
     ):
@@ -125,9 +129,13 @@ def test_committed_figures_exist_and_rerender_when_sources_present(
 ) -> None:
     svg = FIGURES / f"{name}.svg"
     assert svg.is_file()
-    if name == "comparison":
+    if name == "comparison-prefill":
         svg_text = svg.read_text(encoding="utf-8")
         for token in ("FlagMega", "Basalt", "P=32", "P=128", "P=1024", "P=2048"):
+            assert token in svg_text, f"Missing {token!r} in {svg}"
+    if name == "comparison-decode":
+        svg_text = svg.read_text(encoding="utf-8")
+        for token in ("FlagMega", "Basalt", "conv", "prose", "struct"):
             assert token in svg_text, f"Missing {token!r} in {svg}"
     source = FIGURES / "sources" / f"{name}.json"
     if not source.is_file():
@@ -199,3 +207,25 @@ def test_compile_defaults_to_generalized_hybrid_q6k_q8_profile(
     assert compile_env["FLAGMEGA_QWEN4_WEIGHT_BUDGET_MIB"] == budget
     assert compile_env.get("FLAGMEGA_QWEN4_ENABLE_PREFILL") == ("1" if prefill else None)
     assert "FLAGMEGA_HOST_Q8_CACHE_DIR" in compile_env
+
+
+def test_dflash2_compile_preserves_requested_prefill_capacity(monkeypatch, tmp_path):
+    script = EXAMPLE / "compile.py"
+    output = tmp_path / "artifact"
+    output.mkdir()
+    manifest = {"schema": "flagmega.artifact/v2", "final_ir": "ir/final.py"}
+    (output / "artifact.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    environments = []
+
+    def fake_run(command, **kwargs):
+        environments.append(kwargs["env"])
+        return subprocess.CompletedProcess(command, returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("FLAGMEGA_QWEN4_PREFILL_MAX_TOKENS", "8192")
+    monkeypatch.setattr(sys, "argv", [
+        str(script), "--checkpoint", str(tmp_path), "--output", str(output), "--enable-dflash2-verify",
+    ])
+    assert runpy.run_path(str(script))["main"]() == 0
+    assert environments[0]["FLAGMEGA_QWEN4_PREFILL_MAX_TOKENS"] == "8192"

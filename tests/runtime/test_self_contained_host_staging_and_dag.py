@@ -471,9 +471,14 @@ def test_q8_host_embedding_lazy_batch_matches_tokenwise(tmp_path, dtype, padding
         for index, token in enumerate(tokens.tolist()):
             embedding.gather_into(token, (), memoryview(expected[index].view(torch.uint8).numpy()).cast("B"))
         assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
+        embedding._cache.clear()
+        single = torch.empty_like(output[:1])
+        for i in (0, 1, 3):
+            embedding.gather_batch_into(tokens[i:i + 1], (), single)
+            assert torch.equal(single.view(torch.uint8), expected[i:i + 1].view(torch.uint8))
+        assert tuple(embedding._cache) == ((0, 1) if padding_idx is None else (1,))
     finally:
         embedding.close()
-
 
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 def test_iq4_nl_host_lookup_batched_decode_matches_reference(tmp_path, dtype, monkeypatch):
@@ -575,3 +580,122 @@ def test_external_q8_host_embedding_batch_and_cache_match_tokenwise(tmp_path, pa
         assert torch.equal(batch_out.view(torch.uint8), expected.view(torch.uint8))
     finally:
         embedding.close()
+
+
+def test_native_verify_row_gather_matches_python(tmp_path):
+    import shutil
+
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    from flagmega.runtime.backends.triton.cpu_nvfp4_experts import load_host_row_kernels
+    from flagmega.runtime.memory.host_staging import (
+        ArtifactHostLookupTable,
+        ArtifactHostTokenEmbedding,
+        _NativeVerifyRowGather,
+    )
+
+    if shutil.which("gcc") is None:
+        pytest.skip("requires a C compiler")
+
+    rng = np.random.default_rng(12)
+    packed = rng.integers(0, 256, (64, 34), dtype=np.uint8)
+    packed[:5, :2] = np.array([0, 0x8000, 0x7e00, 0x0001, 0x7c00], dtype="<u2").view(np.uint8).reshape(5, 2)
+    path = tmp_path / "q8_rows.bin"
+    path.write_bytes(packed.tobytes())
+    stride = packed.shape[1]
+    descriptor = {"encoding": "q8_0", "host_dtype": "bfloat16", "row_bytes": stride}
+    ple = ArtifactHostLookupTable(
+        [path], {
+            **descriptor, "host_shape": [1, 128],
+            "multipliers": [(1 << 62) + 13, -(1 << 61) + 9, (1 << 60) - 3],
+            "sizes": [13, 15, 9, 16], "offsets": [0, 13, 28, 37],
+            "shards": [{
+                "source": 0, "offset": start * stride, "nbytes": (end - start) * stride, "row_end": end,
+            } for start, end in [(0, 31), (31, 64)]],
+        }, eos=1, heads_per_ngram=2,
+    )
+    embed = ArtifactHostTokenEmbedding(
+        path, {**descriptor, "host_shape": [1, 32], "offset": 0, "nbytes": packed.nbytes, "padding_idx": 5},
+        len(packed), pin_memory=False,
+    )
+    try:
+        native = load_host_row_kernels()
+        assert native is not None
+        gather = _NativeVerifyRowGather.bind(native.gather_verify_packed_rows, ple, embed)
+        assert gather is not None
+        tokens = torch.tensor([17, 1, 4, 5, 53, 8], dtype=torch.int64)
+        ple_start = tokens.numel() * 4
+        embed_start = ple_start + tokens.numel() * ple.packed_token_bytes
+        end = embed_start + tokens.numel() * embed.packed_token_bytes
+        out = torch.zeros(end, dtype=torch.uint8)
+        layout = (((0,), (ple_start,), (embed_start,)), end)
+        for context in ([61, 17], [1, 7]):
+            assert gather.copy(tokens, context, out, layout)
+            assert torch.equal(out[:ple_start].view(torch.int32), tokens.to(torch.int32))
+            for table, start, stop in ((ple, ple_start, embed_start), (embed, embed_start, end)):
+                expected = torch.empty((tokens.numel(), table.packed_token_bytes), dtype=torch.uint8)
+                table.gather_packed_batch_into(tokens, context, expected)
+                assert torch.equal(out[start:stop], expected.flatten())
+
+        embed.bind_native_dequant(native.dequant_q8_0_row_to_bf16)
+        for token in range(len(packed)):
+            expected, actual = bytearray(64), bytearray(64)
+            embed.gather_into(token, (), memoryview(expected))
+            embed.gather_anchor_into(token, memoryview(actual))
+            assert actual == expected, token
+    finally:
+        ple.close()
+        embed.close()
+
+
+def test_native_row_staging_warns_and_falls_back_if_source_is_missing(tmp_path):
+    from flagmega.runtime.backends.triton.cpu_nvfp4_experts import load_host_row_kernels
+
+    with pytest.warns(RuntimeWarning, match="Using Python host row staging"):
+        assert load_host_row_kernels(tmp_path / "unavailable.c") is None
+
+
+@pytest.mark.gpu
+def test_native_dflash_submission_orders_copy_graph_and_events():
+    import torch
+
+    from flagmega.runtime.backends.triton.cpu_nvfp4_experts import load_dflash_cuda_submit
+    from flagmega.runtime.hal.nvidia.async_submit import cuda_async_submit
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    native = load_dflash_cuda_submit()
+    assert native is not None
+
+    stream = torch.cuda.Stream()
+    host = torch.arange(16, dtype=torch.int32).pin_memory()
+    staged = torch.empty_like(host, device="cuda")
+    out = torch.empty_like(staged)
+    committed = torch.empty_like(staged)
+    ready, done, latest = (torch.cuda.Event() for _ in range(3))
+    with torch.cuda.stream(stream):
+        ready.record(stream)
+        done.record(stream)
+        latest.record(stream)
+        unpack = torch.cuda.CUDAGraph(keep_graph=True)
+        commit = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(unpack, stream=stream):
+            out.copy_(staged)
+        with torch.cuda.graph(commit, stream=stream):
+            committed.copy_(out)
+
+    driver = cuda_async_submit()
+    unpack, commit = driver.instantiate(unpack), driver.instantiate(commit)
+    commit_stream = torch.cuda.Stream()
+    driver.check(native.dflash_copy_submit(
+        staged.data_ptr(), host.data_ptr(), host.nbytes, stream.cuda_stream, None, ready.cuda_event, unpack.handle,
+    ))
+    unpacked = torch.cuda.Event()
+    unpacked.record(stream)
+    driver.check(native.dflash_commit_submit(
+        commit_stream.cuda_stream, unpacked.cuda_event, latest.cuda_event, commit.handle,
+        done.cuda_event, latest.cuda_event,
+    ))
+    done.synchronize()
+    assert torch.equal(committed.cpu(), host)

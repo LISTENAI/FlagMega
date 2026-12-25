@@ -17,18 +17,18 @@ from flagmega.passes.graph.residual.form_hyper_inject import form_hyper_inject
 from tests.codegen.triton.kernels.gdn_recurrent.recurrent_helpers import recurrent_case
 
 
-def _example():
+def _example(rows=1):
     class Graph(fm.Module):
         def forward(self):
             def tensor(name, shape, dtype="float32"):
                 return self.input(name, fm.tensor_type(dtype, shape), id=name)
 
-            activation = tensor("activation", (1, 256))
+            activation = tensor("activation", (rows, 256))
             weight = tensor("weight", (8, 136), "uint8")
             scale = tensor("scale", (8, 1))
-            gate = tensor("gate", (1, 4))
-            value = tensor("value", (1, 8))
-            streams = tensor("streams", (1, 32))
+            gate = tensor("gate", (rows, 4))
+            value = tensor("value", (rows, 8))
+            streams = tensor("streams", (rows, 32))
             projection = fm.F.math.block_scaled_matmul(
                 activation, weight, scale, name="projection", weight_encoding="IQ4_XS", weight_block_n=1,
                 weight_block_k=256, activation_quantization="ggml_q8_1_fp32",
@@ -38,12 +38,12 @@ def _example():
                 products = []
                 for i in range(4):
                     coefficient = fm.F.tensors.slice(gate, starts=(i,), ends=(i + 1,), axes=(-1,))
-                    products.append(fm.F.math.mul(fm.F.tensors.broadcast_to(coefficient, shape=(1, 8)), v))
+                    products.append(fm.F.math.mul(fm.F.tensors.broadcast_to(coefficient, shape=(rows, 8)), v))
                 return fm.F.tensors.concat(*products, axis=-1)
 
             projected = fm.F.math.add(streams, quadrants(projection))
             injected = fm.F.math.add(quadrants(value), streams)
-            repeated = fm.F.tensors.reshape(fm.F.tensors.concat(*(value,) * 4, axis=-1), (1, 4, 8))
+            repeated = fm.F.tensors.reshape(fm.F.tensors.concat(*(value,) * 4, axis=-1), (rows, 4, 8))
             self.function("main", (activation, weight, scale, gate, value, streams), (projected, injected, repeated))
 
     return Graph(dialect="high_level", stage="imported", entry="main",
@@ -191,3 +191,11 @@ def test_hyper_inject_and_repeated_concat_follow_gate_shape(tokens, gates, width
     evaluator = TorchEvaluator(DictWeightResolver({}))
     for actual, expected in zip(evaluator.run(formed, inputs), evaluator.run(source, inputs), strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [8, fm.DimVar("small_t", 1, 16), fm.DimVar("prefill", 2, 2048)])
+def test_forms_hyper_inject_for_batched_rows(rows):
+    formed = form_hyper_inject(replace(_example(rows), stage="decomposed"))
+    assert formed.node_map["projection"].op == "math.block_scaled_matmul"
+    assert sum(node.op == "nn.hyper_inject" for node in formed.nodes) == 2
+    assert all(node.op != "tensors.concat" for node in formed.nodes)

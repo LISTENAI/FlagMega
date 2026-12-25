@@ -29,6 +29,8 @@ BINDING_SCHEMA: Final[str] = "flagmega.shape-bucket-binding/v1"
 REFINEMENT_SCHEMA: Final[str] = "flagmega.shape-bucket-refinement/v2"
 DECLARATION_KEY = "shape_bucket"
 BINDING_KEY = "shape_bucket_binding"
+SPECULATIVE_VERIFY_ROLE = "speculative_verify"
+MAX_CUDA_GRAPH_TOKENS = 64
 _COST_POINT_POLICIES = ("geomean", "upper", "midpoint")
 
 
@@ -51,6 +53,7 @@ class ShapeBucketSpec:
     ranges: Mapping[str, tuple[int, int]]
     fix_var_map: Mapping[str, int]
     execution_mode: str | None = None
+    role: str | None = None
 
     @property
     def is_static_point(self) -> bool:
@@ -190,11 +193,12 @@ def _parse_interval_bucket(
                 raise IRSchemaError(
                     f"Shape-bucket {bucket_id!r} range for {name!r} is outside its declared bounds.")
     result: dict[str, object] = {"id": bucket_id, "ranges": ranges}
-    mode = data.get("execution_mode")
-    if mode is not None:
-        if not isinstance(mode, str) or not mode:
-            raise IRSchemaError("Shape-bucket execution_mode must be a non-empty string.")
-        result["execution_mode"] = mode
+    for field in ("execution_mode", "role"):
+        value = data.get(field)
+        if value is not None:
+            if not isinstance(value, str) or not value:
+                raise IRSchemaError(f"Shape-bucket {field} must be a non-empty string.")
+            result[field] = value
     return result
 
 
@@ -204,6 +208,13 @@ def _parse_interval_declaration(data: Mapping[str, object], enable: bool) -> dic
     if not isinstance(buckets, Sequence) or isinstance(buckets, (str, bytes)) or not buckets:
         raise IRSchemaError("Shape-bucket buckets must be a non-empty sequence.")
     parsed_buckets = tuple(_parse_interval_bucket(bucket, variables) for bucket in buckets)
+    fixes = _parse_fixes(data.get("fix_var_map", {}))
+    for bucket in parsed_buckets:
+        dynamic = {name: high for name, (low, high) in bucket["ranges"].items()
+                   if low != high and name not in fixes}
+        if bucket.get("execution_mode") == "cuda_graph" and dynamic and (
+                dynamic.keys() != {"tokens"} or dynamic["tokens"] > MAX_CUDA_GRAPH_TOKENS):
+            raise IRSchemaError("Dynamic CUDA Graph buckets require a single tokens axis bounded by 64.")
     ids = tuple(bucket["id"] for bucket in parsed_buckets)
     if len(set(ids)) != len(ids):
         raise IRSchemaError("Shape-bucket ids must be unique.")
@@ -212,7 +223,7 @@ def _parse_interval_declaration(data: Mapping[str, object], enable: bool) -> dic
     result = {
         "schema": DECLARATION_SCHEMA_V2,
         "enable": enable,
-        "fix_var_map": _parse_fixes(data.get("fix_var_map", {})),
+        "fix_var_map": fixes,
         "cost_point_policy": policy,
         "buckets": parsed_buckets,
     }
@@ -275,7 +286,8 @@ def shape_bucket_specs(declaration: Mapping[str, object]) -> tuple[ShapeBucketSp
     fixes = parsed["fix_var_map"]
     if parsed["schema"] == DECLARATION_SCHEMA_V2:
         return tuple(
-            ShapeBucketSpec(index, bucket["id"], bucket["ranges"], fixes, bucket.get("execution_mode"))
+            ShapeBucketSpec(index, bucket["id"], bucket["ranges"], fixes,
+                            bucket.get("execution_mode"), bucket.get("role"))
             for index, bucket in enumerate(parsed["buckets"])
         )
     count = int(parsed["segments_count"])
@@ -364,6 +376,15 @@ def bucket_index_for(
 def _interval_index_for(
     specs: Sequence[ShapeBucketSpec], value: int | None, values: Mapping[str, int] | None,
 ) -> int:
+    primary = tuple(spec for spec in specs if spec.role != SPECULATIVE_VERIFY_ROLE)
+    specs = tuple(
+        spec for spec in specs
+        if spec.role != SPECULATIVE_VERIFY_ROLE or not spec.is_static_point or not any(
+            other.ranges.keys() == spec.ranges.keys()
+            and all(low <= spec.ranges[name][0] <= high for name, (low, high) in other.ranges.items())
+            for other in primary
+        )
+    )
     if values is None:
         names = {name for spec in specs for name in spec.ranges}
         if len(names) != 1:
@@ -455,6 +476,7 @@ __all__ = [
     "DECLARATION_SCHEMA",
     "DECLARATION_SCHEMA_V2",
     "REFINEMENT_SCHEMA",
+    "SPECULATIVE_VERIFY_ROLE",
     "ShapeBucketSegment",
     "ShapeBucketSpec",
     "bucket_cost_bindings",

@@ -8,6 +8,8 @@ from pathlib import PurePath
 
 from flagmega.abi.package.package_plan import plain_package_value
 from flagmega.errors import ArtifactError, CodegenError
+from flagmega.ir.schemas.shape_bucket import BINDING_KEY, SPECULATIVE_VERIFY_ROLE
+from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T
 
 PROGRAM_SOURCE_LAYOUT = "flagmega.triton-program-sources/v2"
 
@@ -48,6 +50,29 @@ KERNEL_PROGRAM_FUNCTION_SCHEMA = "flagmega.kernel-programs/v4-functions"
 
 
 KERNEL_PROGRAM_STRUCTURED_SCHEMA = 'flagmega.kernel-programs/v6-structured'
+
+
+def is_bounded_pdl_bucket(metadata):
+    binding = metadata.get(BINDING_KEY, {})
+    token_range = binding.get("ranges", {}).get("tokens")
+    return (binding.get("role") == SPECULATIVE_VERIFY_ROLE
+            and token_range is not None and token_range[1] <= MAX_SMALL_T)
+
+
+def pdl_ordered_entries(launches):
+    """All invocations of a PDL entry must use ordinary same-stream program edges."""
+    # A shared-expert fork records its event before this launch. The forked
+    # branch reads inputs already published by the preceding program.
+    entries = {launch["entry_symbol"] for launch in launches}
+    entries.difference_update(
+        launch["entry_symbol"] for launch in launches
+        if (launch.get("program_kind") != "ordinary"
+            or launch.get("invocation_kind") != "program"
+            or launch.get("requires_grid_wide_sync") or launch.get("stream_index", 0)
+            or any(value for key, value in launch.items()
+                   if key != "fork_shared" and key.startswith(("fork_", "join_"))))
+    )
+    return entries
 
 
 def program_source_records(codegen):

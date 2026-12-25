@@ -6,12 +6,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from flagmega.artifacts import serve_package
 from flagmega.artifacts.serve_package import SERVE_ARTIFACT_SCHEMA, verify_serve_artifact
 from flagmega.errors import ArtifactError
+from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout, nvfp4_bank
+from flagmega.runtime.backends.triton import cpu_nvfp4_experts
 from flagmega.runtime.backends.triton.precompiled_cubins import (
     CUBIN_BLOB_NAME,
     CUBIN_MANIFEST_NAME,
@@ -145,6 +150,123 @@ def test_verify_serve_artifact_accepts_valid_and_rejects_tampered(tmp_path):
     rdata.write_bytes(bytes(raw))
     with pytest.raises(ArtifactError, match="SHA-256 digest mismatch"):
         verify_serve_artifact(art, verify_payloads=True)
+
+
+@pytest.fixture
+def exported_nvfp4_host_source(tmp_path, monkeypatch):
+    source = _create_minimal_serve_artifact(tmp_path / "source")
+    manifest = json.loads((source / "artifact.json").read_text())
+    bank = nvfp4_bank(NVFP4ExpertLayout(1, 256, 8, 2048, 512, 24))
+    metadata = {"expert_bank": bank.to_data()}
+    anchor = SimpleNamespace(metadata=metadata)
+    ir = {**manifest["serve_ir"], "metadata": metadata}
+    monkeypatch.setattr(serve_package, "_extract_serve_ir_and_plan",
+                        lambda module, **kwargs: (ir, manifest["serve_plan"]))
+    cold_path = "assets/expert-bank/cold.bin"
+    (source / cold_path).parent.mkdir()
+    (source / cold_path).write_bytes(b"cold fixture")
+    output = tmp_path / "export"
+    serve_package.write_serve_artifact(
+        source, output,
+        source_manifest={
+            "target": manifest["target"], "semantic_hash": manifest["semantic_hash"], "codegen": manifest["codegen"],
+            "expert_bank": {"cold_bytes": bank.cold_bytes, "roots": {"cold_mapped_base": {"path": cold_path}}},
+        },
+        anchor_module=anchor, multi_bucket_package=None, bucket_runtime_facts={},
+        artifact_semantic_hash=manifest["artifact_semantic_hash"],
+    )
+    return output
+
+
+def test_serve_export_verifies_nvfp4_host_source(exported_nvfp4_host_source):
+    output = exported_nvfp4_host_source
+    manifest, _, _ = verify_serve_artifact(output)
+    source = "assets/host_kernels/cpu_nvfp4_experts.c"
+    assert manifest["host_kernels"] == {"nvfp4_experts": source}
+    assert manifest["files"][source] == {
+        "nbytes": (output / source).stat().st_size,
+        "sha256": hashlib.sha256((output / source).read_bytes()).hexdigest(),
+    }
+    original = (output / source).read_bytes()
+    (output / source).write_bytes(b" " + original[1:])
+    with pytest.raises(ArtifactError, match="SHA-256 digest mismatch.*cpu_nvfp4_experts.c"):
+        verify_serve_artifact(output, verify_payloads=False, trust_verified=True)
+
+
+def test_native_nvfp4_loader_compiles_artifact_source(exported_nvfp4_host_source, monkeypatch):
+    if shutil.which("gcc") is None:
+        pytest.skip("GCC is required to compile the embedded source.")
+    output = exported_nvfp4_host_source
+    manifest, _, _ = verify_serve_artifact(output)
+    path = output / manifest["host_kernels"]["nvfp4_experts"]
+    calls = []
+    run = cpu_nvfp4_experts.subprocess.run
+
+    def compile_source(command, **options):
+        calls.append(options["input"])
+        return run(command, **options)
+
+    monkeypatch.setattr(cpu_nvfp4_experts.Path, "home", staticmethod(lambda: output))
+    monkeypatch.setattr(cpu_nvfp4_experts.subprocess, "run", compile_source)
+    cpu_nvfp4_experts._compile_native.cache_clear()
+    try:
+        native = cpu_nvfp4_experts._load_native(source_path=path)
+        assert native is not None
+        assert cpu_nvfp4_experts._load_native(source_path=path) is native
+        assert calls == [path.read_bytes()]
+    finally:
+        cpu_nvfp4_experts._compile_native.cache_clear()
+
+
+@pytest.mark.parametrize("missing, reason", [(True, "gcc"), (False, "invalid compiler input")])
+def test_native_nvfp4_serve_warns_on_compiler_failure(
+    exported_nvfp4_host_source, monkeypatch, caplog, missing, reason,
+):
+    output = exported_nvfp4_host_source
+    manifest, _, _ = verify_serve_artifact(output)
+    path = output / manifest["host_kernels"]["nvfp4_experts"]
+    monkeypatch.setattr(cpu_nvfp4_experts.Path, "home", staticmethod(lambda: output))
+
+    def failed_compiler(command, **kwargs):
+        if missing:
+            raise FileNotFoundError("gcc")
+        raise cpu_nvfp4_experts.subprocess.CalledProcessError(1, command, stderr=b"invalid compiler input")
+
+    monkeypatch.setattr(cpu_nvfp4_experts.subprocess, "run", failed_compiler)
+    cpu_nvfp4_experts._compile_native.cache_clear()
+    try:
+        fallback = cpu_nvfp4_experts.NativeExpertFallback()
+        message = rf"{reason}.*falling back to pure-GPU cold-expert transfer"
+        with pytest.warns(RuntimeWarning, match=message) as emitted:
+            assert not fallback.available(path)
+            assert not fallback.available(path)
+        assert len(emitted) == 1
+        assert caplog.text.count("falling back to pure-GPU cold-expert transfer") == 1
+    finally:
+        cpu_nvfp4_experts._compile_native.cache_clear()
+
+
+def test_native_nvfp4_serve_warns_once_when_using_scalar_kernel(
+    exported_nvfp4_host_source, monkeypatch, caplog,
+):
+    if shutil.which("gcc") is None:
+        pytest.skip("GCC is required to compile the embedded source.")
+    output = exported_nvfp4_host_source
+    manifest, _, _ = verify_serve_artifact(output)
+    source = output / manifest["host_kernels"]["nvfp4_experts"]
+    monkeypatch.setattr(cpu_nvfp4_experts.Path, "home", staticmethod(lambda: output))
+    compile_native = cpu_nvfp4_experts._compile_native
+
+    def compile_portable(code, arch, flags):
+        return compile_native(code, arch, (*flags, "-U__AVX2__"))
+
+    monkeypatch.setattr(cpu_nvfp4_experts, "_compile_native", compile_portable)
+    fallback = cpu_nvfp4_experts.NativeExpertFallback()
+    with pytest.warns(RuntimeWarning, match="scalar host kernel") as emitted:
+        assert fallback.available(source)
+        assert fallback.available(source)
+    assert len(emitted) == 1
+    assert caplog.text.count("scalar host kernel") == 1
 
 
 def test_publish_dry_run_on_minimal_serve_artifact(tmp_path):
@@ -1202,3 +1324,55 @@ def test_publish_mirrors_root_config_json_on_main_branch(tmp_path, monkeypatch):
     assert "tokenizer/config.json" in staged_main_files
     assert "config.json" in staged_main_files
     assert staged_main_files["config.json"] == staged_main_files["tokenizer/config.json"]
+
+
+def test_serve_package_preserves_dflash2_metadata_and_rdata_weights():
+    from flagmega.artifacts.serve_package import _SERVE_IR_METADATA_KEYS, ServeBufferPlanProxy
+    from flagmega.runtime.programs.multi_bucket_runtime import HostStagedMultiBucketRuntime
+
+    for key in (
+        "prefill_tap_window",
+        "prefill_taps_only",
+        "verify_external_head",
+        "dflash_head_key",
+        "int8_head_weight_layout",
+        "sm120_lazy_gdn_commit",
+    ):
+        assert key in _SERVE_IR_METADATA_KEYS
+
+    plan = ServeBufferPlanProxy(
+        {
+            "alignment": 256,
+            "default_workspace": "workspace",
+            "function_map": {},
+            "memory_space_map": {},
+            "zeroed_views": {},
+            "external_buffers": {},
+            "rdata_weights": [
+                {
+                    "weight_key": "lm_head.weight.codes",
+                    "storage": "rdata",
+                    "alias": None,
+                    "shape": [248320, 2048],
+                    "strides": [2048, 1],
+                    "dtype": "uint8",
+                    "offset": 1024,
+                    "nbytes": 248320 * 2048,
+                }
+            ],
+        },
+        expert_bank_data=None,
+    )
+    matches = [b for b in plan.buffers if b.weight_key == "lm_head.weight.codes" and b.storage == "rdata"]
+    assert len(matches) == 1
+    assert matches[0].shape == (248320, 2048)
+    assert matches[0].offset == 1024
+    assert matches[0].mem_span.nbytes == 248320 * 2048
+
+    stub = HostStagedMultiBucketRuntime.__new__(HostStagedMultiBucketRuntime)
+    stub._descriptors = {
+        "prefill": {"serve_ir": {"metadata": {"prefill_tap_window": 2048, "prefill_taps_only": False}}}
+    }
+    stub._runtimes = {}
+    assert stub._bucket_metadata("prefill")["prefill_tap_window"] == 2048
+    assert stub._prefill_tap_rows(12360, "prefill") == 2048

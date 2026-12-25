@@ -121,14 +121,14 @@ def build_artifact(directory, blocks=16, *, graph=None):
     directory.mkdir(parents=True, exist_ok=True)
     imported = directory / "imported.py"
     ir.emit_module(build_graph(blocks)[0] if graph is None else graph, imported)
-    command(directory / "verify-imported.json", "flagmega", "verify", imported,
+    command(directory / "verify-imported.json", sys.executable, "-m", "flagmega", "verify", imported,
             "--expect-stage", "imported", "--expect-dialect", "high_level", "--json")
     artifact = directory / "artifact"
-    command(directory / "compile.json", "flagmega", "resume", "--input", imported, "--output", artifact,
+    command(directory / "compile.json", sys.executable, "-m", "flagmega", "resume", "--input", imported, "--output", artifact,
             "--target", TARGET, "--emit-executable", "--dump-stages", "none", "--json")
-    command(directory / "verify-bufferized.json", "flagmega", "verify", artifact / "ir/final.py",
+    command(directory / "verify-bufferized.json", sys.executable, "-m", "flagmega", "verify", artifact / "ir/final.py",
             "--expect-stage", "bufferized_tir", "--expect-dialect", "bufferized_tir", "--json")
-    command(directory / "verify-artifact.json", "flagmega", "artifact", "verify", artifact, "--json")
+    command(directory / "verify-artifact.json", sys.executable, "-m", "flagmega", "artifact", "verify", artifact, "--json")
     return artifact
 
 
@@ -369,7 +369,7 @@ def environment():
 
 def benchmark(evidence, output, baseline, *, probe=None):
     candidate = build_artifact(evidence / "candidate")
-    command(evidence / "verify-baseline.json", "flagmega", "artifact", "verify", baseline, "--json")
+    command(evidence / "verify-baseline.json", sys.executable, "-m", "flagmega", "artifact", "verify", baseline, "--json")
     numerics = {
         "candidate": check_numerics(candidate, (160, 2047, 3072)),
         "baseline_p128": check_numerics(baseline, (160,)),

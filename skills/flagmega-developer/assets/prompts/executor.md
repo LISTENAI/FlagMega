@@ -54,10 +54,12 @@ fails/crashes.
   `$FLAGMEGA_JOB_DIR/triton-cache` from the shared warmed cubin seed directory
   when available so unmodified background programs hit cache. Reserve
   `--no-rdata-cache` for debugging weight packing.
-- Run targeted unit tests (`< 5s`) while iterating. Run the full non-GPU CPU
-  `pytest` suite once on the final `INTEGRATE` diff, and only if it changes
+- Run targeted unit tests (`< 5s` / affected modules only) while iterating,
+  including intermediate multi-wave optimization jobs even while the run is in
+  `INTEGRATE`. Run the full non-GPU CPU `pytest` suite **once** at final
+  closure / handoff after the target is met, and only if the final diff changes
   `src/flagmega/`. Jobs limited to `examples/` and intermediate `KERNEL_LOOPS`
-  attempts use targeted tests.
+  or multi-wave attempts must use targeted tests only.
 - Request `--kind command` for any follow-up job that runs an existing
   deterministic measurement, profile capture, or kernel trace.
 - Skip redundant baseline E2E re-runs in `KERNEL_LOOPS`. Run heavy

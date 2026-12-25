@@ -280,9 +280,10 @@ def nvfp4_route_apply(value, plan, layout, layer, *, preactivated=False):
     common, scores = plan
     tokens = value.type.shape[0]
     if not tokens.is_fixed or tokens.fixed_value > 1:
+        layer_binding = {"layer_id": layer} if isinstance(layer, int) else {"layer_index": layer}
         return F.nn.routed_experts_nvfp4_grouped(
             *common, scores, F.tensors.cast(value, "float32"),
-            layer_id=layer, intermediate_dim=layout.intermediate_dim, preactivated=preactivated,
+            intermediate_dim=layout.intermediate_dim, preactivated=preactivated, **layer_binding,
         )
     gate_up = F.nn.routed_experts_nvfp4_gate_up(
         *common, F.tensors.cast(value, "float32"), layer_id=layer, intermediate_dim=layout.intermediate_dim,
@@ -389,7 +390,7 @@ def hyper_mix_primitives(streams, norm_weight, down_weight, up_weight, injection
     return mixed, scaled(F.math.sigmoid(scaled(injection, stream_scale)), injection_scale)
 
 
-def hyper_inject(streams, output, injection, config):
+def hyper_inject(streams, output, injection, config, *, round_residual_product=False):
     tokens = streams.type.shape[0]
     if streams.type.dtype == DType.FLOAT32:
         width = config.hidden_size
@@ -397,7 +398,8 @@ def hyper_inject(streams, output, injection, config):
             F.math.mul(output, F.tensors.broadcast_to(feature_slice(injection, i, i + 1), shape=(tokens, width)))
             for i in range(config.hc_count)
         )
-        return F.math.add(streams, F.tensors.concat(*contributions, axis=-1))
+        metadata = {"round_residual_product": True} if round_residual_product else None
+        return F.math.add(streams, F.tensors.concat(*contributions, axis=-1), metadata=metadata)
     shape = (tokens, config.hc_count, config.hidden_size)
     injection = F.tensors.broadcast_to(F.tensors.reshape(injection, (tokens, config.hc_count, 1)), shape=shape)
     output = F.tensors.reshape(F.tensors.concat(*((output,) * config.hc_count), axis=-1), shape)

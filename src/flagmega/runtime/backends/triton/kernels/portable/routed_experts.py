@@ -494,12 +494,20 @@ def gather_mapped_experts(ColdMapped, Layers, Offsets, Ids, Stage, LAYER: tl.con
 
 
 @tr.jit
-def routed_combine(Parts, Scores, Y, TOP_K: tl.constexpr = 8, HIDDEN_DIM: tl.constexpr = 2048):
-    col = 128 * tl.program_id(0).to(tl.int64) + tl.arange(0, 128)
+def routed_combine(Parts, Scores, Y, TOP_K: tl.constexpr, HIDDEN_DIM: tl.constexpr):
+    tiles: tl.constexpr = tl.cdiv(HIDDEN_DIM, 128)
+    task = tl.program_id(0).to(tl.int64)
+    row = task // tiles
+    col = 128 * (task % tiles) + tl.arange(0, 128)
+    Parts += row * TOP_K * HIDDEN_DIM
+    Scores += row * TOP_K
+    Y += row * HIDDEN_DIM
     active = col < HIDDEN_DIM
-    value = mul_rn(tl.load(Parts + col, active, 0), tl.load(Scores))
+    value = mul_rn(tl.load(Parts + col, active, 0).to(tl.float32), tl.load(Scores))
+    if Parts.dtype.element_ty == tl.bfloat16:
+        value = add_rn(0.0, value)
     for rank in tl.static_range(1, TOP_K):
-        part = tl.load(Parts + rank * HIDDEN_DIM + col, active, 0)
+        part = tl.load(Parts + rank * HIDDEN_DIM + col, active, 0).to(tl.float32)
         value = add_rn(value, mul_rn(part, tl.load(Scores + rank)))
     tl.store(Y + col, value, active)
 

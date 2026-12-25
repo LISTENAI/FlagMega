@@ -20,6 +20,7 @@ from flagmega.ir.ops.core import (
     input_parameter,
     op_definition,
     tensor_nbytes,
+    variadic_input_parameter,
 )
 from flagmega.ir.ops.math.matmul_cost import projection_cost_factors
 from flagmega.ir.types import DType, VectorType
@@ -51,6 +52,7 @@ class BlockScaledMatMul(OpDefinition):
     value = input_parameter(is_tensor() & has_rank(2))
     weight = input_parameter(is_tensor() & has_rank(2))
     weight_scale = input_parameter(is_tensor() & has_rank(2))
+    prefill_weight = variadic_input_parameter(is_tensor() & has_rank(2))
     weight_block_n = attribute_parameter()
     weight_block_k = attribute_parameter()
     weight_encoding = attribute_parameter(default=None)
@@ -106,6 +108,11 @@ class BlockScaledMatMul(OpDefinition):
         scale_type = cls.weight_scale.type_of(inputs)
         value = tensor_of(value_type)
         weight = tensor_of(weight_type)
+        packed = cls.prefill_weight.type_of(inputs)
+        if packed and (len(packed) != 1 or tensor_of(packed[0]) != tensor_type("uint8", (weight.shape[0], 8208))
+                       or weight.shape[1].value != 8192 or weight.dtype != DType.UINT8
+                       or tensor_of(scale_type) != tensor_type("float16", (weight.shape[0], 256))):
+            raise IRSchemaError("The prefill weight must match its four-stream block-32 source.")
         if isinstance(value.dtype, VectorType) or isinstance(weight.dtype, VectorType):
             raise IRSchemaError("BlockScaledMatMul value/weight must use scalar element types.")
         verify_block_scaled_precision_inputs(value, weight, tensor_of(scale_type), attrs, "BlockScaledMatMul")
@@ -129,8 +136,11 @@ class BlockScaledMatMul(OpDefinition):
         scalar_dtype = DType(attrs["output_data_type"]) if attrs.get("output_data_type") else value.dtype
         encoding = attrs.get("weight_encoding")
         q6_swiglu = paired and encoding == "Q6_K"
+        bf16_q6_prefill = (q6_swiglu and value.dtype == DType.BFLOAT16
+                           and not value.shape[0].is_fixed and (value.shape[0].maximum or 0) >= 256)
         if (paired or screen) and (
-            value.dtype != DType.FLOAT32 or scalar_dtype != DType.FLOAT32 or weight.dtype != DType.UINT8
+            (value.dtype != DType.FLOAT32 and not bf16_q6_prefill)
+            or scalar_dtype != DType.FLOAT32 or weight.dtype != DType.UINT8
             or attrs["weight_block_n"] != 1
             or (q6_swiglu and (attrs["weight_block_k"] != 256
                               or attrs.get("activation_quantization") != "ggml_q8_1"
@@ -138,7 +148,7 @@ class BlockScaledMatMul(OpDefinition):
             or (not q6_swiglu and (encoding is not None or attrs.get("activation_quantization") != "none"
                 or attrs["weight_block_k"] not in ((32, 128) if screen else (128,))))
         ):
-            raise IRSchemaError("The projection epilogue requires FP32 activations and output with supported weights.")
+            raise IRSchemaError("The projection epilogue requires supported activations and weights with FP32 output.")
         if screen and (lanes or tensor_of(scale_type).dtype != DType.FLOAT16
                        or tuple(dim.value for dim in weight.shape) != (248320, 2048)
                        or value.shape[0].value != 1):
@@ -193,7 +203,7 @@ def is_batched_hc8_projection(node, module):
             or node.attrs["weight_block_k"] != 32 or node.attrs.get("paired_swiglu")
             or node.attrs.get("int8_plane_screen")):
         return False
-    value, codes, scales = (tensor_of(module.node_map[name].type) for name in node.inputs)
+    value, codes, scales = (tensor_of(module.node_map[name].type) for name in node.inputs[:3])
     rows, hidden = value.shape
     result_dtype = tensor_of(node.type).dtype
     if isinstance(result_dtype, VectorType):

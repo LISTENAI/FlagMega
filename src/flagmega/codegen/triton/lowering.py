@@ -18,6 +18,7 @@ from flagmega.codegen.triton.microkernels.materialization import (
     validate_transfer_pipeline,
 )
 from flagmega.codegen.triton.programs.q8_epilogue import fuse_q8_epilogues
+from flagmega.codegen.triton.programs.verify_projections import fuse_projections
 from flagmega.codegen.triton.renderers.moe.sparse_common import COREX_EXPERT_OPS, COREX_ROUTE_OPS
 from flagmega.dialects.ftt.ops.packed_projection_argmax import PackedProjectionArgmax
 from flagmega.dialects.quantized.q6_k_q8_1.ops.prepare import Q6KQ8_1Prepare
@@ -336,7 +337,9 @@ class TritonTirLoweringPolicy:
         lowered = tuple(nodes)
         if target.name == "nvidia-sm120":
             lowered, functions = fuse_q8_epilogues(lowered, functions, module.entry)
-        selected = replace(module, nodes=lowered, functions=functions, metadata=metadata)
+        selected = _fuse_sm120_projections(
+            replace(module, nodes=lowered, functions=functions, metadata=metadata), target,
+        )
         selected = materialize_kernel_definitions(selected)
         selected = _materialize_direct_implementation_resources(selected, target)
         dispatches = tuple(
@@ -354,6 +357,23 @@ class TritonTirLoweringPolicy:
                 "codegen_package_plan": package_plan,
             },
         )
+
+
+def _fuse_sm120_projections(module, target):
+    from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
+
+    if target.name != "nvidia-sm120":
+        return module
+    nodes, functions = fuse_projections(
+        module.nodes, module.functions, module.entry, verify=is_transactional_verify(module.metadata),
+        hc8_tensor_cores=True,
+    )
+    remaining = {node.id: node.op for node in nodes}
+    retired = {node.id for node in module.nodes if remaining.get(node.id) != node.op}
+    points = tuple(point for point in module.selection_points if point.owner not in retired)
+    point_ids = {point.id for point in points}
+    return replace(module, nodes=nodes, functions=functions, selection_points=points,
+                   selections=tuple(record for record in module.selections if record.point_id in point_ids))
 
 
 def _lower_structural_node(node, nodes, inputs, module, distribution_adapters):

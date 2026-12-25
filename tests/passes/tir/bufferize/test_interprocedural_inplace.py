@@ -130,3 +130,42 @@ def test_program_dag_donation_requires_all_readers_to_precede_the_call(ordered, 
     values = dict(plan.function_map["main"].values)
     assert plan.buffer_map[values["prepared"][0]].mem_span.may_alias(
         plan.buffer_map[values["consumed"][0]].mem_span) is ordered
+
+
+def test_callee_cannot_donate_a_view_passed_in_two_arguments():
+    builder = fm.IRBuilder(dialect="tir", stage="selected_tir")
+    ty = fm.tensor_type("bfloat16", (1, 128))
+    param = builder.var("param", ty, id="param")
+    other = builder.var("other", ty, id="other")
+    updated = builder.call("math.add", (param, param), ty, id="updated")
+    observed = builder.call("test.unary", (other, ), ty, id="observed")
+    builder.function("worker", (param, other), (updated, observed))
+    value = builder.var("value", ty, id="value")
+    prepared = builder.call("test.unary", (value, ), ty, id="prepared")
+    view = builder.call("tir.buffer_view", (prepared, ), ty, id="view", attrs={"alias_kind": "reshape"})
+    result = builder.call("tir.call", (prepared, view), fm.TupleType((ty, ty)), id="result",
+                          attrs={"callee": "worker"})
+    builder.function("main", (value, ), (result,))
+
+    plan = fm.make_buffer_plan(builder.build(entry="main"))
+    assert plan.function_map["worker"].result_aliases == ()
+    assert not plan.buffer_map["param"].mem_span.may_alias(plan.buffer_map["updated"].mem_span)
+
+
+@pytest.mark.parametrize("retain_streams", [False, True])
+def test_prefill_hyper_inject_can_donate_dead_streams(retain_streams):
+    builder = fm.IRBuilder(dialect="tir", stage="selected_tir")
+    rows = fm.DimVar("tokens", 2, 2048)
+    ty = fm.tensor_type("float32", (rows, 8192))
+    streams = builder.var("streams", ty, id="streams")
+    value = builder.var("value", fm.tensor_type("float32", (rows, 2048)), id="value")
+    gate = builder.var("gate", fm.tensor_type("float32", (rows, 4)), id="gate")
+    prepared = builder.call("test.unary", (streams,), ty, id="prepared")
+    updated = builder.call("nn.hyper_inject", (prepared, value, gate), ty, id="updated")
+    observed = builder.call("test.unary", (updated,), ty, id="observed")
+    outputs = (observed, prepared) if retain_streams else (observed,)
+    builder.function("main", (streams, value, gate), outputs)
+
+    plan = fm.make_buffer_plan(builder.build(entry="main"))
+    before, after = (plan.buffer_map[name].mem_span for name in ("prepared", "updated"))
+    assert before.must_alias(after) is not retain_streams

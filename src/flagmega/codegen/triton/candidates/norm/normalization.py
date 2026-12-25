@@ -9,6 +9,7 @@ from math import prod
 
 from flagmega.abi.package.vectorization import configured_vector_schedule, vectorization_contract
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
+from flagmega.codegen.triton.candidates.elementwise.reduction import verify_row_task_mapping
 from flagmega.codegen.triton.layout.single_owner import (
     corex_g32_diagnostic,
     corex_norm_apply_recipe,
@@ -40,6 +41,7 @@ class NormStatsCandidateProvider:
         axis = _normalize_axis(int(node.attrs["axis"]), value.rank)
         use_mean = bool(node.attrs["use_mean"])
         mesh = effective_execution_mesh(context.module, node)
+        verify_recipe = verify_row_task_mapping(node, context)
         corex_recipe = (
             corex_norm_stats_recipe(source_type, node.type, axis)
             if (
@@ -56,6 +58,7 @@ class NormStatsCandidateProvider:
                     "axis": axis,
                     "use_mean": use_mean,
                     **_row_task_mapping(node, context, value.shape[:axis], tile=8),
+                    **verify_recipe,
                     **(
                         {
                             "corex_norm_stats_tiles": True,
@@ -100,6 +103,7 @@ class NormApplyCandidateProvider:
         use_mean = bool(node.attrs["use_mean"])
         contract = vectorization_contract(node)
         mesh = effective_execution_mesh(context.module, node)
+        verify_recipe = verify_row_task_mapping(node, context)
         corex_eligible = (
             corex_g32_diagnostic(context)
             and mesh in (None, ExecutionMesh.fixed((1,)))
@@ -137,6 +141,7 @@ class NormApplyCandidateProvider:
                         **_row_task_mapping(
                             node, context, value.shape, lanes=getattr(value.dtype, "lane_count", 1), tile=4096
                         ),
+                        **verify_recipe,
                         **(
                             {
                                 "corex_norm_apply_tiles": True,

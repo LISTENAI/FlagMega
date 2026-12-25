@@ -105,3 +105,28 @@ def test_extraction_preserves_effectful_boundary_outside_egraph():
 
     assert result.semantic_hash == module.semantic_hash
     assert result.node_map["stateful"].effect == module.node_map["stateful"].effect
+
+
+def test_extraction_keeps_pure_call_before_later_effects():
+    builder = fm.IRBuilder(dialect="high_level", stage="imported")
+    tensor = fm.tensor_type("float32", (16,))
+    formal = builder.var("formal", tensor, id="formal")
+    body = builder.call("math.silu", (formal,), tensor, id="body")
+    builder.function("callee", (formal,), (body,))
+    source = builder.var("source", tensor, id="source")
+    early = builder.call("builtin.call", (source,), tensor, id="early", attrs={"callee": "callee"})
+    late_input = builder.call("math.exp", (source,), tensor, id="late_input")
+    late = builder.call(
+        "tir.kernel", (late_input,), tensor, id="late",
+        effect=fm.effect("read_write", "state"),
+        attrs={"semantic_op": "test.boundary", "candidate": "reference", "parameters": {},
+               "facts": {}, "semantic_attrs": {}},
+    )
+    result = builder.call("math.add", (early, late), tensor, id="result")
+    builder.function("main", (source,), (result,))
+    module = fm.verify_module(builder.build(entry="main"))
+
+    rewritten = EGraphRewriter(()).rewrite(module)
+
+    order = [node.id for node in rewritten.nodes]
+    assert order.index("early") < order.index("late_input") < order.index("late")

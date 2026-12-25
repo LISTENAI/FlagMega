@@ -1,0 +1,10 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: gdn_recurrent/verify_scan platform=nvidia architecture=sm120
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.verify_state import _verify_scan
+
+{% for call in render_calls if call.family == "gdn_recurrent" and call.variant == "verify_scan" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _verify_scan({{ call.arguments | join(", ") }})
+
+{% endfor %}

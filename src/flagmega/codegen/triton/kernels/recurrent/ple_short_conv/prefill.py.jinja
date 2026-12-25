@@ -1,8 +1,61 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
 # flagmega-kernel: ple_short_conv/prefill
+{% if render_calls | selectattr("transactional_verify", "defined") | selectattr("transactional_verify") | list %}
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.verify_state import _verify_ple
+{% endif %}
+{% macro gated_value(call, row) -%}
+tl.load({{ call.value }} + {{ row }} * {{ call.group_width }} + col, active, 0.0) * tl.load({{ call.gate }} + {{ row }} * {{ call.channel_tiles }} + group)
+{%- endmacro %}
+{% macro normalized_value(call, row) %}
+    gated = {{ gated_value(call, row) }}
+    inverse = tl.rsqrt(tl.sum(gated * gated, 0) / {{ call.group_width }} + {{ call.epsilon }})
+    scale = tl.load({{ call.scale }} + channel{% if not call.scale_broadcast %} + {{ row }} * {{ call.width }}{% endif %}, active, 0.0)
+    sample = (gated * inverse) * scale
+{%- endmacro %}
 {% for call in render_calls if call.family == "ple_short_conv" and call.variant == "prefill" %}
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):
+{% if call.transactional_verify | default(false) %}
+    _verify_ple({{ call.history }}, {{ call.value }}, {{ call.weight }}, {{ call.result }}, {{ call.updated }},
+                {{ call.residuals[0] if call.residuals | length > 0 else "None" }},
+                {{ call.residuals[1] if call.residuals | length > 1 else "None" }},
+                {{ call.residuals | length > 0 }}, {{ call.residuals | length > 1 }}, {{ call.tap_major }}, {{ call.tokens }}{% if call.tokens is string %},
+                RING_ROWS={{ call.rows }}{% endif %})
+{% elif call.grouped_gated | default(false) %}
+    row = tl.program_id(0) // {{ call.channel_tiles }}
+    group = tl.program_id(0) % {{ call.channel_tiles }}
+    col = tl.arange(0, {{ call.tile }})
+    channel = group * {{ call.group_width }} + col
+    active = col < {{ call.group_width }}
+    if row < {{ call.tokens }}:
+        total = tl.zeros(({{ call.tile }},), tl.float32)
+        for tap in tl.static_range({{ call.taps }}):
+            source_row = row + {{ call.first_tap }} + tap * {{ call.dilation }}
+            if source_row < {{ call.rows }}:
+                sample = tl.load({{ call.history }} + source_row * {{ call.width }} + channel, active, 0.0)
+            else:
+                token = source_row - {{ call.rows }}
+{{ normalized_value(call, "token") | indent(12, true) }}
+{% if call.tap_major %}
+            weight_offset = tap * {{ call.width }} + channel
+{% else %}
+            weight_offset = channel * {{ call.taps }} + tap
+{% endif %}
+            weight = tl.load({{ call.weight }} + weight_offset, active, 0.0)
+            total = tl.fma(sample, weight, total)
+        activated = total / (1.0 + libdevice.exp(-total))
+        offset = row * {{ call.width }} + channel
+        gated = {{ gated_value(call, "row") }}
+        residual = tl.load({{ call.residual }} + offset, active, 0.0)
+        tl.store({{ call.result }} + offset, residual + (gated + activated), active)
+    else:
+        if row < {{ call.rows }}:
+            sample = tl.load({{ call.history }} + row * {{ call.width }} + channel, active, 0.0)
+        else:
+            token = row - {{ call.rows }}
+{{ normalized_value(call, "token") | indent(8, true) }}
+        tl.store({{ call.updated }} + (row - {{ call.tokens }}) * {{ call.width }} + channel, sample, active)
+{% else %}
     task = tl.program_id(0)
     row = task // {{ call.channel_tiles }}
     channel = (task % {{ call.channel_tiles }}) * {{ call.tile }} + tl.arange(0, {{ call.tile }})
@@ -41,4 +94,5 @@ def {{ call.symbol }}({{ call.signature }}):
                           active & (row >= {{ call.rows }}), 0.)
         history_sample = tl.where(row < {{ call.rows }}, prior, current)
         tl.store({{ call.updated }} + (row - {{ call.tokens }}) * {{ call.width }} + channel, history_sample, active)
+{% endif %}
 {% endfor %}

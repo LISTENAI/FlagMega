@@ -1,17 +1,34 @@
 # flagmega-kernel: routed_experts_nvfp4_grouped/grouped_mma platform=nvidia architecture=sm120
+{% if render_calls | selectattr("compact_grouped", "defined") | list %}
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.verify_nvfp4_moe_m8 import (
+    combine_compact_m8, gather_cold_compact_m8, grouped_project_compact_m8,
+    quantize_activated_m8, route_compact_plan_m8,
+)
+{% endif %}
 {% include "microkernels/quantized/platforms/nvidia/sm120/prefill_nvfp4_moe.py" %}
 {% macro project(call, overrides=none, mode=none) -%}
 grouped_project({{ call.pointers | join(", ") }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ overrides.get(name, value) if overrides else value }}{% endfor %}{% if mode is not none %},
-                MODE={{ mode }}, ColdStaging=_fm_stage_weights, ColdStageSlots=_fm_stage_map, SLOT_BYTES=_fm_slot_bytes{% endif %})
+                MODE={{ mode }}, ColdStaging=_fm_stage_weights, ColdStageSlots=_fm_stage_map, SLOT_BYTES=_fm_slot_bytes{% if call.packed_activation_stage | default(false) %}, EXPERT_RANGE=True{% endif %}{% endif %})
 {%- endmacro %}
 {% macro run_project(call, mode=none) -%}
-{% if call.constexprs.GATE_UP and call.constexprs.K == 2048 and call.constexprs.N == 512 -%}
+{% if call.constexprs.BM == 128 or call.constexprs.STRIPE_ROWS | default(0) or call.constexprs.FUSED_ACTIVATION | default(false) -%}
+{{ project(call, mode=mode) }}
+{% elif call.constexprs.GATE_UP and call.constexprs.K == 2048 and call.constexprs.N == 512 -%}
 if {{ call.grouped_active_tokens }} <= 128:
-{{ project(call, {"BM": 16, "BN": 64, "STAGES": 2, "PLANES": 1}, mode) | indent(4, true) }}
-elif {{ call.grouped_active_tokens }} >= 1024:
-{{ project(call, {"BM": 64, "BN": 64, "BK": 128, "STAGES": 2, "WARPS_M": 2, "WARPS_N": 2, "PLANES": 1}, mode) | indent(4, true) }}
+{% if call.constexprs.PAIRED_GATE | default(false) %}
+    if tl.program_id(0) < 8:
+{{ project(call, {"BM": 16, "BN": 64, "WARPS_M": 1, "WARPS_N": call.constexprs.WARPS_M * call.constexprs.WARPS_N, "PLANES": 1}, mode) | indent(8, true) }}
+{% else %}
+{{ project(call, {"BM": 16, "WARPS_M": 1, "WARPS_N": call.constexprs.WARPS_M * call.constexprs.WARPS_N, "PLANES": 1}, mode) | indent(4, true) }}
+{% endif %}
+{% if call.constexprs.PAIRED_GATE | default(false) %}
+{# The wider tile regressed for 32-slot cold waves at 8192 tokens. #}
+elif {{ call.grouped_active_tokens }} >= {{ 16384 if mode == 2 else 8192 }}:
+    if tl.program_id(0) < 8:
+{{ project(call, {"BM": 64, "BN": 64, "BK": 128, "PAIRED_GATE": false, "PLANES": 1}, mode) | indent(8, true) }}
+{% endif %}
 else:
-{{ project(call, {"BN": 64, "PLANES": 1}, mode) | indent(4, true) }}
+{{ project(call, {"PLANES": 1}, mode) | indent(4, true) }}
 {% elif not call.constexprs.GATE_UP and call.constexprs.K == 512 and call.constexprs.N == 2048 -%}
 if {{ call.grouped_active_tokens }} <= 128:
 {{ project(call, {"BM": 16, "BK": 128, "WARPS_M": 1, "WARPS_N": 4, "PLANES": 1}, mode) | indent(4, true) }}
@@ -31,13 +48,13 @@ def {{ call.symbol }}({{ call.signature }}):
 {{ run_project(call) | indent(4, true) }}
 {% elif call.grouped_guard is not none %}
 {% if call.grouped_guard %}
-    if tl.program_id(0) < {{ call.grouped_active_tokens }} * {{ call.grouped_guard }}:
+    if tl.program_id(0){% if call.constexprs.STRIPE_START | default(0) %} + {{ call.constexprs.STRIPE_START }}{% endif %} < {{ call.grouped_active_tokens }} * {{ call.grouped_guard }}:
 {% else %}
     if tl.program_id(1) < {{ call.grouped_active_tokens }}:
 {% endif %}
         {{ call.jit_entry }}({{ call.pointers | join(", ") }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ 1 if name == "PLANES" else value }}{% endfor %})
 {% else %}
-    {{ call.jit_entry }}({{ call.pointers | join(", ") }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ 1 if name == "PLANES" else value }}{% endfor %})
+    {{ call.jit_entry }}({{ call.pointers | join(", ") }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ 1 if name == "PLANES" else value }}{% endfor %}{% if handles_pdl | default(false) and (call.jit_entry == "grouped_project_compact_m8" or call.jit_entry == "quantize_activated_m8") %}, PDL=True{% if call.compact_resident_down_prefetch | default(false) and call.jit_entry == "grouped_project_compact_m8" %}, EARLY_DOWN=True{% endif %}{% endif %})
 {% endif %}
 {% if call.cold_stage_phase is defined %}
 {% set phase = call.cold_stage_phase %}
@@ -46,14 +63,17 @@ def {{ call.symbol }}({{ call.signature }}):
 def {{ call.symbol }}_stage_{{ mode }}({{ call.signature }}, _fm_stage_map{% if phase in (4, 6) %}, _fm_stage_weights, _fm_slot_bytes: tl.constexpr{% endif %}):
 {% if phase == 1 %}
     prefix_routes({{ call.pointers | join(", ") }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ value }}{% endfor %},
-                  Snapshot=_fm_stage_map, ExpertOffsets={{ call.grouped_expert_offsets }}, Layer={{ call.grouped_layer }})
+                  Snapshot=_fm_stage_map, ExpertOffsets={{ call.grouped_expert_offsets }}, Layer={{ call.grouped_layer }}{% if call.flat_resident_gate %}, FLAT_GATE=64{% endif %})
 {% elif phase == 5 %}
 {% set quantize_call -%}
 quantize_expert_rows({{ call.pointers | join(", ") }}, {{ call.grouped_offsets }}, {{ call.grouped_expert_offsets }},
                      {{ call.grouped_layer }}, _fm_stage_map, WIDTH={{ call.constexprs.WIDTH }},
-                     PLANES=1, EXPERTS={{ call.grouped_experts }}, MODE={{ mode }}
+                     PLANES=1, EXPERTS={{ call.grouped_experts }}, MODE={{ mode }}{% if call.constexprs.STRIPE_ROWS is defined %},
+                     STRIPE_START={{ call.constexprs.STRIPE_START }}, STRIPE_ROWS={{ call.constexprs.STRIPE_ROWS }}{% endif %}
 {%- endset %}
-{% if call.constexprs.WIDTH == 512 %}
+{% if call.packed_activation_stage | default(false) %}
+{{ (quantize_call ~ (", ROWS=16" if mode == 2 else ", ROWS=2") ~ ", EXPERT_RANGE=True)") | indent(4, true) }}
+{% elif call.constexprs.WIDTH == 512 %}
     if {{ call.grouped_active_tokens }} > 128:
 {{ (quantize_call ~ ", ROWS=2)") | indent(8, true) }}
     else:
@@ -61,6 +81,10 @@ quantize_expert_rows({{ call.pointers | join(", ") }}, {{ call.grouped_offsets }
 {% else %}
 {{ (quantize_call ~ ")") | indent(4, true) }}
 {% endif %}
+{% elif mode == 1 and call.resident_gate_grid is defined %}
+    grouped_project({{ call.pointers | join(", ") }}{% for name, value in call.constexprs.items() %}, {{ name }}={{ value }}{% endfor %},
+                    MODE=1, BlockTasks={{ call.grouped_counts }} + {{ (call.constexprs.STRIPE_START // call.constexprs.STRIPE_ROWS) * (call.grouped_experts + 1) }},
+                    TASK_ROWS=64, EVICT_LAST=True)
 {% else %}
 {{ run_project(call, mode) | indent(4, true) }}
 {% endif %}

@@ -227,6 +227,7 @@ def evaluate_ple_short_conv(cls, node, arguments, context):
 
 def evaluate_ple_grouped_gate(cls, node, arguments, context):
     key, query, key_scale, query_scale = arguments
+    query = query.float()
     key = key * (key.square().mean(dim=-1, keepdim=True) + node.attrs["key_epsilon"]).rsqrt()
     query = query * (query.square().mean(dim=-1, keepdim=True) + node.attrs["query_epsilon"]).rsqrt()
     dot = ((key * key_scale) * (query * query_scale)).sum(dim=-1) * node.attrs["dot_scale"]
@@ -238,6 +239,17 @@ def evaluate_ple_gated_norm(cls, node, arguments, context):
     gated = gate.unsqueeze(-1) * value.unsqueeze(1)
     norm = gated * (gated.square().mean(dim=-1, keepdim=True) + node.attrs["epsilon"]).rsqrt()
     return gated.flatten(1), (norm * conv_scale).flatten(1)
+
+
+def evaluate_ple_gated_short_conv(cls, node, arguments, context):
+    value, history, weight, gate, scale, residual = arguments
+    gated, normalized = evaluate_ple_gated_norm(cls, node, (gate, value, scale), context)
+    result, updated = evaluate_ple_short_conv(
+        cls, node, (normalized, history, weight, gated, residual.float()), context,
+    )
+    if node.attrs.get("output_dtype") == "bfloat16":
+        result = result.bfloat16()
+    return result, updated
 
 
 def evaluate_delta_rule_gates(cls, node, arguments, context):
@@ -615,6 +627,7 @@ HANDLERS = {
     "nn.ple_gated_norm": evaluate_ple_gated_norm,
     "nn.ple_convolution": evaluate_ple_convolution,
     "nn.ple_state_slice": evaluate_ple_state_slice,
+    "nn.ple_gated_short_conv": evaluate_ple_gated_short_conv,
     "nn.delta_rule_gates": evaluate_delta_rule_gates,
     "nn.delta_rule_log_prefix": evaluate_delta_rule_log_prefix,
     "nn.gdn_convolution": evaluate_gdn_convolution,

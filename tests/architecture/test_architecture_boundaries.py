@@ -527,7 +527,7 @@ def test_op_categorized_directory_taxonomy():
     })
     assert contents("targets/nvidia/sm120/passes") == (set(), {
         "__init__.py", "fuse_gdn_q8.py", "fuse_gqa_decode.py", "fuse_norm_q8.py",
-        "insert_iq4_xs_q8_1_preparation.py", "lower_nvfp4.py",
+        "insert_iq4_xs_q8_1_preparation.py", "lower_nvfp4.py", "prepare_int8_projection_weights.py",
     })
     categorized("passes/graph", {"__init__.py"})
     _, files = contents("passes")

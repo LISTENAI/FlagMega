@@ -4,6 +4,7 @@
 
 from math import prod
 
+from flagmega.abi.programs.prefill_projection import prefill_slice_recipe
 from flagmega.codegen.triton.candidates.core import TritonCandidateProposal, propose_ragged
 from flagmega.codegen.triton.families.fixed_tensor_tiles import uses_fixed_tensor_tiles
 from flagmega.codegen.triton.layout.single_owner import (
@@ -54,30 +55,30 @@ class TensorTransformCandidateProvider:
         fixed = {"fixed_tensor_tile": 1024} if family == "slice" and uses_fixed_tensor_tiles(node, context) else {}
         result = tensor_of(node.type)
         mesh = effective_execution_mesh(context.module, node)
-        dynamic = (family in {"slice", "concat", "broadcast_to"} and result.rank
-                   and not result.shape[0].is_fixed and all(dim.is_fixed for dim in result.shape[1:])
-                   and mesh == ExecutionMesh.dynamic())
-        if (getattr(context.target, "codegen_platform", None) == "amd"
-                and not dynamic and mesh is not None and mesh.kind is ExecutionMeshKind.DYNAMIC
+        rows, *features = result.shape if result.rank else (None,)
+        tiled = rows is not None and all(dim.is_fixed for dim in features) and mesh == ExecutionMesh.dynamic()
+        scalar_elements = (rows * prod(dim.fixed_value for dim in features) * getattr(result.dtype, "lane_count", 1)
+                           if tiled else None)
+        ragged_tasks = tiled and not rows.is_fixed and family in {"slice", "concat", "broadcast_to"}
+        is_amd = getattr(context.target, "codegen_platform", None) == "amd"
+        if (is_amd and not ragged_tasks and mesh is not None and mesh.kind is ExecutionMeshKind.DYNAMIC
                 and family in TASK_LOOP_FAMILIES and all(dim.is_fixed for dim in result.shape)):
             # A dynamic call walks its result's elements as independent linear tiles (one CTA each).
             # The template walks scalars: a packed vector element holds lane_count of them.
             elements = prod(dim.fixed_value for dim in result.shape) * getattr(result.dtype, "lane_count", 1)
             fixed = {**fixed, "task_mapping": TaskLaunchRecipe(elements, TASK_TILE, "ordinary").to_data()}
-        scalar_elements = (result.shape[0] * prod(dim.fixed_value for dim in result.shape[1:])
-                           * getattr(result.dtype, "lane_count", 1)) if dynamic else None
+        fixed_tasks = (not is_amd and tiled and rows.is_fixed and scalar_elements.fixed_value >= 2048
+                       and family in {"slice", "concat", "broadcast_to", "pad"})
         corex_work = _corex_tensor_work(family, node, context)
         corex_slice = (
             family == "slice"
-            and not dynamic
+            and not ragged_tasks
             and not fixed
             and corex_g32_diagnostic(context)
             and node.metadata.get("kernel_program_kind") in (None, "ordinary")
             and mesh in (None, ExecutionMesh.fixed((1,)))
         )
         source_type = context.module.node_map[node.inputs[0]].type if corex_slice and node.inputs else None
-        work = scalar_elements if corex_work is None else corex_work
-        corex = {} if corex_work is None else {"corex_tensor_tiles": True}
         candidates = []
         for implementation in implementations:
             tile = int(implementation.parameters["elements_per_program"])
@@ -88,11 +89,19 @@ class TensorTransformCandidateProvider:
                     if recipe is not None
                     else fixed
                 )
-            elif work is not None:
+            elif corex_work is not None:
                 semantic_parameters = {
-                    **corex,
-                    "task_mapping": TaskLaunchRecipe(work, tile, "ordinary").to_data(),
+                    "corex_tensor_tiles": True,
+                    "task_mapping": TaskLaunchRecipe(corex_work, tile, "ordinary").to_data(),
                 }
+            elif fixed_tasks or ragged_tasks:
+                task_tile = 512 if fixed_tasks else tile
+                recipe = TaskLaunchRecipe(scalar_elements, task_tile, "ordinary").to_data()
+                if node.op == "tensors.slice" and getattr(context.target, "codegen_architecture", None) == "sm120":
+                    tuned = prefill_slice_recipe(recipe)
+                    if tuned is not None:
+                        recipe = tuned.to_data()
+                semantic_parameters = {"task_mapping": recipe}
             else:
                 semantic_parameters = fixed
             candidates.append(

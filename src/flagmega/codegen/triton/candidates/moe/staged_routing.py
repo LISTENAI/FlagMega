@@ -6,6 +6,9 @@ from flagmega.codegen.triton.layout.single_owner import corex_g32_diagnostic, co
 from flagmega.errors import CodegenError
 from flagmega.ir.schemas.execution_mesh import ExecutionMesh, ExecutionMeshKind, effective_execution_mesh
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.schemas.shape_bucket import BINDING_KEY, SPECULATIVE_VERIFY_ROLE
+from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T
+from flagmega.ir.types.dim_expr import is_bounded_rows
 from flagmega.ir.types.distributed_inference import tensor_of
 
 
@@ -48,8 +51,17 @@ class StagedRoutingCandidateProvider:
         single_row = all(dim.is_fixed and dim.fixed_value == 1 for dim in value_type.shape[:-1])
         warp = dynamic and single_row and node.attrs.get("arithmetic", "standard") == "standard"
         mapping = {"task_mapping": TaskLaunchRecipe(1, 1, "ordinary").to_data()} if dynamic and single_row else {}
-        if dynamic and value_type.rank == 2 and not value_type.shape[0].is_fixed:
+        verify_rows = (
+            value_type.rank == 2 and is_bounded_rows(value_type.shape[0], max_rows=MAX_SMALL_T)
+            and getattr(context.target, "codegen_architecture", None) == "sm120"
+            and context.module.metadata.get(BINDING_KEY, {}).get("role") == SPECULATIVE_VERIFY_ROLE
+        )
+        if dynamic and value_type.rank == 2 and (not value_type.shape[0].is_fixed or verify_rows):
             mapping = {"task_mapping": TaskLaunchRecipe(value_type.shape[0], 1, "ordinary").to_data()}
+            if verify_rows:
+                mapping["verify_row_task"] = True
+                if context.module.metadata.get("sm120_decode_tuning"):
+                    mapping["reuse_unbiased_score"] = True
         elif (getattr(context.target, "codegen_platform", None) == "amd"
                 and dynamic and not single_row and all(dim.is_fixed for dim in value_type.shape[:-1])):
             # A prefill chunk routes its token rows as independent tasks, two per CTA.

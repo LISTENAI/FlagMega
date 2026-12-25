@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compiler inputs shared by the SM120 prefill tests and microbenchmarks."""
 
+from dataclasses import replace
+
 from flagmega import ir
 from flagmega.ir.schemas.states.gdn import GatedDeltaNetStateConfig
 from flagmega.ir.schemas.states.paged_attention import PagedAttentionStateConfig
@@ -47,7 +49,7 @@ def gdn_graph(tokens=TOKENS, *, layers=1):
     return Graph(dialect="high_level", stage="imported", entry="main").build()
 
 
-def qsa_graph(tokens=TOKENS, *, layers=1, norm_dtype="bfloat16"):
+def qsa_graph(tokens=TOKENS, *, layers=1, norm_dtype="bfloat16", kv_quant=None, pages=KV.num_blocks):
     class Graph(ir.Module):
         def forward(self):
             def tensor(name, shape, dtype="float32"):
@@ -61,8 +63,10 @@ def qsa_graph(tokens=TOKENS, *, layers=1, norm_dtype="bfloat16"):
             ik = tensor("index_key", (tokens, 1, 128), "bfloat16")
             norm = tensor("norm", (256,))
             index_norm = tensor("index_norm", (128,), "bfloat16")
-            kv = self.input("kv", KV.ref_type, id="kv")
-            index = self.input("index", INDEX.ref_type, id="index")
+            kv_config = replace(KV, num_blocks=pages, kv_quant=kv_quant,
+                                cache_dtype="uint8" if kv_quant else KV.cache_dtype)
+            kv = self.input("kv", kv_config.ref_type, id="kv")
+            index = self.input("index", replace(INDEX, num_blocks=pages).ref_type, id="index")
             args = (query, gate, key, value, iq, ik, norm, index_norm, kv, index)
             index_k, v = (ir.F.tensors.pack(x, 8, axis=-1) for x in (ik, value))
             reference = ir.F.tensors.reshape(query, (tokens, 4096))

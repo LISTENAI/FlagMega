@@ -23,6 +23,8 @@ from flagmega.codegen.triton.renderers.distributed.boxing import (
     _tensor_output_writer_active,
 )
 from flagmega.errors import CodegenError
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+from flagmega.ir.types.dim_expr import ceil_div
 
 
 def _dsa_indexer_call(raw) -> dict[str, object]:
@@ -167,13 +169,25 @@ def _qsa_indexer_call(raw) -> dict[str, object]:
     pooled_strip = min(tokens, 512) if (pooled_index and prefill) else 1
     pooled_strips = (tokens + pooled_strip - 1) // pooled_strip if (pooled_index and prefill) else 1
     warps = int(raw["parameters"].get("compute_num_warps", 4))
+    trace = {}
+    if raw["parameters"].get("transactional_verify") and pooled_index:
+        trace = {name: _pointer(_buffer(raw, "inputs", "state", part)) for part, name in
+                 enumerate(("verify_index_tail", "verify_index_raw", "verify_index_base"), 5)}
+        trace["trace_tokens"] = _buffer(raw, "inputs", "state", 6)["abi"]["local_capacity_shape"][-2]
+        if raw["parameters"].get("verify_parallel_rows"):
+            from flagmega.codegen.triton.renderers.common import _logical_dimensions
+
+            axis = _logical_dimensions(query["abi"])[0]
+            trace["verify_pool_recipe"] = TaskLaunchRecipe(ceil_div(axis, ratio), 1, "ordinary").to_data()
     return {
+        **trace,
         "phased_qsa": phased and not parallel_merge,
         "pooled_index": pooled_index,
         "pooled_prefill": pooled_index and prefill,
         "pooled_decode": pooled_index and not prefill,
         "pooled_strip": pooled_strip,
         "pooled_strips": pooled_strips,
+        "verify_parallel_rows": bool(trace and raw["parameters"].get("verify_parallel_rows")),
         "num_pages": pages,
         "active_tokens": active_tokens,
         "max_tokens": tokens,

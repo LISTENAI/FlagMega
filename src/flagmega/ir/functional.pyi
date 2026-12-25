@@ -478,7 +478,7 @@ class _math:
         value: Node,
         weight: Node,
         weight_scale: Node,
-        *,
+        *prefill_weight: Node,
         weight_block_n: Any,
         weight_block_k: Any,
         weight_encoding: Any = ...,
@@ -539,6 +539,14 @@ class _math:
     ) -> Node: ...
     @staticmethod
     def mul(lhs: Node, rhs: Node, *, name: str | None = ..., metadata: Metadata = ...) -> Node: ...
+    @staticmethod
+    def pack_int8_projection_weight(
+        weight: Node,
+        scale: Node,
+        *,
+        name: str | None = ...,
+        metadata: Metadata = ...,
+    ) -> Node: ...
     @staticmethod
     def packed_block_scaled_matmul(
         value: Node,
@@ -1084,6 +1092,7 @@ class _nn:
         inject_post_scale: Any = ...,
         gate_reduction: Any = ...,
         round_output_bf16: Any = ...,
+        preweighted_parts: Any = ...,
         name: str | None = ...,
         metadata: Metadata = ...,
     ) -> Node: ...
@@ -1149,14 +1158,37 @@ class _nn:
     @staticmethod
     def greedy_sample(logits: Node, *, name: str | None = ..., metadata: Metadata = ...) -> Node: ...
     @staticmethod
+    def hc8_pre_mix(
+        streams: Node,
+        residual: Node,
+        injection: Node,
+        norm_weight: Node,
+        down_weight: Node,
+        down_scale: Node,
+        up_weight: Node,
+        up_scale: Node,
+        *,
+        epsilon: Any,
+        weight_bias: Any = ...,
+        stream_scale: Any,
+        capture_tap: Any = ...,
+        round_residual_product: Any = ...,
+        name: str | None = ...,
+        metadata: Metadata = ...,
+    ) -> Node: ...
+    @staticmethod
     def hc8_up_collapse(
         norm_x: Node,
         head: Node,
         up_weight: Node,
         up_scale: Node,
-        *,
+        *reconstruction: Node,
         hc_count: Any,
         stream_scale: Any,
+        capture_tap: Any = ...,
+        tap_window: Any = ...,
+        output_dtype: Any = ...,
+        weight_bias: Any = ...,
         name: str | None = ...,
         metadata: Metadata = ...,
     ) -> Node: ...
@@ -1200,6 +1232,9 @@ class _nn:
         epsilon: Any,
         weight_bias: Any = ...,
         output_dtype: Any = ...,
+        round_residual_product: Any = ...,
+        round_output_bf16: Any = ...,
+        emit_inv_rms: Any = ...,
         name: str | None = ...,
         metadata: Metadata = ...,
     ) -> Node: ...
@@ -1747,6 +1782,21 @@ class _nn:
         metadata: Metadata = ...,
     ) -> Node: ...
     @staticmethod
+    def ple_gated_short_conv(
+        value: Node,
+        history: Node,
+        weight: Node,
+        gate: Node,
+        conv_scale: Node,
+        residual: Node,
+        *,
+        dilation: Any,
+        epsilon: Any,
+        output_dtype: Any = ...,
+        name: str | None = ...,
+        metadata: Metadata = ...,
+    ) -> Node: ...
+    @staticmethod
     def ple_grouped_gate(
         key: Node,
         query: Node,
@@ -2266,10 +2316,14 @@ class _nn:
         ids: Node,
         scores: Node,
         hidden: Node,
+        layer_index: Node | None = ...,
         *,
-        layer_id: Any,
+        layer_id: Any = ...,
         intermediate_dim: Any,
         preactivated: Any = ...,
+        return_parts: Any = ...,
+        preweighted_parts: Any = ...,
+        fixed_point: Any = ...,
         name: str | None = ...,
         metadata: Metadata = ...,
     ) -> Node: ...

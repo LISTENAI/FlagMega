@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: MIT
 """PLE gating and stateful dilated depthwise convolution."""
 
+from dataclasses import replace
 from math import isfinite
 
 from flagmega.errors import IRSchemaError
@@ -81,10 +82,11 @@ class PleShortConv(OpDefinition):
         return TupleType((value_type, history_type))
 
 
-def _f32_shape(value, *, bounded_batch=False):
+def _f32_shape(value, *, bounded_batch=False, allow_bf16=False):
     tensor = tensor_of(value)
     batch, *features = tensor.shape
-    if (tensor.dtype != DType.FLOAT32 or any(not d.is_fixed for d in features)
+    if (tensor.dtype != DType.FLOAT32 and not (allow_bf16 and tensor.dtype == DType.BFLOAT16)
+            or any(not d.is_fixed for d in features)
             or (not batch.is_fixed and (not bounded_batch or batch.minimum is None
                                         or batch.minimum < 1 or batch.maximum is None))):
         raise IRSchemaError("Grouped PLE requires FP32 tensors with fixed features and bounded batch.")
@@ -128,7 +130,9 @@ class PleGroupedGate(OpDefinition):
     @classmethod
     def infer_type(cls, inputs, attrs):
         types = tuple(p.type_of(inputs) for p in (cls.key, cls.query, cls.key_scale, cls.query_scale))
-        shape, query, key_scale, query_scale = (_f32_shape(value, bounded_batch=True) for value in types)
+        shape, query, key_scale, query_scale = (
+            _f32_shape(value, bounded_batch=True, allow_bf16=index == 1) for index, value in enumerate(types)
+        )
         batch, groups, width = shape
         allowed_scales = {(1, groups, width), shape}
         if query != shape or key_scale not in allowed_scales or query_scale not in allowed_scales:
@@ -139,6 +143,7 @@ class PleGroupedGate(OpDefinition):
     def materialize_numpy(cls, node, arguments, context):
         np = context.numpy
         key, query, key_scale, query_scale = arguments
+        query = query.astype(np.float32)
         key = key / np.sqrt(np.mean(key * key, axis=-1, keepdims=True) + node.attrs["key_epsilon"])
         query = query / np.sqrt(np.mean(query * query, axis=-1, keepdims=True) + node.attrs["query_epsilon"])
         dot = np.sum((key * key_scale) * (query * query_scale), axis=-1) * node.attrs["dot_scale"]
@@ -177,3 +182,46 @@ class PleGatedNorm(OpDefinition):
         gated = gate[..., None] * value[:, None, :]
         norm = gated / np.sqrt(np.mean(gated * gated, axis=-1, keepdims=True) + node.attrs["epsilon"])
         return gated.reshape(gate.shape[0], -1), (norm * conv_scale).reshape(gate.shape[0], -1)
+
+
+@op_definition("nn.ple_gated_short_conv", namespace="nn", functional_name="ple_gated_short_conv",
+               display_name="NN.PLEGatedShortConv")
+class PleGatedShortConv(OpDefinition):
+    """Apply grouped PLE and a causal short convolution to the residual stream."""
+
+    value = input_parameter(is_tensor() & has_rank(2))
+    history = input_parameter(is_tensor() & has_rank(2))
+    weight = input_parameter(is_tensor() & (has_rank(3) | has_rank(2)))
+    gate = input_parameter(is_tensor() & has_rank(2))
+    conv_scale = input_parameter(is_tensor() & has_rank(3))
+    residual = input_parameter(is_tensor() & has_rank(2))
+    dilation = attribute_parameter()
+    epsilon = attribute_parameter()
+    output_dtype = attribute_parameter(default=None)
+    inplace_output_parameters = (residual, None)
+
+    @classmethod
+    def normalize_attrs(cls, attributes):
+        attrs = super().normalize_attrs(attributes)
+        dtype = attrs["output_dtype"]
+        if dtype is not None and DType(dtype) not in {DType.FLOAT32, DType.BFLOAT16}:
+            raise IRSchemaError("Grouped PLE output storage must be FP32 or BF16.")
+        return {**PleShortConv.normalize_attrs({"dilation": attrs["dilation"]}),
+                **_ple_attrs({"epsilon": attrs["epsilon"]}, "epsilon"),
+                **({"output_dtype": DType(dtype).value} if dtype is not None else {})}
+
+    @classmethod
+    def infer_type(cls, inputs, attrs):
+        value, history, weight, gate, scale, residual = inputs
+        gated, _ = PleGatedNorm.infer_type((gate, value, scale), attrs).fields
+        stream = tensor_of(residual.type)
+        if stream.dtype not in {DType.FLOAT32, DType.BFLOAT16} or tensor_of(gated).shape != stream.shape:
+            raise IRSchemaError("Gated PLE convolution requires a matching floating-point residual stream.")
+        result, history_out = PleShortConv.infer_type(
+            (replace(residual, type=gated), history, weight), attrs,
+        ).fields
+        if (dtype := attrs.get("output_dtype")) is not None:
+            narrowed = replace(tensor_of(result), dtype=DType(dtype))
+            placement = placement_of(result)
+            result = narrowed if placement is None else broadcast_ir_type(narrowed, placement)
+        return TupleType((result, history_out))

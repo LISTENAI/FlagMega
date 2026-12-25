@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+from math import prod
+
+from flagmega.abi.programs.prefill_projection import hc8_collapse_prefill_tile
 from flagmega.codegen.triton.candidates.core import _default_proposal, _proposal
 from flagmega.codegen.triton.renderers.residual.hyper_inject import ascend_hyper_inject_tiles
+from flagmega.ir.types.data_type import DType
 from flagmega.ir.types.dim_expr import dim_min
 from flagmega.ir.types.distributed_inference import tensor_of
 
@@ -16,7 +20,7 @@ class HcPreCandidateProvider:
     }
     op_names = frozenset({
         "nn.hc_pre_norm", "nn.hc_pre_down_gate", "nn.hc_pre_collapse", "nn.hc8_up_collapse",
-        "nn.hc_up_collapse_rows", "nn.hc_inject_norm_rows", *_cofused,
+        "nn.hc_up_collapse_rows", "nn.hc_inject_norm_rows", "nn.hc8_pre_mix", *_cofused,
     })
 
     @staticmethod
@@ -24,20 +28,46 @@ class HcPreCandidateProvider:
         from flagmega.ir import ceil_div
         from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
         from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+        from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T, is_transactional_verify
+        from flagmega.ir.types.dim_expr import is_bounded_rows
 
         if effective_execution_mesh(context.module, node) != ExecutionMesh.dynamic():
             return None
+        if node.op == "nn.hc8_pre_mix":
+            if not is_transactional_verify(context.module.metadata):
+                return None
+            rows = tensor_of(context.module.node_map[node.inputs[4]].type).shape[0].fixed_value
+            candidates = tuple(
+                context.configure_implementation(impl, semantic_parameters={
+                    "hc8_pre_mix_rows": rows,
+                    "task_mapping": TaskLaunchRecipe(64, 1, "ordinary").to_data(),
+                })
+                for impl in context.implementations("hc_pre_collapse") if impl.variant == "sm120_hc8_up_collapse"
+            )
+            return _proposal(candidates) if candidates else None
         norm = tensor_of(context.module.node_map[node.inputs[0]].type)
         tokens = norm.shape[0]
-        width = norm.shape[1].fixed_value // int(node.attrs["hc_count"])
+        width = prod(axis.fixed_value for axis in norm.shape[1:]) // int(node.attrs["hc_count"])
+        reconstruct = len(node.inputs) == 6
+        head = tensor_of(context.module.node_map[node.inputs[1]].type)
+        verify_m8 = is_transactional_verify(context.module.metadata) and (
+            width, head.shape[1].value, node.attrs["hc_count"]
+        ) == (2048, 256, 4) and is_bounded_rows(tokens, max_rows=MAX_SMALL_T)
         candidates = []
         for impl in context.implementations("hc_pre_collapse"):
             if impl.variant != "sm120_hc8_up_collapse":
                 continue
             tile_m, tile_n = int(impl.parameters["tile_m"]), int(impl.parameters["tile_n"])
-            recipe = TaskLaunchRecipe(ceil_div(tokens, tile_m) * ((width + tile_n - 1) // tile_n), 1, "ordinary")
+            wide_prefill = (not verify_m8 and tokens.maximum > 8 and width >= 128
+                            and head.shape[1].fixed_value % 64 == 0 and node.attrs["hc_count"] == 4)
+            if wide_prefill:
+                tile_m, tile_n = hc8_collapse_prefill_tile(reconstruct)
+            work = width // 4 if verify_m8 else ceil_div(tokens, tile_m) * ((width + tile_n - 1) // tile_n)
+            recipe = TaskLaunchRecipe(work, 1, "ordinary")
             candidates.append(context.configure_implementation(
-                impl, semantic_parameters={"task_mapping": recipe.to_data()},
+                impl, semantic_parameters={"task_mapping": recipe.to_data(),
+                                           **({"hc8_verify_m8": True} if verify_m8 else {}),
+                                           **({"hc8_wide_prefill": True} if wide_prefill else {})},
             ))
         return _proposal(tuple(candidates)) if candidates else None
 
@@ -45,7 +75,7 @@ class HcPreCandidateProvider:
         from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
         from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 
-        if node.op == "nn.hc8_up_collapse":
+        if node.op in {"nn.hc8_up_collapse", "nn.hc8_pre_mix"}:
             return self._propose_hc8_up_collapse(node, context)
         if node.op in self._cofused:
             family, variant = self._cofused[node.op]
@@ -95,8 +125,6 @@ class HcPreCandidateProvider:
         tokens = None
         gate_rows = None
         if effective_execution_mesh(context.module, node) == ExecutionMesh.dynamic():
-            from math import prod
-
             streams = tensor_of(context.module.node_map[node.inputs[0]].type)
             rows, *features = streams.shape
             if node.op != "nn.hc_pre_down_gate":
@@ -118,6 +146,13 @@ class HcPreCandidateProvider:
                 tile = int(impl.parameters["elements_per_program"])
                 if node.op == "nn.hc_pre_norm":
                     tasks_per_token = count
+                    if (getattr(context.target, "codegen_architecture", None) == "sm120"
+                            and tokens.maximum >= 256 and streams.dtype == DType.BFLOAT16
+                            and (count, width, len(node.inputs)) == (4, 2048, 7)):
+                        parts, scores = (tensor_of(context.module.node_map[value].type) for value in node.inputs[-2:])
+                        if parts.dtype == DType.BFLOAT16 and scores.shape[-1].value == 8:
+                            semantic.update(hc_pre_route_pair=True, compute_num_warps=8, exact_num_warps=8)
+                            tasks_per_token = 2
                 elif node.op == "nn.hc_pre_collapse":
                     tasks_per_token = (width + tile - 1) // tile
                 else:
@@ -148,6 +183,8 @@ class HyperInjectCandidateProvider:
     def propose(self, node, context):
         from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh
         from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+        from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T, is_transactional_verify
+        from flagmega.ir.types.dim_expr import is_bounded_rows
 
         mesh = effective_execution_mesh(context.module, node)
         operands = tuple(context.module.node_map[name].type for name in node.inputs)
@@ -166,7 +203,8 @@ class HyperInjectCandidateProvider:
                 context.configure_implementation(impl, semantic_parameters={"task_mapping": recipe.to_data()})
                 for impl in context.implementations("hyper_inject") if impl.variant == "local"))
         candidates = []
-        batched = (mesh == ExecutionMesh.dynamic() and rows.minimum is not None and rows.minimum >= 2
+        verify = is_transactional_verify(context.module.metadata) and is_bounded_rows(rows, max_rows=MAX_SMALL_T)
+        batched = (mesh == ExecutionMesh.dynamic() and rows.minimum is not None and (rows.minimum >= 2 or verify)
                    and rows.maximum is not None and width.is_fixed)
         preferred = None
         for impl in context.implementations("hyper_inject"):

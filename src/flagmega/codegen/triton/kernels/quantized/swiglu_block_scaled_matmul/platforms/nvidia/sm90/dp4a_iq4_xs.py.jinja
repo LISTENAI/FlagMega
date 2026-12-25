@@ -6,7 +6,14 @@ from flagmega.runtime.backends.triton.kernels.portable.swiglu_block_scaled impor
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):
 {% set activation, gate, up, result = call.pointers %}
+{% if call.batched %}
+    token = tl.program_id(0) // {{ call.n // call.tile }}
+    row = tl.program_id(0) % {{ call.n // call.tile }} * {{ call.tile }}
+{% set activation = activation ~ " + token * " ~ call.k %}
+{% set result = result ~ " + token * " ~ call.n %}
+{% else %}
     row = tl.program_id(0) * {{ call.tile }}
+{% endif %}
     weight_offset = row * {{ (call.k // 256) * 136 }}
     iq4_swiglu_rows({{ activation }}, {{ gate }} + weight_offset, {{ up }} + weight_offset, {{ result }} + row,
                     {{ call.k }}, {{ call.tile }}, {{ call.warps }},

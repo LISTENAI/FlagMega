@@ -153,11 +153,13 @@ def apply_program_compile_options(module, spec, target, options):
                 or (declared.get('num_warps') != 4 and not occupancy_staging) or declared.get('num_ctas') != 1):
                 raise ArtifactError('Invalid consumer barrier ABI declaration.')
             allowed.add('consumer_barrier_abi')
-        stages_only = (
-            isinstance(declared, Mapping) and set(declared) == {"num_stages"}
-            and type(declared["num_stages"]) is int and declared["num_stages"] >= 1
+        simple_options = (
+            isinstance(declared, Mapping) and bool(declared)
+            and declared.keys() <= {"num_stages", "enable_fp_fusion"}
+            and type(declared.get("num_stages", 1)) is int and declared.get("num_stages", 1) >= 1
+            and type(declared.get("enable_fp_fusion", True)) is bool
         )
-        if not isinstance(declared, Mapping) or (set(declared) != allowed and not stages_only):
+        if not isinstance(declared, Mapping) or (set(declared) != allowed and not simple_options):
             raise ArtifactError('Invalid checked program compile options.')
         for key, value in declared.items():
             overrides_ptx = (
