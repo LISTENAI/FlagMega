@@ -9,9 +9,21 @@ Static and dynamic offsets are expressed in element units after alignment checks
 ListenAI owns root collection and tensor-view materialization in
 `src/flagmega/abi/platforms/listenai/typed_pool_views.py`. The package-level source-root
 contract in `src/flagmega/abi/package/source_roots.py` carries signature annotation and nested
-call offset conversion. Code generation enters through the ListenAI adapter at
-`src/flagmega/abi/platforms/listenai/source_roots.py`, and runtime materialization is selected
-through the ListenAI HAL. Shared consumers read the single `source_root_views` descriptor.
+call offset conversion. Runtime materialization is selected through the ListenAI HAL.
+
+The shared consumers read the single `source_root_views` descriptor, and the two integration
+points are now registered rather than branched on a platform name:
+
+- Adapter selection. `SourcePackageServices.collect_source_roots` is the registration point;
+  `builtin_source_services()` binds it to the ListenAI collector. Source packaging calls
+  whatever collector the services expose and does not test `platform == "listenai"`.
+- Supported dtypes. `DeviceHal.source_root_dtypes` declares the element types a backend can
+  expose (`{"bfloat16": 2, "float32": 4, "int32": 4}` for ListenAI) and the runtime validates
+  emitted views against the HAL, so the byte widths live with the backend instead of the
+  shared runtime.
+
+A new backend therefore supplies one collector, one HAL dtype table, and one materializer;
+no shared path needs editing.
 
 ## Typed views
 

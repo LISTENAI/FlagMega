@@ -41,13 +41,14 @@ def _source_binding_signature(binding):
     return tuple(str(value) for value in binding.get("source_signature", binding["signature"]))
 
 
-def _annotate_platform_source_bindings(platform, bindings):
-    if platform != "listenai":
+def _annotate_platform_source_bindings(services, platform, bindings):
+    if services.collect_source_roots is None:
         return ()
     from flagmega.abi.package.source_roots import annotate_source_binding
-    from flagmega.abi.platforms.listenai.source_roots import collect_source_roots
 
-    views = tuple(collect_source_roots(bindings))
+    views = tuple(services.collect_source_roots(platform, bindings))
+    if not views:
+        return ()
     for binding in bindings.values():
         annotate_source_binding(binding, views)
     return views
@@ -69,6 +70,10 @@ class SourcePackageServices:
     plan_readonly_layout: Callable
     finish_layout_data: Callable
     select_iluvatar_readonly_layouts: Callable
+    # Optional: (platform, runtime bindings) -> derived source-root views.
+    # Backends that expose typed pointer roots register their collector here so
+    # shared packaging never branches on a platform name.
+    collect_source_roots: Callable | None = None
 
 
 def default_source_services() -> SourcePackageServices:
@@ -98,7 +103,7 @@ def project_source_package(
     function_names = [abi["entry"], *abi["reachable_functions"]]
     bindings = abi["runtime_bindings"]
     runtime_root_binding = deepcopy(bindings[module.entry])
-    source_root_views = _annotate_platform_source_bindings(platform, bindings)
+    source_root_views = _annotate_platform_source_bindings(services, platform, bindings)
     encoded_calls, nvidia_readonly_plan = _project_kernel_calls(
         module, abi, services, bindings, function_names, platform, readonly_layout_policy
     )

@@ -28,6 +28,9 @@ class DeviceProperties:
 
 class DeviceHal(Protocol):
     platform: str
+    # Element dtypes a backend can expose as derived source roots, mapped to
+    # their byte width. Empty means the backend derives no source roots.
+    source_root_dtypes: Mapping[str, int]
 
     def supports_target(self, target: str) -> bool: ...
     def prepare_process_environment(self, target: str) -> None: ...
@@ -66,6 +69,10 @@ class BaseDeviceHal:
     platform = ""
     shared_memory_limits: Mapping[str, int] = {}
     warp_size = 32
+    source_root_dtypes: Mapping[str, int] = {}
+
+    def source_root_dtype_itemsize(self, dtype: str) -> int | None:
+        return self.source_root_dtypes.get(dtype)
 
     def supports_target(self, target: str) -> bool:
         return target in self.shared_memory_limits

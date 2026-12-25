@@ -160,3 +160,40 @@ def test_listenai_nested_function_projects_workspace_through_typed_root(tmp_path
     sources = "\n".join(path.read_text() for path in source_paths)
     assert "_flagmega_listenai_workspace_float32" in sources
     assert "_flagmega_worker_call_0_n0(query, state_0, state_1, state_2, state_3, state_4, workspace," not in sources
+
+
+def test_source_package_services_own_adapter_selection():
+    """A backend registers its collector; packaging never branches on platform."""
+    from flagmega.codegen.source_package import _annotate_platform_source_bindings
+    from flagmega.codegen.triton.programs.source_services import builtin_source_services
+
+    services = builtin_source_services()
+    assert services.collect_source_roots is not None
+
+    binding = {
+        "signature": ["workspace"],
+        "pools": [{"name": "workspace", "storage": "workspace", "nbytes": 64}],
+        "call_abi": {"buffers": [{"storage": "workspace", "scalar_dtype": "float32", "pooled": True}]},
+    }
+    bindings = {"main": binding}
+    views = _annotate_platform_source_bindings(services, "listenai", bindings)
+    assert [view["name"] for view in views] == ["_flagmega_listenai_workspace_float32"]
+    assert bindings["main"]["source_root_views"] == list(views)
+
+    # A platform with no registered collector produces no views, without a branch here.
+    other = {"main": {"signature": [], "pools": [], "call_abi": {}}}
+    assert _annotate_platform_source_bindings(services, "nvidia", other) == ()
+    assert "source_root_views" not in other["main"]
+
+
+def test_hal_declares_source_root_dtypes_and_runtime_uses_them():
+    from flagmega.runtime.hal import builtin_device_hal
+
+    listenai = builtin_device_hal("listenai-nebula")
+    assert listenai.source_root_dtypes == {"bfloat16": 2, "float32": 4, "int32": 4}
+    assert listenai.source_root_dtype_itemsize("float32") == 4
+    assert listenai.source_root_dtype_itemsize("float16") is None
+
+    # A HAL that declares nothing rejects every derived root.
+    nvidia = builtin_device_hal("nvidia-sm90")
+    assert nvidia.source_root_dtypes == {}

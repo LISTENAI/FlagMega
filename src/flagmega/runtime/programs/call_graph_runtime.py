@@ -246,7 +246,7 @@ class _CapturedCallGraph(NamedTuple):
     post_graph: object = None
 
 
-def _validate_source_root_specs(manifest, binding, codegen, pools):
+def _validate_source_root_specs(manifest, binding, codegen, pools, supported_dtypes):
     views = tuple(codegen.get("source_root_views", ()))
     binding_views = tuple(binding.get("source_root_views", ()))
     if bool(views) != bool(binding_views):
@@ -264,7 +264,7 @@ def _validate_source_root_specs(manifest, binding, codegen, pools):
         itemsize = int(view.get("itemsize", 0))
         nbytes = int(view.get("nbytes", -1))
         pool = pool_records.get(storage)
-        expected_itemsize = {"bfloat16": 2, "float32": 4, "int32": 4}.get(dtype)
+        expected_itemsize = supported_dtypes.get(dtype)
         if (
             not name.isidentifier()
             or name in names
@@ -388,6 +388,7 @@ class BaseCallGraphRuntime(RuntimeModule):
             )
         self._source_root_views = _validate_source_root_specs(
             self.manifest, binding, self.codegen, pools,
+            getattr(self.hal, "source_root_dtypes", {}),
         )
         typed_pool_names = {str(view["pool_name"]) for view in self._source_root_views}
         source_roots = tuple(name for name in expected if name not in typed_pool_names)

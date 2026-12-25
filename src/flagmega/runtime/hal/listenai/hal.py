@@ -9,11 +9,16 @@ from dataclasses import replace
 from flagmega.errors import RuntimeContractError
 from flagmega.runtime.hal.base import BaseDeviceHal, DeviceProperties
 
+# FlagTree labels the same NPU target either way depending on the compiler
+# wrapper that produced the kernel metadata.
+_FLAGTREE_NPU_BACKENDS = frozenset({"listenai", "npu"})
+
 
 class ListenAIDeviceHal(BaseDeviceHal):
     platform = "listenai"
     shared_memory_limits = {"listenai-nebula": 2 * 1024 * 1024}
     warp_size = 1
+    source_root_dtypes = {"bfloat16": 2, "float32": 4, "int32": 4}
 
     def supports_target(self, target):
         return target == "listenai-nebula"
@@ -106,6 +111,14 @@ class ListenAIDeviceHal(BaseDeviceHal):
 def validate_compiled_resources(compiled, contract):
     """Validate ListenAI metadata before materializing the native launcher."""
     metadata = compiled.metadata
+    # FlagTree exposes the NPU target as either label depending on which
+    # compiler wrapper produced the metadata; anything else is another
+    # backend's kernel and must be rejected before touching the launcher.
+    backend = getattr(getattr(metadata, "target", None), "backend", None)
+    if backend not in _FLAGTREE_NPU_BACKENDS:
+        raise RuntimeContractError(
+            f"ListenAI resource admission requires an NPU kernel; got backend {backend!r}."
+        )
     if hasattr(metadata, "tle_flags_launch_contract"):
         raise RuntimeContractError("ListenAI does not support GPU tle_flags_launch_contract metadata.")
     if contract.requires_grid_wide_sync or getattr(metadata, "launch_cooperative_grid", False):

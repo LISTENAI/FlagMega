@@ -368,6 +368,35 @@ _FAMILY_ENCODERS.update({
 })
 
 
+def _apply_platform_encoder_arguments(encoder_raw, raw, family, platform, runtime_dimensions):
+    """Apply the per-family platform routing that pre-dates the renderers.
+
+    Each branch only annotates ``platform`` (or the Iluvatar dynamic flag) for a
+    family whose renderer already reads it; the renderers own the behavior, so
+    keeping the routing together keeps this function under the complexity gate.
+    """
+    if platform == "iluvatar" and runtime_dimensions:
+        encoder_raw = {**encoder_raw, "corex_dynamic": True}
+    if family in {
+        "sparse_experts_gate_up", "sparse_experts_down", "sparse_experts_dispatch", "sparse_experts_weighted_sum",
+    } and "task_mapping" in raw["parameters"]:
+        encoder_raw = {**encoder_raw, "platform": platform}
+    if family == "dsa_paged_attention" and (
+        raw["parameters"].get("corex_decode_heads") is True
+        or raw["variant"] == "bi_v150_decode_phased"
+    ):
+        encoder_raw = {**encoder_raw, "platform": platform}
+    if platform == "iluvatar" and (
+        family in {
+            "dense_matmul", "elementwise", "reduce_sum", "gdn_convolution", "gdn_recurrent", "slice",
+            "norm_stats", "norm_apply", "staged_routing",
+        }
+        and "task_mapping" in raw["parameters"]
+    ):
+        encoder_raw = {**encoder_raw, "platform": platform}
+    return encoder_raw
+
+
 def prepare_kernel_calls(
     raw_calls,
     *,
@@ -414,25 +443,9 @@ def prepare_kernel_calls(
             }
             call["arguments"].extend(runtime_dimensions.values())
             call["signature"] = ", ".join(call["arguments"])
-        if platform == "iluvatar" and runtime_dimensions:
-            encoder_raw = {**encoder_raw, "corex_dynamic": True}
-        if family in {
-            "sparse_experts_gate_up", "sparse_experts_down", "sparse_experts_dispatch", "sparse_experts_weighted_sum",
-        } and "task_mapping" in raw["parameters"]:
-            encoder_raw = {**encoder_raw, "platform": platform}
-        if family == "dsa_paged_attention" and (
-            raw["parameters"].get("corex_decode_heads") is True
-            or raw["variant"] == "bi_v150_decode_phased"
-        ):
-            encoder_raw = {**encoder_raw, "platform": platform}
-        if platform == "iluvatar" and (
-            family in {
-                "dense_matmul", "elementwise", "reduce_sum", "gdn_convolution", "gdn_recurrent", "slice",
-                "norm_stats", "norm_apply", "staged_routing",
-            }
-            and "task_mapping" in raw["parameters"]
-        ):
-            encoder_raw = {**encoder_raw, "platform": platform}
+        encoder_raw = _apply_platform_encoder_arguments(
+            encoder_raw, raw, family, platform, runtime_dimensions,
+        )
         if platform == "ascend":
             encoder_raw = _ascend_encoder_arguments(encoder_raw)
         elif platform is not None:

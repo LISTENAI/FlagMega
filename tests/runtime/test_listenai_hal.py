@@ -166,3 +166,88 @@ def test_listenai_resource_admission_rejects_grid_wide_sync_contract():
     )
     with pytest.raises(RuntimeContractError, match="ListenAI does not support"):
         _validate_resources(compiled, contract, device_hal=builtin_device_hal("listenai-nebula"))
+
+
+@pytest.mark.parametrize("backend", ["cuda", "hip", "nvidia", "amd", None])
+def test_listenai_resource_admission_rejects_foreign_backends_before_launcher(backend):
+    hal = builtin_device_hal("listenai-nebula")
+    launcher_reads = []
+
+    class Compiled:
+        metadata = SimpleNamespace(
+            target=SimpleNamespace(backend=backend),
+            launch_cooperative_grid=False,
+            shared=16,
+            required_ub_bits=0,
+        )
+
+        @property
+        def run(self):
+            launcher_reads.append(backend)
+            return lambda: None
+
+    contract = ResourceContract(
+        1, 1, uses_gpu_occupancy=False, reports_ptxas_resource_fields=False,
+        shared_memory_capacity_bytes=2 * 1024 * 1024,
+    )
+
+    with pytest.raises(RuntimeContractError, match="requires an NPU kernel"):
+        _validate_resources(Compiled(), contract, device_hal=hal)
+    assert launcher_reads == []
+
+
+@pytest.mark.parametrize("backend", ["listenai", "npu"])
+def test_listenai_preparation_path_admits_flagtree_labels(backend):
+    hal = builtin_device_hal("listenai-nebula")
+    compiled = SimpleNamespace(
+        metadata=SimpleNamespace(
+            target=SimpleNamespace(backend=backend),
+            launch_cooperative_grid=False,
+            shared=16,
+            required_ub_bits=0,
+        ),
+        run=lambda: None,
+    )
+    contract = ResourceContract(
+        1, 1, uses_gpu_occupancy=False, reports_ptxas_resource_fields=False,
+        shared_memory_capacity_bytes=2 * 1024 * 1024,
+    )
+
+    _validate_resources(compiled, contract, device_hal=hal)
+
+
+@pytest.mark.parametrize("backend,accepted", [
+    ("listenai", True), ("npu", True), ("cuda", False), ("hip", False),
+])
+def test_listenai_prepare_jit_kernel_gates_backend_labels(backend, accepted):
+    from flagmega.runtime.core.prepared import prepare_jit_kernel
+
+    hal = builtin_device_hal("listenai-nebula")
+    compiled = SimpleNamespace(
+        metadata=SimpleNamespace(
+            target=SimpleNamespace(backend=backend),
+            launch_cooperative_grid=False,
+            shared=16,
+            required_ub_bits=0,
+        ),
+        run=lambda: None,
+        name="mock_kernel",
+    )
+
+    def kernel_run(*args, **kwargs):
+        return compiled
+
+    kernel = SimpleNamespace(run=kernel_run, is_direct_cubin_proxy=False)
+    contract = ResourceContract(
+        1, 1, uses_gpu_occupancy=False, reports_ptxas_resource_fields=False,
+        shared_memory_capacity_bytes=2 * 1024 * 1024,
+    )
+
+    if accepted:
+        prepared = prepare_jit_kernel(
+            kernel, (), (), grid=(1,), contract=contract, device_hal=hal,
+        )
+        assert prepared.compiled_kernel is compiled
+    else:
+        with pytest.raises(RuntimeContractError, match="requires an NPU kernel"):
+            prepare_jit_kernel(kernel, (), (), grid=(1,), contract=contract, device_hal=hal)

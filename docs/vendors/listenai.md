@@ -58,16 +58,55 @@ runtime contract rejects
 CUDA graph capture and cooperative-grid launches. The NPU compiler owns native SRAM planning
 and target lowering.
 
-## Reproducible simulator smoke test
+## Reproducible simulator smoke tests
 
-This FP32 vector-add workload uses 16 elements and fits the simulator's small allocation
-window. It compiles an editable high-level IR checkpoint, verifies the emitted artifact, runs
-it through the simulator, and compares the result bit-for-bit with a PyTorch reference.
-Run from the FlagMega repository root with a built FlagTree checkout configured as above.
+Two FP32 workloads exercise the simulator. Both compile an editable IR checkpoint, verify the
+emitted artifact, run it through the simulator, and compare the output with a PyTorch reference.
+
+| Workload | Shape | What it exercises |
+| --- | --- | --- |
+| `add` | two `[16]` vectors | Compile, artifact verification, simulator run, output transfer; the artifact has an empty pool list. |
+| `layer_norm` | `[2, 16]`, `use_mean=True` | Everything above plus a typed workspace pool: the artifact carries a non-empty `source_root_views` table, so the run exercises typed source-root materialization. |
+
+### Setting up from a clean checkout
+
+The simulator needs a pinned FlagTree build, its runtime shared library, and the RISC-V
+toolchain. Every path below comes from the FlagTree/FlagOS environment; nothing points into a
+specific working copy of the FlagMega tree.
+
+```sh
+# 1. Pinned FlagTree checkout (see the revision table above for the integration revision).
+git clone https://github.com/flagos-ai/FlagTree.git "$FLAGTREE_SRC"
+git -C "$FLAGTREE_SRC" checkout 4887d791d9ac00176f9b035ae58c713ae9539814
+git -C "$FLAGTREE_SRC" submodule update --init --recursive
+
+# 2. Build the ListenAI backend. This produces the staged Python package and libtriton.so.
+cmake -S "$FLAGTREE_SRC" -B "$FLAGTREE_BUILD" -DLISTENAI_USE_FLIR=OFF
+cmake --build "$FLAGTREE_BUILD" --target triton -j16
+
+# 3. Point FlagMega at that build and at the simulator assets.
+export PYTHONPATH "$PWD/src:$FLAGTREE_BUILD/staged-python:$FLAGTREE_SRC:${PYTHONPATH:-}"
+export FLAGTREE_BACKEND=listenai
+export TRITON_BACKENDS_IN_TREE=1
+```
+
+Three further variables select the runtime, not a checkout path:
+
+- `LISTENAI_RUNTIME_LIBRARY` — the simulator's `liblistenai_runtime.so`. It is supplied by the
+  FlagOS release tree (`release/listenai_runtime/out/nebula/x86/`), not by FlagMega.
+- `NPU_SIMULATOR` — the SystemC core model binary (`release/nebula_simulators/<date>/npu_core_sim`).
+- `NPU_TOOLCHAIN` — the RISC-V/AIFF assembler toolchain (`release/nebula_tools/riscv64-unknown-elf-toolsuite-*/`).
+
+All three are normally exported by the FlagOS environment script
+(`tools/flagos_env.sh` in the FlagOS/Nebula tree); set them by hand only when sourcing that
+script is not an option. `flagmega artifact run` reports which variable is missing if one is
+unset.
+
+### The add workload
 
 ```sh
 WORK_DIR=$(mktemp -d)
-python examples/listenai/simulator_smoke.py prepare "$WORK_DIR"
+python examples/listenai/simulator_smoke.py prepare "$WORK_DIR" --workload add
 flagmega verify "$WORK_DIR/smoke.py" --expect-stage imported --expect-dialect high_level
 flagmega compile --input "$WORK_DIR/smoke.py" --target listenai-nebula \
   --emit-executable --output "$WORK_DIR/artifact"
@@ -75,11 +114,40 @@ flagmega artifact verify "$WORK_DIR/artifact"
 flagmega artifact run "$WORK_DIR/artifact" \
   --input "$WORK_DIR/lhs.pt" --input "$WORK_DIR/rhs.pt" \
   --device cpu --output "$WORK_DIR/output.pt"
-python examples/listenai/simulator_smoke.py check "$WORK_DIR"
+python examples/listenai/simulator_smoke.py check "$WORK_DIR" --workload add
 ```
 
 The final command prints `ListenAI simulator FP32 add matches the reference exactly` on
-success. This smoke test checks simulator execution and output transfer. It is not a Qwen model
+success. This comparison is bit-exact (`rtol=0`, `atol=0`).
+
+### The typed-pool LayerNorm workload
+
+```sh
+WORK_DIR=$(mktemp -d)
+python examples/listenai/simulator_smoke.py prepare "$WORK_DIR" --workload layer_norm
+flagmega verify "$WORK_DIR/smoke.py" --expect-stage imported --expect-dialect nn
+flagmega compile --input "$WORK_DIR/smoke.py" --target listenai-nebula \
+  --emit-executable --output "$WORK_DIR/artifact"
+flagmega artifact verify "$WORK_DIR/artifact"
+flagmega artifact run "$WORK_DIR/artifact" \
+  --input "$WORK_DIR/value.pt" --input "$WORK_DIR/scale.pt" --input "$WORK_DIR/bias.pt" \
+  --device cpu --output "$WORK_DIR/output.pt"
+python examples/listenai/simulator_smoke.py check "$WORK_DIR" --workload layer_norm --tolerance 1e-5
+```
+
+The compiled artifact's `codegen.source_root_views` is non-empty:
+
+```json
+[{"name": "_flagmega_listenai_workspace_float32", "storage": "workspace",
+  "pool_name": "workspace", "dtype": "float32", "itemsize": 4, "nbytes": 16}]
+```
+
+so a successful run exercises the typed workspace root on the simulator. Unlike the add
+workload this comparison is not bit-exact: the kernel and the PyTorch reference differ in
+reduction order, and the observed maximum absolute difference is 4.8e-7. The documented
+tolerance is `1e-5`; a bit-exact comparison would report spurious failures.
+
+Both smoke tests check simulator execution and output transfer. Neither is a Qwen model
 numerical gate.
 
 ## Current validation scope
