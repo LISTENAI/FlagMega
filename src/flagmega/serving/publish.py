@@ -399,13 +399,17 @@ def publish_artifact_to_hub(
             print_report_every=30,
         )
 
-        # Update main branch with flagmega-hub.json, optional tokenizer/, and README.md.
+        # Update main branch with flagmega-hub.json, optional tokenizer/, root config.json, and README.md.
         main_stage = tmp_path / "main"
         main_stage.mkdir()
         tok_path: str | None = None
         if checkpoint is not None:
             _copy_tokenizer_bundle(Path(checkpoint).expanduser().resolve(), main_stage / "tokenizer")
             tok_path = "tokenizer"
+            tok_config = main_stage / "tokenizer" / "config.json"
+            if tok_config.is_file():
+                # Mirror config.json at repo root so Hugging Face Hub tracks monthly download stats.
+                shutil.copy2(tok_config, main_stage / "config.json")
         existing_index = _load_existing_index(api, repo_id, "main")
         merged_index = _merge_hub_index(
             existing_index,
