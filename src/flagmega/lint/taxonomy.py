@@ -158,7 +158,7 @@ _ALLOWED_VENDORS: Mapping[str, frozenset[str]] = {
     "amd": frozenset({"gfx1100", "gfx1151", "gfx1201", "common"}),
     "ascend": frozenset({"c220", "common"}),
     "enflame": frozenset({"gcu400", "common"}),
-    "iluvatar": frozenset({"bi_v150", "common"}),
+    "iluvatar": frozenset({"bi_v150", "mr100", "common"}),
     "espressif": frozenset({"esp32p4", "common"}),
     "hexagon": frozenset({"v73", "v81", "common"}),
     "spacemit": frozenset({"k3", "common"}),

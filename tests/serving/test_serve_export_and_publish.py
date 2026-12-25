@@ -175,6 +175,38 @@ def test_publish_rejects_hardware_target_mismatch(tmp_path):
         )
 
 
+@pytest.mark.parametrize("metadata", [
+    {"quantization": "w8a16"},
+    {"quantization": 4},
+    {"numerical_contract": "qwen4-gguf-w4a16-g32"},
+])
+def test_publish_rejects_mislabeled_quantization_before_staging(tmp_path, monkeypatch, metadata):
+    from flagmega.serving import publish
+
+    manifest = {"target": "iluvatar-mr100", "buckets": [{"metadata": {}}, {"metadata": metadata}]}
+    monkeypatch.setattr(publish, "read_artifact_manifest", lambda _: manifest)
+    stage = tmp_path / "stage"
+    with pytest.raises(ArtifactError, match="--quantization"):
+        publish_artifact_to_hub(
+            tmp_path / "artifact", repo_id="FlagRelease/TestModel", hardware="iluvatar-mr100",
+            quantization="bf16", staging_dir=stage, dry_run=True,
+        )
+    assert not stage.exists()
+
+
+def test_publish_checks_top_level_and_bucket_quantization():
+    from flagmega.serving.publish import _check_quantization
+
+    manifest = {
+        "metadata": {"quantization": "W4A16"},
+        "buckets": [{"metadata": {"numerical_contract": "qwen4-gguf-w4a16-g32+bf16-routed-moe"}}],
+    }
+    _check_quantization(manifest, "w4a16")
+    manifest["metadata"]["quantization"] = "bf16"
+    with pytest.raises(ArtifactError, match="--quantization"):
+        _check_quantization(manifest, "w4a16")
+
+
 @pytest.mark.parametrize("space, view", [("unknown", [0, 1]), ("workspace", [-1, 1]), ("workspace", [0, 0])])
 def test_invalid_zeroed_views(space, view):
     from flagmega.artifacts.serve_package import ServeBufferPlanProxy

@@ -57,6 +57,8 @@ def broadcast_to_call(raw):
     return {
         **program,
         **({"tile_task": True} if "task_mapping" in raw["parameters"] else {}),
+        **({"corex_tensor_tiles": True, "requires_task_launch": True}
+           if raw["parameters"].get("corex_tensor_tiles") is True else {}),
         "writer_active":
         _canonical_writer_active(result["abi"]),
         "source":

@@ -1,0 +1,75 @@
+{# Keep pure-FP32 deferred-reduction row-GEMV while sharing each loaded packed weight tile across BM prompt rows. #}
+    dense_pid = tl.program_id(0)
+    dense_m_base = (dense_pid // {{ call.corex_projection_n_tiles }}) * {{ call.corex_prefill_gemv_bm }}
+    dense_local_n_start = (dense_pid % {{ call.corex_projection_n_tiles }}) * {{ call.tile_n }}
+{% for row in call.corex_prefill_gemv_rows %}
+    dense_local_m_{{ row.index }} = dense_m_base{{ (" + " ~ row.index) if row.index else "" }}
+{% endfor %}
+    dense_local_n_offsets = dense_local_n_start + tl.arange(0, {{ call.tile_n }})
+    dense_global_n = {{ call.global_n }}
+{% set dense_weight_n_masked = call.local_n_capacity % call.tile_n != 0 %}
+{% if dense_weight_n_masked %}
+    dense_weight_n_mask = dense_local_n_offsets < {{ call.local_n_capacity }}
+{% endif %}
+{% for row in call.corex_prefill_gemv_rows %}
+    dense_acc_{{ row.index }} = tl.zeros(
+        ({{ call.tile_n }}, {{ call.block_k }}), tl.float32
+    )
+{% endfor %}
+    for dense_local_k_start in tl.range(
+        0, {{ call.local_k_capacity }}, {{ call.block_k }}
+    ):
+        dense_local_k_offsets = dense_local_k_start + tl.arange(0, {{ call.block_k }})
+        dense_global_k = {{ call.global_k }}
+{% set dense_weight_k_masked = call.local_k_capacity % call.block_k != 0 %}
+{% if dense_weight_k_masked %}
+        dense_weight_k_mask = dense_local_k_offsets < {{ call.local_k_capacity }}
+{% endif %}
+{% if dense_weight_n_masked and dense_weight_k_masked %}
+        dense_weight_value = tl.load(
+            {{ call.weight }} + ({{ dense_weight_offset }}),
+            mask=dense_weight_n_mask[:, None] & dense_weight_k_mask[None, :],
+            other=0.0,
+        )
+{% elif dense_weight_n_masked %}
+        dense_weight_value = tl.load(
+            {{ call.weight }} + ({{ dense_weight_offset }}),
+            mask=dense_weight_n_mask[:, None],
+            other=0.0,
+        )
+{% elif dense_weight_k_masked %}
+        dense_weight_value = tl.load(
+            {{ call.weight }} + ({{ dense_weight_offset }}),
+            mask=dense_weight_k_mask[None, :],
+            other=0.0,
+        )
+{% else %}
+        dense_weight_value = tl.load({{ call.weight }} + ({{ dense_weight_offset }}))
+{% endif %}
+        dense_weight_f32 = dense_weight_value.to(tl.float32)
+{% for row in call.corex_prefill_gemv_rows %}
+        dense_source_mask_{{ row.index }} = (
+            (dense_local_k_offsets < {{ call.local_k_capacity }})
+            & ({{ row.source_active }})
+        )
+        dense_source_value_{{ row.index }} = tl.load(
+            {{ call.source }} + ({{ row.source_offset }}),
+            mask=dense_source_mask_{{ row.index }},
+            other=0.0,
+        )
+        dense_acc_{{ row.index }} += (
+            dense_weight_f32 * dense_source_value_{{ row.index }}[None, :].to(tl.float32)
+        ).to(tl.float32)
+{% endfor %}
+{% for row in call.corex_prefill_gemv_rows %}
+    dense_result_{{ row.index }} = tl.sum(dense_acc_{{ row.index }}, axis=1)
+    dense_result_mask_{{ row.index }} = (
+        (dense_local_n_offsets < {{ call.local_n_capacity }})
+        & ({{ row.result_active }})
+    )
+    tl.store(
+        {{ call.result }} + ({{ row.result_offset }}),
+        dense_result_{{ row.index }}.to({{ call.output_type }}),
+        mask=dense_result_mask_{{ row.index }},
+    )
+{% endfor %}

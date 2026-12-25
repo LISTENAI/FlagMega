@@ -28,6 +28,7 @@ from flagmega.codegen.triton.renderers.common import (
     _same_axis_mapping,
     _scalar_local_domain,
     _static_shape,
+    _tensor_type,
     _triton_dtype,
     _unflattened_coordinates,
 )
@@ -1052,8 +1053,33 @@ def _norm_apply_context(
             "gate_type": _triton_dtype(str(gate_abi["scalar_dtype"])),
             "activation": activation,
         }
+    source_offset = _access_in_result_domain(
+        source_abi, result_abi, domain,
+        lane_coordinate=lane_coordinate,
+    )
+    result_offset = emit_local_scalar_offset(
+        result_abi,
+        local_coordinates,
+        lane_coordinate=lane_coordinate,
+    )
+    tile = _bounded_vector_tile(
+        raw["parameters"]["block_size"],
+        scalar_capacity,
+        name="NormApply block_size",
+    )
+    corex_fields = (
+        _validate_corex_norm_apply_tiles(
+            raw, gate_formal, source, stats, scale, bias, result, source_offset, result_offset, tile,
+        )
+        if (
+            raw["parameters"].get("corex_norm_apply_tiles") is True
+            or (gate_formal is None and raw.get("variant") == "local" and "task_mapping" in raw["parameters"])
+        )
+        else {}
+    )
     return {
         **gate_context,
+        **corex_fields,
         "source": _pointer(source),
         "stats": _pointer(stats),
         "scale": _pointer(scale),
@@ -1067,10 +1093,7 @@ def _norm_apply_context(
         "accurate_math": attrs.get("math_mode", "fast") == "accurate",
         "active": active,
         "writer_active": _canonical_writer_active(result_abi),
-        "source_offset": _access_in_result_domain(
-            source_abi, result_abi, domain,
-            lane_coordinate=lane_coordinate,
-        ),
+        "source_offset": source_offset,
         "stats_sum_offset": stats_offsets[0] if use_mean else None,
         "stats_square_sum_offset": stats_offsets[-1],
         "scale_offset": _norm_apply_parameter_offset(
@@ -1093,23 +1116,80 @@ def _norm_apply_context(
             lane_coordinate,
             "bias",
         ),
-        "result_offset": emit_local_scalar_offset(
-            result_abi,
-            local_coordinates,
-            lane_coordinate=lane_coordinate,
-        ),
+        "result_offset": result_offset,
         "normalization_size": prod(extent.fixed_value for extent in logical_shape[axis:]) * lane_count,
         **({"active_elements": _active_prefix_size(result_abi, None, scale=lane_count)}
            if result_abi.get("active_shape_data") else {}),
-        "tile": _bounded_vector_tile(
-            raw["parameters"]["block_size"],
-            scalar_capacity,
-            name="NormApply block_size",
-        ),
+        "tile": tile,
         "epsilon": repr(float(attrs.get("epsilon", 0.0))),
         "input_type": _triton_dtype(str(attrs.get("input_dtype", source_abi["scalar_dtype"]))),
         "input_conversion_type": (_triton_dtype(str(attrs["input_dtype"])) if attrs.get("input_dtype") else None),
         "output_type": _triton_dtype(str(result_abi["scalar_dtype"])),
+    }
+
+
+def _validate_corex_norm_apply_tiles(
+    raw, gate_formal, source, stats, scale, bias, result, source_offset, result_offset, tile,
+) -> dict[str, object]:
+    from flagmega.codegen.triton.layout.single_owner import corex_norm_apply_recipe
+    from flagmega.errors import IRSchemaError
+    from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+    source_abi = source["abi"]
+    stats_abi = stats["abi"]
+    scale_abi = scale["abi"]
+    bias_abi = bias["abi"]
+    result_abi = result["abi"]
+    abis = (source_abi, stats_abi, scale_abi, bias_abi, result_abi)
+    task_mapping = raw["parameters"].get("task_mapping")
+    result_physical = result_abi.get("physical_buffer")
+    if (
+        raw.get("platform") != "iluvatar"
+        or gate_formal is not None
+        or raw.get("family") != "norm_apply"
+        or raw.get("variant") != "local"
+        or raw["parameters"].get("corex_norm_apply_tiles") is not True
+        or any(abi.get("owner_count") != 1 for abi in abis)
+        or any(int(abi.get("pool_scope_stride_bytes", 0)) != 0 for abi in abis)
+        or not isinstance(result_physical, str)
+        or not result_physical
+        or any(not isinstance(abi.get("physical_buffer"), str) or not abi.get("physical_buffer") for abi in abis)
+        or result_physical in {
+            stats_abi["physical_buffer"],
+            scale_abi["physical_buffer"],
+            bias_abi["physical_buffer"],
+        }
+        or (
+            source_abi["physical_buffer"] == result_physical
+            and (source_offset != result_offset or _pointer(source) != _pointer(result))
+        )
+        or not isinstance(task_mapping, Mapping)
+        or "work_size" not in task_mapping
+    ):
+        raise CodegenError("CoreX norm_apply tiles require a complete ordinary task mapping.")
+    try:
+        recipe = TaskLaunchRecipe.from_data(task_mapping)
+    except IRSchemaError as error:
+        raise CodegenError("CoreX norm_apply tiles require a complete ordinary task mapping.") from error
+    expected = corex_norm_apply_recipe(
+        _tensor_type(source_abi),
+        _tensor_type(stats_abi),
+        _tensor_type(scale_abi),
+        _tensor_type(bias_abi),
+        _tensor_type(result_abi),
+        tile,
+    )
+    if (
+        recipe.program_kind.value != "ordinary"
+        or recipe.tile_size != tile
+        or expected is None
+        or expected != recipe
+    ):
+        raise CodegenError("CoreX norm_apply tiles require a complete ordinary task mapping.")
+    return {
+        "corex_norm_apply_tiles": True,
+        "requires_task_launch": True,
+        "task_launch_recipe": recipe.to_data(),
     }
 
 
@@ -1294,7 +1374,8 @@ def _gather_reduce_norm_apply_call(raw) -> dict[str, object]:
         "has_bias": bool(attrs.get("has_bias", True)),
         "axis": axis,
         "use_mean": use_mean,
-        "local_outer_capacity": prod(outer_shape, start=1),
+        "local_outer_capacity": (_active_prefix_size(result_abi, axis) if raw.get("corex_dynamic")
+                                 else prod(outer_shape, start=1)),
         "round_before_scale": bool(attrs.get("round_before_scale", False)),
         "local_inner_capacity": scalar_inner_capacity,
         "outer_active": outer_active,
@@ -1594,7 +1675,18 @@ def _norm_stats_call(raw) -> dict[str, object]:
     ordered_tree = group > 1 or attrs.get("reduction_order", "unspecified") != "unspecified"
     if ordered_tree and (reduction_layout != "default" or reduction_algorithm != "tree"):
         raise CodegenError("Grouped NormStats requires its declared tree, without an alternative reduction algorithm.")
+    corex_fields = (
+        _validate_corex_norm_stats_tiles(
+            raw, source_abi, result_abi, axis, reduction_algorithm, reduction_layout,
+        )
+        if (
+            raw["parameters"].get("corex_norm_stats_tiles") is True
+            or (raw.get("variant") == "local" and "task_mapping" in raw["parameters"])
+        )
+        else {}
+    )
     return {
+        **corex_fields,
         "reduction_group_size": group,
         "ordered_tree": ordered_tree,
         "tiled_fma": attrs.get("reduction_order") == "tile_fma",
@@ -1629,6 +1721,55 @@ def _norm_stats_call(raw) -> dict[str, object]:
             reduction_capacity,
             name="NormStats block_size",
         ),
+    }
+
+
+def _validate_corex_norm_stats_tiles(
+    raw, source_abi, result_abi, axis, reduction_algorithm, reduction_layout,
+) -> dict[str, object]:
+    from flagmega.codegen.triton.layout.single_owner import corex_norm_stats_recipe
+    from flagmega.errors import IRSchemaError
+    from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+    task_mapping = raw["parameters"].get("task_mapping")
+    source_physical = source_abi.get("physical_buffer")
+    result_physical = result_abi.get("physical_buffer")
+    if (
+        raw.get("platform") != "iluvatar"
+        or raw.get("family") != "norm_stats"
+        or raw.get("variant") != "local"
+        or raw["parameters"].get("corex_norm_stats_tiles") is not True
+        or reduction_algorithm != "tree"
+        or reduction_layout != "default"
+        or source_abi.get("owner_count") != 1
+        or result_abi.get("owner_count") != 1
+        or int(source_abi.get("pool_scope_stride_bytes", 0)) != 0
+        or int(result_abi.get("pool_scope_stride_bytes", 0)) != 0
+        or not isinstance(source_physical, str)
+        or not source_physical
+        or not isinstance(result_physical, str)
+        or not result_physical
+        or source_physical == result_physical
+        or not isinstance(task_mapping, Mapping)
+        or "work_size" not in task_mapping
+    ):
+        raise CodegenError("CoreX norm_stats tiles require a complete ordinary task mapping.")
+    try:
+        recipe = TaskLaunchRecipe.from_data(task_mapping)
+    except IRSchemaError as error:
+        raise CodegenError("CoreX norm_stats tiles require a complete ordinary task mapping.") from error
+    expected = corex_norm_stats_recipe(_tensor_type(source_abi), _tensor_type(result_abi), axis)
+    if (
+        recipe.program_kind.value != "ordinary"
+        or recipe.tile_size != 1
+        or expected is None
+        or expected != recipe
+    ):
+        raise CodegenError("CoreX norm_stats tiles require a complete ordinary task mapping.")
+    return {
+        "corex_norm_stats_tiles": True,
+        "requires_task_launch": True,
+        "task_launch_recipe": recipe.to_data(),
     }
 
 

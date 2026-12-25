@@ -23,7 +23,8 @@ def softmax_call(raw):
     if Softmax.infer_type((Node("source", "builtin.var", (), input_type), ), attrs) != _tensor_type(result["abi"]):
         raise CodegenError("Softmax result ABI disagrees with its materialized axis contract.")
     axis = normalize_axis(attrs["axis"], len(source["abi"]["local_capacity_shape"]))
-    domain = local_reduction_domain(source["abi"], (axis, ), int(raw["parameters"]["elements_per_program"]))
+    domain = local_reduction_domain(source["abi"], (axis, ), int(raw["parameters"]["elements_per_program"]),
+                                    dynamic_rows=raw.get("corex_dynamic", False))
     return {
         **softmax_program(raw),
         **domain,

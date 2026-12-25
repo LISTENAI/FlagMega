@@ -107,7 +107,8 @@ def verify_sparse_quantization(activation, weight, projection_scale, attrs):
             weight.dtype != DType.UINT8
             or not width.is_fixed
             or width.fixed_value % block_bytes
-            or activation.shape[-1] * lanes(activation.dtype)
+            or not activation.shape[-1].is_fixed
+            or activation.shape[-1].fixed_value * lanes(activation.dtype)
             != width.fixed_value // block_bytes * block_elements(encoding)
             or projection_scale.rank != 2
         ):

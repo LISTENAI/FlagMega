@@ -80,7 +80,7 @@ def build_ple_host_staging_metadata(
         _ple_source_table(checkpoint, config, model_prefix, layer - 1) for layer in ple_layer_ids
     ), strict=True) if ple_layer_ids else ((), ())
     dimensions = {name: int(getattr(config, name)) for name in HOST_STAGING_DIMENSIONS}
-    packed = bool(checkpoint.config.get("gguf")) and not any(scales)
+    packed = bool(checkpoint.config.get("gguf") and tables and tables[0].shards[0][0].quant_type) and not any(scales)
     metadata = build_host_staging_metadata(
         dimensions, tables, packed=packed, embedding_width=config.ple_embed_dim,
     )
@@ -97,8 +97,10 @@ def build_ple_host_staging_metadata(
     for layer, table, table_scales in zip(ple_layer_ids, metadata["tables"], scales, strict=True):
         if checkpoint.config.get("gguf"):
             key = f"{model_prefix}layers.{layer - 1}.ple.ple_embedding.weight"
-            table["ggml_type"] = checkpoint.tensor_info(key).quant_type
-            if batched:
+            encoding = checkpoint.tensor_info(key).quant_type
+            if encoding:
+                table["ggml_type"] = encoding
+            if batched and encoding:
                 table.update(host_dtype="float32", host_shape=[1, config.ple_embed_dim], encoding="gguf")
         if table_scales:
             table["source_dtype"] = "float8_e4m3fn"
@@ -163,7 +165,7 @@ class PleHostTable:
         spans, ends = zip(*table.shards, strict=True)
         self.ranges, self.shard_ends = list(spans), ends
         self.host_dtype = "bfloat16"
-        if checkpoint.config.get("gguf") and not self.scale_ranges:
+        if checkpoint.config.get("gguf") and self.ranges[0].quant_type and not self.scale_ranges:
             self.host = torch.empty((config.ngram_heads, self.row_bytes), dtype=torch.uint8, pin_memory=pin_memory)
             self._host_bytes = memoryview(self.host.numpy()).cast("B")
         elif checkpoint.config.get("gguf") and self.scale_ranges:

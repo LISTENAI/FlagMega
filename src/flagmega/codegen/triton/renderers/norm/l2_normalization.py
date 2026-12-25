@@ -23,7 +23,8 @@ def l2_normalization_call(raw):
     ):
         raise CodegenError("L2Normalization result ABI disagrees with its reduction contract.")
     axes = tuple(normalize_axis(axis, len(source["abi"]["local_capacity_shape"])) for axis in attrs["axes"])
-    domain = local_reduction_domain(source["abi"], axes, int(raw["parameters"]["elements_per_program"]))
+    domain = local_reduction_domain(source["abi"], axes, int(raw["parameters"]["elements_per_program"]),
+                                    dynamic_rows=raw.get("corex_dynamic", False))
     group = attrs.get("reduction_group_size", 1)
     groups = domain["capacity"] // group
     grouped_domain = local_reduction_domain(source["abi"], axes, int(raw["parameters"]["elements_per_program"]),

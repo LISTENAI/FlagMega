@@ -488,6 +488,18 @@ class HostStagedMultiBucketRuntime(MultiBucketCallGraphRuntime):
             self.last_bucket_id = "decode"
             self._mark_prepared()
 
+    def _prefill_chunks(self, tokens):
+        chunks = list(tokens.split(self.max_prefill_tokens))
+        # A backend sharing repacked weights may only implement full prefill
+        # chunks. Replay a partial tail through its compatible decode bucket.
+        required = getattr(self._decode, "required_prefill_chunk_size", None)
+        if required is not None:
+            if required != self.max_prefill_tokens:
+                raise RuntimeContractError("Native prefill chunk size differs from the artifact limit.")
+            if chunks[-1].numel() != required:
+                chunks[-1:] = chunks[-1].split(1)
+        return chunks
+
     def prefill_into(self, logits, next_token, prompt_tokens, state):
         torch = _torch()
         with self._host_submission():
@@ -499,7 +511,7 @@ class HostStagedMultiBucketRuntime(MultiBucketCallGraphRuntime):
             if state.length + tokens.numel() > self._decode._capacity:
                 raise RuntimeContractError("Host prefill exceeds artifact cache capacity.")
             self._decode.ensure_kv_capacity(state, state.length + tokens.numel())
-            chunks = list(tokens.to(dtype=torch.int64).split(self.max_prefill_tokens))
+            chunks = self._prefill_chunks(tokens.to(dtype=torch.int64))
             peak_chunk = max(chunk.numel() for chunk in chunks)
             tail_borrow = getattr(self._decode, "_tail_borrow", None) if self._borrowed_prefill_workspace else None
             staging_slab = None

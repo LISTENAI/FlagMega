@@ -1,0 +1,817 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+// Native FlagMega C++ template port of vLLM-FL R57 grouped routed W4A16 G32 GEMM
+// (flgroup.cu cfg11: 16x16x16 BF16 MMA via llvm.bi.matrix.mad.f32x4.bf16x4, wave64,
+// 16-column tiled W4 packed weights + BF16 scale page, half-block M=16 fast path).
+// Optional opt-in packed template preserving FlagMega external C ABI (fm_group,
+// fm_gate, fm_down) plus device-only lossless GGUF Q4_0 -> FL packed conversion
+// (fm_pack_q4_0, fm_pack_gate, fm_pack_down).
+//
+// Generated with explicit Jinja2 StrictUndefined parameters:
+//   namespace={{ namespace }}
+//   E={{ num_experts }}, TOKENS={{ tokens }}, TOP_K={{ top_k }}, VALID={{ valid }}
+//   BLOCK_M={{ block_m }}, MAX_BLOCKS={{ max_blocks }}, SCRATCH_INTS={{ scratch_ints }}
+//   GATE: K={{ k_gate }}, N={{ n_gate }}, R={{ gate_r }}, W={{ gate_waves }}, U={{ gate_unroll }}
+//   DOWN: K={{ k_down }}, N={{ n_down }}, R={{ down_r }}, W={{ down_waves }}, U={{ down_unroll }}
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <stddef.h>
+#include <stdint.h>
+
+namespace {{ namespace }} {
+
+using B2 = __bf16 __attribute__((ext_vector_type(2)));
+using B4 = __bf16 __attribute__((ext_vector_type(4)));
+using F4 = float __attribute__((ext_vector_type(4)));
+using U2 = unsigned __attribute__((ext_vector_type(2)));
+
+extern "C" __device__ F4 mma(B4, B4, F4) asm("llvm.bi.matrix.mad.f32x4.bf16x4");
+
+constexpr int NUM_EXPERTS = {{ num_experts }};
+constexpr int TOKENS = {{ tokens }};
+constexpr int TOP_K = {{ top_k }};
+constexpr int VALID = {{ valid }};
+constexpr int BLOCK_M = {{ block_m }};
+constexpr int MAX_BLOCKS = {{ max_blocks }};
+constexpr int Q4_0_BYTES = 18;
+constexpr int SCRATCH_INTS = {{ scratch_ints }};
+constexpr int OFF_PADDED = {{ off_padded }};
+constexpr int OFF_BLOCK_EXPERTS = {{ off_block_experts }};
+constexpr int OFF_SLOTS = {{ off_slots }};
+
+constexpr int K_GATE = {{ k_gate }};
+constexpr int N_GATE = {{ n_gate }};
+constexpr int G_GATE = K_GATE / 32;
+constexpr int GATE_R = {{ gate_r }};
+constexpr int GATE_W = {{ gate_waves }};
+constexpr int GATE_U = {{ gate_unroll }};
+
+constexpr int K_DOWN = {{ k_down }};
+constexpr int N_DOWN = {{ n_down }};
+constexpr int G_DOWN = K_DOWN / 32;
+constexpr int DOWN_R = {{ down_r }};
+constexpr int DOWN_W = {{ down_waves }};
+constexpr int DOWN_U = {{ down_unroll }};
+
+constexpr int PACK_THREADS = {{ pack_threads }};
+
+constexpr size_t GATE_WP_BYTES =
+    static_cast<size_t>(NUM_EXPERTS) * static_cast<size_t>(N_GATE) * static_cast<size_t>(G_GATE) * 16u;
+constexpr size_t DOWN_WP_BYTES =
+    static_cast<size_t>(NUM_EXPERTS) * static_cast<size_t>(N_DOWN) * static_cast<size_t>(G_DOWN) * 16u;
+
+static_assert(sizeof(unsigned) == 4, "unsigned must be 32-bit");
+static_assert(sizeof(unsigned short) == 2, "unsigned short must be 16-bit");
+static_assert(NUM_EXPERTS >= 1 && (NUM_EXPERTS & (NUM_EXPERTS - 1)) == 0 && NUM_EXPERTS <= 1024,
+              "NUM_EXPERTS must be a power of 2 <= 1024");
+static_assert(VALID == TOKENS * TOP_K && VALID >= 1, "VALID must equal TOKENS * TOP_K");
+static_assert(BLOCK_M == 32, "BLOCK_M must be 32 for half-block M=16/32 dispatch");
+static_assert(OFF_BLOCK_EXPERTS + MAX_BLOCKS <= OFF_SLOTS, "block_experts overlaps slots");
+static_assert(OFF_SLOTS + MAX_BLOCKS * BLOCK_M <= SCRATCH_INTS, "scratch layout exceeds SCRATCH_INTS");
+static_assert(K_GATE % 128 == 0 && K_DOWN % 128 == 0, "K must be divisible by 128 (G divisible by 4)");
+static_assert(GATE_R >= 16 && (GATE_R % 16) == 0 && GATE_W >= 1 && (N_GATE % (GATE_W * GATE_R)) == 0,
+              "invalid gate tiling");
+static_assert(DOWN_R >= 16 && (DOWN_R % 16) == 0 && DOWN_W >= 1 && (N_DOWN % (DOWN_W * DOWN_R)) == 0,
+              "invalid down tiling");
+static_assert(PACK_THREADS >= 64 && (PACK_THREADS % 64) == 0, "PACK_THREADS must be a multiple of 64");
+static_assert(static_cast<uint64_t>(VALID) * static_cast<uint64_t>(K_GATE) <= 2147483647ull,
+              "gate activation row offset must fit in int32");
+static_assert(static_cast<uint64_t>(VALID) * static_cast<uint64_t>(K_DOWN) <= 2147483647ull,
+              "down activation row offset must fit in int32");
+static_assert(static_cast<uint64_t>(NUM_EXPERTS) * static_cast<uint64_t>(N_GATE)
+                  * static_cast<uint64_t>(G_GATE) * 4ull <= 2147483647ull,
+              "gate packed weight index must fit in int32");
+static_assert(static_cast<uint64_t>(NUM_EXPERTS) * static_cast<uint64_t>(N_DOWN)
+                  * static_cast<uint64_t>(G_DOWN) * 4ull <= 2147483647ull,
+              "down packed weight index must fit in int32");
+
+// Exact vLLM-FL R57 flgroup.cu packed BF16 nibble unpack.
+__device__ __forceinline__ unsigned unpack(unsigned b, B2 scale) {
+    B2 pos = __builtin_bit_cast(B2, 0x43004300u | (b & 15u) | ((b & 240u) << 12));
+    B2 off = __builtin_bit_cast(B2, 0x43084308u);
+#if defined(__IX_ARCH__)
+    return __builtin_bit_cast(unsigned, __ivcorex_hmul2_bf16(__ivcorex_hsub2_bf16(pos, off), scale));
+#else
+    return __builtin_bit_cast(unsigned, (pos - off) * scale);
+#endif
+}
+
+// Exact R39/R43 BF16-rounded gate/up SiLU epilogue matching q4_grouped_exact.cu.
+__device__ __forceinline__ __bf16 silu_mul_bf16(float acc_g, float acc_u) {
+    const float g = static_cast<float>(__bf16(acc_g));
+    const float u = static_cast<float>(__bf16(acc_u));
+    const float sig = 1.0f / (1.0f + __builtin_exp2f(-g * 1.4426950408889634f));
+    const float s = static_cast<float>(__bf16(g * sig));
+    return __bf16(s * u);
+}
+
+// Proven R41/R43 expert/slot grouping kernel matching q4_grouped_exact.cu scratch layout.
+__global__ void group_kernel(const int64_t *ids, int32_t *scratch) {
+    __shared__ int s_counts[NUM_EXPERTS];
+    __shared__ int s_scan[NUM_EXPERTS];
+    __shared__ int s_cursor[NUM_EXPERTS];
+    const int tid = static_cast<int>(threadIdx.x);
+    int32_t *slots = scratch + OFF_SLOTS;
+    s_counts[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < VALID; i += NUM_EXPERTS) {
+        const int64_t e = ids[i];
+        if (e >= 0 && e < NUM_EXPERTS) {
+            atomicAdd(&s_counts[static_cast<int>(e)], 1);
+        }
+    }
+    __syncthreads();
+    const int count_e = s_counts[tid];
+    const int blocks_e = (count_e + BLOCK_M - 1) / BLOCK_M;
+    s_scan[tid] = blocks_e;
+    __syncthreads();
+    for (int offset = 1; offset < NUM_EXPERTS; offset <<= 1) {
+        int val = s_scan[tid];
+        if (tid >= offset) {
+            val += s_scan[tid - offset];
+        }
+        __syncthreads();
+        s_scan[tid] = val;
+        __syncthreads();
+    }
+    const int block_start = (tid == 0) ? 0 : s_scan[tid - 1];
+    if (tid == 0) {
+        scratch[OFF_PADDED] = s_scan[NUM_EXPERTS - 1] * BLOCK_M;
+    }
+    const int slot_start = block_start * BLOCK_M;
+    s_cursor[tid] = slot_start;
+    for (int b = 0; b < blocks_e; ++b) {
+        scratch[OFF_BLOCK_EXPERTS + block_start + b] = tid;
+    }
+    for (int t = count_e; t < blocks_e * BLOCK_M; ++t) {
+        slots[slot_start + t] = VALID;
+    }
+    __syncthreads();
+    for (int i = tid; i < VALID; i += NUM_EXPERTS) {
+        const int64_t e = ids[i];
+        if (e >= 0 && e < NUM_EXPERTS) {
+            const int pos = atomicAdd(&s_cursor[static_cast<int>(e)], 1);
+            slots[pos] = i;
+        }
+    }
+}
+
+// Device-only lossless conversion from GGUF Q4_0 [E, N, G, 18] bytes to vLLM-FL
+// packed layout inside a preallocated E * N * G * 18 byte destination:
+//   - bytes [0, E*N*G*16): wp[E, N/16, G, 64] uint32 (16-col tiled nibbles)
+//   - bytes [E*N*G*16, E*N*G*18): sc[E, N, G] uint16 (BF16 scale page)
+// For lane = sub*16 + col (sub in 0..3, col in 0..15):
+//   low 16 bits (h=0, k=0..15):   low nibbles of qs[2*sub, 2*sub+1, 8+2*sub, 9+2*sub]
+//   high 16 bits (h=1, k=16..31): high nibbles of qs[2*sub, 2*sub+1, 8+2*sub, 9+2*sub]
+// Coalesced LDS-staged lossless conversion from GGUF Q4_0 [E, N, G, 18] bytes
+// to vLLM-FL packed layout:
+//   - wp[E, N/16, G, 64] uint32  (16-col tiled nibbles)
+//   - sc[E, N, G]        uint16  (BF16 scale page)
+// 1 CTA (256 threads = 4 wave64s) handles 1 (expert, col_tile) = 16 rows x (G*18) bytes.
+template <int G_VAL>
+__global__ __launch_bounds__(256) void pack_q4_0_lds_kernel(
+    const uint8_t *__restrict__ src,
+    uint32_t *__restrict__ wp,
+    uint16_t *__restrict__ sc,
+    int E,
+    int N
+) {
+    constexpr int kRowBytes = G_VAL * Q4_0_BYTES;       // 1152 (G=64) or 288 (G=16)
+    constexpr int kTileBytes = 16 * kRowBytes;          // 18432 (G=64) or 4608 (G=16)
+    constexpr int kTileU4 = kTileBytes / 16;            // 1152 (G=64) or 288 (G=16)
+    static_assert((kTileBytes % 16) == 0, "16-row Q4_0 tile must be 16-byte multiple");
+
+    __shared__ alignas(16) uint8_t s_tile[kTileBytes];
+
+    const size_t ct_global = static_cast<size_t>(blockIdx.x);
+    const int num_col_tiles = N / 16;
+    const size_t total_ct = static_cast<size_t>(E) * static_cast<size_t>(num_col_tiles);
+    if (ct_global >= total_ct) return;
+
+    const int e = static_cast<int>(ct_global / static_cast<size_t>(num_col_tiles));
+    const int col_tile = static_cast<int>(ct_global % static_cast<size_t>(num_col_tiles));
+    const int tid = static_cast<int>(threadIdx.x);
+
+    // 100% coalesced uint4 loads of all 16 contiguous Q4_0 rows into LDS
+    const uint4 *src_u4 = reinterpret_cast<const uint4 *>(src + ct_global * static_cast<size_t>(kTileBytes));
+    uint4 *lds_u4 = reinterpret_cast<uint4 *>(s_tile);
+    #pragma unroll
+    for (int i = tid; i < kTileU4; i += 256) {
+        lds_u4[i] = src_u4[i];
+    }
+    __syncthreads();
+
+    const int wave = tid >> 6;   // 0..3
+    const int lane = tid & 63;   // 0..63
+    const int col = lane & 15;   // 0..15 (row within 16-row tile)
+    const int sub = lane >> 4;   // 0..3
+
+    const uint8_t *row_ptr = s_tile + col * kRowBytes;
+    const size_t wp_base = ct_global * static_cast<size_t>(G_VAL) * 64u;
+    const size_t sc_ct_base = ct_global * static_cast<size_t>(G_VAL) * 16u;
+
+    #pragma unroll 4
+    for (int g = wave; g < G_VAL; g += 4) {
+        const uint8_t *blk = row_ptr + g * Q4_0_BYTES;
+        const uint8_t b0 = blk[2 + 2 * sub];
+        const uint8_t b1 = blk[3 + 2 * sub];
+        const uint8_t b2 = blk[10 + 2 * sub];
+        const uint8_t b3 = blk[11 + 2 * sub];
+
+        const uint32_t packed =
+            static_cast<uint32_t>(b0 & 0x0Fu) |
+            (static_cast<uint32_t>(b1 & 0x0Fu) << 4) |
+            (static_cast<uint32_t>(b2 & 0x0Fu) << 8) |
+            (static_cast<uint32_t>(b3 & 0x0Fu) << 12) |
+            (static_cast<uint32_t>((b0 >> 4) & 0x0Fu) << 16) |
+            (static_cast<uint32_t>((b1 >> 4) & 0x0Fu) << 20) |
+            (static_cast<uint32_t>((b2 >> 4) & 0x0Fu) << 24) |
+            (static_cast<uint32_t>((b3 >> 4) & 0x0Fu) << 28);
+
+        wp[wp_base + static_cast<size_t>(g) * 64u + static_cast<size_t>(lane)] = packed;
+
+        if (sub == 0) {
+            uint16_t h_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+            __half h_scale;
+            __builtin_memcpy(&h_scale, &h_bits, sizeof(h_scale));
+            const __bf16 bf_scale = __bf16(__half2float(h_scale));
+            sc[sc_ct_base + static_cast<size_t>(g) * 16u + static_cast<size_t>(col)] = __builtin_bit_cast(uint16_t, bf_scale);
+        }
+    }
+}
+
+__global__ void pack_q4_0_kernel(
+    const uint8_t *__restrict__ src,
+    uint32_t *__restrict__ wp,
+    uint16_t *__restrict__ sc,
+    int E,
+    int N,
+    int G
+) {
+    const int num_col_tiles = N / 16;
+    const size_t total_tiles =
+        static_cast<size_t>(E) * static_cast<size_t>(num_col_tiles) * static_cast<size_t>(G);
+    const size_t tid =
+        static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x)
+        + static_cast<size_t>(threadIdx.x);
+    const size_t tile_idx = tid >> 6;
+    if (tile_idx >= total_tiles) {
+        return;
+    }
+
+    const int lane = static_cast<int>(tid & 63u);
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    const int g = static_cast<int>(tile_idx % static_cast<size_t>(G));
+    const size_t tmp_tile = tile_idx / static_cast<size_t>(G);
+    const int col_tile = static_cast<int>(tmp_tile % static_cast<size_t>(num_col_tiles));
+    const int e = static_cast<int>(tmp_tile / static_cast<size_t>(num_col_tiles));
+    const int n = col_tile * 16 + col;
+
+    const size_t grp_idx =
+        (static_cast<size_t>(e) * static_cast<size_t>(N) + static_cast<size_t>(n))
+        * static_cast<size_t>(G)
+        + static_cast<size_t>(g);
+    const uint8_t *blk = src + grp_idx * static_cast<size_t>(Q4_0_BYTES);
+
+    const uint8_t b0 = blk[2 + 2 * sub];
+    const uint8_t b1 = blk[3 + 2 * sub];
+    const uint8_t b2 = blk[10 + 2 * sub];
+    const uint8_t b3 = blk[11 + 2 * sub];
+
+    const uint32_t lo0 = static_cast<uint32_t>(b0 & 0x0Fu);
+    const uint32_t lo1 = static_cast<uint32_t>(b1 & 0x0Fu);
+    const uint32_t lo2 = static_cast<uint32_t>(b2 & 0x0Fu);
+    const uint32_t lo3 = static_cast<uint32_t>(b3 & 0x0Fu);
+    const uint32_t hi0 = static_cast<uint32_t>((b0 >> 4) & 0x0Fu);
+    const uint32_t hi1 = static_cast<uint32_t>((b1 >> 4) & 0x0Fu);
+    const uint32_t hi2 = static_cast<uint32_t>((b2 >> 4) & 0x0Fu);
+    const uint32_t hi3 = static_cast<uint32_t>((b3 >> 4) & 0x0Fu);
+
+    const uint32_t packed =
+        lo0 | (lo1 << 4) | (lo2 << 8) | (lo3 << 12) |
+        (hi0 << 16) | (hi1 << 20) | (hi2 << 24) | (hi3 << 28);
+
+    wp[tile_idx * 64u + static_cast<size_t>(lane)] = packed;
+
+    if (sub == 0) {
+        const __half h_scale = *reinterpret_cast<const __half *>(blk);
+        const __bf16 bf_scale = __bf16(__half2float(h_scale));
+        sc[tile_idx * 16u + static_cast<size_t>(col)] = __builtin_bit_cast(uint16_t, bf_scale);
+    }
+}
+
+template <int K, int N, int M, int R, int U, int W, int Pitch, bool DirectRawX = false>
+__device__ __forceinline__ void gate_body(
+    const void *xp,
+    const unsigned *wg_p,
+    const unsigned short *sg_p,
+    const unsigned *wu_p,
+    const unsigned short *su_p,
+    const int32_t *slots,
+    const int32_t *experts,
+    const int32_t *padded,
+    void *yp
+) {
+    constexpr int G = K / 32;
+    constexpr int A = M / 16;
+    constexpr int B = R / 16;
+    static_assert(G % 4 == 0, "G must be divisible by 4");
+    static_assert(M == 16 || M == 32, "M must be 16 or 32");
+    static_assert(R % 16 == 0 && R >= 16, "R must be a positive multiple of 16");
+
+    const int lane = static_cast<int>(threadIdx.x) % 64;
+    const int col = lane % 16;
+    const int sub = lane / 16;
+    const int m = static_cast<int>(blockIdx.y) * Pitch;
+    if (m >= padded[0]) {
+        return;
+    }
+
+    const int n = (static_cast<int>(blockIdx.x) * W + static_cast<int>(threadIdx.x) / 64) * R;
+    const int e = experts[blockIdx.y];
+    if (static_cast<unsigned>(e) >= static_cast<unsigned>(NUM_EXPERTS)) {
+        return;
+    }
+
+    int slot[A][4];
+    int row[A][4];
+    const __bf16 *x = reinterpret_cast<const __bf16 *>(xp);
+    __bf16 *y = reinterpret_cast<__bf16 *>(yp);
+
+    #pragma unroll
+    for (int a = 0; a < A; ++a) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = slots[m + 16 * a + 4 * sub + i];
+            const int safe_idx = (static_cast<unsigned>(idx) < static_cast<unsigned>(VALID)) ? idx : 0;
+            row[a][i] = (DirectRawX ? (safe_idx / TOP_K) : safe_idx) * K;
+            const int pos = (i & 1) * 8 + (i & 2) + (sub & 1) + (sub & 2) * 2;
+            slot[a][i] = slots[m + 16 * a + pos];
+        }
+    }
+
+    const int base = (e * N + n) * G;
+    F4 acc_g[A][B] = {};
+    F4 acc_u[A][B] = {};
+
+    #pragma unroll U
+    for (int g = 0; g < G; ++g) {
+        B4 vec[A][2];
+        #pragma unroll
+        for (int a = 0; a < A; ++a) {
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                vec[a][0][t] = x[row[a][t] + g * 32 + col];
+                vec[a][1][t] = x[row[a][t] + g * 32 + col + 16];
+            }
+        }
+
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const int first = base + b * 16 * G;
+            const unsigned data_g = wg_p[first * 4 + g * 64 + lane];
+            const unsigned a_g = sg_p[first + (g & ~3) * 16 + lane];
+            const unsigned s_g = __shfl(a_g, (g & 3) * 16 + col, 64);
+            const B2 scale_g = __builtin_bit_cast(B2, s_g | (s_g << 16));
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const unsigned word = data_g >> (16 * h);
+                const U2 tmp = {unpack(word, scale_g), unpack(word >> 8, scale_g)};
+                const B4 w = __builtin_bit_cast(B4, tmp);
+                #pragma unroll
+                for (int a = 0; a < A; ++a) {
+                    acc_g[a][b] = mma(vec[a][h], w, acc_g[a][b]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const int first = base + b * 16 * G;
+            const unsigned data_u = wu_p[first * 4 + g * 64 + lane];
+            const unsigned a_u = su_p[first + (g & ~3) * 16 + lane];
+            const unsigned s_u = __shfl(a_u, (g & 3) * 16 + col, 64);
+            const B2 scale_u = __builtin_bit_cast(B2, s_u | (s_u << 16));
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const unsigned word = data_u >> (16 * h);
+                const U2 tmp = {unpack(word, scale_u), unpack(word >> 8, scale_u)};
+                const B4 w = __builtin_bit_cast(B4, tmp);
+                #pragma unroll
+                for (int a = 0; a < A; ++a) {
+                    acc_u[a][b] = mma(vec[a][h], w, acc_u[a][b]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int a = 0; a < A; ++a) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = slot[a][i];
+            if (static_cast<unsigned>(idx) < static_cast<unsigned>(VALID)) {
+                const size_t out_base =
+                    static_cast<size_t>(idx) * static_cast<size_t>(N) + static_cast<size_t>(n + col);
+                #pragma unroll
+                for (int b = 0; b < B; ++b) {
+                    y[out_base + static_cast<size_t>(b * 16)] =
+                        silu_mul_bf16(acc_g[a][b][i], acc_u[a][b][i]);
+                }
+            }
+        }
+    }
+}
+
+template <int K, int N, int M, int R, int U, int W, bool DirectRawX = false>
+__global__ void gate_kernel(
+    const void *x,
+    const unsigned *wg_p,
+    const unsigned short *sg_p,
+    const unsigned *wu_p,
+    const unsigned short *su_p,
+    const int32_t *scratch,
+    void *y
+) {
+    static_assert(M == 32, "M must be 32");
+    const int32_t *padded = scratch + OFF_PADDED;
+    const int32_t *experts = scratch + OFF_BLOCK_EXPERTS;
+    const int32_t *slots = scratch + OFF_SLOTS;
+    const int start = static_cast<int>(blockIdx.y) * M;
+    if (start >= padded[0]) {
+        return;
+    }
+    if (static_cast<unsigned>(slots[start + 16]) >= static_cast<unsigned>(VALID)) {
+        gate_body<K, N, 16, R, U, W, M, DirectRawX>(x, wg_p, sg_p, wu_p, su_p, slots, experts, padded, y);
+        return;
+    }
+    gate_body<K, N, M, R, U, W, M, DirectRawX>(x, wg_p, sg_p, wu_p, su_p, slots, experts, padded, y);
+}
+
+template <int K, int N, int M, int R, int U, int W, int Pitch, bool OutBf16 = false, bool Strict = false>
+__device__ __forceinline__ void down_body(
+    const void *xp,
+    const unsigned *wd_p,
+    const unsigned short *sd_p,
+    const int32_t *slots,
+    const int32_t *experts,
+    const int32_t *padded,
+    void *yp
+) {
+    constexpr int G = K / 32;
+    constexpr int A = M / 16;
+    constexpr int B = R / 16;
+    static_assert(G % 4 == 0, "G must be divisible by 4");
+    static_assert(M == 16 || M == 32, "M must be 16 or 32");
+    static_assert(R % 16 == 0 && R >= 16, "R must be a positive multiple of 16");
+
+    const int lane = static_cast<int>(threadIdx.x) % 64;
+    const int col = lane % 16;
+    const int sub = lane / 16;
+    const int m = static_cast<int>(blockIdx.y) * Pitch;
+    if (m >= padded[0]) {
+        return;
+    }
+
+    const int n = (static_cast<int>(blockIdx.x) * W + static_cast<int>(threadIdx.x) / 64) * R;
+    const int e = experts[blockIdx.y];
+    if (static_cast<unsigned>(e) >= static_cast<unsigned>(NUM_EXPERTS)) {
+        return;
+    }
+
+    int slot[A][4];
+    int row[A][4];
+    const __bf16 *x = reinterpret_cast<const __bf16 *>(xp);
+    float *y = reinterpret_cast<float *>(yp);
+
+    #pragma unroll
+    for (int a = 0; a < A; ++a) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = slots[m + 16 * a + 4 * sub + i];
+            const int safe_idx = (static_cast<unsigned>(idx) < static_cast<unsigned>(VALID)) ? idx : 0;
+            row[a][i] = safe_idx * K;
+            const int pos = (i & 1) * 8 + (i & 2) + (sub & 1) + (sub & 2) * 2;
+            slot[a][i] = slots[m + 16 * a + pos];
+        }
+    }
+
+    const int base = (e * N + n) * G;
+    F4 acc[A][B] = {};
+
+    #pragma unroll U
+    for (int g = 0; g < G; ++g) {
+        B4 vec[A][2];
+        #pragma unroll
+        for (int a = 0; a < A; ++a) {
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                vec[a][0][t] = x[row[a][t] + g * 32 + col];
+                vec[a][1][t] = x[row[a][t] + g * 32 + col + 16];
+            }
+        }
+
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const int first = base + b * 16 * G;
+            const unsigned data = wd_p[first * 4 + g * 64 + lane];
+            const unsigned a_sc = sd_p[first + (g & ~3) * 16 + lane];
+            const unsigned s_sc = __shfl(a_sc, (g & 3) * 16 + col, 64);
+            const B2 scale = __builtin_bit_cast(B2, s_sc | (s_sc << 16));
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const unsigned word = data >> (16 * h);
+                const U2 tmp = {unpack(word, scale), unpack(word >> 8, scale)};
+                const B4 w = __builtin_bit_cast(B4, tmp);
+                #pragma unroll
+                for (int a = 0; a < A; ++a) {
+                    acc[a][b] = mma(vec[a][h], w, acc[a][b]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int a = 0; a < A; ++a) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = slot[a][i];
+            if (static_cast<unsigned>(idx) < static_cast<unsigned>(VALID)) {
+                const size_t out_base =
+                    static_cast<size_t>(idx) * static_cast<size_t>(N) + static_cast<size_t>(n + col);
+                if constexpr (OutBf16) {
+                    __bf16 *y_bf = reinterpret_cast<__bf16 *>(yp);
+                    #pragma unroll
+                    for (int b = 0; b < B; ++b) {
+                        y_bf[out_base + static_cast<size_t>(b * 16)] = __bf16(acc[a][b][i]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int b = 0; b < B; ++b) {
+                        const float value = acc[a][b][i];
+                        y[out_base + static_cast<size_t>(b * 16)] =
+                            Strict ? value : static_cast<float>(__bf16(value));
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int K, int N, int M, int R, int U, int W, bool OutBf16 = false, bool Strict = false>
+__global__ void down_kernel(
+    const void *x,
+    const unsigned *wd_p,
+    const unsigned short *sd_p,
+    const int32_t *scratch,
+    void *y
+) {
+    static_assert(M == 32, "M must be 32");
+    const int32_t *padded = scratch + OFF_PADDED;
+    const int32_t *experts = scratch + OFF_BLOCK_EXPERTS;
+    const int32_t *slots = scratch + OFF_SLOTS;
+    const int start = static_cast<int>(blockIdx.y) * M;
+    if (start >= padded[0]) {
+        return;
+    }
+    if (static_cast<unsigned>(slots[start + 16]) >= static_cast<unsigned>(VALID)) {
+        down_body<K, N, 16, R, U, W, M, OutBf16, Strict>(x, wd_p, sd_p, slots, experts, padded, y);
+        return;
+    }
+    down_body<K, N, M, R, U, W, M, OutBf16, Strict>(x, wd_p, sd_p, slots, experts, padded, y);
+}
+
+}  // namespace {{ namespace }}
+
+extern "C" int fm_group(const int64_t *ids, int32_t *scratch, cudaStream_t st) {
+    if (!ids || !scratch) {
+        return -1;
+    }
+    {{ namespace }}::group_kernel<<<1, {{ namespace }}::NUM_EXPERTS, 0, st>>>(ids, scratch);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fm_pack_q4_0(
+    const void *src_q4,
+    void *dst_packed,
+    int E,
+    int N,
+    int G,
+    cudaStream_t st
+) {
+    if (!src_q4 || !dst_packed) {
+        return -1;
+    }
+    if (src_q4 == dst_packed) {
+        return -2;
+    }
+    if (E < 1 || N < 16 || (N % 16) != 0 || G < 4 || (G % 4) != 0) {
+        return -3;
+    }
+    const uint64_t total_groups =
+        static_cast<uint64_t>(E) * static_cast<uint64_t>(N) * static_cast<uint64_t>(G);
+    if (total_groups * 4ull > 2147483647ull) {
+        return -4;
+    }
+    if ((reinterpret_cast<uintptr_t>(src_q4) & 1u) != 0u ||
+        (reinterpret_cast<uintptr_t>(dst_packed) & 3u) != 0u) {
+        return -5;
+    }
+
+    const size_t wp_bytes = static_cast<size_t>(total_groups) * 16u;
+    const uint8_t *src_bytes = reinterpret_cast<const uint8_t *>(src_q4);
+    uint32_t *wp = reinterpret_cast<uint32_t *>(dst_packed);
+    uint16_t *sc = reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(dst_packed) + wp_bytes);
+
+    const uint64_t total_tiles =
+        static_cast<uint64_t>(E) * static_cast<uint64_t>(N / 16) * static_cast<uint64_t>(G);
+    constexpr uint64_t TILES_PER_CTA = static_cast<uint64_t>({{ namespace }}::PACK_THREADS / 64);
+    const uint64_t grid_x = (total_tiles + TILES_PER_CTA - 1ull) / TILES_PER_CTA;
+    if (grid_x == 0ull || grid_x > 2147483647ull) {
+        return -4;
+    }
+
+    if (G == 16 && (reinterpret_cast<uintptr_t>(src_q4) & 15u) == 0u) {
+        const uint64_t total_ct = static_cast<uint64_t>(E) * static_cast<uint64_t>(N / 16);
+        {{ namespace }}::pack_q4_0_lds_kernel<16><<<dim3(static_cast<unsigned>(total_ct)), dim3(256), 0, st>>>(src_bytes, wp, sc, E, N);
+        return static_cast<int>(cudaGetLastError());
+    }
+
+    {{ namespace }}::pack_q4_0_kernel<<<
+        dim3(static_cast<unsigned>(grid_x)),
+        dim3({{ namespace }}::PACK_THREADS),
+        0,
+        st>>>(src_bytes, wp, sc, E, N, G);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fm_pack_gate(const void *src_q4, void *dst_packed, cudaStream_t st) {
+    return fm_pack_q4_0(
+        src_q4,
+        dst_packed,
+        {{ namespace }}::NUM_EXPERTS,
+        {{ namespace }}::N_GATE,
+        {{ namespace }}::G_GATE,
+        st
+    );
+}
+
+extern "C" int fm_pack_down(const void *src_q4, void *dst_packed, cudaStream_t st) {
+    return fm_pack_q4_0(
+        src_q4,
+        dst_packed,
+        {{ namespace }}::NUM_EXPERTS,
+        {{ namespace }}::N_DOWN,
+        {{ namespace }}::G_DOWN,
+        st
+    );
+}
+
+extern "C" int fm_gate(
+    const void *x,
+    const void *gate,
+    const void *up,
+    const int32_t *scratch,
+    void *y,
+    cudaStream_t st
+) {
+    if (!x || !gate || !up || !scratch || !y) {
+        return -1;
+    }
+    if ((reinterpret_cast<uintptr_t>(gate) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(up) & 3u) != 0u) {
+        return -5;
+    }
+    const unsigned *wg_p = reinterpret_cast<const unsigned *>(gate);
+    const unsigned short *sg_p = reinterpret_cast<const unsigned short *>(
+        reinterpret_cast<const uint8_t *>(gate) + {{ namespace }}::GATE_WP_BYTES
+    );
+    const unsigned *wu_p = reinterpret_cast<const unsigned *>(up);
+    const unsigned short *su_p = reinterpret_cast<const unsigned short *>(
+        reinterpret_cast<const uint8_t *>(up) + {{ namespace }}::GATE_WP_BYTES
+    );
+    const dim3 grid(
+        {{ namespace }}::N_GATE / ({{ namespace }}::GATE_W * {{ namespace }}::GATE_R),
+        {{ namespace }}::MAX_BLOCKS
+    );
+    const dim3 block({{ namespace }}::GATE_W * 64);
+    {{ namespace }}::gate_kernel<
+        {{ namespace }}::K_GATE,
+        {{ namespace }}::N_GATE,
+        {{ namespace }}::BLOCK_M,
+        {{ namespace }}::GATE_R,
+        {{ namespace }}::GATE_U,
+        {{ namespace }}::GATE_W,
+        false><<<grid, block, 0, st>>>(x, wg_p, sg_p, wu_p, su_p, scratch, y);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fm_gate_direct(
+    const void *raw_x,
+    const void *gate,
+    const void *up,
+    const int32_t *scratch,
+    void *y,
+    cudaStream_t st
+) {
+    if (!raw_x || !gate || !up || !scratch || !y) {
+        return -1;
+    }
+    if ((reinterpret_cast<uintptr_t>(gate) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(up) & 3u) != 0u) {
+        return -5;
+    }
+    const unsigned *wg_p = reinterpret_cast<const unsigned *>(gate);
+    const unsigned short *sg_p = reinterpret_cast<const unsigned short *>(
+        reinterpret_cast<const uint8_t *>(gate) + {{ namespace }}::GATE_WP_BYTES
+    );
+    const unsigned *wu_p = reinterpret_cast<const unsigned *>(up);
+    const unsigned short *su_p = reinterpret_cast<const unsigned short *>(
+        reinterpret_cast<const uint8_t *>(up) + {{ namespace }}::GATE_WP_BYTES
+    );
+    const dim3 grid(
+        {{ namespace }}::N_GATE / ({{ namespace }}::GATE_W * {{ namespace }}::GATE_R),
+        {{ namespace }}::MAX_BLOCKS
+    );
+    const dim3 block({{ namespace }}::GATE_W * 64);
+    {{ namespace }}::gate_kernel<
+        {{ namespace }}::K_GATE,
+        {{ namespace }}::N_GATE,
+        {{ namespace }}::BLOCK_M,
+        {{ namespace }}::GATE_R,
+        {{ namespace }}::GATE_U,
+        {{ namespace }}::GATE_W,
+        true><<<grid, block, 0, st>>>(raw_x, wg_p, sg_p, wu_p, su_p, scratch, y);
+    return static_cast<int>(cudaGetLastError());
+}
+
+{% for suffix, strict in [("", "false"), ("_fp32", "true")] %}
+extern "C" int fm_down{{ suffix }}(
+    const void *x,
+    const void *down,
+    const int32_t *scratch,
+    void *y,
+    cudaStream_t st
+) {
+    if (!x || !down || !scratch || !y) {
+        return -1;
+    }
+    if ((reinterpret_cast<uintptr_t>(down) & 3u) != 0u) {
+        return -5;
+    }
+    const unsigned *wd_p = reinterpret_cast<const unsigned *>(down);
+    const unsigned short *sd_p = reinterpret_cast<const unsigned short *>(
+        reinterpret_cast<const uint8_t *>(down) + {{ namespace }}::DOWN_WP_BYTES
+    );
+    const dim3 grid(
+        {{ namespace }}::N_DOWN / ({{ namespace }}::DOWN_W * {{ namespace }}::DOWN_R),
+        {{ namespace }}::MAX_BLOCKS
+    );
+    const dim3 block({{ namespace }}::DOWN_W * 64);
+    {{ namespace }}::down_kernel<
+        {{ namespace }}::K_DOWN,
+        {{ namespace }}::N_DOWN,
+        {{ namespace }}::BLOCK_M,
+        {{ namespace }}::DOWN_R,
+        {{ namespace }}::DOWN_U,
+        {{ namespace }}::DOWN_W,
+        false, {{ strict }}><<<grid, block, 0, st>>>(x, wd_p, sd_p, scratch, y);
+    return static_cast<int>(cudaGetLastError());
+}
+
+{% endfor %}
+extern "C" int fm_down_bf16(
+    const void *x,
+    const void *down,
+    const int32_t *scratch,
+    void *y,
+    cudaStream_t st
+) {
+    if (!x || !down || !scratch || !y) {
+        return -1;
+    }
+    if ((reinterpret_cast<uintptr_t>(down) & 3u) != 0u) {
+        return -5;
+    }
+    const unsigned *wd_p = reinterpret_cast<const unsigned *>(down);
+    const unsigned short *sd_p = reinterpret_cast<const unsigned short *>(
+        reinterpret_cast<const uint8_t *>(down) + {{ namespace }}::DOWN_WP_BYTES
+    );
+    const dim3 grid(
+        {{ namespace }}::N_DOWN / ({{ namespace }}::DOWN_W * {{ namespace }}::DOWN_R),
+        {{ namespace }}::MAX_BLOCKS
+    );
+    const dim3 block({{ namespace }}::DOWN_W * 64);
+    {{ namespace }}::down_kernel<
+        {{ namespace }}::K_DOWN,
+        {{ namespace }}::N_DOWN,
+        {{ namespace }}::BLOCK_M,
+        {{ namespace }}::DOWN_R,
+        {{ namespace }}::DOWN_U,
+        {{ namespace }}::DOWN_W,
+        true><<<grid, block, 0, st>>>(x, wd_p, sd_p, scratch, y);
+    return static_cast<int>(cudaGetLastError());
+}

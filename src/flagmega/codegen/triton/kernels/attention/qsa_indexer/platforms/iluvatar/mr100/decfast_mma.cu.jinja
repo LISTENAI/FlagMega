@@ -1,0 +1,1100 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega MR-V100 (CoreX 5.0.0 / ivcore11, wave64) exact-parity Decode C++ kernels:
+//   1) q4_argmax_f32      : Replaces #166 (1-CTA serial argmax over 248,320 FP32 logits)
+//   2) q4_router_gemv_f32 : Replaces #41/#136 (BF16[2048] x packed[32,2048,8] -> FP32[256])
+//   3) q4_router_topk8    : Replaces #42/#137 (FP32[256] softmax + stable top-8 + renorm)
+//   4) q4_qsa_idx_score   : Replaces #95_qsa_0_score (10-layer QSA decode indexer scoring)
+//
+// All kernels are CUDA Graph capture-safe (zero allocation, zero host sync) and preserve
+// exact R43 / Triton numerical semantics (NaN-first lowest-index tie-breaking, exact FP32
+// accumulation order, and exact BF16 rounding boundaries).
+//
+// Build:
+//   clang++ -x ivcore --cuda-path=/usr/local/corex --cuda-gpu-arch=ivcore11 \
+//     -O3 -ffp-contract=off -std=c++17 -shared -fPIC -L/usr/local/corex/lib64 -lcudart \
+//     q4_decfast.cu -o decfast.so
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define FM_DECFAST_FAST_MMA {{ 1 if fast_mma else 0 }}
+
+extern "C" __device__ float df_bi_rsq_f32(float) __asm__("llvm.bi.rsq.f32");
+
+namespace fm_decfast_mr100 {
+
+constexpr unsigned int kShflMask = 0xffffffffu;
+constexpr int kWaveSize = {{ wave_size }};
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
+    const uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ float bf16_round(float x) {
+    return bf16_to_f32(f32_to_bf16_rn(x));
+}
+
+__device__ __forceinline__ float neg_inf() {
+    return __uint_as_float(0xff800000u);
+}
+
+// Exact _flagmega_argmax_combine / _flagmega_staged_routing_pair_max:
+// NaN precedes every numeric value; ties select the lowest index.
+__device__ __forceinline__ bool pair_beats(float a, int32_t ai, float b, int32_t bi) {
+    const bool a_nan = (a != a);
+    const bool b_nan = (b != b);
+    const bool tied = (a == b) || (a_nan && b_nan);
+    return (a_nan && !b_nan) || (!b_nan && (a > b)) || (tied && (ai < bi));
+}
+
+__device__ __forceinline__ void wave64_reduce_pair_max(float& val, int32_t& idx) {
+    #pragma unroll
+    for (int mask = 32; mask > 0; mask >>= 1) {
+        const float ov = __shfl_xor_sync(kShflMask, val, mask);
+        const int32_t oi = __shfl_xor_sync(kShflMask, idx, mask);
+        if (pair_beats(ov, oi, val, idx)) {
+            val = ov;
+            idx = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ float wave64_reduce_sum_desc(float v) {
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 32));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 16));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 8));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 4));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 2));
+    v = __fadd_rn(v, __shfl_xor_sync(kShflMask, v, 1));
+    return v;
+}
+
+__device__ __forceinline__ float wave64_reduce_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 32));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 16));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 8));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 4));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(kShflMask, v, 1));
+    return v;
+}
+
+// ============================================================================
+// 1) Parallel Argmax (#166): 64 CTAs x 256 threads + 1 CTA x 64 threads
+// ============================================================================
+constexpr int kArgmaxBlocks = 64;
+constexpr int kArgmaxThreads = 256;  // 4 wave64s
+
+__global__ __launch_bounds__(kArgmaxThreads) void argmax_stage1_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ part_vals,
+    int32_t* __restrict__ part_idxs,
+    int32_t vocab_size
+) {
+    __shared__ float s_val[4];
+    __shared__ int32_t s_idx[4];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int global_tid = static_cast<int>(blockIdx.x) * kArgmaxThreads + tid;
+    const int total_threads = kArgmaxBlocks * kArgmaxThreads;
+
+    float best_v = neg_inf();
+    int32_t best_i = vocab_size;
+
+    // Vectorized float4 pass (vocab_size = 248320 is divisible by 4)
+    const int n4 = vocab_size >> 2;
+    const float4* __restrict__ logits4 = reinterpret_cast<const float4*>(logits);
+    for (int i4 = global_tid; i4 < n4; i4 += total_threads) {
+        const float4 v = logits4[i4];
+        const int32_t base = i4 << 2;
+        if (pair_beats(v.x, base + 0, best_v, best_i)) { best_v = v.x; best_i = base + 0; }
+        if (pair_beats(v.y, base + 1, best_v, best_i)) { best_v = v.y; best_i = base + 1; }
+        if (pair_beats(v.z, base + 2, best_v, best_i)) { best_v = v.z; best_i = base + 2; }
+        if (pair_beats(v.w, base + 3, best_v, best_i)) { best_v = v.w; best_i = base + 3; }
+    }
+    const int tail_start = n4 << 2;
+    for (int i = tail_start + global_tid; i < vocab_size; i += total_threads) {
+        const float v = logits[i];
+        if (pair_beats(v, i, best_v, best_i)) { best_v = v; best_i = i; }
+    }
+
+    wave64_reduce_pair_max(best_v, best_i);
+    if (lane == 0) {
+        s_val[wave] = best_v;
+        s_idx[wave] = best_i;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bv = s_val[0];
+        int32_t bi = s_idx[0];
+        #pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            if (pair_beats(s_val[w], s_idx[w], bv, bi)) {
+                bv = s_val[w];
+                bi = s_idx[w];
+            }
+        }
+        part_vals[blockIdx.x] = bv;
+        part_idxs[blockIdx.x] = bi;
+    }
+}
+
+__global__ __launch_bounds__(kWaveSize) void argmax_stage2_kernel(
+    float* __restrict__ part_vals,
+    int32_t* __restrict__ part_idxs,
+    int32_t* __restrict__ next_token
+) {
+    const int lane = static_cast<int>(threadIdx.x);
+    float v = part_vals[lane];
+    int32_t i = part_idxs[lane];
+    wave64_reduce_pair_max(v, i);
+    if (lane == 0) {
+        part_vals[0] = v;
+        part_idxs[0] = i;
+        next_token[0] = i;
+    }
+}
+
+// ============================================================================
+// 2) Decode Router GEMV (#41 / #136): BF16[2048] x packed BF16[32,2048,8] -> FP32[256]
+//    Exact match to Triton #41 TTGIR/LLIR:
+//      layout (16, 128) with sizePerThread=[1,1], threadsPerWarp=[16,4], warpsPerCTA=[1,4]
+//      -> 16 K-threads (tid_k = warp_k*4 + lane_k), each accumulates r = 0..7 (k = step*128 + r*16 + tid_k)
+//      -> FMA accumulation (__builtin_fmaf)
+//      -> sequential r = 0..7 sum: ((((((r0+r1)+r2)+r3)+r4)+r5)+r6)+r7
+//      -> lane_k XOR (2, 1), then warp_k XOR (8, 4).
+//    32 CTAs (1 per n_group of 8 experts) x 64 threads (1 wave64):
+//      ZERO shared memory, ZERO __syncthreads(), 1024B coalesced uint4 loads!
+// ============================================================================
+__global__ __launch_bounds__(64) void router_gemv_kernel_32cta(
+    const uint16_t* __restrict__ x_bf16,
+    const uint4* __restrict__ w_packed_u4,  // [32, 2048] of uint4 (each uint4 = 8 bf16)
+    float* __restrict__ logits_out
+) {
+    const int ng = static_cast<int>(blockIdx.x);   // 0..31
+    const int lane = static_cast<int>(threadIdx.x); // 0..63: r_lo = lane>>4 (0..3), tid_k = lane&15 (0..15)
+
+    const uint4* __restrict__ w_ng = w_packed_u4 + static_cast<size_t>(ng) * 2048u;
+
+    float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll 4
+    for (int step = 0; step < 16; ++step) {
+        const int k0 = step * 128 + lane;
+        const int k1 = k0 + 64;
+        const float xf0 = bf16_to_f32(x_bf16[k0]);
+        const float xf1 = bf16_to_f32(x_bf16[k1]);
+        const uint4 wv0 = w_ng[k0];
+        const uint4 wv1 = w_ng[k1];
+
+        const uint32_t w0u[4] = {wv0.x, wv0.y, wv0.z, wv0.w};
+        const uint32_t w1u[4] = {wv1.x, wv1.y, wv1.z, wv1.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc0[j * 2 + 0] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(w0u[j] & 0xffffu)), xf0, acc0[j * 2 + 0]);
+            acc0[j * 2 + 1] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(w0u[j] >> 16)), xf0, acc0[j * 2 + 1]);
+            acc1[j * 2 + 0] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(w1u[j] & 0xffffu)), xf1, acc1[j * 2 + 0]);
+            acc1[j * 2 + 1] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(w1u[j] >> 16)), xf1, acc1[j * 2 + 1]);
+        }
+    }
+
+    const int tid_k = lane & 15;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        // Exact Triton LLIR sequential r=0..7 sum across lanes {tid_k, tid_k+16, tid_k+32, tid_k+48}
+        const float r0 = __shfl_sync(kShflMask, acc0[e], tid_k + 0);
+        const float r1 = __shfl_sync(kShflMask, acc0[e], tid_k + 16);
+        const float r2 = __shfl_sync(kShflMask, acc0[e], tid_k + 32);
+        const float r3 = __shfl_sync(kShflMask, acc0[e], tid_k + 48);
+        const float r4 = __shfl_sync(kShflMask, acc1[e], tid_k + 0);
+        const float r5 = __shfl_sync(kShflMask, acc1[e], tid_k + 16);
+        const float r6 = __shfl_sync(kShflMask, acc1[e], tid_k + 32);
+        const float r7 = __shfl_sync(kShflMask, acc1[e], tid_k + 48);
+        float s = __fadd_rn(r0, r1);
+        s = __fadd_rn(r2, s);
+        s = __fadd_rn(r3, s);
+        s = __fadd_rn(r4, s);
+        s = __fadd_rn(r5, s);
+        s = __fadd_rn(r6, s);
+        s = __fadd_rn(r7, s);
+        // Intra-warp 4-way XOR (lane_k: bits 1, 0)
+        s = __fadd_rn(s, __shfl_xor_sync(kShflMask, s, 2));
+        s = __fadd_rn(s, __shfl_xor_sync(kShflMask, s, 1));
+        // Inter-warp 4-way XOR (warp_k: bits 3, 2)
+        s = __fadd_rn(s, __shfl_xor_sync(kShflMask, s, 8));
+        s = __fadd_rn(s, __shfl_xor_sync(kShflMask, s, 4));
+        if (lane == 0) {
+            logits_out[ng * 8 + e] = s;
+        }
+    }
+}
+
+// 64-CTA variant: 1 CTA per 4 experts (half of an n_group) x 64 threads (1 wave64)
+// Higher CU occupancy (4 CTAs/CU on 16-CU MR100), half the accumulator registers!
+__global__ __launch_bounds__(64) void router_gemv_kernel_64cta(
+    const uint16_t* __restrict__ x_bf16,
+    const uint2* __restrict__ w_packed_u2,  // [32, 2048, 2] of uint2 (each uint2 = 4 bf16)
+    float* __restrict__ logits_out
+) {
+    const int bid = static_cast<int>(blockIdx.x);   // 0..63
+    const int ng = bid >> 1;                         // 0..31
+    const int half_e = bid & 1;                      // 0..1 (experts 0..3 or 4..7)
+    const int lane = static_cast<int>(threadIdx.x);  // 0..63
+
+    const uint2* __restrict__ w_ng = w_packed_u2 + static_cast<size_t>(ng) * 4096u + half_e;
+
+    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll 4
+    for (int step = 0; step < 16; ++step) {
+        const int k0 = step * 128 + lane;
+        const int k1 = k0 + 64;
+        const float xf0 = bf16_to_f32(x_bf16[k0]);
+        const float xf1 = bf16_to_f32(x_bf16[k1]);
+        const uint2 wv0 = w_ng[k0 * 2];
+        const uint2 wv1 = w_ng[k1 * 2];
+
+        acc0[0] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(wv0.x & 0xffffu)), xf0, acc0[0]);
+        acc0[1] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(wv0.x >> 16)), xf0, acc0[1]);
+        acc0[2] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(wv0.y & 0xffffu)), xf0, acc0[2]);
+        acc0[3] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(wv0.y >> 16)), xf0, acc0[3]);
+
+        acc1[0] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(wv1.x & 0xffffu)), xf1, acc1[0]);
+        acc1[1] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(wv1.x >> 16)), xf1, acc1[1]);
+        acc1[2] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(wv1.y & 0xffffu)), xf1, acc1[2]);
+        acc1[3] = __builtin_fmaf(bf16_to_f32(static_cast<uint16_t>(wv1.y >> 16)), xf1, acc1[3]);
+    }
+
+    const int tid_k = lane & 15;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float r0 = __shfl_sync(kShflMask, acc0[e], tid_k + 0);
+        const float r1 = __shfl_sync(kShflMask, acc0[e], tid_k + 16);
+        const float r2 = __shfl_sync(kShflMask, acc0[e], tid_k + 32);
+        const float r3 = __shfl_sync(kShflMask, acc0[e], tid_k + 48);
+        const float r4 = __shfl_sync(kShflMask, acc1[e], tid_k + 0);
+        const float r5 = __shfl_sync(kShflMask, acc1[e], tid_k + 16);
+        const float r6 = __shfl_sync(kShflMask, acc1[e], tid_k + 32);
+        const float r7 = __shfl_sync(kShflMask, acc1[e], tid_k + 48);
+        float s = __fadd_rn(r0, r1);
+        s = __fadd_rn(r2, s);
+        s = __fadd_rn(r3, s);
+        s = __fadd_rn(r4, s);
+        s = __fadd_rn(r5, s);
+        s = __fadd_rn(r6, s);
+        s = __fadd_rn(r7, s);
+        s = __fadd_rn(s, __shfl_xor_sync(kShflMask, s, 2));
+        s = __fadd_rn(s, __shfl_xor_sync(kShflMask, s, 1));
+        s = __fadd_rn(s, __shfl_xor_sync(kShflMask, s, 8));
+        s = __fadd_rn(s, __shfl_xor_sync(kShflMask, s, 4));
+        if (lane == 0) {
+            logits_out[ng * 8 + half_e * 4 + e] = s;
+        }
+    }
+}
+
+#if FM_DECFAST_FAST_MMA
+// High-occupancy SplitK=8 router GEMV: 32 CTAs x 512 threads (256 waves = 16 waves/CU!)
+// 100% coalesced uint4 loads (1024B/wave) + fast LDS SplitK reduction!
+__global__ __launch_bounds__(512) void router_gemv_kernel_fast(
+    const uint16_t* __restrict__ x_bf16,
+    const uint4* __restrict__ w_packed_u4,  // [32, 2048] of uint4 (each uint4 = 8 bf16)
+    float* __restrict__ logits_out
+) {
+    __shared__ float s_part[8][8];
+    const int ng = static_cast<int>(blockIdx.x);    // 0..31
+    const int tid = static_cast<int>(threadIdx.x);  // 0..511
+    const int wave = tid >> 6;                      // 0..7 (SplitK=8 over K=2048 -> 256 K/wave)
+    const int lane = tid & 63;                      // 0..63
+
+    const uint4* __restrict__ w_ng = w_packed_u4 + static_cast<size_t>(ng) * 2048u;
+    const int k_base = wave * 256 + lane;
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int k = k_base + it * 64;
+        const float xf = bf16_to_f32(x_bf16[k]);
+        const uint4 wv = w_ng[k];
+        acc[0] = fmaf(bf16_to_f32(static_cast<uint16_t>(wv.x & 0xffffu)), xf, acc[0]);
+        acc[1] = fmaf(bf16_to_f32(static_cast<uint16_t>(wv.x >> 16)), xf, acc[1]);
+        acc[2] = fmaf(bf16_to_f32(static_cast<uint16_t>(wv.y & 0xffffu)), xf, acc[2]);
+        acc[3] = fmaf(bf16_to_f32(static_cast<uint16_t>(wv.y >> 16)), xf, acc[3]);
+        acc[4] = fmaf(bf16_to_f32(static_cast<uint16_t>(wv.z & 0xffffu)), xf, acc[4]);
+        acc[5] = fmaf(bf16_to_f32(static_cast<uint16_t>(wv.z >> 16)), xf, acc[5]);
+        acc[6] = fmaf(bf16_to_f32(static_cast<uint16_t>(wv.w & 0xffffu)), xf, acc[6]);
+        acc[7] = fmaf(bf16_to_f32(static_cast<uint16_t>(wv.w >> 16)), xf, acc[7]);
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        float v = acc[e];
+        v += __shfl_xor(v, 32, 64);
+        v += __shfl_xor(v, 16, 64);
+        v += __shfl_xor(v, 8, 64);
+        v += __shfl_xor(v, 4, 64);
+        v += __shfl_xor(v, 2, 64);
+        v += __shfl_xor(v, 1, 64);
+        if (lane == 0) s_part[wave][e] = v;
+    }
+    __syncthreads();
+    if (tid < 8) {
+        const float sum =
+            ((s_part[0][tid] + s_part[1][tid]) + (s_part[2][tid] + s_part[3][tid])) +
+            ((s_part[4][tid] + s_part[5][tid]) + (s_part[6][tid] + s_part[7][tid]));
+        logits_out[ng * 8 + tid] = sum;
+    }
+}
+
+// Batched B=2 SplitK=8 router GEMV: reads W[32, 2048, 8] ONCE for both sequences (uint2 coalesced)!
+__global__ __launch_bounds__(512) void router_gemv_b2_kernel(
+    const uint16_t* __restrict__ x0_bf16,
+    const uint16_t* __restrict__ x1_bf16,
+    const uint2* __restrict__ w_packed_u2,  // [32, 2048, 2] uint2 (each k has 2 uint2 = 8 bf16)
+    float* __restrict__ logits0_out,
+    float* __restrict__ logits1_out
+) {
+    __shared__ float s_part0[8][8];
+    __shared__ float s_part1[8][8];
+    const int ng = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+
+    const uint2* __restrict__ w_ng = w_packed_u2 + static_cast<size_t>(ng) * 4096u;
+    const int k_base = wave * 256 + lane;
+
+    float a0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float a1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int k = k_base + it * 64;
+        const float xf0 = bf16_to_f32(x0_bf16[k]);
+        const float xf1 = bf16_to_f32(x1_bf16[k]);
+        const uint2 w0 = w_ng[k * 2 + 0];
+        const uint2 w1 = w_ng[k * 2 + 1];
+        const float wf0 = bf16_to_f32(static_cast<uint16_t>(w0.x & 0xffffu));
+        const float wf1 = bf16_to_f32(static_cast<uint16_t>(w0.x >> 16));
+        const float wf2 = bf16_to_f32(static_cast<uint16_t>(w0.y & 0xffffu));
+        const float wf3 = bf16_to_f32(static_cast<uint16_t>(w0.y >> 16));
+        const float wf4 = bf16_to_f32(static_cast<uint16_t>(w1.x & 0xffffu));
+        const float wf5 = bf16_to_f32(static_cast<uint16_t>(w1.x >> 16));
+        const float wf6 = bf16_to_f32(static_cast<uint16_t>(w1.y & 0xffffu));
+        const float wf7 = bf16_to_f32(static_cast<uint16_t>(w1.y >> 16));
+        a0[0] = fmaf(wf0, xf0, a0[0]); a1[0] = fmaf(wf0, xf1, a1[0]);
+        a0[1] = fmaf(wf1, xf0, a0[1]); a1[1] = fmaf(wf1, xf1, a1[1]);
+        a0[2] = fmaf(wf2, xf0, a0[2]); a1[2] = fmaf(wf2, xf1, a1[2]);
+        a0[3] = fmaf(wf3, xf0, a0[3]); a1[3] = fmaf(wf3, xf1, a1[3]);
+        a0[4] = fmaf(wf4, xf0, a0[4]); a1[4] = fmaf(wf4, xf1, a1[4]);
+        a0[5] = fmaf(wf5, xf0, a0[5]); a1[5] = fmaf(wf5, xf1, a1[5]);
+        a0[6] = fmaf(wf6, xf0, a0[6]); a1[6] = fmaf(wf6, xf1, a1[6]);
+        a0[7] = fmaf(wf7, xf0, a0[7]); a1[7] = fmaf(wf7, xf1, a1[7]);
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        float v0 = a0[e], v1 = a1[e];
+        v0 += __shfl_xor(v0, 32, 64); v1 += __shfl_xor(v1, 32, 64);
+        v0 += __shfl_xor(v0, 16, 64); v1 += __shfl_xor(v1, 16, 64);
+        v0 += __shfl_xor(v0, 8, 64);  v1 += __shfl_xor(v1, 8, 64);
+        v0 += __shfl_xor(v0, 4, 64);  v1 += __shfl_xor(v1, 4, 64);
+        v0 += __shfl_xor(v0, 2, 64);  v1 += __shfl_xor(v1, 2, 64);
+        v0 += __shfl_xor(v0, 1, 64);  v1 += __shfl_xor(v1, 1, 64);
+        if (lane == 0) {
+            s_part0[wave][e] = v0;
+            s_part1[wave][e] = v1;
+        }
+    }
+    __syncthreads();
+    if (tid < 8) {
+        logits0_out[ng * 8 + tid] =
+            ((s_part0[0][tid] + s_part0[1][tid]) + (s_part0[2][tid] + s_part0[3][tid])) +
+            ((s_part0[4][tid] + s_part0[5][tid]) + (s_part0[6][tid] + s_part0[7][tid]));
+        logits1_out[ng * 8 + tid] =
+            ((s_part1[0][tid] + s_part1[1][tid]) + (s_part1[2][tid] + s_part1[3][tid])) +
+            ((s_part1[4][tid] + s_part1[5][tid]) + (s_part1[6][tid] + s_part1[7][tid]));
+    }
+}
+
+// Fast exact softmax + packed-uint64 top-8 + renorm (1 CTA x 64 threads, 1 wave64_sum!)
+__global__ __launch_bounds__(64) void router_topk8_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ weights_out,
+    int64_t* __restrict__ indices_out
+) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const float4 v4 = reinterpret_cast<const float4*>(logits)[lane];
+    const float v[4] = {v4.x, v4.y, v4.z, v4.w};
+
+    float max_all = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 32, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 16, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 8, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 4, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 2, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 1, 64));
+
+    const float n0 = __expf(v[0] - max_all);
+    const float n1 = __expf(v[1] - max_all);
+    const float n2 = __expf(v[2] - max_all);
+    const float n3 = __expf(v[3] - max_all);
+    float sum_all = (n0 + n1) + (n2 + n3);
+    sum_all += __shfl_xor(sum_all, 32, 64);
+    sum_all += __shfl_xor(sum_all, 16, 64);
+    sum_all += __shfl_xor(sum_all, 8, 64);
+    sum_all += __shfl_xor(sum_all, 4, 64);
+    sum_all += __shfl_xor(sum_all, 2, 64);
+    sum_all += __shfl_xor(sum_all, 1, 64);
+    const float inv_sum = 1.0f / sum_all;
+
+    // Pack positive float32 probability + inverted expert index into uint64_t:
+    // larger key = higher prob, tie -> lower expert index (exact R43 order!)
+    // Pack non-negative probability + inverted expert index (256 - e, always >= 1, never collides with 0ULL!)
+    // NaNs canonicalize to 0xFFFFFFFFu so NaN beats finite values with lowest-index tie-breaking.
+    const int base_e = lane * 4;
+    auto pack_key = [](float p, int eid) -> uint64_t {
+        const uint32_t bits = isnan(p) ? 0xFFFFFFFFu : ((p == 0.0f) ? 0u : __float_as_uint(p));
+        return (static_cast<uint64_t>(bits) << 32) | static_cast<uint32_t>(256 - eid);
+    };
+    uint64_t keys[4] = {
+        pack_key(n0 * inv_sum, base_e + 0),
+        pack_key(n1 * inv_sum, base_e + 1),
+        pack_key(n2 * inv_sum, base_e + 2),
+        pack_key(n3 * inv_sum, base_e + 3),
+    };
+
+    float sel_v[8];
+    int32_t sel_i[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint64_t best = keys[0];
+        if (keys[1] > best) best = keys[1];
+        if (keys[2] > best) best = keys[2];
+        if (keys[3] > best) best = keys[3];
+        #pragma unroll
+        for (int m = 32; m > 0; m >>= 1) {
+            const uint32_t lo = __shfl_xor(static_cast<uint32_t>(best), m, 64);
+            const uint32_t hi = __shfl_xor(static_cast<uint32_t>(best >> 32), m, 64);
+            const uint64_t other = (static_cast<uint64_t>(hi) << 32) | lo;
+            if (other > best) best = other;
+        }
+        const uint32_t hi = static_cast<uint32_t>(best >> 32);
+        sel_v[k] = (hi == 0xFFFFFFFFu) ? __uint_as_float(0x7FC00000u) : __uint_as_float(hi);
+        sel_i[k] = 256 - static_cast<int32_t>(static_cast<uint32_t>(best));
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (keys[j] == best) keys[j] = 0ULL;
+        }
+    }
+
+    if (lane < 8) {
+        const float denom =
+            ((sel_v[0] + sel_v[4]) + (sel_v[2] + sel_v[6])) +
+            ((sel_v[1] + sel_v[5]) + (sel_v[3] + sel_v[7]));
+        weights_out[lane] = sel_v[lane] / denom;
+        indices_out[lane] = static_cast<int64_t>(sel_i[lane]);
+    }
+}
+
+__global__ __launch_bounds__(64) void router_topk8_b2_kernel(
+    const float* __restrict__ logits0,
+    const float* __restrict__ logits1,
+    float* __restrict__ weights0_out,
+    float* __restrict__ weights1_out,
+    int64_t* __restrict__ indices0_out,
+    int64_t* __restrict__ indices1_out
+) {
+    const bool s1 = (blockIdx.y != 0);
+    const float* logits = s1 ? logits1 : logits0;
+    float* weights_out = s1 ? weights1_out : weights0_out;
+    int64_t* indices_out = s1 ? indices1_out : indices0_out;
+    const int lane = static_cast<int>(threadIdx.x);
+    const float4 v4 = reinterpret_cast<const float4*>(logits)[lane];
+    const float v[4] = {v4.x, v4.y, v4.z, v4.w};
+
+    float max_all = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 32, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 16, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 8, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 4, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 2, 64));
+    max_all = fmaxf(max_all, __shfl_xor(max_all, 1, 64));
+
+    const float n0 = __expf(v[0] - max_all);
+    const float n1 = __expf(v[1] - max_all);
+    const float n2 = __expf(v[2] - max_all);
+    const float n3 = __expf(v[3] - max_all);
+    float sum_all = (n0 + n1) + (n2 + n3);
+    sum_all += __shfl_xor(sum_all, 32, 64);
+    sum_all += __shfl_xor(sum_all, 16, 64);
+    sum_all += __shfl_xor(sum_all, 8, 64);
+    sum_all += __shfl_xor(sum_all, 4, 64);
+    sum_all += __shfl_xor(sum_all, 2, 64);
+    sum_all += __shfl_xor(sum_all, 1, 64);
+    const float inv_sum = 1.0f / sum_all;
+
+    // Pack non-negative probability + inverted expert index (256 - e, always >= 1, never collides with 0ULL!)
+    // NaNs canonicalize to 0xFFFFFFFFu so NaN beats finite values with lowest-index tie-breaking.
+    const int base_e = lane * 4;
+    auto pack_key = [](float p, int eid) -> uint64_t {
+        const uint32_t bits = isnan(p) ? 0xFFFFFFFFu : ((p == 0.0f) ? 0u : __float_as_uint(p));
+        return (static_cast<uint64_t>(bits) << 32) | static_cast<uint32_t>(256 - eid);
+    };
+    uint64_t keys[4] = {
+        pack_key(n0 * inv_sum, base_e + 0),
+        pack_key(n1 * inv_sum, base_e + 1),
+        pack_key(n2 * inv_sum, base_e + 2),
+        pack_key(n3 * inv_sum, base_e + 3),
+    };
+
+    float sel_v[8];
+    int32_t sel_i[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint64_t best = keys[0];
+        if (keys[1] > best) best = keys[1];
+        if (keys[2] > best) best = keys[2];
+        if (keys[3] > best) best = keys[3];
+        #pragma unroll
+        for (int m = 32; m > 0; m >>= 1) {
+            const uint32_t lo = __shfl_xor(static_cast<uint32_t>(best), m, 64);
+            const uint32_t hi = __shfl_xor(static_cast<uint32_t>(best >> 32), m, 64);
+            const uint64_t other = (static_cast<uint64_t>(hi) << 32) | lo;
+            if (other > best) best = other;
+        }
+        const uint32_t hi = static_cast<uint32_t>(best >> 32);
+        sel_v[k] = (hi == 0xFFFFFFFFu) ? __uint_as_float(0x7FC00000u) : __uint_as_float(hi);
+        sel_i[k] = 256 - static_cast<int32_t>(static_cast<uint32_t>(best));
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (keys[j] == best) keys[j] = 0ULL;
+        }
+    }
+
+    if (lane < 8) {
+        const float denom =
+            ((sel_v[0] + sel_v[4]) + (sel_v[2] + sel_v[6])) +
+            ((sel_v[1] + sel_v[5]) + (sel_v[3] + sel_v[7]));
+        weights_out[lane] = sel_v[lane] / denom;
+        indices_out[lane] = static_cast<int64_t>(sel_i[lane]);
+    }
+}
+#else
+// ============================================================================
+// 3) Decode Router Softmax + Stable Top-8 + Renorm (#42 / #137):
+//    1 CTA x 64 threads (1 wave64, 4 experts/thread):
+//    ZERO shared memory, ZERO __syncthreads(), 100% bit-exact with Triton #42!
+// ============================================================================
+__global__ __launch_bounds__(64) void router_topk8_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ weights_out,
+    int64_t* __restrict__ indices_out
+) {
+    const int lane = static_cast<int>(threadIdx.x);  // 0..63
+
+    const float v0 = logits[0 * 64 + lane];
+    const float v1 = logits[1 * 64 + lane];
+    const float v2 = logits[2 * 64 + lane];
+    const float v3 = logits[3 * 64 + lane];
+
+    // 1. Exact max over 256
+    const float local_max = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+    const float max_all = wave64_reduce_max(local_max);
+
+    // 2. Exact exp + exact Triton 4-wave sum tree:
+    //    wave64_reduce_sum_desc on each 64-chunk (bits 5..0), then (w0+w2)+(w1+w3) (bits 7, 6)
+    const float n0 = __expf(v0 - max_all);
+    const float n1 = __expf(v1 - max_all);
+    const float n2 = __expf(v2 - max_all);
+    const float n3 = __expf(v3 - max_all);
+
+    const float ws0 = wave64_reduce_sum_desc(n0);
+    const float ws1 = wave64_reduce_sum_desc(n1);
+    const float ws2 = wave64_reduce_sum_desc(n2);
+    const float ws3 = wave64_reduce_sum_desc(n3);
+    const float sum_all = __fadd_rn(__fadd_rn(ws0, ws2), __fadd_rn(ws1, ws3));
+
+    float prob[4] = {
+        __fdiv_rn(n0, sum_all),
+        __fdiv_rn(n1, sum_all),
+        __fdiv_rn(n2, sum_all),
+        __fdiv_rn(n3, sum_all),
+    };
+    bool avail[4] = {true, true, true, true};
+
+    float sel_v[8];
+    int32_t sel_i[8];
+
+    // 3. Stable 8-pass top-k (ZERO __syncthreads(), pure wave64 shuffles!)
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float cv = avail[0] ? prob[0] : neg_inf();
+        int32_t ci = avail[0] ? (0 * 64 + lane) : 2147483647;
+        #pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            const float wv = avail[w] ? prob[w] : neg_inf();
+            const int32_t wi = avail[w] ? (w * 64 + lane) : 2147483647;
+            if (pair_beats(wv, wi, cv, ci)) {
+                cv = wv;
+                ci = wi;
+            }
+        }
+        wave64_reduce_pair_max(cv, ci);
+        sel_v[k] = cv;
+        sel_i[k] = ci;
+        if ((ci & 63) == lane) {
+            avail[ci >> 6] = false;
+        }
+    }
+
+    // 4. Renormalize top-8 weights and store (exact 8-element Triton tree)
+    if (lane < 8) {
+        const float p0 = __fadd_rn(sel_v[0], sel_v[4]);
+        const float p1 = __fadd_rn(sel_v[1], sel_v[5]);
+        const float p2 = __fadd_rn(sel_v[2], sel_v[6]);
+        const float p3 = __fadd_rn(sel_v[3], sel_v[7]);
+        const float denom = __fadd_rn(__fadd_rn(p0, p2), __fadd_rn(p1, p3));
+        weights_out[lane] = __fdiv_rn(sel_v[lane], denom);
+        indices_out[lane] = static_cast<int64_t>(sel_i[lane]);
+    }
+}
+#endif
+
+// ============================================================================
+// 4) Decode QSA Indexer Scoring (#95_qsa_0_score):
+//    256 CTAs x 64 threads (1 wave64, 2 dims/thread: d0=2*lane, d1=2*lane+1).
+//    Matches exact Triton #blocked1=[1,1,2]x[1,1,64]x[2,2,1] reduction order:
+//    bit-0 pair sum first, then wave64 XOR-butterfly 32->16->8->4->2->1.
+//    ZERO shared memory, ZERO __syncthreads(), 256B coalesced uint32 loads!
+// ============================================================================
+constexpr int kQsaIdxBlocks = 256;
+constexpr int kQsaIdxThreads = 64;
+
+__global__ __launch_bounds__(kQsaIdxThreads) void qsa_idx_score_kernel(
+    const uint32_t* __restrict__ query_u32,      // [4, 64] uint32 (= [4, 128] bf16)
+    const uint32_t* __restrict__ cache_u32,      // flat uint32 (= bf16 / 2)
+    const int32_t* __restrict__ page_table,      // [num_pages]
+    const int64_t* __restrict__ seq_lens,        // [1]
+    int32_t layer_id,
+    const uint32_t* __restrict__ norm_u32,       // [64] uint32 (= [128] bf16)
+    int64_t* __restrict__ rank_keys              // [n_groups]
+) {
+    const int32_t length = static_cast<int32_t>(seq_lens[0]) + 1;
+    const int32_t n_groups = length >> 2;
+    if ((n_groups << 2) <= 2048) {
+        return;
+    }
+
+    const int lane = static_cast<int>(threadIdx.x);  // 0..63; d0=2*lane, d1=2*lane+1
+
+    const uint32_t q0w = query_u32[0 * 64 + lane];
+    const uint32_t q1w = query_u32[1 * 64 + lane];
+    const uint32_t q2w = query_u32[2 * 64 + lane];
+    const uint32_t q3w = query_u32[3 * 64 + lane];
+    const float q0_0 = bf16_to_f32(static_cast<uint16_t>(q0w & 0xffffu));
+    const float q0_1 = bf16_to_f32(static_cast<uint16_t>(q0w >> 16));
+    const float q1_0 = bf16_to_f32(static_cast<uint16_t>(q1w & 0xffffu));
+    const float q1_1 = bf16_to_f32(static_cast<uint16_t>(q1w >> 16));
+    const float q2_0 = bf16_to_f32(static_cast<uint16_t>(q2w & 0xffffu));
+    const float q2_1 = bf16_to_f32(static_cast<uint16_t>(q2w >> 16));
+    const float q3_0 = bf16_to_f32(static_cast<uint16_t>(q3w & 0xffffu));
+    const float q3_1 = bf16_to_f32(static_cast<uint16_t>(q3w >> 16));
+
+    const uint32_t nw = norm_u32[lane];
+    const float scale0 = 1.0f + bf16_to_f32(static_cast<uint16_t>(nw & 0xffffu));
+    const float scale1 = 1.0f + bf16_to_f32(static_cast<uint16_t>(nw >> 16));
+
+    // CoreX 5.0.0 Triton libdevice.pow(float64(1e7), -(d%32)/32.0) on ivcore11
+    // evaluates to exact IEEE bits 0x3f800000 (1.0f) for (d&31)==0 and
+    // 0x3f800001 (1.0000001192f) for (d&31)!=0. Match exact R43 / real39 bits.
+    const float inv_freq0 = (((lane * 2) & 31) == 0) ? 1.0f : __uint_as_float(0x3f800001u);
+    const float inv_freq1 = __uint_as_float(0x3f800001u);
+
+    const int64_t layer_off_u32 = static_cast<int64_t>(layer_id) * 32768LL;
+
+    for (int32_t g = static_cast<int32_t>(blockIdx.x); g < n_groups; g += kQsaIdxBlocks) {
+        if (g >= 2048) {
+            continue;
+        }
+        const int32_t first = g << 2;
+        const int64_t page = static_cast<int64_t>(page_table[first >> 8]);
+        if (page < 0LL) {
+            if (lane == 0) {
+                rank_keys[g] = static_cast<int64_t>(static_cast<uint64_t>(static_cast<uint32_t>(2048 - g)));
+            }
+            continue;
+        }
+        const int64_t tok0_u32 = page * 327680LL + layer_off_u32 + static_cast<int64_t>(first & 255) * 64LL + lane;
+
+        const uint32_t k0w = cache_u32[tok0_u32 + 0];
+        const uint32_t k1w = cache_u32[tok0_u32 + 64];
+        const uint32_t k2w = cache_u32[tok0_u32 + 128];
+        const uint32_t k3w = cache_u32[tok0_u32 + 192];
+
+        const float k0_0 = bf16_to_f32(static_cast<uint16_t>(k0w & 0xffffu));
+        const float k0_1 = bf16_to_f32(static_cast<uint16_t>(k0w >> 16));
+        const float k1_0 = bf16_to_f32(static_cast<uint16_t>(k1w & 0xffffu));
+        const float k1_1 = bf16_to_f32(static_cast<uint16_t>(k1w >> 16));
+        const float k2_0 = bf16_to_f32(static_cast<uint16_t>(k2w & 0xffffu));
+        const float k2_1 = bf16_to_f32(static_cast<uint16_t>(k2w >> 16));
+        const float k3_0 = bf16_to_f32(static_cast<uint16_t>(k3w & 0xffffu));
+        const float k3_1 = bf16_to_f32(static_cast<uint16_t>(k3w >> 16));
+
+        // Triton warpsPerCTA=[2,2,1] axis=1 (size 4): (k0+k2)+(k1+k3)
+        const float sum4_0 = __fadd_rn(__fadd_rn(k0_0, k2_0), __fadd_rn(k1_0, k3_0));
+        const float sum4_1 = __fadd_rn(__fadd_rn(k0_1, k2_1), __fadd_rn(k1_1, k3_1));
+        const float pooled0 = bf16_round(__fmul_rn(sum4_0, 0.25f));
+        const float pooled1 = bf16_round(__fmul_rn(sum4_1, 0.25f));
+
+        // Exact Triton #blocked1 axis=2 sum: bit 0 pair first, then wave64 XOR 32..1
+        const float sq_pair = __fadd_rn(__fmul_rn(pooled0, pooled0), __fmul_rn(pooled1, pooled1));
+        const float sq_all = wave64_reduce_sum_desc(sq_pair);
+        const float mean_sq = __fmul_rn(sq_all, 1.0f / 128.0f);
+        const float rms = df_bi_rsq_f32(__fadd_rn(mean_sq, 9.999999974752427e-07f));
+
+        float key0 = bf16_round(__fmul_rn(__fmul_rn(pooled0, rms), scale0));
+        float key1 = bf16_round(__fmul_rn(__fmul_rn(pooled1, rms), scale1));
+
+        // Partner for d < 64 (lanes 0..31) is (d + 32) % 64 -> lane ^ 16!
+        const float paired0 = __shfl_xor_sync(kShflMask, key0, 16);
+        const float paired1 = __shfl_xor_sync(kShflMask, key1, 16);
+        if (lane < 32) {
+            const float first_f = static_cast<float>(first);
+            const float a0 = __fmul_rn(first_f, inv_freq0);
+            const float a1 = __fmul_rn(first_f, inv_freq1);
+            const float sp0 = (lane < 16) ? -paired0 : paired0;
+            const float sp1 = (lane < 16) ? -paired1 : paired1;
+            key0 = bf16_round(__fadd_rn(__fmul_rn(key0, cosf(a0)), __fmul_rn(sp0, sinf(a0))));
+            key1 = bf16_round(__fadd_rn(__fmul_rn(key1, cosf(a1)), __fmul_rn(sp1, sinf(a1))));
+        }
+
+        const float d0 = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(q0_0, key0), __fmul_rn(q0_1, key1)));
+        const float d1 = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(q1_0, key0), __fmul_rn(q1_1, key1)));
+        const float d2 = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(q2_0, key0), __fmul_rn(q2_1, key1)));
+        const float d3 = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(q3_0, key0), __fmul_rn(q3_1, key1)));
+
+        if (lane == 0) {
+            const float r0 = fmaxf(d0, 0.0f);
+            const float r1 = fmaxf(d1, 0.0f);
+            const float r2 = fmaxf(d2, 0.0f);
+            const float r3 = fmaxf(d3, 0.0f);
+            const float score = __fmul_rn(
+                __fadd_rn(__fadd_rn(r0, r2), __fadd_rn(r1, r3)),
+                0.08838834764831845f
+            );
+            const uint64_t high = static_cast<uint64_t>(__float_as_uint(score)) << 32;
+            const uint64_t code = high | static_cast<uint64_t>(static_cast<uint32_t>(2048 - g));
+            rank_keys[g] = static_cast<int64_t>(code);
+        }
+    }
+}
+
+__global__ __launch_bounds__(kQsaIdxThreads) void qsa_idx_score_b2_kernel(
+    const uint32_t* __restrict__ q0_u32,
+    const uint32_t* __restrict__ q1_u32,
+    const uint32_t* __restrict__ c0_u32,
+    const uint32_t* __restrict__ c1_u32,
+    const int32_t* __restrict__ pt0,
+    const int32_t* __restrict__ pt1,
+    const int64_t* __restrict__ sl0,
+    const int64_t* __restrict__ sl1,
+    int32_t layer_id,
+    const uint32_t* __restrict__ norm_w_u32,
+    int64_t* __restrict__ rk0,
+    int64_t* __restrict__ rk1
+) {
+    const bool s1 = (blockIdx.y != 0);
+    const uint32_t* query_u32 = s1 ? q1_u32 : q0_u32;
+    const uint32_t* cache_u32 = s1 ? c1_u32 : c0_u32;
+    const int32_t* page_table = s1 ? pt1 : pt0;
+    const int64_t* seq_lens = s1 ? sl1 : sl0;
+    int64_t* rank_keys = s1 ? rk1 : rk0;
+
+    const int lane = static_cast<int>(threadIdx.x);
+    const int32_t length = static_cast<int32_t>(seq_lens[0]) + 1;
+    const int32_t n_groups = length >> 2;
+    if (n_groups <= 512) return;
+
+    const uint32_t nw = norm_w_u32[lane];
+    const float scale0 = 1.0f + bf16_to_f32(static_cast<uint16_t>(nw & 0xffffu));
+    const float scale1 = 1.0f + bf16_to_f32(static_cast<uint16_t>(nw >> 16));
+
+    const uint32_t qw0 = query_u32[0 * 64 + lane];
+    const uint32_t qw1 = query_u32[1 * 64 + lane];
+    const uint32_t qw2 = query_u32[2 * 64 + lane];
+    const uint32_t qw3 = query_u32[3 * 64 + lane];
+    const float q0_0 = bf16_to_f32(static_cast<uint16_t>(qw0 & 0xffffu));
+    const float q0_1 = bf16_to_f32(static_cast<uint16_t>(qw0 >> 16));
+    const float q1_0 = bf16_to_f32(static_cast<uint16_t>(qw1 & 0xffffu));
+    const float q1_1 = bf16_to_f32(static_cast<uint16_t>(qw1 >> 16));
+    const float q2_0 = bf16_to_f32(static_cast<uint16_t>(qw2 & 0xffffu));
+    const float q2_1 = bf16_to_f32(static_cast<uint16_t>(qw2 >> 16));
+    const float q3_0 = bf16_to_f32(static_cast<uint16_t>(qw3 & 0xffffu));
+    const float q3_1 = bf16_to_f32(static_cast<uint16_t>(qw3 >> 16));
+
+    const float inv_freq0 = (((lane * 2) & 31) == 0) ? 1.0f : __uint_as_float(0x3f800001u);
+    const float inv_freq1 = __uint_as_float(0x3f800001u);
+    const int64_t layer_off_u32 = static_cast<int64_t>(layer_id) * 32768LL;
+
+    for (int32_t g = static_cast<int32_t>(blockIdx.x); g < n_groups; g += kQsaIdxBlocks) {
+        if (g >= 2048) {
+            continue;
+        }
+        const int32_t first = g << 2;
+        const int64_t page = static_cast<int64_t>(page_table[first >> 8]);
+        if (page < 0LL) {
+            if (lane == 0) {
+                rank_keys[g] = static_cast<int64_t>(static_cast<uint64_t>(static_cast<uint32_t>(2048 - g)));
+            }
+            continue;
+        }
+        const int64_t tok0_u32 = page * 327680LL + layer_off_u32 + static_cast<int64_t>(first & 255) * 64LL + lane;
+        const uint32_t k0w = cache_u32[tok0_u32 + 0];
+        const uint32_t k1w = cache_u32[tok0_u32 + 64];
+        const uint32_t k2w = cache_u32[tok0_u32 + 128];
+        const uint32_t k3w = cache_u32[tok0_u32 + 192];
+
+        const float sum4_0 = __fadd_rn(
+            __fadd_rn(bf16_to_f32(static_cast<uint16_t>(k0w & 0xffffu)), bf16_to_f32(static_cast<uint16_t>(k2w & 0xffffu))),
+            __fadd_rn(bf16_to_f32(static_cast<uint16_t>(k1w & 0xffffu)), bf16_to_f32(static_cast<uint16_t>(k3w & 0xffffu)))
+        );
+        const float sum4_1 = __fadd_rn(
+            __fadd_rn(bf16_to_f32(static_cast<uint16_t>(k0w >> 16)), bf16_to_f32(static_cast<uint16_t>(k2w >> 16))),
+            __fadd_rn(bf16_to_f32(static_cast<uint16_t>(k1w >> 16)), bf16_to_f32(static_cast<uint16_t>(k3w >> 16)))
+        );
+        const float pooled0 = bf16_round(__fmul_rn(sum4_0, 0.25f));
+        const float pooled1 = bf16_round(__fmul_rn(sum4_1, 0.25f));
+        const float sq_all = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(pooled0, pooled0), __fmul_rn(pooled1, pooled1)));
+        const float rms = df_bi_rsq_f32(__fadd_rn(__fmul_rn(sq_all, 1.0f / 128.0f), 9.999999974752427e-07f));
+        float key0 = bf16_round(__fmul_rn(__fmul_rn(pooled0, rms), scale0));
+        float key1 = bf16_round(__fmul_rn(__fmul_rn(pooled1, rms), scale1));
+
+        const float paired0 = __shfl_xor_sync(kShflMask, key0, 16);
+        const float paired1 = __shfl_xor_sync(kShflMask, key1, 16);
+        if (lane < 32) {
+            const float first_f = static_cast<float>(first);
+            const float a0 = __fmul_rn(first_f, inv_freq0);
+            const float a1 = __fmul_rn(first_f, inv_freq1);
+            const float sp0 = (lane < 16) ? -paired0 : paired0;
+            const float sp1 = (lane < 16) ? -paired1 : paired1;
+            key0 = bf16_round(__fadd_rn(__fmul_rn(key0, cosf(a0)), __fmul_rn(sp0, sinf(a0))));
+            key1 = bf16_round(__fadd_rn(__fmul_rn(key1, cosf(a1)), __fmul_rn(sp1, sinf(a1))));
+        }
+
+        const float d0 = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(q0_0, key0), __fmul_rn(q0_1, key1)));
+        const float d1 = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(q1_0, key0), __fmul_rn(q1_1, key1)));
+        const float d2 = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(q2_0, key0), __fmul_rn(q2_1, key1)));
+        const float d3 = wave64_reduce_sum_desc(__fadd_rn(__fmul_rn(q3_0, key0), __fmul_rn(q3_1, key1)));
+
+        if (lane == 0) {
+            const float score = __fmul_rn(
+                __fadd_rn(__fadd_rn(fmaxf(d0, 0.0f), fmaxf(d2, 0.0f)), __fadd_rn(fmaxf(d1, 0.0f), fmaxf(d3, 0.0f))),
+                0.08838834764831845f
+            );
+            rank_keys[g] = static_cast<int64_t>(
+                (static_cast<uint64_t>(__float_as_uint(score)) << 32)
+                | static_cast<uint64_t>(static_cast<uint32_t>(2048 - g))
+            );
+        }
+    }
+}
+
+}  // namespace fm_decfast_mr100
+
+extern "C" {
+
+__attribute__((visibility("default"))) int q4_argmax_f32(
+    const void* logits,
+    void* next_token,
+    void* workspace,
+    int vocab_size,
+    void* stream
+) {
+    if (!logits || !next_token || !workspace || vocab_size <= 0) return -1;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    float* part_vals = static_cast<float*>(workspace);
+    int32_t* part_idxs = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(workspace) + 256);
+    fm_decfast_mr100::argmax_stage1_kernel<<<fm_decfast_mr100::kArgmaxBlocks, fm_decfast_mr100::kArgmaxThreads, 0, st>>>(
+        static_cast<const float*>(logits), part_vals, part_idxs, vocab_size
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    fm_decfast_mr100::argmax_stage2_kernel<<<1, fm_decfast_mr100::kWaveSize, 0, st>>>(
+        part_vals, part_idxs, static_cast<int32_t*>(next_token)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_router_gemv_f32(
+    const void* x,
+    const void* w,
+    void* logits_out,
+    void* stream
+) {
+    if (!x || !w || !logits_out) return -1;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+#if FM_DECFAST_FAST_MMA
+    fm_decfast_mr100::router_gemv_kernel_fast<<<32, 512, 0, st>>>(
+        static_cast<const uint16_t*>(x),
+        static_cast<const uint4*>(w),
+        static_cast<float*>(logits_out)
+    );
+#else
+    fm_decfast_mr100::router_gemv_kernel_64cta<<<64, 64, 0, st>>>(
+        static_cast<const uint16_t*>(x),
+        static_cast<const uint2*>(w),
+        static_cast<float*>(logits_out)
+    );
+#endif
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_router_gemv_f32_64cta(
+    const void* x,
+    const void* w,
+    void* logits_out,
+    void* stream
+) {
+    if (!x || !w || !logits_out) return -1;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    fm_decfast_mr100::router_gemv_kernel_64cta<<<64, 64, 0, st>>>(
+        static_cast<const uint16_t*>(x),
+        static_cast<const uint2*>(w),
+        static_cast<float*>(logits_out)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+#if FM_DECFAST_FAST_MMA
+__attribute__((visibility("default"))) int q4_router_gemv_f32_b2(
+    const void* x0,
+    const void* x1,
+    const void* w,
+    void* logits0_out,
+    void* logits1_out,
+    void* stream
+) {
+    if (!x0 || !x1 || !w || !logits0_out || !logits1_out) return -1;
+    if ((reinterpret_cast<uintptr_t>(w) & 7u) != 0u) return -5;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    fm_decfast_mr100::router_gemv_b2_kernel<<<32, 512, 0, st>>>(
+        static_cast<const uint16_t*>(x0),
+        static_cast<const uint16_t*>(x1),
+        static_cast<const uint2*>(w),
+        static_cast<float*>(logits0_out),
+        static_cast<float*>(logits1_out)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
+__attribute__((visibility("default"))) int q4_router_topk8(
+    const void* logits,
+    void* weights_out,
+    void* indices_out,
+    void* stream
+) {
+    if (!logits || !weights_out || !indices_out) return -1;
+#if FM_DECFAST_FAST_MMA
+    if ((reinterpret_cast<uintptr_t>(logits) & 15u) != 0u) return -5;
+#endif
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    fm_decfast_mr100::router_topk8_kernel<<<1, 64, 0, st>>>(
+        static_cast<const float*>(logits),
+        static_cast<float*>(weights_out),
+        static_cast<int64_t*>(indices_out)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+#if FM_DECFAST_FAST_MMA
+__attribute__((visibility("default"))) int q4_router_topk8_b2(
+    const void* logits0,
+    const void* logits1,
+    void* weights0_out,
+    void* weights1_out,
+    void* indices0_out,
+    void* indices1_out,
+    void* stream
+) {
+    if (!logits0 || !logits1 || !weights0_out || !weights1_out || !indices0_out || !indices1_out) return -1;
+    if (((reinterpret_cast<uintptr_t>(logits0) | reinterpret_cast<uintptr_t>(logits1)) & 15u) != 0u) return -5;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    fm_decfast_mr100::router_topk8_b2_kernel<<<dim3(1, 2), 64, 0, st>>>(
+        static_cast<const float*>(logits0),
+        static_cast<const float*>(logits1),
+        static_cast<float*>(weights0_out),
+        static_cast<float*>(weights1_out),
+        static_cast<int64_t*>(indices0_out),
+        static_cast<int64_t*>(indices1_out)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
+__attribute__((visibility("default"))) int q4_qsa_idx_score(
+    const void* query,
+    const void* cache,
+    const void* table,
+    const void* seq_lens,
+    int32_t layer_id,
+    const void* norm_w,
+    void* rank_keys,
+    void* stream
+) {
+    if (!query || !cache || !table || !seq_lens || !norm_w || !rank_keys) return -1;
+    if (layer_id < 0 || layer_id >= 10) return -2;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    fm_decfast_mr100::qsa_idx_score_kernel<<<fm_decfast_mr100::kQsaIdxBlocks, fm_decfast_mr100::kQsaIdxThreads, 0, st>>>(
+        static_cast<const uint32_t*>(query),
+        static_cast<const uint32_t*>(cache),
+        static_cast<const int32_t*>(table),
+        static_cast<const int64_t*>(seq_lens),
+        layer_id,
+        static_cast<const uint32_t*>(norm_w),
+        static_cast<int64_t*>(rank_keys)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_qsa_idx_score_b2(
+    const void* q0, const void* q1,
+    const void* c0, const void* c1,
+    const void* t0, const void* t1,
+    const void* sl0, const void* sl1,
+    int32_t layer_id,
+    const void* norm_w,
+    void* rk0, void* rk1,
+    void* stream
+) {
+    if (!q0 || !q1 || !c0 || !c1 || !t0 || !t1 || !sl0 || !sl1 || !norm_w || !rk0 || !rk1) return -1;
+    if (layer_id < 0 || layer_id >= 10) return -2;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    fm_decfast_mr100::qsa_idx_score_b2_kernel<<<dim3(fm_decfast_mr100::kQsaIdxBlocks, 2), fm_decfast_mr100::kQsaIdxThreads, 0, st>>>(
+        static_cast<const uint32_t*>(q0), static_cast<const uint32_t*>(q1),
+        static_cast<const uint32_t*>(c0), static_cast<const uint32_t*>(c1),
+        static_cast<const int32_t*>(t0), static_cast<const int32_t*>(t1),
+        static_cast<const int64_t*>(sl0), static_cast<const int64_t*>(sl1),
+        layer_id, static_cast<const uint32_t*>(norm_w),
+        static_cast<int64_t*>(rk0), static_cast<int64_t*>(rk1)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // extern "C"

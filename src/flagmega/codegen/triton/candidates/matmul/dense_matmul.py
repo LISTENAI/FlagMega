@@ -14,7 +14,10 @@ from flagmega.abi.package.vectorization import (
     consumed_vector_contracts,
     vectorization_contract,
 )
+from flagmega.abi.programs import g32_decode
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
+from flagmega.codegen.triton.layout.single_owner import corex_complete_view, corex_g32_diagnostic
+from flagmega.codegen.triton.renderers.matmul.dense import corex_packed_projection_tiles, corex_router_recipe
 from flagmega.dialects.ftt.ops.matmul_promotion import promoted_projection_type
 from flagmega.dialects.ftt.ops.packed_matmul import PackedMatMul
 from flagmega.dialects.hardware.nvidia.sm90.ops.dense_projection import (
@@ -22,6 +25,7 @@ from flagmega.dialects.hardware.nvidia.sm90.ops.dense_projection import (
     _supports_reduction_order,
     supports_descriptor_weight_storage,
 )
+from flagmega.errors import CodegenError
 from flagmega.ir import (
     Candidate,
     DistributedType,
@@ -38,11 +42,14 @@ from flagmega.ir.fusion.op_fusion import has_ops
 from flagmega.ir.fusion.projection_logits_argmax import is_projection_view, scalar_row
 from flagmega.ir.ops.math.matmul import MatMul
 from flagmega.ir.ops.tensors.k_major import k_major_layout_name
-from flagmega.ir.schemas.execution_mesh import ExecutionMeshKind, effective_execution_mesh
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, ExecutionMeshKind, effective_execution_mesh
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.types.distributed_inference import all_broadcast
 from flagmega.ir.types.distributed_type import ReduceOp, SBPBroadCast, SBPSplit, local_shape
 from flagmega.ir.types.local_shard import local_shard_descriptor
+
+# Guarded BI-V150 x=1/b decode HC_down (M=1, K=8192, N=264) tile_n=8 toggle.
+_COREX_HC_DOWN_DECODE_TN8 = True
 
 
 def _projection_norm_match(context, node):
@@ -166,6 +173,25 @@ class DenseMatmulCandidateProvider:
         else:
             packed_layout = str(node.attrs["packed_layout"])
 
+        def packed_parameters(implementation):
+            parameters = {"packed_layout": packed_layout}
+            if (
+                node.op == "ftt.packed_matmul"
+                and implementation.variant == "packed_k_major_gemv"
+                and packed_layout == "k_major_n8_k16"
+                and context.module.metadata.get("model_type") == g32_decode.MODEL_TYPE
+                and getattr(context.target, "single_cta_diagnostic", False)
+                and not (node.attrs.get("fused_reduce") or node.attrs.get("post_ops"))
+                and all(isinstance(context.module.node_map[arg].type, NoneType) for arg in node.inputs[2:])
+            ):
+                tiles = corex_packed_projection_tiles(
+                    *(context.module.node_map[arg].type for arg in node.inputs[:2]),
+                    node.type, implementation.parameters["tile_n"],
+                )
+                if tiles is not None:
+                    parameters["task_mapping"] = tiles[0].to_data()
+            return parameters
+
         def applicable(epilogue: str):
             return tuple(
                 implementation
@@ -228,7 +254,7 @@ class DenseMatmulCandidateProvider:
                 implementation,
                 vector_contract,
                 distribution_contract,
-                semantic_parameters={"packed_layout": packed_layout},
+                semantic_parameters=packed_parameters(implementation),
             )
             for implementation in applicable("none")
         )
@@ -293,8 +319,24 @@ class DenseMatmulCandidateProvider:
             variants += fused
         if not variants:
             return None
+        has_fused = bool(fused) or (match is not None and fused_vectors is not None)
+        default = _corex_hc_down_decode_default(
+            node,
+            context,
+            variants,
+            has_fused=has_fused,
+            input_type=input_type,
+            weight_type=weight_type,
+            output_type=output_type,
+            packed_layout=packed_layout,
+            reduction_extent=reduction_extent,
+            output_extent=output_extent,
+        )
         return TritonCandidateProposal(
-            variants, context.choose_default("dense_matmul", fused or variants, node=None if fused else node)
+            variants,
+            default
+            if default is not None
+            else context.choose_default("dense_matmul", fused or variants, node=None if fused else node),
         )
 
     def _propose_logical(
@@ -353,9 +395,10 @@ class DenseMatmulCandidateProvider:
                     or _scalar_dtype(input_type) not in (DType.BFLOAT16, DType.FLOAT16)
                     or _scalar_dtype(input_type) != _scalar_dtype(rhs_type)):
                 return False
-            if not _supports_reduction_order(implementation, node.attrs):
-                return False
-            if not _supports_local_rows(implementation, context.module.node_map[node.inputs[0]].type):
+            if not (
+                _supports_reduction_order(implementation, node.attrs)
+                and _supports_local_rows(implementation, context.module.node_map[node.inputs[0]].type)
+            ):
                 return False
             if (
                 vector_contract["kind"] != "scalar"
@@ -401,13 +444,24 @@ class DenseMatmulCandidateProvider:
                 )
             )
 
+        def logical_parameters(implementation):
+            if implementation.contract.get("supports_task_launch_recipe"):
+                recipe = TaskLaunchRecipe(local_output_extent, implementation.parameters["tile_n"], "ordinary")
+                return {"task_mapping": recipe.to_data()}
+            if (node.op == "math.vectorized_matmul" and implementation.variant == "gemv"
+                    and corex_g32_diagnostic(context)):
+                recipe = corex_router_recipe(
+                    *(context.module.node_map[arg].type for arg in node.inputs),
+                    node.type, node.attrs, implementation.parameters,
+                )
+                if recipe is not None:
+                    return {"task_mapping": recipe.to_data()}
+            return None
+
         variants = tuple(
             _configure_dense_implementation(
                 context, implementation, vector_contract, distribution_contract,
-                semantic_parameters={
-                    "task_mapping": TaskLaunchRecipe(
-                        local_output_extent, implementation.parameters["tile_n"], "ordinary").to_data(),
-                } if implementation.contract.get("supports_task_launch_recipe") else None,
+                semantic_parameters=logical_parameters(implementation),
             )
             for implementation in context.implementations(
                 "dense_matmul",
@@ -514,6 +568,89 @@ class DenseMatmulCandidateProvider:
             return None
         default = context.choose_default("dense_matmul", variants, node=node)
         return TritonCandidateProposal(variants, default)
+
+
+def _corex_hc_down_decode_default(
+    node: Node,
+    context: TritonCandidateContext,
+    variants: tuple[Candidate, ...],
+    *,
+    has_fused: bool,
+    input_type: TensorType,
+    weight_type: object,
+    output_type: TensorType,
+    packed_layout: str,
+    reduction_extent: int | None,
+    output_extent: int | None,
+) -> str | None:
+    if type(_COREX_HC_DOWN_DECODE_TN8) is not bool:
+        raise CodegenError("CoreX decode HC_down TN8 control must be a bool.")
+    if not _COREX_HC_DOWN_DECODE_TN8 or has_fused:
+        return None
+    if not corex_g32_diagnostic(context):
+        return None
+    if (
+        node.op != "ftt.packed_matmul"
+        or packed_layout != "k_major_n8_k16"
+        or node.attrs.get("fused_reduce")
+        or node.attrs.get("post_ops")
+        or node.attrs.get("pre_ops")
+        or any(not isinstance(context.module.node_map[arg].type, NoneType) for arg in node.inputs[2:])
+    ):
+        return None
+    if (
+        node.metadata.get("kernel_program_kind") not in (None, "ordinary")
+        or context.module.metadata.get("kernel_program_kind") not in (None, "ordinary")
+    ):
+        return None
+    mesh = effective_execution_mesh(context.module, node)
+    if mesh is not None and mesh not in (ExecutionMesh.fixed((1,)), ExecutionMesh.dynamic()):
+        return None
+    if (
+        not isinstance(weight_type, TensorType)
+        or input_type.rank != 2
+        or output_type.rank != 2
+        or not input_type.shape[0].is_fixed
+        or input_type.shape[0].fixed_value != 1
+        or not output_type.shape[0].is_fixed
+        or output_type.shape[0].fixed_value != 1
+        or (reduction_extent, output_extent) != (8192, 264)
+        or input_type.dtype != DType.BFLOAT16
+        or weight_type.dtype != VectorType(DType.BFLOAT16, (8, 2, 8))
+        or tuple(axis.value for axis in weight_type.shape) != (512, 33)
+        or output_type.dtype != VectorType(DType.BFLOAT16, (8,))
+        or tuple(axis.value for axis in output_type.shape) != (1, 33)
+    ):
+        return None
+    operands = (
+        context.module.node_map[node.inputs[0]].type,
+        context.module.node_map[node.inputs[1]].type,
+        node.type,
+    )
+    if not all(corex_complete_view(value) for value in operands):
+        return None
+    if not any("task_mapping" in candidate.parameters for candidate in variants):
+        return None
+    expected_mapping = TaskLaunchRecipe(33, 1, "ordinary").to_data()
+    candidate_id = "tir.dense_matmul.packed_k_major_gemv_tn8_bk256"
+    for candidate in variants:
+        if candidate.id != candidate_id:
+            continue
+        parameters = candidate.parameters
+        if (
+            parameters.get("variant") == "packed_k_major_gemv"
+            and parameters.get("tile_n") == 8
+            and parameters.get("block_k") == 256
+            and parameters.get("epilogue", "none") == "none"
+            and parameters.get("task_mapping") == expected_mapping
+            and "compute_num_warps" not in parameters
+            and "exact_num_warps" not in parameters
+        ):
+            return candidate.id
+        raise CodegenError(
+            "CoreX decode HC_down TN8 candidate ABI does not match the expected 33-CTA ordinary recipe."
+        )
+    return None
 
 
 def _local_leading_rows(value_type):

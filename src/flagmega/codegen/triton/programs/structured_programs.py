@@ -35,6 +35,7 @@ from flagmega.codegen.triton.programs.kernel_programs import (
     ascend_program_options,
 )
 from flagmega.codegen.triton.programs.loop_carry import loop_copy
+from flagmega.codegen.triton.programs.synchronization import corex_single_owner
 from flagmega.errors import CodegenError
 from flagmega.ir import For, synchronization_scope_name
 from flagmega.ir.schemas.program_execution import (
@@ -501,6 +502,8 @@ class _StructuredPrograms:
             VARIANTS,
         )
         launch = {**launch, **ascend_program_options(self.descriptor.get("platform"), program["render_calls"])}
+        if any(call["family"] == "gdn_recurrent" and call.get("corex_gdn_tiles") for call in program["render_calls"]):
+            program, environment = _bind_corex_recurrent_scan(program, environment)
         calls = [call for call in program["render_calls"] if call["variant"] in (*VARIANTS, "sm120_two_pass")
                  or call["family"] in {"gqa_decode_attn", "gdn_fused_q8", "rms_qkv_proj", "rope_kv_cache_gqa_decode"}
                  or native_norm_entry(call)]
@@ -1105,6 +1108,31 @@ def _native_phase_geometry(architecture, call, warps, maxnreg, environment, laun
     return phases
 
 
+def _bind_corex_recurrent_scan(program, environment):
+    """Give both CoreX buckets a plain, unspecialized token-count parameter."""
+    call, = program["render_calls"]
+    tokens = call["active_rows"]
+    names = program["signature_arguments"]
+    typed = program["typed_signature_arguments"]
+    scalars = program["scalar_arguments"]
+    if call["local_m"] == 1:
+        if tokens in names or tokens in environment:
+            raise CodegenError("CoreX GDN decode scan argument collides with the function ABI.")
+        event, = program["entry_events"]
+        arguments = [*call["arguments"], tokens]
+        program = {**program,
+                   "render_calls": [{**call, "arguments": arguments, "signature": ", ".join(arguments)}],
+                   "entry_events": [{**event, "arguments": ", ".join([event["arguments"], tokens])}]}
+        names = [*names, tokens]
+        typed = [*typed, tokens]
+        scalars = [*scalars, tokens]
+        environment = {**environment, tokens: dict(kind="immediate", dtype="int32", value=1)}
+    if tokens not in scalars or tokens not in names or tokens not in environment:
+        raise CodegenError("CoreX GDN recurrence requires an unspecialized token count.")
+    return {**program, "signature_arguments": names, "typed_signature_arguments": typed,
+            "scalar_arguments": scalars, "signature": ",\n    ".join(typed)}, environment
+
+
 def describe_structured_programs(module, plan, descriptor):
     requests = plan.get('programs')
     if plain_package_value(requests) != plain_package_value(module.metadata['kernel_program_partition']):
@@ -1112,6 +1140,11 @@ def describe_structured_programs(module, plan, descriptor):
     builder = _StructuredPrograms(module, descriptor)
     builder.prepare_definitions(requests)
     builder.execute(module.entry, builder.root_environment)
+    if (
+        corex_single_owner(module.metadata["launch_contract"].get("grid_mesh") or {}, descriptor["platform"])
+        and any(spec["requires_grid_wide_sync"] for spec in builder.launches)
+    ):
+        raise CodegenError("CoreX single-owner execution cannot launch a kernel with grid or device waits.")
     if module.metadata.get("sm90_pdl_ordinary_decode"):
         builder.route_norm_sum_sq()
         builder.specialize_sm90_pdl_final_residual()

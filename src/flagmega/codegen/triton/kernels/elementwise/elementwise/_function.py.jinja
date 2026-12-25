@@ -4,7 +4,9 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-{% if call.task_partition is defined and tasks_per_owner | default(1) > 1 %}
+{% if call.corex_elementwise_tiles | default(false) %}
+    local_start = tl.program_id(0) * {{ call.tile }}
+{% elif call.task_partition is defined and tasks_per_owner | default(1) > 1 %}
     for local_start in tl.range(_flagmega_task_index * {{ call.tile }}, {{ call.active_elements | default(call.local_capacity) }}, {{ tasks_per_owner * call.tile }}):
 {% elif call.task_launch_recipe | default(none) %}
 {% if call.task_launch_recipe.program_kind == 'persistent' %}
@@ -17,59 +19,61 @@ def {{ call.symbol }}({{ call.signature }}):
 {% else %}
     for local_start in tl.range(0, {{ call.active_elements | default(call.local_capacity) }}, {{ call.tile }}):
 {% endif %}
-        local_offsets = local_start + tl.arange(0, {{ call.tile }})
-        local_mask = (local_offsets < {{ call.local_capacity }}){{ entry.and_mask(call.active) }}
+{% filter indent(4 if call.corex_elementwise_tiles | default(false) else 8, true) %}
+local_offsets = local_start + tl.arange(0, {{ call.tile }})
+local_mask = (local_offsets < {{ call.local_capacity }}){{ entry.and_mask(call.active) }}
 {% if call.lhs_scalar_type | default(none) %}
-        lhs_value = tl.cast({{ call.lhs }}, {{ call.lhs_scalar_type }})
+lhs_value = tl.cast({{ call.lhs }}, {{ call.lhs_scalar_type }})
 {% else %}
-        lhs_value = tl.load(
-            {{ call.lhs }} + ({{ entry.vector_offset(call.lhs_offset, "local_offsets") }}),
-            mask=local_mask{{ entry.and_mask(call.lhs_read_active | default('True')) }},
-            other={{ call.lhs_other | default(0.0) }},
-        )
+lhs_value = tl.load(
+    {{ call.lhs }} + ({{ entry.vector_offset(call.lhs_offset, "local_offsets") }}),
+    mask=local_mask{{ entry.and_mask(call.lhs_read_active | default('True')) }},
+    other={{ call.lhs_other | default(0.0) }},
+)
 {% endif %}
 {% if call.variant in ("add", "mul", "div") %}
 {% if call.rhs_scalar_type | default(none) %}
-        rhs_value = tl.cast({{ call.rhs }}, {{ call.rhs_scalar_type }})
+rhs_value = tl.cast({{ call.rhs }}, {{ call.rhs_scalar_type }})
 {% else %}
-        rhs_value = tl.load(
-            {{ call.rhs }} + ({{ entry.vector_offset(call.rhs_offset, "local_offsets") }}),
-            mask=local_mask{{ entry.and_mask(call.rhs_read_active | default('True')) }},
-            other={{ call.rhs_other | default(0.0) }},
-        )
+rhs_value = tl.load(
+    {{ call.rhs }} + ({{ entry.vector_offset(call.rhs_offset, "local_offsets") }}),
+    mask=local_mask{{ entry.and_mask(call.rhs_read_active | default('True')) }},
+    other={{ call.rhs_other | default(0.0) }},
+)
 {% endif %}
 {% endif %}
 {% for line in call.fusion_lines %}
-        {{ line }}
+{{ line }}
 {% endfor %}
-        tl.store(
-            {{ call.result }} + ({{ entry.vector_offset(call.result_offset, "local_offsets") }}),
+tl.store(
+    {{ call.result }} + ({{ entry.vector_offset(call.result_offset, "local_offsets") }}),
 {% if call.fusion_lines %}
-            {{ call.fusion_value }},
+    {{ call.fusion_value }},
 {% elif call.variant == "add" %}
-            lhs_value + rhs_value,
+    lhs_value + rhs_value,
 {% elif call.variant == "mul" %}
-            lhs_value * rhs_value,
+    lhs_value * rhs_value,
 {% elif call.variant == "div" %}
-            {% if platform | default("") == "ascend" %}lhs_value.to(tl.float32) / rhs_value.to(tl.float32){% else %}tl.div_rn(lhs_value.to(tl.float32), rhs_value.to(tl.float32)){% endif %},
+    {% if platform | default("") == "ascend" %}lhs_value.to(tl.float32) / rhs_value.to(tl.float32){% else %}tl.div_rn(lhs_value.to(tl.float32), rhs_value.to(tl.float32)){% endif %},
 {% elif call.variant == "sigmoid" %}
-            tl.sigmoid(lhs_value.to(tl.float32)),
+    tl.sigmoid(lhs_value.to(tl.float32)),
 {% elif call.variant == "ple_gate_arm" %}
-            tl.sigmoid(
-                tl.sign(lhs_value.to(tl.float32))
-                * tl.sqrt(tl.maximum(tl.abs(lhs_value.to(tl.float32)), {{ call.floor_epsilon | default(1e-6) }}))
-            ),
+    tl.sigmoid(
+        tl.sign(lhs_value.to(tl.float32))
+        * tl.sqrt(tl.maximum(tl.abs(lhs_value.to(tl.float32)), {{ call.floor_epsilon | default(1e-6) }}))
+    ),
 {% elif call.variant == "silu" %}
 {% if call.math_mode | default('fast') == "accurate" %}
-            lhs_value.to(tl.float32) / (1.0 + {{ "tl" if platform | default("") == "ascend" else "libdevice" }}.exp(-lhs_value.to(tl.float32))),
+    lhs_value.to(tl.float32) / (1.0 + {{ "tl" if platform | default("") == "ascend" else "libdevice" }}.exp(-lhs_value.to(tl.float32))),
 {% else %}
-            lhs_value.to(tl.float32) * tl.sigmoid(lhs_value.to(tl.float32)),
+    lhs_value.to(tl.float32) * tl.sigmoid(lhs_value.to(tl.float32)),
 {% endif %}
 {% elif call.variant == "cast" %}
-            lhs_value.to({{ call.output_type }}),
+    lhs_value.to({{ call.output_type }}),
 {% endif %}
-            mask=local_mask,
-        )
+    mask=local_mask,
+)
+{% endfilter %}
 
 
 {% endif %}

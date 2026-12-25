@@ -749,6 +749,24 @@ def _mark_amd_prefill_tasks(module: IRModule, target) -> IRModule:
     return replace(module, nodes=tiles) if tiles != module.nodes else module
 
 
+def _topology_free_prefill(module, catalog):
+    if catalog is None:
+        return module
+    # Independent prefill tasks do not require an SM count or a wave
+    # estimate. Keep topology-dependent decisions unchanged.
+    prefill = {impl.contract["prefill_op"]: impl for impl in catalog.implementations
+               if impl.facts.get("independent_prefill")}
+    if not prefill:
+        return module
+    return replace(module, nodes=tuple(
+        _ordinary(node, dynamic=True)
+        if (node.op in prefill and node_execution_mesh(node) is None
+            and node.metadata.get("kernel_program_kind") is None
+            and prefill[node.op].prefill_task_work(node, module) is not None) else node
+        for node in module.nodes
+    ))
+
+
 def apply_independent_task_domains(module: IRModule, target) -> IRModule:
     if module.metadata.get("kernel_program_kind") not in (None, "ordinary"):
         return module
@@ -757,7 +775,9 @@ def apply_independent_task_domains(module: IRModule, target) -> IRModule:
     cost = getattr(target, "distributed_operation_cost_model", None)
     lookup = getattr(target, "implementation_catalog", None)
     catalog = None if lookup is None else lookup()
-    if topology is None or cost is None or catalog is None:
+    if topology is None:
+        return _topology_free_prefill(module, catalog)
+    if cost is None or catalog is None:
         return module
     cost_model = cost()
     if cost_model is None:

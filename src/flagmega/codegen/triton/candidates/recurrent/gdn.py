@@ -11,6 +11,7 @@ from flagmega.codegen.triton.candidates.core import (
     _proposal,
     propose_ragged,
 )
+from flagmega.codegen.triton.layout.single_owner import corex_g32_diagnostic, corex_gdn_recipe
 from flagmega.errors import CodegenError
 from flagmega.ir import DistributedType, DType, Node, RefType, TensorType, VectorType
 from flagmega.ir.schemas.execution_mesh import ExecutionMesh, ExecutionMeshKind, effective_execution_mesh
@@ -32,6 +33,13 @@ class GdnCandidateProvider:
             "nn.gdn_recurrent_core": "gdn_recurrent",
         }[node.op]
         state_type = context.module.node_map[node.inputs[1 if family == "gdn_convolution" else 0]].type
+        if corex_g32_diagnostic(context) and len(node.inputs) == (3 if family == "gdn_convolution" else 9):
+            impl = context.implementation_model.implementation(f"tir.{family}.corex_tiles")
+            recipe = corex_gdn_recipe(family, node.type.fields[0], state_type, node.attrs)
+            if impl is not None and recipe is not None:
+                return _proposal((context.configure_implementation(
+                    impl, semantic_parameters={"task_mapping": recipe.to_data()},
+                ),))
         ragged = is_ragged_gdn_type(state_type)
         singleton = is_singleton_ragged_gdn(state_type, tensor_of(node.type.fields[0]).shape[0])
         if effective_execution_mesh(context.module, node) == ExecutionMesh.dynamic():
@@ -55,8 +63,16 @@ class GdnCandidateProvider:
                 raise CodegenError("Whole-head GDN CTAs require the strict SM120 decode-one recurrence ABI.",
                                    node_id=node.id)
             return _proposal((context.configure_implementation(implementation),))
+        return self._persistent_candidates(node, context, family, ragged)
+
+    @staticmethod
+    def _persistent_candidates(node, context, family, ragged):
+        from . import gdn_head_cta
+
         candidates = []
         for implementation in context.implementations(family, node=node):
+            if implementation.parameters.get("corex_gdn_tiles"):
+                continue
             if ragged and (implementation.variant != "persistent" or implementation.contract.get("scalar_head_gates")):
                 continue
             if implementation.contract.get("mode") == "prefill":

@@ -107,6 +107,10 @@ def _verify_launch_section(artifact, manifest, module, sections, records, *, req
     if section.kind != SECTION_KIND:
         raise ArtifactError(message)
     verify_launch_identity(codegen, module, message=message)
+    if "sequence_launch_plan" in codegen:
+        from flagmega.abi.programs.sequence_launch import SequenceLaunchPlan
+
+        SequenceLaunchPlan.verified(codegen)
     try:
         payload = resolve_artifact_path(artifact, section.path).read_bytes()
         if hashlib.sha256(payload).hexdigest() != section.sha256:

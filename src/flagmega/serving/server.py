@@ -945,7 +945,7 @@ def add_serve_subparser(subparsers: Any) -> argparse.ArgumentParser:
     serve.add_argument(
         "--hardware", default="auto",
         help="Exact hardware card model (auto, nvidia-rtx5060ti, nvidia-rtx5090, nvidia-h800-sxm, "
-        "amd-r9700, amd-w7900, ascend-910b-24aic, iluvatar-bi-v150, ...)",
+        "amd-r9700, amd-w7900, ascend-910b-24aic, iluvatar-mr100, ...)",
     )
     serve.add_argument("--device", default="auto", help="Execution device (auto, cuda:0, npu:0, cpu)")
     serve.add_argument(

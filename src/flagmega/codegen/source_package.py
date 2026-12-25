@@ -157,7 +157,9 @@ def project_source_package(
     readonly_layout = None if nvidia_readonly_plan is None else dict(nvidia_readonly_plan.data["device_layout"])
     if platform == "iluvatar" and architecture == "bi_v150" and int(plan_launch["num_warps"]) == 16:
         services.attach_flat_sme_calls(encoded_calls, source_schedule)
-        if specialize_readonly_layout:
+        # A shared image must have one canonical weight layout. The
+        # decode-only SME repack changes the byte offsets for prefill.
+        if specialize_readonly_layout and not module.metadata.get("shared_bucket_readonly"):
             readonly_layout = services.select_iluvatar_readonly_layouts(module, wrappers)
     amd_prefetch = services.add_next_invocation_qkv_prefetch(
         source_schedule["device_functions"] if source_schedule else (),

@@ -1013,6 +1013,9 @@ class HostStagedDecodeEntry:
         for cache in (state.paged, state.index):
             cache.seq_lens.zero_()
             cache.slot_mapping.zero_()
+            if (starts := getattr(cache, "query_start_loc", None)) is not None:
+                starts[:1].zero_()
+                starts[1:].fill_(1)
         for history in state.history:
             history.zero_()
         state.context[:] = [self._config["eos_token_id"]] * (self._config["ngram_size"] - 1)

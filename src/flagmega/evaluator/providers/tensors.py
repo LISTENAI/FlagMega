@@ -123,7 +123,10 @@ def evaluate_reshape(cls, node, arguments, context):
 
 def evaluate_slice(cls, node, arguments, context):
     value = cls.value.read(arguments)
-    for axis, indices in cls.ranges(tensor_of(context.types[cls.value.read(node.inputs)]), node.attrs):
+    tensor = tensor_of(context.types[cls.value.read(node.inputs)])
+    for axis in cls.dynamic_last_axes(tensor, node.attrs):
+        value = value.narrow(axis, value.shape[axis] - 1, 1)
+    for axis, indices in cls.ranges(tensor, node.attrs):
         index = context.torch.tensor(list(indices), dtype=context.torch.int64, device=value.device)
         value = value.index_select(axis, index)
     return value.contiguous()

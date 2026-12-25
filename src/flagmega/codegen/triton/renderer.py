@@ -77,7 +77,7 @@ def render_triton_package(
             raise CodegenError(
                 f"Selected implementation {call.get('implementation')!r} requires codegen backend {required!r}."
             )
-        if call.get("family") == "gdn_recurrent":
+        if call.get("family") == "gdn_recurrent" and not isinstance(call.get("active_rows"), str):
             from flagmega.codegen.triton.kernel_call_renderers import _MAX_OWNER_LOCAL_ROWS
             if int(call.get("local_m", 1)) > _MAX_OWNER_LOCAL_ROWS:
                 raise CodegenError("TIR GDN recurrent supports at most "
@@ -90,11 +90,14 @@ def render_triton_package(
             raise CodegenError("Triton PLE decode convolution lowers single-token queries only.")
         if (
             call.get("family") == "qsa_indexer"
-            and call.get("variant") != "sm120_prefill"
-            and (int(call.get("tokens", 1)) != 1 or int(call.get("query_block", 1)) != 1)
+            and (
+                int(call.get("query_block", 1)) != 1
+                or (call.get("variant") not in {"sm120_prefill", "bi_v150_prefill"}
+                    and int(call.get("tokens", 1)) != 1)
+            )
         ):
             raise CodegenError(
-                "Triton QSA decode indexer supports single-token queries with query_block=1 only."
+                "Triton QSA indexer requires query_block=1 and a prefill variant for multi-token queries."
             )
         native = {"int16_block32", "int8_block32", "fp16_hmx"}
         if (call.get("activation_quantization") in native

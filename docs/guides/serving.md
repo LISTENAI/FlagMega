@@ -159,6 +159,11 @@ flagmega artifact publish /path/to/compiled-artifact \
   --private
 ```
 
+Publication checks declared quantization against `--quantization` before staging
+the export. The MR100 G32 example uses W4A16 weights, including when its routed
+outputs use BF16. Publish the default direct-cubin bundle through the serving
+export. The optional MMA libraries are local to the example.
+
 For AMD Ryzen AI Max+ 395 (`amd-gfx1151`, C++ HIP backend), deduplicate fixed-token prefill
 chunks with the decode program into one multi-program `flagmega.serve-artifact/v1` bundle
 sharing `assets/rdata_leading.bin`, then publish to `amd-ryzen-ai-max-395-int4-gs32`:

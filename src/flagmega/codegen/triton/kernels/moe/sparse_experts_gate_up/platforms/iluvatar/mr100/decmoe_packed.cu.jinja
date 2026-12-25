@@ -1,0 +1,1111 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega MR-V100 (CoreX 5.0.0 / ivcore11, wave64) Tensor-Core MMA FL-Packed
+// Decode MoE (B=1):
+// Uses `llvm.bi.matrix.mad.f32x4.bf16x4` (16x16x16 BF16 MMA) + 2-inst ivcore11
+// `unpack` directly on the in-place FL-packed W4A16 G32 weights (0 extra VRAM,
+// 0 Prefill repack, 0 scalar FP32 unpack/FMA bottleneck, 0 reduction shuffles!).
+//
+// Preserves the exact C ABI of `q4_decmoe.cu` (`moe57.py`):
+//   int fm_dec_gate(int routes, int cfg, const void *x, const void *gate,
+//                   const void *up, const void *ids, void *y, void *stream);
+//   int fm_dec_down(int routes, int cfg, const void *x, const void *down,
+//                   const void *ids, void *y, void *stream);
+//   int fm_pack_q4_0_inplace(void *w_q4, void *tmp_buf, int E, int N, int G, void *stream);
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <stddef.h>
+#include <stdint.h>
+
+namespace fm_decmoe_packed {
+
+using B2 = __bf16 __attribute__((ext_vector_type(2)));
+using B4 = __bf16 __attribute__((ext_vector_type(4)));
+using F4 = float __attribute__((ext_vector_type(4)));
+using U2 = unsigned __attribute__((ext_vector_type(2)));
+
+extern "C" __device__ F4 mma(B4, B4, F4) asm("llvm.bi.matrix.mad.f32x4.bf16x4");
+
+constexpr int kRoutedExperts = {{ routed_experts }};
+constexpr int kSharedExperts = {{ shared_experts }};
+constexpr int kGroupSize = {{ group_size }};
+constexpr int kGateK = {{ gate_k }};
+constexpr int kGateN = {{ gate_n }};
+constexpr int kGateG = kGateK / kGroupSize;
+constexpr int kDownK = {{ down_k }};
+constexpr int kDownN = {{ down_n }};
+constexpr int kDownG = kDownK / kGroupSize;
+constexpr int kQ4Bytes = {{ q4_bytes }};
+
+__device__ __forceinline__ unsigned unpack(unsigned b, B2 scale) {
+    B2 pos = __builtin_bit_cast(B2, 0x43004300u | (b & 15u) | ((b & 240u) << 12));
+    B2 off = __builtin_bit_cast(B2, 0x43084308u);
+#if defined(__IX_ARCH__)
+    return __builtin_bit_cast(unsigned, __ivcorex_hmul2_bf16(__ivcorex_hsub2_bf16(pos, off), scale));
+#else
+    return __builtin_bit_cast(unsigned, (pos - off) * scale);
+#endif
+}
+
+__device__ __forceinline__ uint16_t silu_mul_bf16_bits(float acc_g, float acc_u) {
+    const float g = static_cast<float>(static_cast<__bf16>(acc_g));
+    const float u = static_cast<float>(static_cast<__bf16>(acc_u));
+    const float sig = 1.0f / (1.0f + __builtin_exp2f(-g * 1.4426950408889634f));
+    const float s = static_cast<float>(static_cast<__bf16>(g * sig));
+    return __builtin_bit_cast(uint16_t, static_cast<__bf16>(s * u));
+}
+
+// ============================================================================
+// MMA GATE + UP KERNEL (K=2048, G=64, N=512, 32 col_tiles of 16 cols)
+// Each g-group (32 K x 16 cols = 512 W4 weights) executes in 2 MMA instructions
+// for Gate and 2 MMA instructions for Up!
+// ============================================================================
+template <int MaxExperts, int SplitK, int TilesPerWave, int WavesPerCta>
+__global__ __launch_bounds__(WavesPerCta * 64) void dec_gate_mma_kernel(
+    const void* __restrict__ xp,
+    const unsigned* __restrict__ wg_p,
+    const unsigned short* __restrict__ sg_p,
+    const unsigned* __restrict__ wu_p,
+    const unsigned short* __restrict__ su_p,
+    const int64_t* __restrict__ ids,
+    void* __restrict__ yp
+) {
+    static_assert(SplitK == 1 || SplitK == 2 || SplitK == 4 || SplitK == 8, "SplitK must be 1, 2, 4, or 8");
+    static_assert((WavesPerCta % SplitK) == 0, "WavesPerCta must be divisible by SplitK");
+    constexpr int kTilesPerCta = (WavesPerCta / SplitK) * TilesPerWave;
+    constexpr int kGPerWave = kGateG / SplitK;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    const int64_t e = ids[r];
+    const int ct_base = static_cast<int>(blockIdx.x) * kTilesPerCta;
+
+    if (static_cast<uint64_t>(e) >= static_cast<uint64_t>(MaxExperts)) {
+        if (tid < kTilesPerCta * 16) {
+            reinterpret_cast<uint16_t*>(yp)[static_cast<size_t>(r) * kGateN + ct_base * 16 + tid] = 0u;
+        }
+        return;
+    }
+
+    const __bf16* x = static_cast<const __bf16*>(xp);
+
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int ct_in_cta = (wave / SplitK) * TilesPerWave;
+    const int k_part = wave % SplitK;
+    const int g_start = k_part * kGPerWave;
+
+    const size_t e_n_base = static_cast<size_t>(e) * static_cast<size_t>(kGateN);
+
+    F4 acc_g[TilesPerWave] = {};
+    F4 acc_u[TilesPerWave] = {};
+
+    #pragma unroll 4
+    for (int g4 = g_start; g4 < g_start + kGPerWave; g4 += 4) {
+        unsigned ag[TilesPerWave];
+        unsigned au[TilesPerWave];
+        #pragma unroll
+        for (int t = 0; t < TilesPerWave; ++t) {
+            const int ct = ct_base + ct_in_cta + t;
+            const size_t sc_base = (e_n_base + static_cast<size_t>(ct * 16)) * static_cast<size_t>(kGateG)
+                                 + static_cast<size_t>(g4) * 16u;
+            ag[t] = static_cast<unsigned>(sg_p[sc_base + lane]);
+            au[t] = static_cast<unsigned>(su_p[sc_base + lane]);
+        }
+        #pragma unroll
+        for (int t = 0; t < TilesPerWave; ++t) {
+            const int ct = ct_base + ct_in_cta + t;
+            const size_t first = (e_n_base + static_cast<size_t>(ct * 16)) * static_cast<size_t>(kGateG);
+            const size_t w_base = first * 4u + static_cast<size_t>(g4) * 64u + lane;
+            // Issue all 8 coalesced weight loads upfront to saturate HBM request queue
+            const unsigned dg0 = wg_p[w_base + 0];
+            const unsigned dg1 = wg_p[w_base + 64];
+            const unsigned dg2 = wg_p[w_base + 128];
+            const unsigned dg3 = wg_p[w_base + 192];
+            const unsigned du0 = wu_p[w_base + 0];
+            const unsigned du1 = wu_p[w_base + 64];
+            const unsigned du2 = wu_p[w_base + 128];
+            const unsigned du3 = wu_p[w_base + 192];
+            const unsigned dgs[4] = {dg0, dg1, dg2, dg3};
+            const unsigned dus[4] = {du0, du1, du2, du3};
+            #pragma unroll
+            for (int dg = 0; dg < 4; ++dg) {
+                const int g = g4 + dg;
+                const __bf16 xv0 = x[g * 32 + col];
+                const __bf16 xv1 = x[g * 32 + 16 + col];
+                const B4 vec0 = {xv0, xv0, xv0, xv0};
+                const B4 vec1 = {xv1, xv1, xv1, xv1};
+                const unsigned s_g = __shfl(ag[t], dg * 16 + col, 64);
+                const B2 scale_g = __builtin_bit_cast(B2, s_g | (s_g << 16));
+                const U2 tg0 = {unpack(dgs[dg], scale_g), unpack(dgs[dg] >> 8, scale_g)};
+                const U2 tg1 = {unpack(dgs[dg] >> 16, scale_g), unpack(dgs[dg] >> 24, scale_g)};
+                acc_g[t] = mma(vec0, __builtin_bit_cast(B4, tg0), acc_g[t]);
+                acc_g[t] = mma(vec1, __builtin_bit_cast(B4, tg1), acc_g[t]);
+
+                const unsigned s_u = __shfl(au[t], dg * 16 + col, 64);
+                const B2 scale_u = __builtin_bit_cast(B2, s_u | (s_u << 16));
+                const U2 tu0 = {unpack(dus[dg], scale_u), unpack(dus[dg] >> 8, scale_u)};
+                const U2 tu1 = {unpack(dus[dg] >> 16, scale_u), unpack(dus[dg] >> 24, scale_u)};
+                acc_u[t] = mma(vec0, __builtin_bit_cast(B4, tu0), acc_u[t]);
+                acc_u[t] = mma(vec1, __builtin_bit_cast(B4, tu1), acc_u[t]);
+            }
+        }
+    }
+
+    if (SplitK == 1) {
+        if (sub == 0) {
+            #pragma unroll
+            for (int t = 0; t < TilesPerWave; ++t) {
+                const int ct = ct_base + ct_in_cta + t;
+                reinterpret_cast<uint16_t*>(yp)[static_cast<size_t>(r) * kGateN + ct * 16 + col] =
+                    silu_mul_bf16_bits(acc_g[t][0], acc_u[t][0]);
+            }
+        }
+        return;
+    }
+
+    __shared__ float s_red_g[WavesPerCta / SplitK][SplitK][16];
+    __shared__ float s_red_u[WavesPerCta / SplitK][SplitK][16];
+    if (sub == 0) {
+        s_red_g[wave / SplitK][k_part][col] = acc_g[0][0];
+        s_red_u[wave / SplitK][k_part][col] = acc_u[0][0];
+    }
+    __syncthreads();
+    if (k_part == 0 && sub == 0) {
+        float tg = s_red_g[wave / SplitK][0][col];
+        float tu = s_red_u[wave / SplitK][0][col];
+        #pragma unroll
+        for (int p = 1; p < SplitK; ++p) {
+            tg += s_red_g[wave / SplitK][p][col];
+            tu += s_red_u[wave / SplitK][p][col];
+        }
+        const int ct = ct_base + ct_in_cta;
+        reinterpret_cast<uint16_t*>(yp)[static_cast<size_t>(r) * kGateN + ct * 16 + col] =
+            silu_mul_bf16_bits(tg, tu);
+    }
+}
+
+// ============================================================================
+// MMA DOWN KERNEL (K=512, G=16, N=2048, 128 col_tiles of 16 cols)
+// Only 16 G-groups -> 32 MMA instructions per tile! ZERO LDS for SplitK=1!
+// ============================================================================
+template <int MaxExperts, int SplitK, int TilesPerWave, int WavesPerCta>
+__global__ __launch_bounds__(WavesPerCta * 64) void dec_down_mma_kernel(
+    const void* __restrict__ xp,
+    const unsigned* __restrict__ wd_p,
+    const unsigned short* __restrict__ sd_p,
+    const int64_t* __restrict__ ids,
+    void* __restrict__ yp
+) {
+    static_assert(SplitK == 1 || SplitK == 2 || SplitK == 4, "Down SplitK must be 1, 2, or 4");
+    static_assert((WavesPerCta % SplitK) == 0, "WavesPerCta must be divisible by SplitK");
+    constexpr int kTilesPerCta = (WavesPerCta / SplitK) * TilesPerWave;
+    constexpr int kGPerWave = kDownG / SplitK;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    const int64_t e = ids[r];
+    const int ct_base = static_cast<int>(blockIdx.x) * kTilesPerCta;
+
+    if (static_cast<uint64_t>(e) >= static_cast<uint64_t>(MaxExperts)) {
+        if (tid < kTilesPerCta * 16) {
+            reinterpret_cast<float*>(yp)[static_cast<size_t>(r) * kDownN + ct_base * 16 + tid] = 0.0f;
+        }
+        return;
+    }
+
+    const __bf16* x = static_cast<const __bf16*>(xp) + static_cast<size_t>(r) * kDownK;
+
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int ct_in_cta = (wave / SplitK) * TilesPerWave;
+    const int k_part = wave % SplitK;
+    const int g_start = k_part * kGPerWave;
+
+    const size_t e_n_base = static_cast<size_t>(e) * static_cast<size_t>(kDownN);
+
+    F4 acc[TilesPerWave] = {};
+
+    #pragma unroll
+    for (int g4 = g_start; g4 < g_start + kGPerWave; g4 += 4) {
+        unsigned a_sc[TilesPerWave];
+        #pragma unroll
+        for (int t = 0; t < TilesPerWave; ++t) {
+            const int ct = ct_base + ct_in_cta + t;
+            const size_t sc_base = (e_n_base + static_cast<size_t>(ct * 16)) * static_cast<size_t>(kDownG)
+                                 + static_cast<size_t>(g4) * 16u;
+            a_sc[t] = static_cast<unsigned>(sd_p[sc_base + lane]);
+        }
+        #pragma unroll
+        for (int t = 0; t < TilesPerWave; ++t) {
+            const int ct = ct_base + ct_in_cta + t;
+            const size_t first = (e_n_base + static_cast<size_t>(ct * 16)) * static_cast<size_t>(kDownG);
+            const size_t w_base = first * 4u + static_cast<size_t>(g4) * 64u + lane;
+            const unsigned d0 = wd_p[w_base + 0];
+            const unsigned d1 = wd_p[w_base + 64];
+            const unsigned d2 = wd_p[w_base + 128];
+            const unsigned d3 = wd_p[w_base + 192];
+            const unsigned ds[4] = {d0, d1, d2, d3};
+            #pragma unroll
+            for (int dg = 0; dg < 4; ++dg) {
+                const int g = g4 + dg;
+                const __bf16 xv0 = x[g * 32 + col];
+                const __bf16 xv1 = x[g * 32 + 16 + col];
+                const B4 vec0 = {xv0, xv0, xv0, xv0};
+                const B4 vec1 = {xv1, xv1, xv1, xv1};
+                const unsigned s_sc = __shfl(a_sc[t], dg * 16 + col, 64);
+                const B2 scale = __builtin_bit_cast(B2, s_sc | (s_sc << 16));
+                const U2 td0 = {unpack(ds[dg], scale), unpack(ds[dg] >> 8, scale)};
+                const U2 td1 = {unpack(ds[dg] >> 16, scale), unpack(ds[dg] >> 24, scale)};
+                acc[t] = mma(vec0, __builtin_bit_cast(B4, td0), acc[t]);
+                acc[t] = mma(vec1, __builtin_bit_cast(B4, td1), acc[t]);
+            }
+        }
+    }
+
+    if (SplitK == 1) {
+        if (sub == 0) {
+            #pragma unroll
+            for (int t = 0; t < TilesPerWave; ++t) {
+                const int ct = ct_base + ct_in_cta + t;
+                const __bf16 rounded = static_cast<__bf16>(acc[t][0]);
+                reinterpret_cast<float*>(yp)[static_cast<size_t>(r) * kDownN + ct * 16 + col] =
+                    static_cast<float>(rounded);
+            }
+        }
+        return;
+    }
+
+    __shared__ float s_red[WavesPerCta / SplitK][SplitK][16];
+    if (sub == 0) {
+        s_red[wave / SplitK][k_part][col] = acc[0][0];
+    }
+    __syncthreads();
+    if (k_part == 0 && sub == 0) {
+        const int ct = ct_base + ct_in_cta;
+        float sum = s_red[wave / SplitK][0][col];
+        #pragma unroll
+        for (int p = 1; p < SplitK; ++p) {
+            sum += s_red[wave / SplitK][p][col];
+        }
+        reinterpret_cast<float*>(yp)[static_cast<size_t>(r) * kDownN + ct * 16 + col] =
+            static_cast<float>(static_cast<__bf16>(sum));
+    }
+}
+
+// ============================================================================
+// Fused Routed Down (#45/#140) + Weighted Sum (#46/#141):
+// Grid: (128, 1) (1 CTA per 16 output cols), Block: (512, 1) (8 waves = 1 wave/route!)
+// Eliminates 40 CUDA Graph nodes + 2.56 MB FP32 traffic (bit-exact, 0.567 ms/40L!)
+// ============================================================================
+__device__ __forceinline__ uint16_t dm_f32_to_bf16_rn(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+template<bool RoundRoutes>
+__global__ __launch_bounds__(512) void dec_down_sum_fused_kernel(
+    const void* __restrict__ xp,
+    const unsigned* __restrict__ wd_p,
+    const unsigned short* __restrict__ sd_p,
+    const int64_t* __restrict__ ids,
+    const float* __restrict__ weights,
+    uint16_t* __restrict__ out_bf16
+) {
+    __shared__ float s_acc[8][16];
+    const int ct = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    const int64_t e = ids[r];
+    float val = 0.0f;
+    if (static_cast<uint64_t>(e) < static_cast<uint64_t>(kRoutedExperts)) {
+        const __bf16* x = static_cast<const __bf16*>(xp) + static_cast<size_t>(r) * kDownK;
+        const size_t first = (static_cast<size_t>(e) * kDownN + static_cast<size_t>(ct * 16)) * kDownG;
+        F4 acc = {};
+        #pragma unroll
+        for (int g4 = 0; g4 < kDownG; g4 += 4) {
+            const unsigned a_sc = static_cast<unsigned>(sd_p[first + static_cast<size_t>(g4) * 16u + lane]);
+            const size_t w_base = first * 4u + static_cast<size_t>(g4) * 64u + lane;
+            const unsigned ds[4] = {wd_p[w_base], wd_p[w_base + 64], wd_p[w_base + 128], wd_p[w_base + 192]};
+            #pragma unroll
+            for (int dg = 0; dg < 4; ++dg) {
+                const int g = g4 + dg;
+                const __bf16 xv0 = x[g * 32 + col];
+                const __bf16 xv1 = x[g * 32 + 16 + col];
+                const B4 vec0 = {xv0, xv0, xv0, xv0};
+                const B4 vec1 = {xv1, xv1, xv1, xv1};
+                const unsigned s_sc = __shfl(a_sc, dg * 16 + col, 64);
+                const B2 scale = __builtin_bit_cast(B2, s_sc | (s_sc << 16));
+                const U2 td0 = {unpack(ds[dg], scale), unpack(ds[dg] >> 8, scale)};
+                const U2 td1 = {unpack(ds[dg] >> 16, scale), unpack(ds[dg] >> 24, scale)};
+                acc = mma(vec0, __builtin_bit_cast(B4, td0), acc);
+                acc = mma(vec1, __builtin_bit_cast(B4, td1), acc);
+            }
+        }
+        val = RoundRoutes ? static_cast<float>(static_cast<__bf16>(acc[0])) : acc[0];
+    }
+    if (sub == 0) {
+        s_acc[r][col] = val;
+    }
+    __syncthreads();
+    if (tid < 16) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            sum = fmaf(s_acc[rr][tid], weights[rr], sum);
+        }
+        out_bf16[ct * 16 + tid] = dm_f32_to_bf16_rn(sum);
+    }
+}
+
+// ============================================================================
+// Batched B=2 Decode MoE Kernels (100% FlagMega Jinja):
+//   1) dec_shared_gate_b2_kernel / dec_shared_down_b2_kernel:
+//      Packs seq0 (row 0) and seq1 (row 2) into the SAME 16x16x16 MMA -> reads
+//      shared expert Q4_0 weights ONCE for both sequences (1.00x B=1 latency!).
+//   2) dec_gate_b2_kernel (grid=(32, 16)): 16 routes across 2 tokens in 1 launch!
+//   3) dec_down_sum_b2_kernel (grid=(128, 2)): fused down + weighted sum for both seqs!
+// ============================================================================
+template <int SplitK, int WavesPerCta>
+__global__ __launch_bounds__(WavesPerCta * 64) void dec_shared_gate_b2_kernel(
+    const void* __restrict__ xp0,
+    const void* __restrict__ xp1,
+    const unsigned* __restrict__ wg_p,
+    const unsigned short* __restrict__ sg_p,
+    const unsigned* __restrict__ wu_p,
+    const unsigned short* __restrict__ su_p,
+    void* __restrict__ yp0,
+    void* __restrict__ yp1
+) {
+    constexpr int kTilesPerCta = WavesPerCta / SplitK;
+    constexpr int kGPerWave = kGateG / SplitK;
+    const __bf16* x0 = static_cast<const __bf16*>(xp0);
+    const __bf16* x1 = static_cast<const __bf16*>(xp1);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int ct = static_cast<int>(blockIdx.x) * kTilesPerCta + (wave / SplitK);
+    const int k_part = wave % SplitK;
+    const int g_start = k_part * kGPerWave;
+
+    F4 acc_g = {};
+    F4 acc_u = {};
+    const size_t first = static_cast<size_t>(ct * 16) * static_cast<size_t>(kGateG);
+    #pragma unroll 4
+    for (int g4 = g_start; g4 < g_start + kGPerWave; g4 += 4) {
+        const size_t sc_base = first + static_cast<size_t>(g4) * 16u;
+        const unsigned ag = static_cast<unsigned>(sg_p[sc_base + lane]);
+        const unsigned au = static_cast<unsigned>(su_p[sc_base + lane]);
+        const size_t w_base = first * 4u + static_cast<size_t>(g4) * 64u + lane;
+        const unsigned dgs[4] = {wg_p[w_base], wg_p[w_base + 64], wg_p[w_base + 128], wg_p[w_base + 192]};
+        const unsigned dus[4] = {wu_p[w_base], wu_p[w_base + 64], wu_p[w_base + 128], wu_p[w_base + 192]};
+        #pragma unroll
+        for (int dg = 0; dg < 4; ++dg) {
+            const int g = g4 + dg;
+            const __bf16 a0 = x0[g * 32 + col],      b0 = x1[g * 32 + col];
+            const __bf16 a1 = x0[g * 32 + 16 + col], b1 = x1[g * 32 + 16 + col];
+            const B4 vec0 = {a0, a0, b0, b0};
+            const B4 vec1 = {a1, a1, b1, b1};
+            const unsigned s_g = __shfl(ag, dg * 16 + col, 64);
+            const B2 scale_g = __builtin_bit_cast(B2, s_g | (s_g << 16));
+            const U2 tg0 = {unpack(dgs[dg], scale_g), unpack(dgs[dg] >> 8, scale_g)};
+            const U2 tg1 = {unpack(dgs[dg] >> 16, scale_g), unpack(dgs[dg] >> 24, scale_g)};
+            acc_g = mma(vec0, __builtin_bit_cast(B4, tg0), acc_g);
+            acc_g = mma(vec1, __builtin_bit_cast(B4, tg1), acc_g);
+            const unsigned s_u = __shfl(au, dg * 16 + col, 64);
+            const B2 scale_u = __builtin_bit_cast(B2, s_u | (s_u << 16));
+            const U2 tu0 = {unpack(dus[dg], scale_u), unpack(dus[dg] >> 8, scale_u)};
+            const U2 tu1 = {unpack(dus[dg] >> 16, scale_u), unpack(dus[dg] >> 24, scale_u)};
+            acc_u = mma(vec0, __builtin_bit_cast(B4, tu0), acc_u);
+            acc_u = mma(vec1, __builtin_bit_cast(B4, tu1), acc_u);
+        }
+    }
+    __shared__ float sg0[kTilesPerCta][SplitK][16], su0[kTilesPerCta][SplitK][16];
+    __shared__ float sg1[kTilesPerCta][SplitK][16], su1[kTilesPerCta][SplitK][16];
+    const int ti = wave / SplitK;
+    if (sub == 0) {
+        sg0[ti][k_part][col] = acc_g[0]; su0[ti][k_part][col] = acc_u[0];
+        sg1[ti][k_part][col] = acc_g[2]; su1[ti][k_part][col] = acc_u[2];
+    }
+    __syncthreads();
+    if (k_part == 0 && sub == 0) {
+        float g0 = sg0[ti][0][col], u0 = su0[ti][0][col];
+        float g1 = sg1[ti][0][col], u1 = su1[ti][0][col];
+        #pragma unroll
+        for (int p = 1; p < SplitK; ++p) {
+            g0 += sg0[ti][p][col]; u0 += su0[ti][p][col];
+            g1 += sg1[ti][p][col]; u1 += su1[ti][p][col];
+        }
+        reinterpret_cast<uint16_t*>(yp0)[ct * 16 + col] = silu_mul_bf16_bits(g0, u0);
+        reinterpret_cast<uint16_t*>(yp1)[ct * 16 + col] = silu_mul_bf16_bits(g1, u1);
+    }
+}
+
+template <int SplitK, int WavesPerCta>
+__global__ __launch_bounds__(WavesPerCta * 64) void dec_shared_down_b2_kernel(
+    const void* __restrict__ xp0,
+    const void* __restrict__ xp1,
+    const unsigned* __restrict__ wd_p,
+    const unsigned short* __restrict__ sd_p,
+    void* __restrict__ yp0,
+    void* __restrict__ yp1
+) {
+    constexpr int kTilesPerCta = WavesPerCta / SplitK;
+    constexpr int kGPerWave = kDownG / SplitK;
+    const __bf16* x0 = static_cast<const __bf16*>(xp0);
+    const __bf16* x1 = static_cast<const __bf16*>(xp1);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int ct = static_cast<int>(blockIdx.x) * kTilesPerCta + (wave / SplitK);
+    const int k_part = wave % SplitK;
+    const int g_start = k_part * kGPerWave;
+
+    F4 acc = {};
+    const size_t first = static_cast<size_t>(ct * 16) * static_cast<size_t>(kDownG);
+    #pragma unroll 4
+    for (int g4 = g_start; g4 < g_start + kGPerWave; g4 += 4) {
+        const unsigned a_sc = static_cast<unsigned>(sd_p[first + static_cast<size_t>(g4) * 16u + lane]);
+        const size_t w_base = first * 4u + static_cast<size_t>(g4) * 64u + lane;
+        const unsigned ds[4] = {wd_p[w_base], wd_p[w_base + 64], wd_p[w_base + 128], wd_p[w_base + 192]};
+        #pragma unroll
+        for (int dg = 0; dg < 4; ++dg) {
+            const int g = g4 + dg;
+            const __bf16 a0 = x0[g * 32 + col],      b0 = x1[g * 32 + col];
+            const __bf16 a1 = x0[g * 32 + 16 + col], b1 = x1[g * 32 + 16 + col];
+            const B4 vec0 = {a0, a0, b0, b0};
+            const B4 vec1 = {a1, a1, b1, b1};
+            const unsigned s_sc = __shfl(a_sc, dg * 16 + col, 64);
+            const B2 scale = __builtin_bit_cast(B2, s_sc | (s_sc << 16));
+            const U2 td0 = {unpack(ds[dg], scale), unpack(ds[dg] >> 8, scale)};
+            const U2 td1 = {unpack(ds[dg] >> 16, scale), unpack(ds[dg] >> 24, scale)};
+            acc = mma(vec0, __builtin_bit_cast(B4, td0), acc);
+            acc = mma(vec1, __builtin_bit_cast(B4, td1), acc);
+        }
+    }
+    __shared__ float s0[kTilesPerCta][SplitK][16], s1[kTilesPerCta][SplitK][16];
+    const int ti = wave / SplitK;
+    if (sub == 0) {
+        s0[ti][k_part][col] = acc[0];
+        s1[ti][k_part][col] = acc[2];
+    }
+    __syncthreads();
+    if (k_part == 0 && sub == 0) {
+        float v0 = s0[ti][0][col], v1 = s1[ti][0][col];
+        #pragma unroll
+        for (int p = 1; p < SplitK; ++p) {
+            v0 += s0[ti][p][col];
+            v1 += s1[ti][p][col];
+        }
+        reinterpret_cast<float*>(yp0)[ct * 16 + col] = static_cast<float>(static_cast<__bf16>(v0));
+        reinterpret_cast<float*>(yp1)[ct * 16 + col] = static_cast<float>(static_cast<__bf16>(v1));
+    }
+}
+
+template <int SplitK, int WavesPerCta>
+__global__ __launch_bounds__(WavesPerCta * 64) void dec_routed_gate_b2_kernel(
+    const void* __restrict__ xp0,
+    const void* __restrict__ xp1,
+    const unsigned* __restrict__ wg_p,
+    const unsigned short* __restrict__ sg_p,
+    const unsigned* __restrict__ wu_p,
+    const unsigned short* __restrict__ su_p,
+    const int64_t* __restrict__ ids0,
+    const int64_t* __restrict__ ids1,
+    void* __restrict__ yp0,
+    void* __restrict__ yp1
+) {
+    constexpr int kTilesPerCta = WavesPerCta / SplitK;
+    constexpr int kGPerWave = kGateG / SplitK;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int br = static_cast<int>(blockIdx.y); // 0..15
+    const int b = br >> 3;
+    const int r = br & 7;
+    const int64_t e = (b == 0 ? ids0 : ids1)[r];
+    void* yp = (b == 0) ? yp0 : yp1;
+    const int ct_base = static_cast<int>(blockIdx.x) * kTilesPerCta;
+    if (static_cast<uint64_t>(e) >= static_cast<uint64_t>(kRoutedExperts)) {
+        if (tid < kTilesPerCta * 16) {
+            reinterpret_cast<uint16_t*>(yp)[static_cast<size_t>(r) * kGateN + ct_base * 16 + tid] = 0u;
+        }
+        return;
+    }
+
+    // Zero-sync B=2 shared-expert coalescing across seq 0 and seq 1 (100% bit-exact):
+    // If seq 0 and seq 1 pick the same expert `e`, pack {x0, x0, x1, x1} into the SAME 16x16x16 MMA!
+    int match_r1 = -1;
+    if (b == 0) {
+        bool first_in_0 = true;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < r && ids0[j] == e) first_in_0 = false;
+        }
+        if (first_in_0) {
+            #pragma unroll
+            for (int r1 = 0; r1 < 8; ++r1) {
+                if (match_r1 < 0 && ids1[r1] == e) match_r1 = r1;
+            }
+        }
+    } else {
+        bool first_in_1 = true;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < r && ids1[j] == e) first_in_1 = false;
+        }
+        if (first_in_1) {
+            bool claimed_by_0 = false;
+            #pragma unroll
+            for (int r0 = 0; r0 < 8; ++r0) {
+                if (ids0[r0] == e) claimed_by_0 = true;
+            }
+            if (claimed_by_0) return;
+        }
+    }
+
+    const __bf16* x_a = static_cast<const __bf16*>(b == 0 ? xp0 : xp1);
+    const __bf16* x_b = (match_r1 >= 0) ? static_cast<const __bf16*>(xp1) : x_a;
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int ti = wave / SplitK;
+    const int ct = ct_base + ti;
+    const int k_part = wave % SplitK;
+    const int g_start = k_part * kGPerWave;
+    const size_t first = (static_cast<size_t>(e) * kGateN + static_cast<size_t>(ct * 16)) * kGateG;
+
+    F4 acc_g = {}, acc_u = {};
+    #pragma unroll 4
+    for (int g4 = g_start; g4 < g_start + kGPerWave; g4 += 4) {
+        const size_t sc_base = first + static_cast<size_t>(g4) * 16u;
+        const unsigned ag = static_cast<unsigned>(sg_p[sc_base + lane]);
+        const unsigned au = static_cast<unsigned>(su_p[sc_base + lane]);
+        const size_t w_base = first * 4u + static_cast<size_t>(g4) * 64u + lane;
+        const unsigned dgs[4] = {wg_p[w_base], wg_p[w_base + 64], wg_p[w_base + 128], wg_p[w_base + 192]};
+        const unsigned dus[4] = {wu_p[w_base], wu_p[w_base + 64], wu_p[w_base + 128], wu_p[w_base + 192]};
+        #pragma unroll
+        for (int dg = 0; dg < 4; ++dg) {
+            const int g = g4 + dg;
+            const __bf16 a0 = x_a[g * 32 + col];
+            const __bf16 a1 = x_a[g * 32 + 16 + col];
+            const __bf16 b0 = (match_r1 >= 0) ? x_b[g * 32 + col] : a0;
+            const __bf16 b1 = (match_r1 >= 0) ? x_b[g * 32 + 16 + col] : a1;
+            const B4 vec0 = {a0, a0, b0, b0};
+            const B4 vec1 = {a1, a1, b1, b1};
+            const unsigned s_g = __shfl(ag, dg * 16 + col, 64);
+            const B2 scale_g = __builtin_bit_cast(B2, s_g | (s_g << 16));
+            const U2 tg0 = {unpack(dgs[dg], scale_g), unpack(dgs[dg] >> 8, scale_g)};
+            const U2 tg1 = {unpack(dgs[dg] >> 16, scale_g), unpack(dgs[dg] >> 24, scale_g)};
+            acc_g = mma(vec0, __builtin_bit_cast(B4, tg0), acc_g);
+            acc_g = mma(vec1, __builtin_bit_cast(B4, tg1), acc_g);
+            const unsigned s_u = __shfl(au, dg * 16 + col, 64);
+            const B2 scale_u = __builtin_bit_cast(B2, s_u | (s_u << 16));
+            const U2 tu0 = {unpack(dus[dg], scale_u), unpack(dus[dg] >> 8, scale_u)};
+            const U2 tu1 = {unpack(dus[dg] >> 16, scale_u), unpack(dus[dg] >> 24, scale_u)};
+            acc_u = mma(vec0, __builtin_bit_cast(B4, tu0), acc_u);
+            acc_u = mma(vec1, __builtin_bit_cast(B4, tu1), acc_u);
+        }
+    }
+    __shared__ float sg0[kTilesPerCta][SplitK][16], su0[kTilesPerCta][SplitK][16];
+    __shared__ float sg1[kTilesPerCta][SplitK][16], su1[kTilesPerCta][SplitK][16];
+    if (sub == 0) {
+        sg0[ti][k_part][col] = acc_g[0];
+        su0[ti][k_part][col] = acc_u[0];
+        if (match_r1 >= 0) {
+            sg1[ti][k_part][col] = acc_g[2];
+            su1[ti][k_part][col] = acc_u[2];
+        }
+    }
+    __syncthreads();
+    if (k_part == 0 && sub == 0) {
+        float gs0 = sg0[ti][0][col], us0 = su0[ti][0][col];
+        #pragma unroll
+        for (int p = 1; p < SplitK; ++p) {
+            gs0 += sg0[ti][p][col];
+            us0 += su0[ti][p][col];
+        }
+        reinterpret_cast<uint16_t*>(yp)[static_cast<size_t>(r) * kGateN + ct * 16 + col] =
+            silu_mul_bf16_bits(gs0, us0);
+        if (match_r1 >= 0) {
+            float gs1 = sg1[ti][0][col], us1 = su1[ti][0][col];
+            #pragma unroll
+            for (int p = 1; p < SplitK; ++p) {
+                gs1 += sg1[ti][p][col];
+                us1 += su1[ti][p][col];
+            }
+            reinterpret_cast<uint16_t*>(yp1)[static_cast<size_t>(match_r1) * kGateN + ct * 16 + col] =
+                silu_mul_bf16_bits(gs1, us1);
+        }
+    }
+}
+
+template<bool RoundRoutes>
+__global__ __launch_bounds__(512) void dec_down_sum_b2_kernel(
+    const void* __restrict__ xp0,
+    const void* __restrict__ xp1,
+    const unsigned* __restrict__ wd_p,
+    const unsigned short* __restrict__ sd_p,
+    const int64_t* __restrict__ ids0,
+    const int64_t* __restrict__ ids1,
+    const float* __restrict__ w0,
+    const float* __restrict__ w1,
+    uint16_t* __restrict__ out0_bf16,
+    uint16_t* __restrict__ out1_bf16
+) {
+    // Coalesced single-CTA B=2 down+sum: grid=(128, 1), block=512 (8 waves).
+    // Pass 1 computes all 8 seq-0 experts + any matching seq-1 experts in the SAME MMA!
+    // Pass 2 computes ONLY unmatched seq-1 experts.
+    __shared__ float s_acc0[8][16];
+    __shared__ float s_acc1[8][16];
+    const int ct = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    const int64_t e0 = ids0[r];
+    int match_r1 = -1;
+    if (static_cast<uint64_t>(e0) < static_cast<uint64_t>(kRoutedExperts)) {
+        bool first_in_0 = true;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < r && ids0[j] == e0) first_in_0 = false;
+        }
+        if (first_in_0) {
+            #pragma unroll
+            for (int r1 = 0; r1 < 8; ++r1) {
+                if (match_r1 < 0 && ids1[r1] == e0) match_r1 = r1;
+            }
+        }
+        const __bf16* x0 = static_cast<const __bf16*>(xp0) + static_cast<size_t>(r) * kDownK;
+        const __bf16* x1 = (match_r1 >= 0)
+            ? (static_cast<const __bf16*>(xp1) + static_cast<size_t>(match_r1) * kDownK)
+            : x0;
+        const size_t first = (static_cast<size_t>(e0) * kDownN + static_cast<size_t>(ct * 16)) * kDownG;
+        F4 acc = {};
+        #pragma unroll
+        for (int g4 = 0; g4 < kDownG; g4 += 4) {
+            const unsigned a_sc = static_cast<unsigned>(sd_p[first + static_cast<size_t>(g4) * 16u + lane]);
+            const size_t w_base = first * 4u + static_cast<size_t>(g4) * 64u + lane;
+            const unsigned ds[4] = {wd_p[w_base], wd_p[w_base + 64], wd_p[w_base + 128], wd_p[w_base + 192]};
+            #pragma unroll
+            for (int dg = 0; dg < 4; ++dg) {
+                const int g = g4 + dg;
+                const __bf16 a0 = x0[g * 32 + col];
+                const __bf16 a1 = x0[g * 32 + 16 + col];
+                const __bf16 b0 = (match_r1 >= 0) ? x1[g * 32 + col] : a0;
+                const __bf16 b1 = (match_r1 >= 0) ? x1[g * 32 + 16 + col] : a1;
+                const B4 vec0 = {a0, a0, b0, b0};
+                const B4 vec1 = {a1, a1, b1, b1};
+                const unsigned s_sc = __shfl(a_sc, dg * 16 + col, 64);
+                const B2 scale = __builtin_bit_cast(B2, s_sc | (s_sc << 16));
+                const U2 td0 = {unpack(ds[dg], scale), unpack(ds[dg] >> 8, scale)};
+                const U2 td1 = {unpack(ds[dg] >> 16, scale), unpack(ds[dg] >> 24, scale)};
+                acc = mma(vec0, __builtin_bit_cast(B4, td0), acc);
+                acc = mma(vec1, __builtin_bit_cast(B4, td1), acc);
+            }
+        }
+        if (sub == 0) {
+            s_acc0[r][col] = RoundRoutes ? static_cast<float>(static_cast<__bf16>(acc[0])) : acc[0];
+            if (match_r1 >= 0) {
+                s_acc1[match_r1][col] = RoundRoutes ? static_cast<float>(static_cast<__bf16>(acc[2])) : acc[2];
+            }
+        }
+    } else if (sub == 0) {
+        s_acc0[r][col] = 0.0f;
+    }
+
+    const int64_t e1 = ids1[r];
+    bool computed_in_p1 = false;
+    if (static_cast<uint64_t>(e1) < static_cast<uint64_t>(kRoutedExperts)) {
+        bool first_in_1 = true;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < r && ids1[j] == e1) first_in_1 = false;
+        }
+        if (first_in_1) {
+            #pragma unroll
+            for (int r0 = 0; r0 < 8; ++r0) {
+                if (ids0[r0] == e1) computed_in_p1 = true;
+            }
+        }
+    }
+    if (!computed_in_p1) {
+        float val1 = 0.0f;
+        if (static_cast<uint64_t>(e1) < static_cast<uint64_t>(kRoutedExperts)) {
+            const __bf16* x1 = static_cast<const __bf16*>(xp1) + static_cast<size_t>(r) * kDownK;
+            const size_t first = (static_cast<size_t>(e1) * kDownN + static_cast<size_t>(ct * 16)) * kDownG;
+            F4 acc = {};
+            #pragma unroll
+            for (int g4 = 0; g4 < kDownG; g4 += 4) {
+                const unsigned a_sc = static_cast<unsigned>(sd_p[first + static_cast<size_t>(g4) * 16u + lane]);
+                const size_t w_base = first * 4u + static_cast<size_t>(g4) * 64u + lane;
+                const unsigned ds[4] = {wd_p[w_base], wd_p[w_base + 64], wd_p[w_base + 128], wd_p[w_base + 192]};
+                #pragma unroll
+                for (int dg = 0; dg < 4; ++dg) {
+                    const int g = g4 + dg;
+                    const __bf16 xv0 = x1[g * 32 + col];
+                    const __bf16 xv1 = x1[g * 32 + 16 + col];
+                    const B4 vec0 = {xv0, xv0, xv0, xv0};
+                    const B4 vec1 = {xv1, xv1, xv1, xv1};
+                    const unsigned s_sc = __shfl(a_sc, dg * 16 + col, 64);
+                    const B2 scale = __builtin_bit_cast(B2, s_sc | (s_sc << 16));
+                    const U2 td0 = {unpack(ds[dg], scale), unpack(ds[dg] >> 8, scale)};
+                    const U2 td1 = {unpack(ds[dg] >> 16, scale), unpack(ds[dg] >> 24, scale)};
+                    acc = mma(vec0, __builtin_bit_cast(B4, td0), acc);
+                    acc = mma(vec1, __builtin_bit_cast(B4, td1), acc);
+                }
+            }
+            val1 = RoundRoutes ? static_cast<float>(static_cast<__bf16>(acc[0])) : acc[0];
+        }
+        if (sub == 0) s_acc1[r][col] = val1;
+    }
+
+    __syncthreads();
+    if (tid < 16) {
+        float sum0 = 0.0f, sum1 = 0.0f;
+        #pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            sum0 = fmaf(s_acc0[rr][tid], w0[rr], sum0);
+            sum1 = fmaf(s_acc1[rr][tid], w1[rr], sum1);
+        }
+        out0_bf16[ct * 16 + tid] = dm_f32_to_bf16_rn(sum0);
+        out1_bf16[ct * 16 + tid] = dm_f32_to_bf16_rn(sum1);
+    }
+}
+
+// ============================================================================
+// One-time Q4_0 -> FL-packed conversion kernel (exact match to fl_packed.cu.jinja)
+// ============================================================================
+__global__ void pack_q4_0_kernel(
+    const uint8_t* __restrict__ src,
+    uint32_t* __restrict__ wp,
+    uint16_t* __restrict__ sc,
+    int E,
+    int N,
+    int G
+) {
+    const int num_col_tiles = N / 16;
+    const size_t total_tiles =
+        static_cast<size_t>(E) * static_cast<size_t>(num_col_tiles) * static_cast<size_t>(G);
+    const size_t tid =
+        static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + static_cast<size_t>(threadIdx.x);
+    const size_t tile_idx = tid >> 6;
+    if (tile_idx >= total_tiles) return;
+
+    const int lane = static_cast<int>(tid & 63u);
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    const int g = static_cast<int>(tile_idx % static_cast<size_t>(G));
+    const size_t tmp_tile = tile_idx / static_cast<size_t>(G);
+    const int col_tile = static_cast<int>(tmp_tile % static_cast<size_t>(num_col_tiles));
+    const int e = static_cast<int>(tmp_tile / static_cast<size_t>(num_col_tiles));
+    const int n = col_tile * 16 + col;
+
+    const size_t grp_idx =
+        (static_cast<size_t>(e) * static_cast<size_t>(N) + static_cast<size_t>(n))
+        * static_cast<size_t>(G) + static_cast<size_t>(g);
+    const uint8_t* blk = src + grp_idx * static_cast<size_t>(kQ4Bytes);
+
+    const uint8_t b0 = blk[2 + 2 * sub];
+    const uint8_t b1 = blk[3 + 2 * sub];
+    const uint8_t b2 = blk[10 + 2 * sub];
+    const uint8_t b3 = blk[11 + 2 * sub];
+
+    const uint32_t packed =
+        static_cast<uint32_t>(b0 & 0x0Fu) |
+        (static_cast<uint32_t>(b1 & 0x0Fu) << 4) |
+        (static_cast<uint32_t>(b2 & 0x0Fu) << 8) |
+        (static_cast<uint32_t>(b3 & 0x0Fu) << 12) |
+        (static_cast<uint32_t>((b0 >> 4) & 0x0Fu) << 16) |
+        (static_cast<uint32_t>((b1 >> 4) & 0x0Fu) << 20) |
+        (static_cast<uint32_t>((b2 >> 4) & 0x0Fu) << 24) |
+        (static_cast<uint32_t>((b3 >> 4) & 0x0Fu) << 28);
+
+    wp[tile_idx * 64u + static_cast<size_t>(lane)] = packed;
+
+    if (sub == 0) {
+        const __half h_scale = *reinterpret_cast<const __half*>(blk);
+        const __bf16 bf_scale = static_cast<__bf16>(__half2float(h_scale));
+        sc[tile_idx * 16u + static_cast<size_t>(col)] = __builtin_bit_cast(uint16_t, bf_scale);
+    }
+}
+
+}  // namespace fm_decmoe_packed
+
+extern "C" {
+
+__attribute__((visibility("default"))) int fm_dec_gate(
+    int routes,
+    int cfg,
+    const void* x,
+    const void* gate,
+    const void* up,
+    const void* ids,
+    void* y,
+    void* stream
+) {
+    if (!x || !gate || !up || !ids || !y) return -1;
+    if (routes != 1 && routes != 8) return -2;
+    const int max_e = (routes == 8) ? fm_decmoe_packed::kRoutedExperts : fm_decmoe_packed::kSharedExperts;
+    const size_t wp_bytes =
+        static_cast<size_t>(max_e) * static_cast<size_t>(fm_decmoe_packed::kGateN)
+        * static_cast<size_t>(fm_decmoe_packed::kGateG) * 16u;
+    const unsigned* wg_p = static_cast<const unsigned*>(gate);
+    const unsigned short* sg_p = reinterpret_cast<const unsigned short*>(static_cast<const uint8_t*>(gate) + wp_bytes);
+    const unsigned* wu_p = static_cast<const unsigned*>(up);
+    const unsigned short* su_p = reinterpret_cast<const unsigned short*>(static_cast<const uint8_t*>(up) + wp_bytes);
+    const int64_t* ids_p = static_cast<const int64_t*>(ids);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+
+    int eff = cfg;
+    if (cfg >= 3 && cfg <= 5) eff = (routes == 8) ? 2 : 2;
+    if (routes == 8) {
+        if (eff == 0) {
+            // SplitK=1, 1 tile/wave, 4w/CTA -> grid(8, 8) = 64 CTAs = 256 waves, 0 LDS!
+            fm_decmoe_packed::dec_gate_mma_kernel<256, 1, 1, 4><<<dim3(8, 8), 256, 0, st>>>(x, wg_p, sg_p, wu_p, su_p, ids_p, y);
+        } else if (eff == 1) {
+            // SplitK=2, 1 tile/wave, 4w/CTA -> grid(16, 8) = 128 CTAs = 512 waves
+            fm_decmoe_packed::dec_gate_mma_kernel<256, 2, 1, 4><<<dim3(16, 8), 256, 0, st>>>(x, wg_p, sg_p, wu_p, su_p, ids_p, y);
+        } else if (eff == 2) {
+            // SplitK=4, 1 tile/wave, 4w/CTA -> grid(32, 8) = 256 CTAs = 1024 waves!
+            fm_decmoe_packed::dec_gate_mma_kernel<256, 4, 1, 4><<<dim3(32, 8), 256, 0, st>>>(x, wg_p, sg_p, wu_p, su_p, ids_p, y);
+        } else if (eff == 3) {
+            // SplitK=8, 1 tile/wave, 8w/CTA -> grid(32, 8) = 256 CTAs = 2048 waves!
+            fm_decmoe_packed::dec_gate_mma_kernel<256, 8, 1, 8><<<dim3(32, 8), 512, 0, st>>>(x, wg_p, sg_p, wu_p, su_p, ids_p, y);
+        } else {
+            return -3;
+        }
+    } else {
+        if (eff == 0) {
+            fm_decmoe_packed::dec_gate_mma_kernel<1, 2, 1, 4><<<dim3(16, 1), 256, 0, st>>>(x, wg_p, sg_p, wu_p, su_p, ids_p, y);
+        } else if (eff == 1) {
+            fm_decmoe_packed::dec_gate_mma_kernel<1, 4, 1, 4><<<dim3(32, 1), 256, 0, st>>>(x, wg_p, sg_p, wu_p, su_p, ids_p, y);
+        } else if (eff == 2) {
+            // SplitK=8, 8w/CTA -> grid(32, 1) = 32 CTAs = 256 waves!
+            fm_decmoe_packed::dec_gate_mma_kernel<1, 8, 1, 8><<<dim3(32, 1), 512, 0, st>>>(x, wg_p, sg_p, wu_p, su_p, ids_p, y);
+        } else {
+            return -3;
+        }
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+{% for suffix, round_routes in [("", "true"), ("_fp32", "false")] %}
+__attribute__((visibility("default"))) int fm_dec_down_sum{{ suffix }}(
+    int routes,
+    int cfg,
+    const void* x,
+    const void* down,
+    const void* ids,
+    const void* weights,
+    void* out_bf16,
+    void* stream
+) {
+    (void)cfg;
+    if (routes != 8 || !x || !down || !ids || !weights || !out_bf16) return -1;
+    constexpr size_t wp_bytes =
+        static_cast<size_t>(fm_decmoe_packed::kRoutedExperts)
+        * static_cast<size_t>(fm_decmoe_packed::kDownN)
+        * static_cast<size_t>(fm_decmoe_packed::kDownG) * 16u;
+    const unsigned* wd_p = static_cast<const unsigned*>(down);
+    const unsigned short* sd_p = reinterpret_cast<const unsigned short*>(static_cast<const uint8_t*>(down) + wp_bytes);
+    fm_decmoe_packed::dec_down_sum_fused_kernel<{{ round_routes }}><<<128, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        x, wd_p, sd_p, static_cast<const int64_t*>(ids),
+        static_cast<const float*>(weights), static_cast<uint16_t*>(out_bf16));
+    return static_cast<int>(cudaGetLastError());
+}
+{% endfor %}
+
+__attribute__((visibility("default"))) int fm_dec_down(
+    int routes,
+    int cfg,
+    const void* x,
+    const void* down,
+    const void* ids,
+    void* y,
+    void* stream
+) {
+    if (!x || !down || !ids || !y) return -1;
+    if (routes != 1 && routes != 8) return -2;
+    const int max_e = (routes == 8) ? fm_decmoe_packed::kRoutedExperts : fm_decmoe_packed::kSharedExperts;
+    const size_t wp_bytes =
+        static_cast<size_t>(max_e) * static_cast<size_t>(fm_decmoe_packed::kDownN)
+        * static_cast<size_t>(fm_decmoe_packed::kDownG) * 16u;
+    const unsigned* wd_p = static_cast<const unsigned*>(down);
+    const unsigned short* sd_p = reinterpret_cast<const unsigned short*>(static_cast<const uint8_t*>(down) + wp_bytes);
+    const int64_t* ids_p = static_cast<const int64_t*>(ids);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+
+    int eff = cfg;
+    if (cfg >= 3 && cfg <= 5) eff = (routes == 8) ? 0 : 3;
+    if (routes == 8) {
+        if (eff == 0) {
+            fm_decmoe_packed::dec_down_mma_kernel<256, 1, 1, 4><<<dim3(32, 8), 256, 0, st>>>(x, wd_p, sd_p, ids_p, y);
+        } else if (eff == 1) {
+            fm_decmoe_packed::dec_down_mma_kernel<256, 2, 1, 4><<<dim3(64, 8), 256, 0, st>>>(x, wd_p, sd_p, ids_p, y);
+        } else if (eff == 2) {
+            fm_decmoe_packed::dec_down_mma_kernel<256, 1, 2, 4><<<dim3(16, 8), 256, 0, st>>>(x, wd_p, sd_p, ids_p, y);
+        } else if (eff == 3) {
+            fm_decmoe_packed::dec_down_mma_kernel<256, 4, 1, 4><<<dim3(128, 8), 256, 0, st>>>(x, wd_p, sd_p, ids_p, y);
+        } else {
+            return -3;
+        }
+    } else {
+        if (eff == 0) {
+            fm_decmoe_packed::dec_down_mma_kernel<1, 1, 1, 4><<<dim3(32, 1), 256, 0, st>>>(x, wd_p, sd_p, ids_p, y);
+        } else if (eff == 1) {
+            fm_decmoe_packed::dec_down_mma_kernel<1, 2, 1, 4><<<dim3(64, 1), 256, 0, st>>>(x, wd_p, sd_p, ids_p, y);
+        } else if (eff == 2) {
+            fm_decmoe_packed::dec_down_mma_kernel<1, 1, 2, 4><<<dim3(16, 1), 256, 0, st>>>(x, wd_p, sd_p, ids_p, y);
+        } else if (eff == 3) {
+            fm_decmoe_packed::dec_down_mma_kernel<1, 4, 1, 8><<<dim3(64, 1), 512, 0, st>>>(x, wd_p, sd_p, ids_p, y);
+        } else {
+            return -3;
+        }
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int fm_dec_gate_b2(
+    int routes_per_tok,
+    int cfg,
+    const void* x0,
+    const void* x1,
+    const void* gate,
+    const void* up,
+    const void* ids0,
+    const void* ids1,
+    void* y0,
+    void* y1,
+    void* stream
+) {
+    (void)cfg;
+    if (!x0 || !x1 || !gate || !up || !y0 || !y1) return -1;
+    if (routes_per_tok != 1 && routes_per_tok != 8) return -2;
+    const int max_e = (routes_per_tok == 8) ? fm_decmoe_packed::kRoutedExperts : fm_decmoe_packed::kSharedExperts;
+    const size_t wp_bytes =
+        static_cast<size_t>(max_e) * static_cast<size_t>(fm_decmoe_packed::kGateN)
+        * static_cast<size_t>(fm_decmoe_packed::kGateG) * 16u;
+    const unsigned* wg_p = static_cast<const unsigned*>(gate);
+    const unsigned short* sg_p = reinterpret_cast<const unsigned short*>(static_cast<const uint8_t*>(gate) + wp_bytes);
+    const unsigned* wu_p = static_cast<const unsigned*>(up);
+    const unsigned short* su_p = reinterpret_cast<const unsigned short*>(static_cast<const uint8_t*>(up) + wp_bytes);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (routes_per_tok == 1) {
+        fm_decmoe_packed::dec_shared_gate_b2_kernel<8, 8><<<32, 512, 0, st>>>(x0, x1, wg_p, sg_p, wu_p, su_p, y0, y1);
+    } else {
+        if (!ids0 || !ids1) return -1;
+        fm_decmoe_packed::dec_routed_gate_b2_kernel<4, 4><<<dim3(32, 16), 256, 0, st>>>(
+            x0, x1, wg_p, sg_p, wu_p, su_p,
+            static_cast<const int64_t*>(ids0), static_cast<const int64_t*>(ids1), y0, y1);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+{% for suffix, round_routes in [("", "true"), ("_fp32", "false")] %}
+__attribute__((visibility("default"))) int fm_dec_down_sum_b2{{ suffix }}(
+    int routes_per_tok,
+    int cfg,
+    const void* x0,
+    const void* x1,
+    const void* down,
+    const void* ids0,
+    const void* ids1,
+    const void* w0,
+    const void* w1,
+    void* out0_bf16,
+    void* out1_bf16,
+    void* stream
+) {
+    (void)cfg;
+    if (routes_per_tok != 8 || !x0 || !x1 || !down || !ids0 || !ids1 || !w0 || !w1 || !out0_bf16 || !out1_bf16) return -1;
+    constexpr size_t wp_bytes =
+        static_cast<size_t>(fm_decmoe_packed::kRoutedExperts)
+        * static_cast<size_t>(fm_decmoe_packed::kDownN)
+        * static_cast<size_t>(fm_decmoe_packed::kDownG) * 16u;
+    const unsigned* wd_p = static_cast<const unsigned*>(down);
+    const unsigned short* sd_p = reinterpret_cast<const unsigned short*>(static_cast<const uint8_t*>(down) + wp_bytes);
+    fm_decmoe_packed::dec_down_sum_b2_kernel<{{ round_routes }}><<<128, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        x0, x1, wd_p, sd_p,
+        static_cast<const int64_t*>(ids0), static_cast<const int64_t*>(ids1),
+        static_cast<const float*>(w0), static_cast<const float*>(w1),
+        static_cast<uint16_t*>(out0_bf16), static_cast<uint16_t*>(out1_bf16));
+    return static_cast<int>(cudaGetLastError());
+}
+{% endfor %}
+
+__attribute__((visibility("default"))) int fm_dec_shared_down_b2(
+    int cfg,
+    const void* x0,
+    const void* x1,
+    const void* down,
+    void* y0,
+    void* y1,
+    void* stream
+) {
+    (void)cfg;
+    if (!x0 || !x1 || !down || !y0 || !y1) return -1;
+    constexpr size_t wp_bytes =
+        static_cast<size_t>(fm_decmoe_packed::kSharedExperts)
+        * static_cast<size_t>(fm_decmoe_packed::kDownN)
+        * static_cast<size_t>(fm_decmoe_packed::kDownG) * 16u;
+    const unsigned* wd_p = static_cast<const unsigned*>(down);
+    const unsigned short* sd_p = reinterpret_cast<const unsigned short*>(static_cast<const uint8_t*>(down) + wp_bytes);
+    fm_decmoe_packed::dec_shared_down_b2_kernel<4, 8><<<64, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        x0, x1, wd_p, sd_p, y0, y1);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int fm_pack_q4_0_inplace(
+    void* w_q4,
+    void* tmp_buf,
+    int E,
+    int N,
+    int G,
+    void* stream
+) {
+    if (!w_q4 || !tmp_buf || w_q4 == tmp_buf) return -1;
+    if (E < 1 || N < 16 || (N % 16) != 0 || G < 4 || (G % 4) != 0) return -2;
+    const size_t total_groups = static_cast<size_t>(E) * static_cast<size_t>(N) * static_cast<size_t>(G);
+    const size_t wp_bytes = total_groups * 16u;
+    const size_t total_bytes = total_groups * 18u;
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(w_q4);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(tmp_buf);
+    if (((pa | pb) & 3u) != 0u) return -5;
+    if ((pa < pb + total_bytes) && (pb < pa + total_bytes)) return -3;
+    uint32_t* wp = static_cast<uint32_t*>(tmp_buf);
+    uint16_t* sc = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(tmp_buf) + wp_bytes);
+    const size_t total_tiles = static_cast<size_t>(E) * static_cast<size_t>(N / 16) * static_cast<size_t>(G);
+    const size_t grid_sz = (total_tiles + 3u) / 4u;
+    if (grid_sz == 0u || grid_sz > 0x7fffffffULL) return -2;
+    const unsigned grid_x = static_cast<unsigned>(grid_sz);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    fm_decmoe_packed::pack_q4_0_kernel<<<grid_x, 256, 0, st>>>(
+        static_cast<const uint8_t*>(w_q4), wp, sc, E, N, G
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    err = cudaMemcpyAsync(w_q4, tmp_buf, total_bytes, cudaMemcpyDeviceToDevice, st);
+    return static_cast<int>(err);
+}
+
+}  // extern "C"

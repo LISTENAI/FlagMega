@@ -163,13 +163,72 @@ def evaluate_sparse_experts_dispatch(cls, node, arguments, context):
     return value.unsqueeze(1).expand(value.shape[0], ids.shape[1], *value.shape[1:]).contiguous()
 
 
+def _grouped_q4(values, input_type, output_type, attrs, context, *, gate_up):
+    """Decode a selected Q4_0 expert only once per prefill chunk.
+
+    Preserve the scalar evaluator's projection/activation rounding points.
+    Group indices are scheduling metadata. All projections stay on device.
+    """
+    torch = context.torch
+    ids = values["router_expert_ids"]
+    key = "dispatched" if gate_up else "activations"
+    x = unpack_value(values[key], input_type).flatten(0, 1)
+    weight = values["gate_weight" if gate_up else "down_weight"]
+    validate_expert_ids(ids, weight.shape[0])
+    output = x.new_empty((ids.numel(), weight.shape[1]), dtype=torch.float32)
+    dtype = context.torch_dtype(element_type(tensor_of(output_type if gate_up else input_type).dtype))
+
+    def project(part, expert, rows):
+        return scaled_projection(
+            rows, values[part + "_weight"][expert], values[part + "_input_scale"][expert],
+            values[part + "_proj_scale"][expert], activation_quantization="none", weight_encoding="Q4_0",
+        )
+
+    if weight.shape[0] == 1:
+        groups = [(0, None)]
+    else:
+        ordered, indices = torch.sort(ids.flatten())
+        experts, counts = torch.unique_consecutive(ordered, return_counts=True)
+        groups = zip(experts.tolist(), indices.split(counts.tolist()), strict=True)
+    for expert, indices in groups:
+        rows = x if indices is None else x.index_select(0, indices)
+        if gate_up:
+            gate = project("gate", expert, rows)
+            up = project("up", expert, rows)
+            if attrs["round_projections"]:
+                gate, up = gate.to(dtype).float(), up.to(dtype).float()
+            if attrs["gate_clamp_max"] is not None:
+                gate = gate.clamp(max=attrs["gate_clamp_max"])
+            if attrs["up_clamp"] is not None:
+                up = up.clamp(min=-attrs["up_clamp"], max=attrs["up_clamp"])
+            active = torch.nn.functional.silu(gate)
+            if attrs["round_activation"]:
+                active = active.to(dtype).float()
+            result = active * up
+        else:
+            result = project("down", expert, rows)
+            if attrs["round_projection"]:
+                result = result.to(dtype).float()
+        if indices is None:
+            output = result
+        else:
+            output.index_copy_(0, indices, result)
+    return pack_result(output.reshape(*ids.shape, weight.shape[1]), output_type, context)
+
+
 def evaluate_sparse_experts_down(cls, node, arguments, context):
     values = {parameter.name: parameter.read(arguments) for parameter in cls.input_parameters}
+    if node.attrs.get("weight_encoding") == "Q4_0" and values["router_expert_ids"].shape[0] > 1:
+        return _grouped_q4(values, context.types[cls.activations.read(node.inputs)], node.type,
+                           node.attrs, context, gate_up=False)
     return evaluate_down(values, context.types[cls.activations.read(node.inputs)], node.type, node.attrs, context)
 
 
 def evaluate_sparse_experts_gate_up(cls, node, arguments, context):
     values = {parameter.name: parameter.read(arguments) for parameter in cls.input_parameters}
+    if node.attrs.get("weight_encoding") == "Q4_0" and values["router_expert_ids"].shape[0] > 1:
+        return _grouped_q4(values, context.types[cls.dispatched.read(node.inputs)], node.type,
+                           node.attrs, context, gate_up=True)
     return evaluate_gate_up(values, context.types[cls.dispatched.read(node.inputs)], node.type, node.attrs, context)
 
 

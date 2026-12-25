@@ -74,6 +74,7 @@ def bi_v150_cost_model():
 class IluvatarBiV150Machine(FttGeometryMachine):
     """Physical services shared with Triton templates, tuned for one BI-V150."""
 
+    capability_type = IluvatarBiV150Capability
     name = "iluvatar-bi-v150"
     policy_version = "iluvatar-bi-v150-machine/v1"
     codegen_platform = "iluvatar"
@@ -84,7 +85,7 @@ class IluvatarBiV150Machine(FttGeometryMachine):
         config: IluvatarTargetConfig | None = None, implementation_model=None,
     ):
         self.config = config or IluvatarTargetConfig()
-        self.capability = capability or IluvatarBiV150Capability()
+        self.capability = capability or self.capability_type()
         if implementation_model is not None:
             from flagmega.targets.nvidia.shared_layout import verify_shared_workspaces
             verify_shared_workspaces(implementation_model)

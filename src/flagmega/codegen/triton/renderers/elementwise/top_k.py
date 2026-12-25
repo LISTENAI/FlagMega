@@ -23,7 +23,8 @@ def top_k_call(raw):
     if TopK.infer_type((Node("source", "builtin.var", (), _tensor_type(source["abi"])), ), attrs) != result_type:
         raise CodegenError("TopK tuple ABI disagrees with its materialized selection-axis contract.")
     axis = normalize_axis(attrs["axis"], len(source["abi"]["local_capacity_shape"]))
-    domain = local_reduction_domain(source["abi"], (axis, ), int(raw["parameters"]["elements_per_program"]))
+    domain = local_reduction_domain(source["abi"], (axis, ), int(raw["parameters"]["elements_per_program"]),
+                                    dynamic_rows=raw.get("corex_dynamic", False))
     floating = source["abi"]["scalar_dtype"] in {"float32", "bfloat16"}
     scalar_type = "tl.float32" if floating else f"tl.{source['abi']['scalar_dtype']}"
     if floating:

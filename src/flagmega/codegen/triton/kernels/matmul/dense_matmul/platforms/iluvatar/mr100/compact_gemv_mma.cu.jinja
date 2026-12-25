@@ -1,0 +1,660 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega MR-V100 (CoreX 5.0.0 / ivcore11, wave64) Tensor-Core MMA W8A16 G128
+// Decode GEMV (`q4_compact_gemv_mma.cu`, drop-in for `compact_gemv.so`):
+//   - Uses `llvm.bi.matrix.mad.f32x4.bf16x4` (16x16x16 BF16 MMA) + 2-op expand2
+//     + 3-shuffle wave64 fragment transpose directly on existing `compact_w8a16.bin`
+//     (zero repacking, zero extra VRAM!).
+//   - Eliminates the scalar FP32 FMA / BF16->FP32 VALU bottleneck in `q4_compact_gemv.cu`
+//     (56 VALU ops -> 10 ops per 16 weights) to saturate HBM bandwidth on:
+//       #13  (30x): K=2048, N=12288
+//       #21  (30x): K=4096, N=2048
+//       #103 (10x): K=2048, N=8192
+//       #116 (10x): K=4096, N=2048
+//
+// Build:
+//   clang++ -x ivcore --cuda-path=/usr/local/corex --cuda-gpu-arch=ivcore11 \
+//     -O3 -std=c++17 -shared -fPIC -L/usr/local/corex/lib64 -lcudart \
+//     q4_compact_gemv_mma.cu -o compact_gemv_mma.so
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <type_traits>
+
+namespace fm_compact_gemv_mma {
+
+using B2 = __bf16 __attribute__((ext_vector_type(2)));
+using B4 = __bf16 __attribute__((ext_vector_type(4)));
+using F4 = float __attribute__((ext_vector_type(4)));
+using U2 = unsigned __attribute__((ext_vector_type(2)));
+
+extern "C" __device__ F4 mma(B4, B4, F4) asm("llvm.bi.matrix.mad.f32x4.bf16x4");
+
+__device__ __forceinline__ uint32_t expand2(uint32_t q2, uint32_t sc) {
+    const uint32_t v = (q2 & 255u) | ((q2 & 65280u) << 8);
+    const B2 a = __builtin_bit_cast(B2, 0x43004300u | (v & 0x007f007fu));
+    const uint32_t sel = (v >> 7) & 0x00010001u;
+    const B2 mid = __builtin_bit_cast(B2, 0x43804380u - (sel << 7));
+    const B2 scale = __builtin_bit_cast(B2, sc | (sc << 16));
+#if defined(__IX_ARCH__)
+    const B2 wt = __ivcorex_hmul2_bf16(__ivcorex_hsub2_bf16(a, mid), scale);
+#else
+    const B2 wt = (a - mid) * scale;
+#endif
+    return __builtin_bit_cast(uint32_t, wt);
+}
+
+__device__ __forceinline__ B4 shfl_u2_to_bfrag(uint32_t lo, uint32_t hi, int lane, int src_lane) {
+    const uint32_t send = (lane & 2) ? lo : hi;
+    const uint32_t recv = __shfl(send, lane ^ 2, 64);
+    const uint32_t p_lo = (lane & 2) ? recv : lo;
+    const uint32_t p_hi = (lane & 2) ? hi : recv;
+    const uint32_t out_lo = __shfl(p_lo, src_lane, 64);
+    const uint32_t out_hi = __shfl(p_hi, src_lane, 64);
+    return __builtin_bit_cast(B4, U2{out_lo, out_hi});
+}
+
+__device__ __forceinline__ B4 expand4_shfl_bfrag(uint32_t q4, uint32_t sc, int lane, int src_lane) {
+    const uint32_t lo = expand2(q4 & 0xffffu, sc);
+    const uint32_t hi = expand2(q4 >> 16, sc);
+    return shfl_u2_to_bfrag(lo, hi, lane, src_lane);
+}
+
+template <int K, int N, int SplitK, int WavesPerCta>
+__global__ __launch_bounds__(WavesPerCta * 64) void compact_gemv_mma_kernel(
+    const void* __restrict__ xp,
+    const uint32_t* __restrict__ q4p,      // [K/16, N, 4] uint32
+    const uint16_t* __restrict__ scales,   // [K/128, N] uint16 (bf16)
+    void* __restrict__ outp
+) {
+    static_assert((WavesPerCta % SplitK) == 0, "WavesPerCta must be divisible by SplitK");
+    constexpr int kTilesPerCta = WavesPerCta / SplitK;
+    constexpr int kGroupSize = {{ group_size }};
+    constexpr int kGroups = K / kGroupSize;
+    static_assert((kGroups % SplitK) == 0, "K/128 must be divisible by SplitK");
+    constexpr int kGroupsPerWave = kGroups / SplitK;
+    constexpr size_t kQSlabU32 = static_cast<size_t>(N) * 4u;
+
+    const __bf16* __restrict__ x = static_cast<const __bf16*>(xp);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int c_ld = lane >> 2;  // 0..15 (which col this lane loads 4 bytes for)
+    const int src_lane = (col << 2) | ((sub & 1) << 1) | (sub >> 1);
+
+    const int tile_in_cta = wave / SplitK;
+    const int k_part = wave % SplitK;
+    const int g_start = k_part * kGroupsPerWave;
+    const size_t n_base = static_cast<size_t>(static_cast<int>(blockIdx.x) * kTilesPerCta + tile_in_cta) * 16u;
+
+    const uint32_t* __restrict__ q_ptr =
+        q4p + (static_cast<size_t>(g_start * 8) * kQSlabU32) + (n_base * 4u) + static_cast<size_t>(lane);
+    const uint16_t* __restrict__ sc_ptr =
+        scales + (static_cast<size_t>(g_start) * static_cast<size_t>(N)) + n_base + static_cast<size_t>(c_ld);
+
+    F4 acc = {};
+
+    #pragma unroll 2
+    for (int g = 0; g < kGroupsPerWave; ++g) {
+        const uint32_t sc = static_cast<uint32_t>(sc_ptr[0]);
+        sc_ptr += static_cast<size_t>(N);
+        const int k_base = (g_start + g) * 128;
+
+        // First 4 k16 slabs (prefetch all 4 coalesced 256B loads upfront!)
+        const uint32_t q0 = q_ptr[0u * kQSlabU32];
+        const uint32_t q1 = q_ptr[1u * kQSlabU32];
+        const uint32_t q2 = q_ptr[2u * kQSlabU32];
+        const uint32_t q3 = q_ptr[3u * kQSlabU32];
+
+        const __bf16 x0 = x[k_base + 0 + col];
+        const __bf16 x1 = x[k_base + 16 + col];
+        const __bf16 x2 = x[k_base + 32 + col];
+        const __bf16 x3 = x[k_base + 48 + col];
+
+        acc = mma(B4{x0, x0, x0, x0}, expand4_shfl_bfrag(q0, sc, lane, src_lane), acc);
+        acc = mma(B4{x1, x1, x1, x1}, expand4_shfl_bfrag(q1, sc, lane, src_lane), acc);
+        acc = mma(B4{x2, x2, x2, x2}, expand4_shfl_bfrag(q2, sc, lane, src_lane), acc);
+        acc = mma(B4{x3, x3, x3, x3}, expand4_shfl_bfrag(q3, sc, lane, src_lane), acc);
+
+        // Next 4 k16 slabs
+        const uint32_t q4 = q_ptr[4u * kQSlabU32];
+        const uint32_t q5 = q_ptr[5u * kQSlabU32];
+        const uint32_t q6 = q_ptr[6u * kQSlabU32];
+        const uint32_t q7 = q_ptr[7u * kQSlabU32];
+        q_ptr += 8u * kQSlabU32;
+
+        const __bf16 x4 = x[k_base + 64 + col];
+        const __bf16 x5 = x[k_base + 80 + col];
+        const __bf16 x6 = x[k_base + 96 + col];
+        const __bf16 x7 = x[k_base + 112 + col];
+
+        acc = mma(B4{x4, x4, x4, x4}, expand4_shfl_bfrag(q4, sc, lane, src_lane), acc);
+        acc = mma(B4{x5, x5, x5, x5}, expand4_shfl_bfrag(q5, sc, lane, src_lane), acc);
+        acc = mma(B4{x6, x6, x6, x6}, expand4_shfl_bfrag(q6, sc, lane, src_lane), acc);
+        acc = mma(B4{x7, x7, x7, x7}, expand4_shfl_bfrag(q7, sc, lane, src_lane), acc);
+    }
+
+    if constexpr (SplitK == 1) {
+        if (sub == 0) {
+            static_cast<__bf16*>(outp)[n_base + static_cast<size_t>(col)] = static_cast<__bf16>(acc[0]);
+        }
+        return;
+    } else {
+        __shared__ float s_red[kTilesPerCta][SplitK][16];
+        if (sub == 0) {
+            s_red[tile_in_cta][k_part][col] = acc[0];
+        }
+        __syncthreads();
+        if (k_part == 0 && sub == 0) {
+            float sum = s_red[tile_in_cta][0][col];
+            #pragma unroll
+            for (int p = 1; p < SplitK; ++p) {
+                sum += s_red[tile_in_cta][p][col];
+            }
+            static_cast<__bf16*>(outp)[n_base + static_cast<size_t>(col)] = static_cast<__bf16>(sum);
+        }
+    }
+}
+
+__global__ void verify_compact_kernel(
+    const uint16_t* __restrict__ rdata_bf16,
+    const uint32_t* __restrict__ q4p,
+    const uint16_t* __restrict__ scales,
+    int K,
+    int N,
+    uint32_t* __restrict__ mismatch_count
+) {
+    const size_t total_u32 = (static_cast<size_t>(K) * static_cast<size_t>(N)) >> 2;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_u32) return;
+    const size_t n4 = static_cast<size_t>(N) * 4u;
+    const size_t k16 = idx / n4;
+    const size_t rem = idx - k16 * n4;
+    const size_t col = rem >> 2;
+    const size_t g = k16 >> 3;
+    const uint32_t sc = static_cast<uint32_t>(scales[g * static_cast<size_t>(N) + col]);
+    const uint32_t q4 = q4p[idx];
+    const uint32_t w0 = expand2(q4 & 0xffffu, sc);
+    const uint32_t w1 = expand2(q4 >> 16, sc);
+    const uint32_t* __restrict__ ref_u32 = reinterpret_cast<const uint32_t*>(rdata_bf16);
+    if (ref_u32[idx * 2 + 0] != w0 || ref_u32[idx * 2 + 1] != w1) {
+        atomicAdd(mismatch_count, 1u);
+    }
+}
+
+// Batched B=2 W8A16 G128 MMA GEMV: packs seq0 into MMA row 0 and seq1 into MMA row 2!
+// Zero extra weight reads, zero extra unpacks, zero extra MMA instructions vs B=1!
+template <int K, int N, int SplitK, int WavesPerCta>
+__global__ __launch_bounds__(WavesPerCta * 64) void compact_gemv_mma_b2_kernel(
+    const void* __restrict__ xp0,
+    const void* __restrict__ xp1,
+    const uint32_t* __restrict__ q4p,
+    const uint16_t* __restrict__ scales,
+    void* __restrict__ outp0,
+    void* __restrict__ outp1
+) {
+    static_assert((WavesPerCta % SplitK) == 0, "WavesPerCta must be divisible by SplitK");
+    constexpr int kTilesPerCta = WavesPerCta / SplitK;
+    constexpr int kGroupSize = {{ group_size }};
+    constexpr int kGroups = K / kGroupSize;
+    static_assert((kGroups % SplitK) == 0, "K/128 must be divisible by SplitK");
+    constexpr int kGroupsPerWave = kGroups / SplitK;
+    constexpr size_t kQSlabU32 = static_cast<size_t>(N) * 4u;
+
+    const __bf16* __restrict__ x0 = static_cast<const __bf16*>(xp0);
+    const __bf16* __restrict__ x1 = static_cast<const __bf16*>(xp1);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int c_ld = lane >> 2;
+    const int src_lane = (col << 2) | ((sub & 1) << 1) | (sub >> 1);
+
+    const int tile_in_cta = wave / SplitK;
+    const int k_part = wave % SplitK;
+    const int g_start = k_part * kGroupsPerWave;
+    const size_t n_base = static_cast<size_t>(static_cast<int>(blockIdx.x) * kTilesPerCta + tile_in_cta) * 16u;
+
+    const uint32_t* __restrict__ q_ptr =
+        q4p + (static_cast<size_t>(g_start * 8) * kQSlabU32) + (n_base * 4u) + static_cast<size_t>(lane);
+    const uint16_t* __restrict__ sc_ptr =
+        scales + (static_cast<size_t>(g_start) * static_cast<size_t>(N)) + n_base + static_cast<size_t>(c_ld);
+
+    F4 acc = {};
+
+    #pragma unroll 2
+    for (int g = 0; g < kGroupsPerWave; ++g) {
+        const uint32_t sc = static_cast<uint32_t>(sc_ptr[0]);
+        sc_ptr += static_cast<size_t>(N);
+        const int k_base = (g_start + g) * 128;
+
+        const uint32_t q0 = q_ptr[0u * kQSlabU32];
+        const uint32_t q1 = q_ptr[1u * kQSlabU32];
+        const uint32_t q2 = q_ptr[2u * kQSlabU32];
+        const uint32_t q3 = q_ptr[3u * kQSlabU32];
+
+        const __bf16 a0 = x0[k_base + 0 + col],  b0 = x1[k_base + 0 + col];
+        const __bf16 a1 = x0[k_base + 16 + col], b1 = x1[k_base + 16 + col];
+        const __bf16 a2 = x0[k_base + 32 + col], b2 = x1[k_base + 32 + col];
+        const __bf16 a3 = x0[k_base + 48 + col], b3 = x1[k_base + 48 + col];
+
+        acc = mma(B4{a0, a0, b0, b0}, expand4_shfl_bfrag(q0, sc, lane, src_lane), acc);
+        acc = mma(B4{a1, a1, b1, b1}, expand4_shfl_bfrag(q1, sc, lane, src_lane), acc);
+        acc = mma(B4{a2, a2, b2, b2}, expand4_shfl_bfrag(q2, sc, lane, src_lane), acc);
+        acc = mma(B4{a3, a3, b3, b3}, expand4_shfl_bfrag(q3, sc, lane, src_lane), acc);
+
+        const uint32_t q4 = q_ptr[4u * kQSlabU32];
+        const uint32_t q5 = q_ptr[5u * kQSlabU32];
+        const uint32_t q6 = q_ptr[6u * kQSlabU32];
+        const uint32_t q7 = q_ptr[7u * kQSlabU32];
+        q_ptr += 8u * kQSlabU32;
+
+        const __bf16 a4 = x0[k_base + 64 + col],  b4 = x1[k_base + 64 + col];
+        const __bf16 a5 = x0[k_base + 80 + col],  b5 = x1[k_base + 80 + col];
+        const __bf16 a6 = x0[k_base + 96 + col],  b6 = x1[k_base + 96 + col];
+        const __bf16 a7 = x0[k_base + 112 + col], b7 = x1[k_base + 112 + col];
+
+        acc = mma(B4{a4, a4, b4, b4}, expand4_shfl_bfrag(q4, sc, lane, src_lane), acc);
+        acc = mma(B4{a5, a5, b5, b5}, expand4_shfl_bfrag(q5, sc, lane, src_lane), acc);
+        acc = mma(B4{a6, a6, b6, b6}, expand4_shfl_bfrag(q6, sc, lane, src_lane), acc);
+        acc = mma(B4{a7, a7, b7, b7}, expand4_shfl_bfrag(q7, sc, lane, src_lane), acc);
+    }
+
+    if constexpr (SplitK == 1) {
+        if (sub == 0) {
+            static_cast<__bf16*>(outp0)[n_base + static_cast<size_t>(col)] = static_cast<__bf16>(acc[0]);
+            static_cast<__bf16*>(outp1)[n_base + static_cast<size_t>(col)] = static_cast<__bf16>(acc[2]);
+        }
+        return;
+    } else {
+        __shared__ float s_red0[kTilesPerCta][SplitK][16];
+        __shared__ float s_red1[kTilesPerCta][SplitK][16];
+        if (sub == 0) {
+            s_red0[tile_in_cta][k_part][col] = acc[0];
+            s_red1[tile_in_cta][k_part][col] = acc[2];
+        }
+        __syncthreads();
+        if (k_part == 0 && sub == 0) {
+            float sum0 = s_red0[tile_in_cta][0][col];
+            float sum1 = s_red1[tile_in_cta][0][col];
+            #pragma unroll
+            for (int p = 1; p < SplitK; ++p) {
+                sum0 += s_red0[tile_in_cta][p][col];
+                sum1 += s_red1[tile_in_cta][p][col];
+            }
+            static_cast<__bf16*>(outp0)[n_base + static_cast<size_t>(col)] = static_cast<__bf16>(sum0);
+            static_cast<__bf16*>(outp1)[n_base + static_cast<size_t>(col)] = static_cast<__bf16>(sum1);
+        }
+    }
+}
+
+// Generic Packed-K-Major BF16 ([K/16, N, 16]) Tensor-Core MMA GEMV for B=1 and B=2!
+// Coalesced 8B/lane uint2 loads + 3-shuffle wave64 B-frag transpose!
+// Supports ALL real39 BF16 projections: lm_head (2048x248320 FP32), hc_up (256x8192),
+// hc_down (8192x264/256), qsa_out (2048x2048), extra (2048x512/128), ple (2048x8192).
+template <bool OutFp32, bool BatchedB2, int SplitK, int WavesPerCta>
+__global__ __launch_bounds__(WavesPerCta * 64) void bf16_packed_gemv_mma_kernel(
+    int K,
+    int N,
+    const void* __restrict__ xp0,
+    const void* __restrict__ xp1,
+    const uint2* __restrict__ w_u2,
+    void* __restrict__ outp0,
+    void* __restrict__ outp1
+) {
+    static_assert((WavesPerCta % SplitK) == 0, "WavesPerCta must be divisible by SplitK");
+    constexpr int kTilesPerCta = WavesPerCta / SplitK;
+    const int k_slabs = K >> 4;
+    const int slabs_per_wave = k_slabs / SplitK;
+    const size_t w_slab_u2 = static_cast<size_t>(N) * 4u;
+
+    const __bf16* __restrict__ x0 = static_cast<const __bf16*>(xp0);
+    const __bf16* __restrict__ x1 = BatchedB2 ? static_cast<const __bf16*>(xp1) : x0;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int c_ld = lane >> 2;
+    const int src_lane = (col << 2) | ((sub & 1) << 1) | (sub >> 1);
+
+    const int tile_in_cta = wave / SplitK;
+    const int k_part = wave % SplitK;
+    const int s_start = k_part * slabs_per_wave;
+    const int n_base = (static_cast<int>(blockIdx.x) * kTilesPerCta + tile_in_cta) * 16;
+    const bool valid_tile = (n_base < N);
+    const bool valid_ld = valid_tile && ((n_base + c_ld) < N);
+
+    const uint2* __restrict__ wp =
+        w_u2 + static_cast<size_t>(s_start) * w_slab_u2 + static_cast<size_t>(n_base) * 4u + static_cast<size_t>(lane);
+    const uint2 zero_u2 = make_uint2(0u, 0u);
+
+    F4 acc = {};
+    if (valid_tile) {
+        int s = 0;
+        for (; s + 4 <= slabs_per_wave; s += 4) {
+            const uint2 w0 = valid_ld ? wp[0u * w_slab_u2] : zero_u2;
+            const uint2 w1 = valid_ld ? wp[1u * w_slab_u2] : zero_u2;
+            const uint2 w2 = valid_ld ? wp[2u * w_slab_u2] : zero_u2;
+            const uint2 w3 = valid_ld ? wp[3u * w_slab_u2] : zero_u2;
+            wp += 4u * w_slab_u2;
+
+            const int kb = (s_start + s) * 16;
+            const __bf16 a0 = x0[kb + 0 + col],  b0 = BatchedB2 ? x1[kb + 0 + col]  : a0;
+            const __bf16 a1 = x0[kb + 16 + col], b1 = BatchedB2 ? x1[kb + 16 + col] : a1;
+            const __bf16 a2 = x0[kb + 32 + col], b2 = BatchedB2 ? x1[kb + 32 + col] : a2;
+            const __bf16 a3 = x0[kb + 48 + col], b3 = BatchedB2 ? x1[kb + 48 + col] : a3;
+
+            acc = mma(B4{a0, a0, b0, b0}, shfl_u2_to_bfrag(w0.x, w0.y, lane, src_lane), acc);
+            acc = mma(B4{a1, a1, b1, b1}, shfl_u2_to_bfrag(w1.x, w1.y, lane, src_lane), acc);
+            acc = mma(B4{a2, a2, b2, b2}, shfl_u2_to_bfrag(w2.x, w2.y, lane, src_lane), acc);
+            acc = mma(B4{a3, a3, b3, b3}, shfl_u2_to_bfrag(w3.x, w3.y, lane, src_lane), acc);
+        }
+        for (; s < slabs_per_wave; ++s) {
+            const uint2 w0 = valid_ld ? wp[0] : zero_u2;
+            wp += w_slab_u2;
+            const int kb = (s_start + s) * 16;
+            const __bf16 a0 = x0[kb + col];
+            const __bf16 b0 = BatchedB2 ? x1[kb + col] : a0;
+            acc = mma(B4{a0, a0, b0, b0}, shfl_u2_to_bfrag(w0.x, w0.y, lane, src_lane), acc);
+        }
+    }
+
+    auto write_val = [&](void* outp, int idx, float val) {
+        if constexpr (OutFp32) {
+            static_cast<float*>(outp)[idx] = val;
+        } else {
+            static_cast<__bf16*>(outp)[idx] = static_cast<__bf16>(val);
+        }
+    };
+
+    if constexpr (SplitK == 1) {
+        if (valid_tile && sub == 0 && (n_base + col) < N) {
+            write_val(outp0, n_base + col, acc[0]);
+            if constexpr (BatchedB2) write_val(outp1, n_base + col, acc[2]);
+        }
+        return;
+    } else {
+        __shared__ float s_red0[kTilesPerCta][SplitK][16];
+        __shared__ float s_red1[kTilesPerCta][SplitK][16];
+        if (sub == 0) {
+            s_red0[tile_in_cta][k_part][col] = acc[0];
+            if constexpr (BatchedB2) s_red1[tile_in_cta][k_part][col] = acc[2];
+        }
+        __syncthreads();
+        if (valid_tile && k_part == 0 && sub == 0 && (n_base + col) < N) {
+            float sum0 = s_red0[tile_in_cta][0][col];
+            float sum1 = BatchedB2 ? s_red1[tile_in_cta][0][col] : 0.0f;
+            #pragma unroll
+            for (int p = 1; p < SplitK; ++p) {
+                sum0 += s_red0[tile_in_cta][p][col];
+                if constexpr (BatchedB2) sum1 += s_red1[tile_in_cta][p][col];
+            }
+            write_val(outp0, n_base + col, sum0);
+            if constexpr (BatchedB2) write_val(outp1, n_base + col, sum1);
+        }
+    }
+}
+
+// High-ILP 2-N-tile/wave (32 cols/wave, 128 cols/CTA, 0 LDS, 0 valid_ld branch)
+// specialization for huge aligned BF16 projections like lm_head (2048x248320).
+template <bool OutFp32, bool BatchedB2>
+__global__ __launch_bounds__(256) void bf16_lm_head_gemv_mma_kernel(
+    int K,
+    int N,
+    const void* __restrict__ xp0,
+    const void* __restrict__ xp1,
+    const uint2* __restrict__ w_u2,
+    void* __restrict__ outp0,
+    void* __restrict__ outp1
+) {
+    const int k_slabs = K >> 4;
+    const size_t w_slab_u2 = static_cast<size_t>(N) * 4u;
+    const __bf16* __restrict__ x0 = static_cast<const __bf16*>(xp0);
+    const __bf16* __restrict__ x1 = BatchedB2 ? static_cast<const __bf16*>(xp1) : x0;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int src_lane = (col << 2) | ((sub & 1) << 1) | (sub >> 1);
+    const int n_base = (static_cast<int>(blockIdx.x) * 4 + wave) * 32;
+
+    const uint2* __restrict__ wp0 = w_u2 + static_cast<size_t>(n_base) * 4u + static_cast<size_t>(lane);
+    const uint2* __restrict__ wp1 = wp0 + 64u;
+
+    F4 acc0 = {};
+    F4 acc1 = {};
+    int s = 0;
+    for (; s + 4 <= k_slabs; s += 4) {
+        const uint2 a_w0 = wp0[0u * w_slab_u2], b_w0 = wp1[0u * w_slab_u2];
+        const uint2 a_w1 = wp0[1u * w_slab_u2], b_w1 = wp1[1u * w_slab_u2];
+        const uint2 a_w2 = wp0[2u * w_slab_u2], b_w2 = wp1[2u * w_slab_u2];
+        const uint2 a_w3 = wp0[3u * w_slab_u2], b_w3 = wp1[3u * w_slab_u2];
+        wp0 += 4u * w_slab_u2;
+        wp1 += 4u * w_slab_u2;
+
+        const int kb = s * 16;
+        const __bf16 x00 = x0[kb + 0 + col],  x10 = BatchedB2 ? x1[kb + 0 + col]  : x00;
+        const __bf16 x01 = x0[kb + 16 + col], x11 = BatchedB2 ? x1[kb + 16 + col] : x01;
+        const __bf16 x02 = x0[kb + 32 + col], x12 = BatchedB2 ? x1[kb + 32 + col] : x02;
+        const __bf16 x03 = x0[kb + 48 + col], x13 = BatchedB2 ? x1[kb + 48 + col] : x03;
+
+        const B4 v0{x00, x00, x10, x10}, v1{x01, x01, x11, x11};
+        const B4 v2{x02, x02, x12, x12}, v3{x03, x03, x13, x13};
+        acc0 = mma(v0, shfl_u2_to_bfrag(a_w0.x, a_w0.y, lane, src_lane), acc0);
+        acc1 = mma(v0, shfl_u2_to_bfrag(b_w0.x, b_w0.y, lane, src_lane), acc1);
+        acc0 = mma(v1, shfl_u2_to_bfrag(a_w1.x, a_w1.y, lane, src_lane), acc0);
+        acc1 = mma(v1, shfl_u2_to_bfrag(b_w1.x, b_w1.y, lane, src_lane), acc1);
+        acc0 = mma(v2, shfl_u2_to_bfrag(a_w2.x, a_w2.y, lane, src_lane), acc0);
+        acc1 = mma(v2, shfl_u2_to_bfrag(b_w2.x, b_w2.y, lane, src_lane), acc1);
+        acc0 = mma(v3, shfl_u2_to_bfrag(a_w3.x, a_w3.y, lane, src_lane), acc0);
+        acc1 = mma(v3, shfl_u2_to_bfrag(b_w3.x, b_w3.y, lane, src_lane), acc1);
+    }
+    for (; s < k_slabs; ++s) {
+        const uint2 a_w0 = wp0[0], b_w0 = wp1[0];
+        wp0 += w_slab_u2;
+        wp1 += w_slab_u2;
+        const int kb = s * 16;
+        const __bf16 x00 = x0[kb + col];
+        const __bf16 x10 = BatchedB2 ? x1[kb + col] : x00;
+        const B4 v0{x00, x00, x10, x10};
+        acc0 = mma(v0, shfl_u2_to_bfrag(a_w0.x, a_w0.y, lane, src_lane), acc0);
+        acc1 = mma(v0, shfl_u2_to_bfrag(b_w0.x, b_w0.y, lane, src_lane), acc1);
+    }
+
+    if (sub == 0) {
+        if constexpr (OutFp32) {
+            static_cast<float*>(outp0)[n_base + col] = acc0[0];
+            static_cast<float*>(outp0)[n_base + 16 + col] = acc1[0];
+            if constexpr (BatchedB2) {
+                static_cast<float*>(outp1)[n_base + col] = acc0[2];
+                static_cast<float*>(outp1)[n_base + 16 + col] = acc1[2];
+            }
+        } else {
+            static_cast<__bf16*>(outp0)[n_base + col] = static_cast<__bf16>(acc0[0]);
+            static_cast<__bf16*>(outp0)[n_base + 16 + col] = static_cast<__bf16>(acc1[0]);
+            if constexpr (BatchedB2) {
+                static_cast<__bf16*>(outp1)[n_base + col] = static_cast<__bf16>(acc0[2]);
+                static_cast<__bf16*>(outp1)[n_base + 16 + col] = static_cast<__bf16>(acc1[2]);
+            }
+        }
+    }
+}
+
+template <int K, int N>
+static int dispatch_shape(const void* x, const void* q, const void* sc, void* out, void* stream, int cfg) {
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const uint32_t* q4 = static_cast<const uint32_t*>(q);
+    const uint16_t* sc16 = static_cast<const uint16_t*>(sc);
+{% for c in configs %}
+    {% if loop.first %}if{% else %}else if{% endif %} (cfg == {{ c.cfg }}) {
+        compact_gemv_mma_kernel<K, N, {{ c.split_k }}, {{ c.waves }}><<<N / {{ (c.waves // c.split_k) * 16 }}, {{ c.waves * wave_size }}, 0, st>>>(x, q4, sc16, out);
+    }
+{% endfor %}
+    else {
+        return -2;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+template <int K, int N>
+static int dispatch_shape_b2(
+    const void* x0, const void* x1, const void* q, const void* sc,
+    void* out0, void* out1, void* stream, int cfg
+) {
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const uint32_t* q4 = static_cast<const uint32_t*>(q);
+    const uint16_t* sc16 = static_cast<const uint16_t*>(sc);
+{% for c in configs %}
+    {% if loop.first %}if{% else %}else if{% endif %} (cfg == {{ c.cfg }}) {
+        compact_gemv_mma_b2_kernel<K, N, {{ c.split_k }}, {{ c.waves }}><<<N / {{ (c.waves // c.split_k) * 16 }}, {{ c.waves * wave_size }}, 0, st>>>(x0, x1, q4, sc16, out0, out1);
+    }
+{% endfor %}
+    else {
+        return -2;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // namespace fm_compact_gemv_mma
+
+extern "C" {
+
+__attribute__((visibility("default"))) int q4_compact_gemv(
+    int K,
+    int N,
+    const void* x,
+    const void* q_packed,
+    const void* scales,
+    void* out,
+    void* stream,
+    int cfg
+) {
+    if (!x || !q_packed || !scales || !out) return -1;
+{% for s in shapes %}
+    if (K == {{ s.k }} && N == {{ s.n }}) return fm_compact_gemv_mma::dispatch_shape<{{ s.k }}, {{ s.n }}>(x, q_packed, scales, out, stream, cfg);
+{% endfor %}
+    return -3;
+}
+
+__attribute__((visibility("default"))) int q4_compact_gemv_b2(
+    int K,
+    int N,
+    const void* x0,
+    const void* x1,
+    const void* q_packed,
+    const void* scales,
+    void* out0,
+    void* out1,
+    void* stream,
+    int cfg
+) {
+    if (!x0 || !x1 || !q_packed || !scales || !out0 || !out1) return -1;
+{% for s in shapes %}
+    if (K == {{ s.k }} && N == {{ s.n }}) return fm_compact_gemv_mma::dispatch_shape_b2<{{ s.k }}, {{ s.n }}>(x0, x1, q_packed, scales, out0, out1, stream, cfg);
+{% endfor %}
+    return -3;
+}
+
+__attribute__((visibility("default"))) int q4_bf16_gemv_mma(
+    int K,
+    int N,
+    int out_fp32,
+    int batch_size,
+    const void* x0,
+    const void* x1,
+    const void* w_packed,
+    void* out0,
+    void* out1,
+    void* stream
+) {
+    if (!x0 || !w_packed || !out0 || K <= 0 || (K & 15) != 0 || N <= 0) return -1;
+    if (batch_size != 1 && batch_size != 2) return -2;
+    if (batch_size == 2 && (!x1 || !out1)) return -1;
+    if ((reinterpret_cast<uintptr_t>(w_packed) & 7u) != 0u) return -5;
+    const int k_slabs = K >> 4;
+    const int n_tiles = (N + 15) >> 4;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const uint2* w_u2 = static_cast<const uint2*>(w_packed);
+
+    // Choose SplitK so large-K / small-N saturates MR100 CUs while huge-N (lm_head) uses 2-tile/wave 0-LDS
+    int split_k = 1;
+    if (n_tiles <= 64 && (k_slabs % 8) == 0) {
+        split_k = 8;
+    } else if (n_tiles <= 512 && (k_slabs % 4) == 0) {
+        split_k = 4;
+    } else if (n_tiles <= 1024 && (k_slabs % 2) == 0) {
+        split_k = 2;
+    }
+
+    auto launch = [&](auto out_tag, auto b2_tag) {
+        constexpr bool kFp32 = decltype(out_tag)::value;
+        constexpr bool kB2 = decltype(b2_tag)::value;
+        if (split_k == 1 && N >= 65536 && (N & 127) == 0) {
+            fm_compact_gemv_mma::bf16_packed_gemv_mma_kernel<kFp32, kB2, 1, 8>
+                <<<N >> 7, 512, 0, st>>>(K, N, x0, x1, w_u2, out0, out1);
+        } else if (split_k == 8) {
+            fm_compact_gemv_mma::bf16_packed_gemv_mma_kernel<kFp32, kB2, 8, 8>
+                <<<n_tiles, 512, 0, st>>>(K, N, x0, x1, w_u2, out0, out1);
+        } else if (split_k == 4) {
+            const int blocks = (n_tiles + 1) >> 1;
+            fm_compact_gemv_mma::bf16_packed_gemv_mma_kernel<kFp32, kB2, 4, 8>
+                <<<blocks, 512, 0, st>>>(K, N, x0, x1, w_u2, out0, out1);
+        } else if (split_k == 2) {
+            const int blocks = (n_tiles + 1) >> 1;
+            fm_compact_gemv_mma::bf16_packed_gemv_mma_kernel<kFp32, kB2, 2, 4>
+                <<<blocks, 256, 0, st>>>(K, N, x0, x1, w_u2, out0, out1);
+        } else {
+            const int blocks = (n_tiles + 3) >> 2;
+            fm_compact_gemv_mma::bf16_packed_gemv_mma_kernel<kFp32, kB2, 1, 4>
+                <<<blocks, 256, 0, st>>>(K, N, x0, x1, w_u2, out0, out1);
+        }
+    };
+    if (out_fp32) {
+        if (batch_size == 2) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
+    } else {
+        if (batch_size == 2) launch(std::false_type{}, std::true_type{});
+        else launch(std::false_type{}, std::false_type{});
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int q4_compact_verify(
+    int K,
+    int N,
+    const void* rdata_bf16,
+    const void* q_packed,
+    const void* scales,
+    void* mismatch_u32,
+    void* stream
+) {
+    if (!rdata_bf16 || !q_packed || !scales || !mismatch_u32) return -1;
+    if (K <= 0 || N <= 0 || ((static_cast<size_t>(K) * static_cast<size_t>(N)) & 3u) != 0u) return -2;
+    if ((reinterpret_cast<uintptr_t>(rdata_bf16) & 3u) != 0u
+        || (reinterpret_cast<uintptr_t>(q_packed) & 3u) != 0u) return -5;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const size_t total_u32 = (static_cast<size_t>(K) * static_cast<size_t>(N)) >> 2;
+    const int threads = 256;
+    const int blocks = static_cast<int>((total_u32 + threads - 1) / threads);
+    fm_compact_gemv_mma::verify_compact_kernel<<<blocks, threads, 0, st>>>(
+        static_cast<const uint16_t*>(rdata_bf16),
+        static_cast<const uint32_t*>(q_packed),
+        static_cast<const uint16_t*>(scales),
+        K, N, static_cast<uint32_t*>(mismatch_u32)
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // extern "C"

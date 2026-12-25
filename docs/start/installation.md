@@ -123,6 +123,7 @@ target's codegen. The first compile is slower because FlagTree compiles kernels 
 | Ascend | `ascend-910` | Ascend 910B / 910C | CANN with torch-npu |
 | Enflame | `enflame-gcu400` | GCU400 | FlagTree `gcu` backend with TLE |
 | Hexagon | `hexagon-v73`, `hexagon-v81` | QCS9075, Snapdragon X2 Elite Extreme | llama.cpp with ggml-flagos; see [Hexagon](../guides/hexagon.md) |
+| Iluvatar | `iluvatar-mr100` | MR100 (MR-V100) | Vendor build |
 | Iluvatar | `iluvatar-bi-v150` | BI-V150 | Vendor build |
 
 The CLI defaults to `--target nvidia-sm90`. Always pass `--target` explicitly in scripts;

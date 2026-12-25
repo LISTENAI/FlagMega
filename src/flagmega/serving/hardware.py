@@ -44,6 +44,7 @@ _KNOWN_HARDWARE: Mapping[str, tuple[str, str, str, tuple[str, ...]]] = {
     "ascend-910c-24aic": ("ascend", "ascend-910", "910", ("ascend-910c", "910c")),
     "ascend-910b-24aic": ("ascend", "ascend-910", "910", ("ascend-910b", "910b", "910b-24aic")),
     "ascend-910b-20aic": ("ascend", "ascend-910", "910", ("910b-20aic",)),
+    "iluvatar-mr100": ("iluvatar", "iluvatar-mr100", "ivcore11", ("mr100", "mr-v100", "iluvatar-mr-v100")),
     "iluvatar-bi-v150": ("iluvatar", "iluvatar-bi-v150", "bi-v150", ("bi-v150", "biv150")),
     "qualcomm-x2-elite-extreme": (
         "qualcomm",
@@ -257,11 +258,15 @@ def _detect_cuda_or_hip(torch: Any, device: str) -> HardwareProfile | None:
     cc = (major, minor) if major or minor else None
 
     if getattr(torch, "corex", False):
+        card = canonicalize_hardware_id(device_name)
+        if card not in ("iluvatar-mr100", "iluvatar-bi-v150"):
+            card = "iluvatar-bi-v150"
+        vendor, target, arch, _ = _KNOWN_HARDWARE[card]
         return HardwareProfile(
-            vendor="iluvatar",
-            target="iluvatar-bi-v150",
-            hardware="iluvatar-bi-v150",
-            arch="bi-v150",
+            vendor=vendor,
+            target=target,
+            hardware=card,
+            arch=arch,
             device=selected,
             device_name=device_name or None,
             sm_count=sm_count,

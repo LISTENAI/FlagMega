@@ -1,4 +1,4 @@
-# flagmega-kernel: ple_gated_norm/prefill platform=nvidia architecture=sm120
+# flagmega-kernel: ple_gated_norm/prefill
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% from "kernels/recurrent/ple_gated_norm/_gated_norm.py.jinja" import gated_norm with context %}
 {% for call in render_calls if call.family == "ple_gated_norm" and call.variant == "prefill" %}

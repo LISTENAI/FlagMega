@@ -12,7 +12,9 @@ from flagmega.codegen.triton.layout.physical_access import (
     emit_local_scalar_offset,
     emit_logical_coordinate,
 )
+from flagmega.codegen.triton.layout.single_owner import corex_gdn_recipe
 from flagmega.codegen.triton.renderers.common import (
+    _active_prefix_size,
     _buffer,
     _buffers,
     _checked_native_views,
@@ -20,11 +22,12 @@ from flagmega.codegen.triton.renderers.common import (
     _parameter,
     _pointer,
     _static_shape,
+    _tensor_type,
     _unflattened_coordinates,
 )
 from flagmega.codegen.triton.renderers.distributed.boxing import _distributed_unique_writer_active
 from flagmega.errors import CodegenError
-from flagmega.ir import DType, type_from_data
+from flagmega.ir import DType, VectorType, type_from_data
 from flagmega.ir.formats.quantized import BLOCK_BYTES, block_elements
 from flagmega.ir.schemas.states.gdn import is_ragged_gdn_type
 
@@ -43,6 +46,31 @@ def _gdn_sm120_views(raw, specs):
     return _checked_native_views(
         raw, specs, writable={"result", "state", "normalized_qkv", "beta", "gate", "core_scratch"},
         label="SM120 GDN", alignment=16, layer_slices={"state"})
+
+
+def _has_corex_gdn_tiles(raw, family):
+    return (raw["parameters"].get("corex_gdn_tiles")
+            or raw.get("implementation") == f"tir.{family}.corex_tiles"
+            or (raw.get("platform") == "iluvatar" and raw["variant"] == "persistent"
+                and "task_mapping" in raw["parameters"]))
+
+
+def _corex_gdn_tiles(raw, family, result, operand_views, writable):
+    parameters = raw["parameters"]
+    result_type = _tensor_type(result["abi"])
+    state_type = type_from_data(_parameter(raw, "inputs", "state")["type"])
+    recipe = corex_gdn_recipe(family, result_type, state_type, raw["semantic_attrs"])
+    if (raw.get("platform") != "iluvatar" or raw["variant"] != "persistent"
+            or not parameters.get("corex_gdn_tiles") or recipe is None
+            or parameters.get("task_mapping") != recipe.to_data()
+            or raw["facts"].get("requires") or raw["facts"].get("internal_grid_barriers") != 0):
+        raise CodegenError("CoreX GDN requires its ordinary single-owner tile launch.")
+    _checked_native_views(raw, {
+        **operand_views,
+        "convolution": (_buffer(raw, "inputs", "state", 0), (VectorType(DType.BFLOAT16, (8,)), (1, 1024, 3))),
+        "recurrent": (_buffer(raw, "inputs", "state", 1), (VectorType(DType.FLOAT32, (4,)), (1, 32, 128, 32))),
+    }, writable=writable, label="CoreX GDN", alignment=1, layer_slices={"convolution", "recurrent"})
+    return {"corex_gdn_tiles": True, "task_launch_recipe": recipe.to_data(), "requires_task_launch": True}
 
 
 def _token_state_pointers(raw, field: int) -> tuple[str, ...]:
@@ -109,6 +137,16 @@ def _gdn_convolution_call(raw) -> dict[str, object]:
             "round_before_activation": bool(attrs.get("round_before_activation", True)),
             "current_first": attrs.get("accumulation_order", "current_first") == "current_first",
         }
+    corex = {}
+    if _has_corex_gdn_tiles(raw, "gdn_convolution"):
+        tokens = _tensor_type(result_abi).tensor.shape[0]
+        if int(raw["parameters"]["tile_channels"]) != 128:
+            raise CodegenError("CoreX GDN convolution requires 128 channels per CTA.")
+        corex = _corex_gdn_tiles(raw, "gdn_convolution", result, {
+            "qkv": (qkv, (DType.BFLOAT16, (tokens, 8192))),
+            "result": (result, (DType.BFLOAT16, (tokens, 8192))),
+            "weight": (weight, (DType.BFLOAT16, (8192, 1, 4))),
+        }, {"convolution", "result"})
     tiles = {}
     if raw["variant"] == "prefill_tiles":
         shape, warps = _static_shape(result_abi, "logical_shape"), int(raw["parameters"]["warps_per_cta"])
@@ -121,6 +159,7 @@ def _gdn_convolution_call(raw) -> dict[str, object]:
         tiles = {"cpp_task_mapping": "independent-cta", "tile_tokens": int(raw["parameters"]["tile_tokens"]),
                  "channel_blocks": shape[1] // tile_stride, "total_channels": shape[1]}
     return {
+        **corex,
         **tiles,
         "qkv": _pointer(qkv),
         "state": _gdn_state_pointer(raw, state),
@@ -148,7 +187,7 @@ def _gdn_convolution_call(raw) -> dict[str, object]:
         "round_products": bool(attrs.get("round_products", True)),
         "round_before_activation": bool(attrs.get("round_before_activation", True)),
         "current_first": attrs.get("accumulation_order", "current_first") == "current_first",
-        "tokens": local_shape[0],
+        "tokens": _active_prefix_size(result_abi, 1) if raw.get("corex_dynamic") else local_shape[0],
         "local_capacity": local_shape[-1],
         "active_channels": emit_active_extent(result_abi, 1),
         "global_channel": global_channel,
@@ -298,16 +337,23 @@ def _gdn_recurrent_decode_call(raw) -> dict[str, object]:
             f"TIR GDN recurrent {raw.get('variant')!r} variant requires exactly "
             f"one owner-local row; got {local_m}."
         )
-    # The Triton row bound (_MAX_OWNER_LOCAL_ROWS) is checked where the Triton
-    # source is rendered: a cpu_worker prefill chunk carries one row per token.
-    row_coordinate = "recurrent_token" if local_m != 1 else None
+    # Only the persistent single-sequence scan has dynamic token addressing
+    # and a synchronization point between consecutive scratch reuses.
+    scan = (raw.get("corex_dynamic") and raw["variant"] == "persistent"
+            and len(local_shape) == 2 and local_m > 1
+            and _static_shape(result_abi, "logical_shape")[0] == local_m
+            and local_m <= 2048)
+    # The structured CoreX launch binds decode's one row as a runtime scalar.
+    decode_scan = local_m == 1 and _has_corex_gdn_tiles(raw, "gdn_recurrent")
+    active_rows = _active_prefix_size(result_abi, 1) if scan else "dim_tokens" if decode_scan else local_m
+    row_coordinate = "recurrent_token" if local_m != 1 or decode_scan else None
     rows = (
         tuple("0" for _ in local_shape[:-1]) if row_coordinate is None
         else _unflattened_coordinates(local_shape[:-1], row_coordinate)
     )
     qkv_base = _pointer(qkv)
     projection_base = _pointer(projection_input)
-    if local_m != 1:
+    if row_coordinate is not None:
         qkv_base = f"({qkv_base} + ({emit_local_scalar_offset(qkv['abi'], (*rows, '0'))}))"
         projection_base = (
             f"({projection_base} + "
@@ -380,6 +426,7 @@ def _gdn_recurrent_decode_call(raw) -> dict[str, object]:
         "result": _pointer(result),
         "core_scratch": "None" if contiguous else _pointer(scratch),
         "local_m": local_m,
+        **({"active_rows": active_rows} if scan or decode_scan else {}),
         "z_offset": emit_local_scalar_offset(z["abi"], (*rows, local_value)),
         "result_offset": emit_local_scalar_offset(result_abi, (*rows, local_value)),
         # cpu_worker token rows: the template walks a prefill chunk token after token (gdn_token) from the
@@ -430,7 +477,8 @@ def _gdn_recurrent_decode_call(raw) -> dict[str, object]:
         "tiled_value_heads": attrs.get("value_head_order", "grouped") == "tiled",
         "tokens": local_m,
     }
-    if local_m > 1:
+    result_context.update(_corex_recurrent_tiles(raw, result, scratch, result_context))
+    if local_m > 1 and raw.get("platform") == "hexagon":
         # A prefill chunk: the recurrence runs token by token (gdn_token), each
         # token's rows located through the same local ABIs.
         token = ("gdn_token", "0")
@@ -464,6 +512,29 @@ def _gdn_recurrent_decode_call(raw) -> dict[str, object]:
             for name in ("num_stages", "producer_warps", "producer_registers", "consumer_warps")
         })
     return result_context
+
+
+def _corex_recurrent_tiles(raw, result, scratch, context):
+    if not _has_corex_gdn_tiles(raw, "gdn_recurrent"):
+        return {}
+    if (not context["uniform_projection_rows"] or (context["head_block"], context["value_tile"]) != (128, 4)
+            or context["projection_tile"] != 128 or (context["local_m"] != 1 and "active_rows" not in context)):
+        raise CodegenError("CoreX GDN recurrence requires one complete head of unchanged four-value tiles.")
+    tokens = _tensor_type(result["abi"]).tensor.shape[0]
+    inputs = {
+        "qkv": (DType.BFLOAT16, (tokens, 8192)),
+        "z": (DType.BFLOAT16, (tokens, 4096)),
+        "projection_input": (DType.BFLOAT16, (tokens, 2048)),
+        "b_weight": (DType.BFLOAT16, (32, 2048)),
+        "a_weight": (DType.BFLOAT16, (32, 2048)),
+        "a_log": (DType.FLOAT32, (32,)),
+        "dt_bias": (DType.FLOAT32, (32,)),
+        "norm_weight": (DType.FLOAT32, (128,)),
+    }
+    views = {name: (_buffer(raw, "inputs", name), spec) for name, spec in inputs.items()}
+    views.update(result=(result, (DType.BFLOAT16, (tokens, 4096))),
+                 core_scratch=(scratch, (DType.FLOAT32, (32, 128))))
+    return _corex_gdn_tiles(raw, "gdn_recurrent", result, views, {"recurrent", "result", "core_scratch"})
 
 
 def _bind_contiguous_gdn_state(raw, result_abi, local_shape, result_context, b_encoding, a_encoding, local_m):

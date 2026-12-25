@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from flagmega.abi.programs import g32_decode
 from flagmega.diagnostics import DiagnosticSession, DumpFlags, StageReport
 from flagmega.errors import IRVerificationError, ReviewRequired, StageError
 from flagmega.hosting import CompilerHost, default_compiler_host
@@ -241,9 +242,13 @@ class Compiler:
             not spec.is_static_point, sum(high for _, high in spec.ranges.values()), spec.index,
         ))
         split_fusions = (
-            len(specs) > 1 and stop_after is None and self.options.target == "nvidia-sm120"
+            len(specs) > 1 and stop_after is None
             and self.options.codegen_backend in (None, "triton")
-            and module.metadata.get("fp32_residual_fusions") is True
+            and (
+                (self.options.target == "nvidia-sm120" and module.metadata.get("fp32_residual_fusions") is True)
+                or (self.options.target in ("iluvatar-bi-v150", "iluvatar-mr100")
+                    and module.metadata.get("numerical_contract") == g32_decode.REFERENCE)
+            )
             and any(spec.id == "prefill" and not spec.is_static_point for spec in specs)
         )
         target_specializes_buckets = bool(
@@ -320,6 +325,8 @@ class Compiler:
         buckets = []
         pinned = None
         for (spec, compiler, observe, first), current in zip(stages, shared, strict=True):
+            if self.options.target in ("iluvatar-bi-v150", "iluvatar-mr100"):
+                current = replace(current, metadata={**current.metadata, "shared_bucket_readonly": True})
             result = compiler._compile(current, stop_after=None, on_boundary=observe, pinned_readonly_plan=pinned)
             if pinned is None:
                 pinned = extract_pinned_readonly_plan(result.module)

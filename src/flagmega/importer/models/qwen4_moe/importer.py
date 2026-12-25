@@ -34,6 +34,7 @@ from flagmega.importer.models.qwen4_moe.modelopt import (
     validate_quantization,
 )
 from flagmega.importer.models.qwen4_moe.ple_staging import build_ple_host_staging_metadata, packed_ple_row_bytes
+from flagmega.importer.models.qwen4_moe.w4a16 import check_banks, routed_g32
 from flagmega.ir import DimVar, DType, F, Module, TupleType, effect, tensor_type, verify_module
 from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout, nvfp4_bank
 from flagmega.ir.formats.block_scaled import Q8_0_RNE_F32, Q8_1_RNE_HP
@@ -205,7 +206,6 @@ class Qwen4MoeImporter:
                                if enable_prefill is None else enable_prefill)
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.gguf = self.checkpoint.config.get("gguf")
-        self.cuda_graph_decode = cuda_graph_decode and not self.gguf
         self.gguf_q8_0_rne_f32 = self.gguf and os.environ.get("FLAGMEGA_QWEN4_GGUF_Q8_ACTIVATIONS") == "1"
         self.gguf_routed_bank = self.enable_prefill or os.environ.get("FLAGMEGA_QWEN4_GGUF_ROUTED_BANK") == "1"
         modelopt = not self.gguf and bool(quantized_layers(self.checkpoint))
@@ -216,7 +216,6 @@ class Qwen4MoeImporter:
             buckets, num_blocks, block_size, modelopt, num_tokens=num_tokens,
         )
         self.tokens = DimVar("tokens", 1, self.prefill_max_tokens) if self.enable_prefill else num_tokens
-        self.activation_dtype = DType.FLOAT32 if self.gguf else DType.BFLOAT16
         if layer is not None and (type(layer) is not int or not 0 <= layer < c.num_hidden_layers):
             raise ImporterError("Qwen4 requested layer is out of range.")
         self.layers = tuple(range(c.num_hidden_layers)) if layer is None else (layer,)
@@ -232,6 +231,14 @@ class Qwen4MoeImporter:
         if len(prefixes) != 1:
             raise ImporterError("Qwen4 checkpoint must provide one unambiguous text prefix.")
         self.model_prefix = prefixes[0]
+        self.w4a16 = bool(
+            self.gguf and self.enable_prefill
+            and self.checkpoint.tensor_info(
+                self.model_prefix + f"layers.{self.layers[0]}.mlp.experts.gate_proj"
+            ).quant_type == "Q4_0"
+        )
+        self.cuda_graph_decode = cuda_graph_decode and (not self.gguf or self.w4a16)
+        self.activation_dtype = DType.FLOAT32 if self.gguf and not self.w4a16 else DType.BFLOAT16
         self.expert_bank = None
         self.extra_resident_experts = ()
         self.hybrid_q6k_q8 = os.environ.get("FLAGMEGA_QWEN4_HYBRID_Q6K_Q8") == "1"
@@ -248,23 +255,7 @@ class Qwen4MoeImporter:
         self.host_token_embedding = None
         if modelopt and validate_quantization(self.checkpoint, c, self.model_prefix):
             self._configure_modelopt_profile(c, layer, use_hc_pre)
-        if self.enable_prefill:
-            if (self.expert_bank is None and not self.gguf) or use_hc_pre:
-                raise ImporterError(
-                    "Qwen4 prefill requires native GGUF or ModelOpt NVFP4 experts and primitive HC import."
-                )
-            if self.host_token_embedding is None and not self.gguf:
-                self.host_token_embedding = {
-                    "key": self.model_prefix + "embed_tokens.weight", "padding_idx": c.padding_idx,
-                    "width": c.hidden_size,
-                }
-        if num_tokens > 1 and (not self.gguf or self.expert_bank is not None or use_hc_pre or self.enable_prefill):
-            raise ImporterError("Qwen4 fixed multi-token steps need a packed GGUF or ONNX checkpoint.")
-        if self.gguf and os.environ.get("FLAGMEGA_QWEN4_GGUF_HOST_TOKEN_EMBEDDING") == "1":
-            self.host_token_embedding = {
-                "key": self.model_prefix + "embed_tokens.weight", "padding_idx": c.padding_idx,
-                "width": c.hidden_size,
-            }
+        self._configure_execution_profile(c)
         self.counts = counts = Counter(c.layer_types[layer] for layer in self.layers)
         self.gdn_config = GatedDeltaNetStateConfig(max(1, counts["linear_attention"]), c.num_key_heads,
                                                   c.num_value_heads, c.key_head_dim, c.value_head_dim,
@@ -274,7 +265,7 @@ class Qwen4MoeImporter:
         self.kept_rows_type = tensor_type("int32", (PREFILL_MIN_TOKENS,))
         self.gate_padding_type = tensor_type("float32", (num_tokens, c.num_value_heads))
         kv_cache_dtype = (DType.UINT8 if self.kv_quant == "int8_g64"
-                          else (DType.FLOAT16 if self.gguf else DType.BFLOAT16))
+                          else (DType.FLOAT16 if self.gguf and not self.w4a16 else DType.BFLOAT16))
         self.paged_config = PagedAttentionStateConfig(max(1, counts["full_attention"]), c.num_key_value_heads,
                                                       c.head_dim, block_size=block_size, num_blocks=num_blocks,
                                                       cache_dtype=kv_cache_dtype, kv_quant=self.kv_quant)
@@ -283,6 +274,31 @@ class Qwen4MoeImporter:
             block_size=block_size, num_blocks=num_blocks,
             pooled_ratio=(c.indexer_compress_ratio if self.kv_quant == "int8_g64" else None),
         )
+
+    def _configure_execution_profile(self, c):
+        if self.w4a16:
+            check_banks(self.checkpoint, self.model_prefix, self.layers, self.ple_layers)
+            if self.kv_quant:
+                raise ImporterError("W4A16 requires BF16 KV.")
+        elif self.enable_prefill:
+            if (self.expert_bank is None and not self.gguf) or self.use_hc_pre:
+                raise ImporterError(
+                    "Qwen4 prefill requires native GGUF or ModelOpt NVFP4 experts and primitive HC import."
+                )
+            if self.host_token_embedding is None and not self.gguf:
+                self.host_token_embedding = {
+                    "key": self.model_prefix + "embed_tokens.weight", "padding_idx": c.padding_idx,
+                    "width": c.hidden_size,
+                }
+        if self.num_tokens > 1 and (
+            not self.gguf or self.expert_bank is not None or self.use_hc_pre or self.enable_prefill
+        ):
+            raise ImporterError("Qwen4 fixed multi-token steps need a packed GGUF or ONNX checkpoint.")
+        if self.gguf and not self.w4a16 and os.environ.get("FLAGMEGA_QWEN4_GGUF_HOST_TOKEN_EMBEDDING") == "1":
+            self.host_token_embedding = {
+                "key": self.model_prefix + "embed_tokens.weight", "padding_idx": c.padding_idx,
+                "width": c.hidden_size,
+            }
 
     def _configure_dense_packing(self, c, use_hc_pre):
         self.pack_nvfp4 = os.environ.get("FLAGMEGA_QWEN4_PACK_DENSE_NVFP4") == "1"
@@ -453,6 +469,11 @@ class Qwen4MoeImporter:
             types[shexp_gate] = tensor_type("float32", (c.hidden_size,))
         return types
 
+    def _numerical_contract(self):
+        if self.w4a16:
+            return "qwen4-gguf-w4a16-g32"
+        return "qwen4-gguf-decode" if self.gguf else "qwen4-bf16-decode"
+
     def _build_shape_bucket_metadata(self):
         short_raw = os.environ.get("FLAGMEGA_QWEN4_PREFILL_SHORT_MAX")
         mode = "cuda_graph" if self.cuda_graph_decode else "eager_static"
@@ -510,7 +531,7 @@ class Qwen4MoeImporter:
             "vocab_size": c.vocab_size,
             "num_experts": c.num_experts,
             "num_experts_per_tok": c.num_experts_per_tok,
-            "numerical_contract": "qwen4-gguf-decode" if self.gguf else "qwen4-bf16-decode",
+            "numerical_contract": self._numerical_contract(),
             **({"checkpoint_provenance": {
                 "format": "onnx-int4-gs32", "declared_revision": self.revision,
                 "genai_config_sha256": config_digest,
@@ -518,6 +539,7 @@ class Qwen4MoeImporter:
         }
         if self.enable_prefill:
             metadata["shape_bucket"] = self._build_shape_bucket_metadata()
+
         self._describe_expert_bank(metadata)
         overlap_gather = self.int8_fp32_streams and os.environ.get("FLAGMEGA_QWEN4_OVERLAP_GATHER") == "1"
         screen_head = (self.int8_fp32_streams and (c.vocab_size, c.hidden_size) == (248320, 2048)
@@ -753,7 +775,7 @@ class _Qwen4MoeGraph(Module):
                                      name=f"{name}_attn_hc", use_hc_pre=importer.use_hc_pre)
         if is_linear:
             output = linear_attention(mixed, state, layer_id, weights, c, prefix=name,
-                                      packed_projection_q8_1=bool(importer.gguf),
+                                      packed_projection_q8_1=bool(importer.gguf and not importer.w4a16),
                                       value_head_order=(importer.gguf or {}).get("value_head_order", "grouped"),
                                       token_states=slots, updates=updates, kept=kept)
             states = (state, *slots)
@@ -775,15 +797,20 @@ class _Qwen4MoeGraph(Module):
             shared = dense_shared_expert(mixed, weights, shared_gate, prefix=name)
             results = (streams, mixed, injection, shared, *states)
         else:
-            if native_types is not None:
-                mlp = packed_moe(mixed, weights, c, prefix=name, routed_bank=importer.gguf_routed_bank)
-            else:
-                mlp = build_moe(mixed, weights, c, prefix=name, build_shared_expert=dense_shared_expert,
-                                router_output_dtype="float32")
+            mlp = self._inline_experts(mixed, weights, native_types, name)
             results = (hyper_inject(streams, mlp, injection, c), *states)
         self.function(name, params, results,
                       attrs={"calling_convention": "device", "noinline": True, "reusable": True})
         return name, tuple(types), tuple(result.type for result in results)
+
+    def _inline_experts(self, mixed, weights, native_types, name):
+        c = self.config
+        if self.importer.w4a16:
+            return routed_g32(mixed, weights, c, prefix=name)
+        if native_types is not None:
+            return packed_moe(mixed, weights, c, prefix=name, routed_bank=self.importer.gguf_routed_bank)
+        return build_moe(mixed, weights, c, prefix=name, build_shared_expert=dense_shared_expert,
+                         router_output_dtype="float32")
 
     def _ple_inputs(self, prefix):
         importer, c = self.importer, self.config
@@ -792,9 +819,9 @@ class _Qwen4MoeGraph(Module):
         for layer in importer.ple_layers:
             rows_type = tensor_type("bfloat16", (importer.tokens, c.ple_embed_dim))
             encoding = None
-            if importer.gguf and importer.enable_prefill:
+            if importer.gguf and importer.enable_prefill and not importer.w4a16:
                 rows_type = tensor_type("float32", (importer.tokens, c.ple_embed_dim))
-            elif importer.gguf:
+            elif importer.gguf and not importer.w4a16:
                 key = f"{prefix}layers.{layer}.ple.ple_embedding.weight"
                 info = importer.checkpoint.tensor_info(key)
                 if info.dtype is DType.FLOAT8_E4M3FN:

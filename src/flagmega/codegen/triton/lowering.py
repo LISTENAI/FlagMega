@@ -12,11 +12,13 @@ from flagmega.abi.package.vectorization import require_vector_schedule
 from flagmega.abi.programs.kernel_dispatch import selected_kernel_nodes
 from flagmega.abi.programs.kernel_materialization import materialize_kernel_definitions
 from flagmega.codegen.triton.implementation import implementation_catalog_for
+from flagmega.codegen.triton.layout.single_owner import COREX_ELEMENTWISE_IR_OPS
 from flagmega.codegen.triton.microkernels.materialization import (
     materialize_shared_workspace_buffers,
     validate_transfer_pipeline,
 )
 from flagmega.codegen.triton.programs.q8_epilogue import fuse_q8_epilogues
+from flagmega.codegen.triton.renderers.moe.sparse_common import COREX_EXPERT_OPS, COREX_ROUTE_OPS
 from flagmega.dialects.ftt.ops.packed_projection_argmax import PackedProjectionArgmax
 from flagmega.dialects.quantized.q6_k_q8_1.ops.prepare import Q6KQ8_1Prepare
 from flagmega.errors import IRSchemaError, IRVerificationError
@@ -24,10 +26,12 @@ from flagmega.ir import IRModule, Node, Placement, TIRMicroKernelSelection, Tupl
 from flagmega.ir.ops.tensors.pack import normalize_axes
 from flagmega.ir.ops.tensors.unpack import Unpack
 from flagmega.ir.schemas.entry_abi import redirect_entry_abi
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, effective_execution_mesh, placement_for_execution_mesh
 from flagmega.ir.schemas.launch_geometry import LaunchGeometry
 from flagmega.ir.tir.kernels.kernel_definition import replace_kernel_callables, replace_kernel_dispatch
 from flagmega.ir.types import VectorType
 from flagmega.ir.types.distributed_inference import tensor_of
+from flagmega.ir.types.distributed_type import placement_from_data
 
 _VECTORIZABLE_SEMANTIC_OPS = frozenset({
     "math.add",
@@ -51,6 +55,52 @@ _VECTORIZABLE_SEMANTIC_OPS = frozenset({
     "ftt.packed_matmul",
     "ftt.vectorized_cast",
     "tensors.cast"})
+
+
+def _apply_corex_task_launch(module, node, target, placement_data, parameters, launch_metadata):
+    corex_owner = (
+        getattr(target, "single_cta_diagnostic", False)
+        and placement_data is not None
+        and placement_from_data(placement_data) == Placement((1,), "x", "b")
+    )
+    corex_ple_gate = node.op == "nn.ple_gate" and parameters.get("variant") == "prefill" and corex_owner
+    corex_expert = node.op in (COREX_EXPERT_OPS | COREX_ROUTE_OPS) and "task_mapping" in parameters
+    corex_projection = (
+        getattr(target, "single_cta_diagnostic", False)
+        and (node.op, parameters.get("variant")) in {
+            ("ftt.packed_matmul", "packed_k_major_gemv"),
+            ("math.vectorized_matmul", "gemv"),
+        }
+        and "task_mapping" in parameters
+    )
+    corex_hc = node.op == "math.reduce_sum" and parameters.get("corex_hc_tiles") is True
+    corex_gdn = (node.op in ("nn.gdn_convolution", "nn.gdn_recurrent_core")
+                 and parameters.get("corex_gdn_tiles") is True)
+    corex_dsa = node.op == "nn.dsa_paged_attention" and parameters.get("corex_decode_heads") is True
+    corex_tensor = (node.op in ("tensors.broadcast_to", "tensors.concat", "tensors.slice")
+                    and parameters.get("corex_tensor_tiles") is True)
+    corex_elementwise = (node.op in COREX_ELEMENTWISE_IR_OPS
+                         and parameters.get("corex_elementwise_tiles") is True)
+    corex_norm_stats = node.op == "nn.norm_stats" and parameters.get("corex_norm_stats_tiles") is True
+    corex_norm_apply = node.op == "nn.norm_apply" and parameters.get("corex_norm_apply_tiles") is True
+    corex_staged_routing = (
+        node.op == "nn.staged_routing" and parameters.get("corex_staged_routing_tiles") is True
+    )
+    if not (
+        corex_ple_gate or corex_expert or corex_projection or corex_hc
+        or corex_gdn or corex_dsa or corex_tensor or corex_elementwise
+        or corex_norm_stats or corex_norm_apply or corex_staged_routing
+    ):
+        return
+    mesh = effective_execution_mesh(module, node)
+    if (
+        not corex_owner or "task_mapping" not in parameters
+        or node.metadata.get("kernel_program_kind") not in (None, "ordinary")
+        or (mesh is not None and mesh not in (ExecutionMesh.fixed((1,)), ExecutionMesh.dynamic()))
+        or launch_metadata
+    ):
+        raise IRVerificationError("CoreX output tiles require an ordinary task launch.", node_id=node.id)
+    launch_metadata.update(execution_mesh=ExecutionMesh.dynamic().to_data(), kernel_program_kind="ordinary")
 
 
 class TritonTirLoweringPolicy:
@@ -113,8 +163,6 @@ class TritonTirLoweringPolicy:
             if semantic_op in _VECTORIZABLE_SEMANTIC_OPS:
                 require_vector_schedule(parameters, node.id)
             if placement_data is not None:
-                from flagmega.ir.schemas.execution_mesh import effective_execution_mesh, placement_for_execution_mesh
-                from flagmega.ir.types.distributed_type import placement_from_data
                 node_placement = placement_for_execution_mesh(
                     placement_from_data(placement_data), effective_execution_mesh(module, node))
                 parameters["distribution"] = {
@@ -146,12 +194,12 @@ class TritonTirLoweringPolicy:
                 apply_launch(semantic_attrs["logical_n"], parameters, launch_metadata)
             from flagmega.abi.formats.iq4_xs_q8_1.contract import ORDINARY_VARIANTS
             if parameters.get("variant") in ORDINARY_VARIANTS:
-                from flagmega.ir.schemas.execution_mesh import ExecutionMesh
                 launch_metadata.update(
                     execution_mesh=ExecutionMesh.dynamic().to_data(),
                     kernel_program_kind="ordinary",
                     kernel_enable_static_shared=bool(parameters.get("enable_static_shared", False)),
                 )
+            _apply_corex_task_launch(module, node, target, placement_data, parameters, launch_metadata)
             if parameters.get("prequantize_q8_1"):
                 source = module.node_map[inputs[0]]
                 value = tensor_of(source.type)

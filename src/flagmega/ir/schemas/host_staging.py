@@ -50,10 +50,13 @@ def read_ngram_table(
         gguf = storage.config["gguf"]
         multipliers, sizes, offsets = (tuple(gguf[f"ple_{name}"]) for name in ("multipliers", "sizes", "offsets"))
         info = storage.raw_tensor_meta(packed_key)
-        fp8 = info.dtype_name == "float8_e4m3fn"
-        if fp8 and info.shape[1:] != (row_width,):
-            raise ImporterError(f"Malformed FP8 n-gram table {packed_key!r}.")
-        row_bytes = row_width if fp8 else packed_ngram_row_bytes(info, row_width)
+        raw_width = {"bfloat16": 2, "float8_e4m3fn": 1}.get(info.dtype_name)
+        if info.quant_type is None and raw_width is not None:
+            if info.shape[1:] != (row_width,):
+                raise ImporterError(f"Malformed {info.dtype_name} n-gram table {packed_key!r}.")
+            row_bytes = row_width * raw_width
+        else:
+            row_bytes = packed_ngram_row_bytes(info, row_width)
         span = storage.tensor_byte_range(packed_key)
         if span is None or span.nbytes != info.shape[0] * row_bytes:
             raise ImporterError(f"Malformed n-gram byte range for {packed_key!r}.")

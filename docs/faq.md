@@ -31,7 +31,7 @@ Unsupported families fail with a named importer error rather than a best-effort 
 ## Which hardware?
 
 Targets: `nvidia-sm90`, `nvidia-sm89`, `nvidia-sm120`, `amd-gfx1100`, `amd-gfx1201`,
-`iluvatar-bi-v150`. See [Targets](design/03-targets-and-codegen.md). The CLI defaults to
+`iluvatar-bi-v150`, `iluvatar-mr100`. See [Targets](design/03-targets-and-codegen.md). The CLI defaults to
 `nvidia-sm90`; pass `--target` explicitly.
 
 ## Do I need a GPU to try it?

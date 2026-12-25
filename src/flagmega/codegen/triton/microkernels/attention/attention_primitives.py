@@ -70,8 +70,12 @@ class AttentionPrimitiveMicroKernelProvider:
             # The sharded path has a physical TIR selection and task recipe.
             implementations = tuple(impl for impl in implementations if not impl.facts.get("independent_ple_tasks"))
         if family == "dsa_paged_attention":
-            # Split-KV candidates carry a workspace ABI through physical TIR selection.
-            implementations = tuple(impl for impl in implementations if not impl.facts.get("phased_whole_head"))
+            # Phased candidates carry a workspace ABI through physical TIR selection.
+            implementations = tuple(
+                impl
+                for impl in implementations
+                if not impl.facts.get("phased_whole_head") and not impl.facts.get("phased_dsa_corex")
+            )
         if not implementations:
             raise CodegenError(
                 f"Implementation model {context.implementation_model.name!r} has no "

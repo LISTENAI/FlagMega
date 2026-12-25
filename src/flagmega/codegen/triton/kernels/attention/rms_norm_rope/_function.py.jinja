@@ -1,7 +1,7 @@
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
-{% if call.family == "rms_norm_rope" and call.variant in ("decode", "sm120_prefill") %}
-{% set prefill = call.variant == "sm120_prefill" %}
+{% if call.family == "rms_norm_rope" and call.variant in ("decode", "sm120_prefill", "bi_v150_prefill") %}
+{% set prefill = call.variant in ("sm120_prefill", "bi_v150_prefill") %}
 {% set input_round_dtype = call.input_round_dtype | default(none) %}
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):

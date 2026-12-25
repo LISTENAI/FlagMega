@@ -148,9 +148,16 @@ def _pack_gguf_host_staging(module, destination, directory, config, paths, table
     if embedding is not None:
         embedding.update(copy_spans([embedding]))
     for table in tables:
-        rows = table["shards"][-1]["row_end"]
-        span = copy_spans(table["shards"])
-        table["shards"] = [{**span, "row_end": rows}]
+        shards = table["shards"]
+        if any("weight_scale" in shard for shard in shards):
+            for shard in shards:
+                scale = shard.get("weight_scale")
+                shard.update(copy_spans([shard]))
+                if scale is not None:
+                    shard["weight_scale"] = {**scale, **copy_spans([scale])}
+        else:
+            span = copy_spans(shards)
+            table["shards"] = [{**span, "row_end": shards[-1]["row_end"]}]
     descriptor = _descriptor(config, sources, tables, embedding)
     _validate_descriptor(descriptor)
     verify_host_staging_abi(module, descriptor)
@@ -168,7 +175,10 @@ def pack_host_staging(module, checkpoint: CheckpointStorage, destination, *,
     directory.mkdir(parents=True, exist_ok=True)
     if module.metadata.get("host_table_storage") == "q8_0":
         return _pack_q8_0_host_staging(module, checkpoint, destination, directory, config, paths, tables, embedding)
-    if ((embedding is not None and (embedding.get("encoding") == "gguf" or "ggml_type" in embedding))
+    # GGUF host tables can share source files with the device weights.
+    pack_spans = all(path.suffix.lower() == ".gguf" for path in paths)
+    if (pack_spans
+            or (embedding is not None and (embedding.get("encoding") == "gguf" or "ggml_type" in embedding))
             or any(table.get("encoding") == "gguf" or "ggml_type" in table for table in tables)):
         return _pack_gguf_host_staging(module, destination, directory, config, paths, tables, embedding)
 

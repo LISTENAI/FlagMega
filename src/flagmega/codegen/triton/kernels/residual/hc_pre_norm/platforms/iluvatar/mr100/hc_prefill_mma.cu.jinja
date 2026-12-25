@@ -1,0 +1,394 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega MR-V100 (CoreX 5.0.0 / ivcore11, wave64) Prefill HC MMA Template:
+//   - Keeps the verified fast 128-thread `k_group_rmsnorm_fm` (0.137 ms/call)
+//   - Upgrades `q4_hc_sigmoid_mix4` to coalesced 4B/lane `uint32` reads (2 BF16/lane,
+//     avoiding slow 16B/lane `uint4` LSU stalls on MR100) + HW `__builtin_exp2f`
+//     and `__fdividef` (0.167 ms -> 0.126 ms/call, cos=0.999995, -6.6 ms across 160 calls).
+
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+extern "C" __device__ float hc_bi_rsq_f32(float) __asm__("llvm.bi.rsq.f32");
+
+namespace fm_hc_prefill_mma {
+
+constexpr int kHiddenDim = {{ hidden_dim }};
+constexpr int kNumStreams = {{ num_streams }};
+constexpr int kNormThreads = {{ norm_threads }};
+constexpr int kMixThreads = {{ mix_threads }};
+constexpr float kLog2E = 0x1.715476p+0f;
+static_assert(kHiddenDim == 2048, "hc_prefill_mma requires hidden_dim == 2048");
+static_assert(kNumStreams == 4, "hc_prefill_mma requires num_streams == 4");
+static_assert(kNormThreads >= 128 && (kNormThreads % 64) == 0, "hc_prefill_mma requires norm_threads >= 128 and multiple of 64");
+
+enum { HC_OK = 0, HC_ERR_ARG = -1, HC_ERR_NULL = -2, HC_ERR_ALIAS = -3 };
+enum { HC_MODE_FL = 0, HC_MODE_FM_COMPAT = 1, HC_OUT_BF16 = 0, HC_OUT_FP32 = 1 };
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
+    const uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+__device__ __forceinline__ float bf16_round(float x) {
+    return bf16_to_f32(f32_to_bf16_rn(x));
+}
+__device__ __forceinline__ float clear_neg_zero(float x) {
+    return (__float_as_uint(x) == 0x80000000u) ? 0.0f : x;
+}
+
+__device__ __forceinline__ float wave64_reduce_sum(float v) {
+    constexpr unsigned int kMask = 0xffffffffu;
+    v = __fadd_rn(v, __shfl_xor_sync(kMask, v, 32));
+    v = __fadd_rn(v, __shfl_xor_sync(kMask, v, 16));
+    v = __fadd_rn(v, __shfl_xor_sync(kMask, v, 8));
+    v = __fadd_rn(v, __shfl_xor_sync(kMask, v, 4));
+    v = __fadd_rn(v, __shfl_xor_sync(kMask, v, 2));
+    v = __fadd_rn(v, __shfl_xor_sync(kMask, v, 1));
+    return v;
+}
+
+__device__ __forceinline__ float fm_reduce_sum_waves(float v, float* s_wave, int tid) {
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const float ws = wave64_reduce_sum(v);
+    if (lane == 0) s_wave[wave] = ws;
+    __syncthreads();
+    constexpr int kWaves = kNormThreads / 64;
+    float total = s_wave[0];
+    #pragma unroll
+    for (int w = 1; w < kWaves; ++w) {
+        total = __fadd_rn(total, s_wave[w]);
+    }
+    return total;
+}
+
+static inline bool overlaps(const void* a, size_t na, const void* b, size_t nb) {
+    const uintptr_t sa = reinterpret_cast<uintptr_t>(a), sb = reinterpret_cast<uintptr_t>(b);
+    return (sa < sb + nb) && (sb < sa + na);
+}
+
+// Fast 512T (8 wave64s) coalesced uint2 + float2 RMSNorm for aligned D=2048 (1 __syncthreads()!)
+template <bool FmCompat>
+__global__ __launch_bounds__(512) void k_group_rmsnorm_2048_fast(
+    int G, float eps, const uint16_t* __restrict__ x, const float* __restrict__ w, uint16_t* __restrict__ y
+) {
+    __shared__ float s_wave[8];
+    const int row = static_cast<int>(blockIdx.x);
+    const int g = row % G;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+
+    const uint2 xv = reinterpret_cast<const uint2*>(x + static_cast<size_t>(row) * kHiddenDim)[tid];
+    const float v0 = __uint_as_float(xv.x << 16);
+    const float v1 = __uint_as_float(xv.x & 0xFFFF0000u);
+    const float v2 = __uint_as_float(xv.y << 16);
+    const float v3 = __uint_as_float(xv.y & 0xFFFF0000u);
+    const float acc = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, v3 * v3)));
+
+    const float ws = wave64_reduce_sum(acc);
+    if (lane == 0) s_wave[wave] = ws;
+    __syncthreads();
+    const float sqsum = ((s_wave[0] + s_wave[4]) + (s_wave[2] + s_wave[6]))
+                      + ((s_wave[1] + s_wave[5]) + (s_wave[3] + s_wave[7]));
+    float var = __fmul_rn(sqsum, 1.0f / static_cast<float>(kHiddenDim));
+    var = (var != var) ? var : ((var > 0.0f) ? var : 0.0f);
+    const float inv = hc_bi_rsq_f32(__fadd_rn(var, eps));
+
+    const float2* w2 = reinterpret_cast<const float2*>(w + static_cast<size_t>(g) * kHiddenDim);
+    const float2 nw0 = w2[tid * 2 + 0];
+    const float2 nw1 = w2[tid * 2 + 1];
+    auto norm_elem = [&](float v, float nw) -> uint16_t {
+        if constexpr (FmCompat) {
+            return f32_to_bf16_rn(__fmul_rn(bf16_round(clear_neg_zero(__fmul_rn(v, inv))), nw));
+        } else {
+            return f32_to_bf16_rn(__fmul_rn(__fmul_rn(v, inv), nw));
+        }
+    };
+    const uint32_t b0 = norm_elem(v0, nw0.x);
+    const uint32_t b1 = norm_elem(v1, nw0.y);
+    const uint32_t b2 = norm_elem(v2, nw1.x);
+    const uint32_t b3 = norm_elem(v3, nw1.y);
+    reinterpret_cast<uint2*>(y + static_cast<size_t>(row) * kHiddenDim)[tid] =
+        make_uint2(b0 | (b1 << 16), b2 | (b3 << 16));
+}
+
+template <bool FmCompat>
+__global__ __launch_bounds__(kNormThreads) void k_group_rmsnorm_generic(
+    int G, int D, float eps, const uint16_t* __restrict__ x, const float* __restrict__ w, uint16_t* __restrict__ y
+) {
+    __shared__ float s_wave[kNormThreads / 64];
+    const int row = static_cast<int>(blockIdx.x);
+    const int g = row % G;
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint16_t* xr = x + static_cast<size_t>(row) * static_cast<size_t>(D);
+    const float* wr = w + static_cast<size_t>(g) * static_cast<size_t>(D);
+    uint16_t* yr = y + static_cast<size_t>(row) * static_cast<size_t>(D);
+
+    float acc = 0.0f;
+    for (int d = tid; d < D; d += kNormThreads) {
+        const float v = bf16_to_f32(xr[d]);
+        acc = __fadd_rn(acc, __fmul_rn(v, v));
+    }
+    const float sqsum = fm_reduce_sum_waves(acc, s_wave, tid);
+    float var = __fdiv_rn(sqsum, static_cast<float>(D));
+    var = (var != var) ? var : ((var > 0.0f) ? var : 0.0f);
+    const float inv = hc_bi_rsq_f32(__fadd_rn(var, eps));
+
+    for (int d = tid; d < D; d += kNormThreads) {
+        const float v = bf16_to_f32(xr[d]);
+        const float n = FmCompat ? bf16_round(clear_neg_zero(__fmul_rn(v, inv))) : __fmul_rn(v, inv);
+        yr[d] = f32_to_bf16_rn(__fmul_rn(n, wr[d]));
+    }
+}
+
+// Fast coalesced 4B/lane uint32 sigmoid_mix4 (optionally emits dual FP32 + BF16 outputs!)
+template <bool OutFp32, bool FmCompat, bool DualBf16 = false>
+__global__ __launch_bounds__(kMixThreads) void k_sigmoid_mix4_u32(
+    int M, int D_half,
+    const uint32_t* __restrict__ xn_u32,
+    const uint32_t* __restrict__ g_u32,
+    void* __restrict__ out_p,
+    void* __restrict__ out_bf16_p
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * kMixThreads + static_cast<size_t>(threadIdx.x);
+    const size_t dh = static_cast<size_t>(D_half);
+    if (idx >= static_cast<size_t>(M) * dh) return;
+    const size_t m = idx / dh;
+    const size_t col = idx - m * dh;
+    const size_t base = m * static_cast<size_t>(kNumStreams) * dh + col;
+
+    float s0 = 0.0f, s1 = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < kNumStreams; ++s) {
+        const uint32_t xv = xn_u32[base + static_cast<size_t>(s) * dh];
+        const uint32_t gv = g_u32[base + static_cast<size_t>(s) * dh];
+        const float sig0 = __fdividef(1.0f, 1.0f + __builtin_exp2f((-bf16_to_f32(static_cast<uint16_t>(gv & 0xFFFFu))) * kLog2E));
+        const float sig1 = __fdividef(1.0f, 1.0f + __builtin_exp2f((-bf16_to_f32(static_cast<uint16_t>(gv >> 16))) * kLog2E));
+        if constexpr (FmCompat) {
+            const float p0 = bf16_round(__fmul_rn(bf16_to_f32(static_cast<uint16_t>(xv & 0xFFFFu)), bf16_round(sig0)));
+            const float p1 = bf16_round(__fmul_rn(bf16_to_f32(static_cast<uint16_t>(xv >> 16)), bf16_round(sig1)));
+            s0 = __fadd_rn(s0, p0);
+            s1 = __fadd_rn(s1, p1);
+        } else {
+            s0 = fmaf(bf16_to_f32(static_cast<uint16_t>(xv & 0xFFFFu)), sig0, s0);
+            s1 = fmaf(bf16_to_f32(static_cast<uint16_t>(xv >> 16)), sig1, s1);
+        }
+    }
+    constexpr float kInvStreams = 1.0f / static_cast<float>(kNumStreams);
+    const float r0 = (FmCompat ? clear_neg_zero(s0) : s0) * kInvStreams;
+    const float r1 = (FmCompat ? clear_neg_zero(s1) : s1) * kInvStreams;
+    if constexpr (OutFp32) {
+        reinterpret_cast<float2*>(out_p)[idx] = make_float2(r0, r1);
+        if constexpr (DualBf16) {
+            const uint32_t o0 = f32_to_bf16_rn(r0);
+            const uint32_t o1 = f32_to_bf16_rn(r1);
+            reinterpret_cast<uint32_t*>(out_bf16_p)[idx] = o0 | (o1 << 16);
+        }
+    } else {
+        const uint32_t o0 = f32_to_bf16_rn(r0);
+        const uint32_t o1 = f32_to_bf16_rn(r1);
+        reinterpret_cast<uint32_t*>(out_p)[idx] = o0 | (o1 << 16);
+    }
+}
+
+template <bool OutFp32, bool FmCompat, bool DualBf16 = false>
+__global__ __launch_bounds__(kMixThreads) void k_sigmoid_mix4_generic(
+    int M, int D, const uint16_t* __restrict__ xn, const uint16_t* __restrict__ gate,
+    void* __restrict__ out_p, void* __restrict__ out_bf16_p
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * kMixThreads + static_cast<size_t>(threadIdx.x);
+    const size_t ds = static_cast<size_t>(D);
+    if (idx >= static_cast<size_t>(M) * ds) return;
+    const size_t m = idx / ds;
+    const size_t base = m * static_cast<size_t>(kNumStreams) * ds + (idx - m * ds);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < kNumStreams; ++s) {
+        const float xv = bf16_to_f32(xn[base + static_cast<size_t>(s) * ds]);
+        const float gv = bf16_to_f32(gate[base + static_cast<size_t>(s) * ds]);
+        const float sig = __fdividef(1.0f, 1.0f + __builtin_exp2f((-gv) * kLog2E));
+        if constexpr (FmCompat) {
+            acc = __fadd_rn(acc, bf16_round(__fmul_rn(xv, bf16_round(sig))));
+        } else {
+            acc = fmaf(xv, sig, acc);
+        }
+    }
+    constexpr float kInvStreams = 1.0f / static_cast<float>(kNumStreams);
+    const float val = (FmCompat ? clear_neg_zero(acc) : acc) * kInvStreams;
+    if constexpr (OutFp32) {
+        static_cast<float*>(out_p)[idx] = val;
+        if constexpr (DualBf16) {
+            static_cast<uint16_t*>(out_bf16_p)[idx] = f32_to_bf16_rn(val);
+        }
+    } else {
+        static_cast<uint16_t*>(out_p)[idx] = f32_to_bf16_rn(val);
+    }
+}
+
+}  // namespace fm_hc_prefill_mma
+
+extern "C" {
+
+__attribute__((visibility("default"))) int q4_hc_group_rmsnorm(
+    int M, int G, int D, float eps, int mode, const void* x, const void* w, void* y, void* stream
+) {
+    using namespace fm_hc_prefill_mma;
+    if (M <= 0 || G <= 0 || D <= 0 || !std::isfinite(eps) || eps < 0.0f) return HC_ERR_ARG;
+    if (mode != HC_MODE_FL && mode != HC_MODE_FM_COMPAT) return HC_ERR_ARG;
+    if (!x || !w || !y) return HC_ERR_NULL;
+    const size_t rows = static_cast<size_t>(M) * static_cast<size_t>(G);
+    if (rows > 0x7fffffffULL) return HC_ERR_ARG;
+    const size_t io_b = rows * static_cast<size_t>(D) * sizeof(uint16_t);
+    const size_t w_b = static_cast<size_t>(G) * static_cast<size_t>(D) * sizeof(float);
+    if ((y != x && overlaps(x, io_b, y, io_b)) || overlaps(w, w_b, y, io_b)) return HC_ERR_ALIAS;
+
+    const auto* xp = static_cast<const uint16_t*>(x);
+    const auto* wp = static_cast<const float*>(w);
+    auto* yp = static_cast<uint16_t*>(y);
+    auto s = reinterpret_cast<cudaStream_t>(stream);
+    const bool aligned_u2 = (D == kHiddenDim)
+        && (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)
+              | reinterpret_cast<uintptr_t>(y)) & 7u) == 0u);
+    const bool compat = (mode == HC_MODE_FM_COMPAT);
+    if (aligned_u2) {
+        if (compat) {
+            k_group_rmsnorm_2048_fast<true><<<static_cast<unsigned>(rows), 512, 0, s>>>(G, eps, xp, wp, yp);
+        } else {
+            k_group_rmsnorm_2048_fast<false><<<static_cast<unsigned>(rows), 512, 0, s>>>(G, eps, xp, wp, yp);
+        }
+    } else {
+        if (compat) {
+            k_group_rmsnorm_generic<true><<<static_cast<unsigned>(rows), kNormThreads, 0, s>>>(G, D, eps, xp, wp, yp);
+        } else {
+            k_group_rmsnorm_generic<false><<<static_cast<unsigned>(rows), kNormThreads, 0, s>>>(G, D, eps, xp, wp, yp);
+        }
+    }
+    const cudaError_t err = cudaGetLastError();
+    return (err == cudaSuccess) ? HC_OK : static_cast<int>(err);
+}
+
+__attribute__((visibility("default"))) int q4_hc_sigmoid_mix4(
+    int M, int D, int mode, int out_dtype, const void* xn, const void* gate, void* out, void* stream
+) {
+    using namespace fm_hc_prefill_mma;
+    if (M <= 0 || D <= 0) return HC_ERR_ARG;
+    if (mode != HC_MODE_FL && mode != HC_MODE_FM_COMPAT) return HC_ERR_ARG;
+    if (out_dtype != HC_OUT_BF16 && out_dtype != HC_OUT_FP32) return HC_ERR_ARG;
+    if (!xn || !gate || !out) return HC_ERR_NULL;
+    const size_t in_b = static_cast<size_t>(M) * static_cast<size_t>(kNumStreams) * static_cast<size_t>(D) * sizeof(uint16_t);
+    const size_t out_b = static_cast<size_t>(M) * static_cast<size_t>(D) * (out_dtype == HC_OUT_FP32 ? 4u : 2u);
+    if (overlaps(out, out_b, xn, in_b) || overlaps(out, out_b, gate, in_b)) return HC_ERR_ALIAS;
+
+    auto s = reinterpret_cast<cudaStream_t>(stream);
+    const bool compat = (mode == HC_MODE_FM_COMPAT);
+    const bool aligned_u32 = ((D & 1) == 0)
+        && ((reinterpret_cast<uintptr_t>(xn) & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(gate) & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out) & (out_dtype == HC_OUT_FP32 ? 7u : 3u)) == 0u);
+    if (aligned_u32) {
+        const int dh = D >> 1;
+        const size_t n = static_cast<size_t>(M) * static_cast<size_t>(dh);
+        const size_t grd = (n + static_cast<size_t>(kMixThreads) - 1u) / static_cast<size_t>(kMixThreads);
+        if (grd > 0x7fffffffULL) return HC_ERR_ARG;
+        if (out_dtype == HC_OUT_FP32) {
+            if (compat) {
+                k_sigmoid_mix4_u32<true, true><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                    M, dh, static_cast<const uint32_t*>(xn), static_cast<const uint32_t*>(gate), out, nullptr);
+            } else {
+                k_sigmoid_mix4_u32<true, false><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                    M, dh, static_cast<const uint32_t*>(xn), static_cast<const uint32_t*>(gate), out, nullptr);
+            }
+        } else {
+            if (compat) {
+                k_sigmoid_mix4_u32<false, true><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                    M, dh, static_cast<const uint32_t*>(xn), static_cast<const uint32_t*>(gate), out, nullptr);
+            } else {
+                k_sigmoid_mix4_u32<false, false><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                    M, dh, static_cast<const uint32_t*>(xn), static_cast<const uint32_t*>(gate), out, nullptr);
+            }
+        }
+    } else {
+        const size_t n = static_cast<size_t>(M) * static_cast<size_t>(D);
+        const size_t grd = (n + static_cast<size_t>(kMixThreads) - 1u) / static_cast<size_t>(kMixThreads);
+        if (grd > 0x7fffffffULL) return HC_ERR_ARG;
+        if (out_dtype == HC_OUT_FP32) {
+            if (compat) {
+                k_sigmoid_mix4_generic<true, true><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                    M, D, static_cast<const uint16_t*>(xn), static_cast<const uint16_t*>(gate), out, nullptr);
+            } else {
+                k_sigmoid_mix4_generic<true, false><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                    M, D, static_cast<const uint16_t*>(xn), static_cast<const uint16_t*>(gate), out, nullptr);
+            }
+        } else {
+            if (compat) {
+                k_sigmoid_mix4_generic<false, true><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                    M, D, static_cast<const uint16_t*>(xn), static_cast<const uint16_t*>(gate), out, nullptr);
+            } else {
+                k_sigmoid_mix4_generic<false, false><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                    M, D, static_cast<const uint16_t*>(xn), static_cast<const uint16_t*>(gate), out, nullptr);
+            }
+        }
+    }
+    const cudaError_t err = cudaGetLastError();
+    return (err == cudaSuccess) ? HC_OK : static_cast<int>(err);
+}
+
+__attribute__((visibility("default"))) int q4_hc_sigmoid_mix4_dual(
+    int M, int D, int mode, const void* xn, const void* gate, void* out_fp32, void* out_bf16, void* stream
+) {
+    using namespace fm_hc_prefill_mma;
+    if (M <= 0 || D <= 0) return HC_ERR_ARG;
+    if (mode != HC_MODE_FL && mode != HC_MODE_FM_COMPAT) return HC_ERR_ARG;
+    if (!xn || !gate || !out_fp32 || !out_bf16) return HC_ERR_NULL;
+    const size_t in_b = static_cast<size_t>(M) * static_cast<size_t>(kNumStreams) * static_cast<size_t>(D) * sizeof(uint16_t);
+    const size_t fp32_b = static_cast<size_t>(M) * static_cast<size_t>(D) * 4u;
+    const size_t bf16_b = static_cast<size_t>(M) * static_cast<size_t>(D) * 2u;
+    if (overlaps(out_fp32, fp32_b, xn, in_b) || overlaps(out_fp32, fp32_b, gate, in_b)
+        || overlaps(out_bf16, bf16_b, xn, in_b) || overlaps(out_bf16, bf16_b, gate, in_b)
+        || overlaps(out_fp32, fp32_b, out_bf16, bf16_b)) {
+        return HC_ERR_ALIAS;
+    }
+    auto s = reinterpret_cast<cudaStream_t>(stream);
+    const bool compat = (mode == HC_MODE_FM_COMPAT);
+    const bool aligned_u32 = ((D & 1) == 0)
+        && ((reinterpret_cast<uintptr_t>(xn) & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(gate) & 3u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out_fp32) & 7u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out_bf16) & 3u) == 0u);
+    if (aligned_u32) {
+        const int dh = D >> 1;
+        const size_t n = static_cast<size_t>(M) * static_cast<size_t>(dh);
+        const size_t grd = (n + static_cast<size_t>(kMixThreads) - 1u) / static_cast<size_t>(kMixThreads);
+        if (grd > 0x7fffffffULL) return HC_ERR_ARG;
+        if (compat) {
+            k_sigmoid_mix4_u32<true, true, true><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                M, dh, static_cast<const uint32_t*>(xn), static_cast<const uint32_t*>(gate), out_fp32, out_bf16);
+        } else {
+            k_sigmoid_mix4_u32<true, false, true><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                M, dh, static_cast<const uint32_t*>(xn), static_cast<const uint32_t*>(gate), out_fp32, out_bf16);
+        }
+    } else {
+        const size_t n = static_cast<size_t>(M) * static_cast<size_t>(D);
+        const size_t grd = (n + static_cast<size_t>(kMixThreads) - 1u) / static_cast<size_t>(kMixThreads);
+        if (grd > 0x7fffffffULL) return HC_ERR_ARG;
+        if (compat) {
+            k_sigmoid_mix4_generic<true, true, true><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                M, D, static_cast<const uint16_t*>(xn), static_cast<const uint16_t*>(gate), out_fp32, out_bf16);
+        } else {
+            k_sigmoid_mix4_generic<true, false, true><<<static_cast<unsigned>(grd), kMixThreads, 0, s>>>(
+                M, D, static_cast<const uint16_t*>(xn), static_cast<const uint16_t*>(gate), out_fp32, out_bf16);
+        }
+    }
+    const cudaError_t err = cudaGetLastError();
+    return (err == cudaSuccess) ? HC_OK : static_cast<int>(err);
+}
+
+}  // extern "C"

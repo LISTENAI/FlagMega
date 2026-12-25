@@ -7,6 +7,7 @@ from math import prod
 
 from flagmega.codegen.triton.renderers.common import (
     _buffer,
+    _logical_dimensions,
     _next_power_of_two,
     _pointer,
     _static_shape,
@@ -15,6 +16,7 @@ from flagmega.codegen.triton.renderers.common import (
 )
 from flagmega.codegen.triton.renderers.distributed.boxing import _tensor_output_writer_active
 from flagmega.errors import CodegenError
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 
 
 def _ple_short_conv_call(raw) -> dict[str, object]:
@@ -151,8 +153,14 @@ def _ple_gate_call(raw) -> dict[str, object]:
         tokens, width = dense_token_abi(value["abi"], dtype)
         if dense_token_abi(result["abi"], dtype) != (tokens, width):
             raise CodegenError("PLE gate requires matching input and output rows.")
+        shape = _logical_dimensions(value["abi"])
+        if _logical_dimensions(result["abi"]) != shape or raw["parameters"].get("elements_per_program") != 128:
+            raise CodegenError("PLE prefill gate requires matching dimensions and 128 elements per program.")
+        recipe = TaskLaunchRecipe(shape[0] * width, 128, "ordinary").to_data()
+        if "task_mapping" not in raw["parameters"]:
+            raise CodegenError("PLE prefill gate requires an explicit task mapping.")
         return {"value": _pointer(value), "result": _pointer(result), "count": f"({tokens}) * {width}",
-                "tile": raw["parameters"]["elements_per_program"]}
+                "tile": 128, "task_launch_recipe": recipe, "requires_task_launch": True}
     shape = _static_shape(value["abi"], "logical_shape")
     for binding in (value, result):
         if shape != _static_shape(binding["abi"], "local_capacity_shape"):

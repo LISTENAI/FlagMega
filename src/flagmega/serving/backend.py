@@ -507,9 +507,10 @@ class ArtifactBackend:
             self._token_value_on_device = None
             if use_ping_pong:
                 input_buf, output_buf = self.token, self._alt_token
+                # Non-bank multi-bucket submission must see the original caller
+                # so it can join its work back to the stream that samples the token.
                 model_stream = (
-                    (getattr(self._host_decode, "_bank_stream", None)
-                     or getattr(self.model, "_cuda_stream", None))
+                    getattr(self._host_decode, "_bank_stream", None)
                     if self.sampling.temperature == 0 and self._use_cuda_graph else None
                 )
                 with (torch.cuda.stream(model_stream) if model_stream is not None else nullcontext()):

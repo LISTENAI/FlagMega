@@ -1,7 +1,7 @@
 # flagmega-kernel: qsa_indexer/decode
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls %}
-{% if call.family == "qsa_indexer" and call.variant in ("decode", "decode_phased", "sm120_prefill") %}
+{% if call.family == "qsa_indexer" and call.variant in ("decode", "decode_phased", "sm120_prefill", "bi_v150_prefill") %}
 {% set ascend = platform | default("") == "ascend" %}
 {% if call.can_rank and not call.pooled_index %}
 {% set bind_layout = platform == "nvidia" and use_tle %}
@@ -56,7 +56,11 @@ def {{ call.symbol }}__score(query_ptr, cache, table, layer, norm, rank_keys, n_
     partner = tl.where(roped, (d + {{ call.rotary_half }}) % {{ call.rotary_half * 2 }}, d)
     scale = 1.0 + tl.load(norm + d, mask=d < {{ call.dim }}, other=0.).to(tl.float32)
     partner_scale = 1.0 + tl.load(norm + partner, mask=d < {{ call.dim }}, other=0.).to(tl.float32)
-{% if call.variant in ("decode_phased", "sm120_prefill") %}
+{# Match prefill's inverse-frequency rounding for ordinary CoreX x=1/b decode. #}
+{% set corex_decode = call.variant == "decode" and platform == "iluvatar" and target_architecture == "bi_v150"
+    and program_kind | default("") == "ordinary" and not distributed_entry
+    and mesh_hierarchy | list == [1] and mesh_axis_names | list == ["block_x"] %}
+{% if call.variant in ("decode_phased", "sm120_prefill", "bi_v150_prefill") or corex_decode %}
     exponent = -(d % {{ call.rotary_half }}).to(tl.float64) / {{ call.rotary_half }}
     inv_freq = libdevice.pow(tl.full((), {{ call.theta }}, tl.float64), exponent).to(tl.float32)
 {% else %}
@@ -105,7 +109,7 @@ def {{ call.symbol }}__score(query_ptr, cache, table, layer, norm, rank_keys, n_
         key_start = (start + key_groups * block_count) * {{ call.ratio }}
         angle = key_start[:, None].to(tl.float32) * inv_freq[None, :]
         signed_pair = tl.where(d[None, :] < {{ call.rotary_half }}, -paired, paired)
-{% if call.variant in ("decode_phased", "sm120_prefill") and platform | default("") == "nvidia" %}
+{% if call.variant in ("decode_phased", "sm120_prefill", "bi_v150_prefill") and platform | default("") == "nvidia" %}
         rotated = tl.inline_asm_elementwise(
             "{ .reg .f32 c, s; mul.rn.f32 c, $1, $2; mul.rn.f32 s, $3, $4; add.rn.f32 $0, c, s; }",
             constraints="=f,f,f,f,f", args=[key, libdevice.cos(angle), signed_pair, libdevice.sin(angle)],
@@ -448,7 +452,7 @@ def {{ call.symbol }}({{ call.signature }}):
                  mask=token < {{ call.ratio - 1 }})
 {% endif %}
 {% endif %}
-{% elif call.variant == "sm120_prefill" %}
+{% elif call.variant in ("sm120_prefill", "bi_v150_prefill") %}
     row = tl.program_id(0)
     length = tl.load({{ call.position }}).to(tl.int32) + row + 1
     destination = {{ call.result }} + row * {{ call.output_stride }}

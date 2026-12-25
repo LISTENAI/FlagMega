@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from flagmega._version import __version__
+from flagmega.abi.programs import g32_decode
 from flagmega.artifacts.reader import read_artifact_manifest
 from flagmega.artifacts.serve_package import SERVE_ARTIFACT_SCHEMA, ServeExportResult, verify_serve_artifact
 from flagmega.errors import ArtifactError
@@ -225,18 +226,18 @@ def precompile_artifact_cubins(
         return recorder.finalize()
 
 
-def _verify_hexagon_publish_options(manifest, quantization, quant_norm, prefill_artifacts):
-    if prefill_artifacts:
-        raise ArtifactError("--prefill-artifact requires a compiled C++ artifact or C++ serve bundle.")
-    metadata = manifest.get("metadata")
-    declared_quantization = metadata.get("quantization") if isinstance(metadata, Mapping) else None
-    if declared_quantization is not None and (
-        not isinstance(declared_quantization, str)
-        or normalize_token(declared_quantization) != quant_norm
-    ):
-        raise ArtifactError(
-            f"Artifact quantization {declared_quantization!r} does not match --quantization {quantization!r}."
-        )
+def _check_quantization(manifest: Mapping[str, Any], requested: str) -> None:
+    """Check explicit variant labels and the model's weight format before staging."""
+    for part in (manifest, *manifest.get("buckets", ())):
+        metadata = part.get("metadata") if isinstance(part, Mapping) else None
+        if not isinstance(metadata, Mapping):
+            continue
+        declared = metadata.get("quantization")
+        if declared is not None and (not isinstance(declared, str) or normalize_token(declared) != requested):
+            raise ArtifactError(f"Artifact quantization {declared!r} does not match --quantization {requested!r}.")
+        contracts = (g32_decode.REFERENCE, g32_decode.BF16_ROUTED, g32_decode.FP32_ROUTED)
+        if metadata.get("numerical_contract") in contracts and requested != "w4a16":
+            raise ArtifactError(f"G32 W4A16 weights do not match --quantization {requested!r}.")
 
 
 def publish_artifact_to_hub(
@@ -270,8 +271,9 @@ def publish_artifact_to_hub(
     src = Path(artifact_dir).expanduser().resolve()
     manifest = read_artifact_manifest(src)
     is_hexagon_src = is_hexagon_ggml_manifest(manifest)
-    if is_hexagon_src:
-        _verify_hexagon_publish_options(manifest, quantization, quant_norm, prefill_artifacts)
+    _check_quantization(manifest, quant_norm)
+    if is_hexagon_src and prefill_artifacts:
+        raise ArtifactError("--prefill-artifact requires a compiled C++ artifact or C++ serve bundle.")
     artifact_target = str(manifest.get("target") or "")
     if artifact_target and normalize_token(artifact_target) != normalize_token(profile.target):
         raise ArtifactError(

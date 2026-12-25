@@ -74,8 +74,15 @@ def _elementwise_call(raw) -> dict[str, object]:
 
         recipe = task_recipe(raw["parameters"], _tensor_type(result_abi), node_id=raw["call"])
     fixed_tile = raw["parameters"].get("fixed_tensor_tile")
+    tile = int(physical["elements_per_program"])
+    corex_tiles = raw["parameters"].get("corex_elementwise_tiles") is True
+    if corex_tiles:
+        _validate_corex_elementwise_tiles(
+            raw, variant, lhs, rhs, result_abi, schedule, tile, fixed_tile, recipe
+        )
     return {
         **({"task_partition": fixed_tensor_partition(domain["capacity"], fixed_tile)} if fixed_tile else {}),
+        **({"corex_elementwise_tiles": True, "requires_task_launch": True} if corex_tiles else {}),
         "fusion_lines":
         fusion_lines,
         "fusion_value":
@@ -128,10 +135,37 @@ def _elementwise_call(raw) -> dict[str, object]:
             lane_coordinate=domain.get("lane_coordinate"),
             bounded_vars=domain["bounded_vars"],
         ),
-        "tile": fixed_tile or int(physical["elements_per_program"]),
+        "tile": fixed_tile or tile,
         **({'task_launch_recipe': recipe.to_data()} if recipe is not None else {}),
         "output_type": _triton_dtype(str(result_abi["scalar_dtype"])),
     }
+
+
+def _validate_corex_elementwise_tiles(raw, variant, lhs, rhs, result_abi, schedule, tile, fixed_tile, recipe):
+    from flagmega.codegen.triton.layout.single_owner import corex_elementwise_recipe
+
+    semantic_op = "tensors.cast" if variant == "cast" else f"math.{variant}"
+    input_types = (
+        (_tensor_type(lhs["abi"]),)
+        if rhs is None
+        else (_tensor_type(lhs["abi"]), _tensor_type(rhs["abi"]))
+    )
+    contract = schedule.get("contract") if isinstance(schedule, Mapping) else None
+    task_mapping = raw["parameters"].get("task_mapping")
+    expected = corex_elementwise_recipe(semantic_op, _tensor_type(result_abi), input_types, contract, tile)
+    if (
+        raw.get("platform") != "iluvatar"
+        or fixed_tile is not None
+        or variant not in {"add", "mul", "sigmoid", "cast"}
+        or not isinstance(task_mapping, Mapping)
+        or "work_size" not in task_mapping
+        or recipe is None
+        or recipe.program_kind.value != "ordinary"
+        or recipe.tile_size != tile
+        or expected is None
+        or expected != recipe
+    ):
+        raise CodegenError("CoreX elementwise tiles require a complete ordinary task mapping.")
 
 
 def _elementwise_domain(

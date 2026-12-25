@@ -41,11 +41,36 @@ def project_arguments(bindings, roots):
 class BoundProgram:
     """Own scratch per invocation while sharing the compiled specialization."""
 
+    sequence_kind = None
+
     def __init__(self, prepared, bindings, dynamic_indices, root_dynamic_indices, *, static_roots=None):
         self.prepared = prepared
-        self._bindings = tuple(bindings[i] for i in dynamic_indices)
+        self._all_bindings = tuple(bindings)
+        self._dynamic_indices = tuple(dynamic_indices)
+        self._bindings = tuple(bindings[i] for i in self._dynamic_indices)
         self._root_dynamic = tuple(root_dynamic_indices)
         self._static_roots = {} if static_roots is None else dict(static_roots)
+
+    def for_sequence(self, entry, pools):
+        """Reproject only the mutable roots selected by the compiler for this entry."""
+        replacements = {}
+        for view in entry.views:
+            if view.argument in self._dynamic_indices:
+                continue
+            value = pools[view.root]
+            if view.dtype is not None:
+                binding = {"kind": "pointer", "source": view.root,
+                           "byte_offset": view.byte_offset, "dtype": view.dtype}
+                value, = project_arguments((binding,), pools)
+            replacements[view.argument] = value
+        roots = {i: pools.get(i, value) for i, value in self._static_roots.items()}
+        return BoundProgram(
+            self.prepared.with_static_arguments(replacements), self._all_bindings,
+            self._dynamic_indices, self._root_dynamic, static_roots=roots,
+        )
+
+    def launch_sequence(self, *args, stream):
+        self.launch(*args, stream=stream)
 
     def __getattr__(self, name):
         return getattr(self.prepared, name)

@@ -1,0 +1,286 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega MR-V100 (CoreX 5.0.0 / ivcore11, wave64) FL-Packed Shared Expert
+// Prefill cuBLAS-Accelerated MMA (M=2048, E=1):
+// Dequantizes the tiny E=1 FL-packed W4A16 G32 weights (~589 KB each) on the
+// fly into a cached 12 MiB BF16 scratch buffer (~6 us) and executes Gate+Up
+// (fused [2048, 2048] x [1024, 2048]^T) and Down ([2048, 512] x [2048, 512]^T)
+// via 90-TFLOPS cublasGemmEx (FP32 accumulation).
+//
+// Preserves the exact C ABI of `q4_shared.cu` (`shared56.py`) with zero rdata
+// layout changes and zero extra Python wiring.
+//
+// Build:
+//   clang++ -x ivcore --cuda-path=/usr/local/corex --cuda-gpu-arch=ivcore11 \
+//     -O3 -std=c++17 -shared -fPIC -L/usr/local/corex/lib64 -lcudart -lcublas \
+//     q4_shared_mma.cu -o shared_mma.so
+
+#include <atomic>
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <mutex>
+#include <stddef.h>
+#include <stdint.h>
+
+namespace fm_shared_mma {
+
+using B2 = __bf16 __attribute__((ext_vector_type(2)));
+
+constexpr int kM = {{ m_prefill }};
+constexpr int kGroupSize = {{ group_size }};
+constexpr int kGateK = {{ gate_k }};
+constexpr int kGateN = {{ gate_n }};
+constexpr int kGateG = kGateK / kGroupSize;
+constexpr int kDownK = {{ down_k }};
+constexpr int kDownN = {{ down_n }};
+constexpr int kDownG = kDownK / kGroupSize;
+constexpr size_t kGateWpBytes = static_cast<size_t>(kGateN) * static_cast<size_t>(kGateG) * 16u;
+constexpr size_t kDownWpBytes = static_cast<size_t>(kDownN) * static_cast<size_t>(kDownG) * 16u;
+
+__device__ __forceinline__ unsigned unpack(unsigned b, B2 scale) {
+    B2 pos = __builtin_bit_cast(B2, 0x43004300u | (b & 15u) | ((b & 240u) << 12));
+    B2 off = __builtin_bit_cast(B2, 0x43084308u);
+#if defined(__IX_ARCH__)
+    return __builtin_bit_cast(unsigned, __ivcorex_hmul2_bf16(__ivcorex_hsub2_bf16(pos, off), scale));
+#else
+    return __builtin_bit_cast(unsigned, (pos - off) * scale);
+#endif
+}
+
+// Coalesced FL-packed W4A16 G32 -> row-major [N, K] BF16 dequant (1 wave64 per (col_tile, g))
+template <int N, int K>
+__global__ __launch_bounds__(256) void dequant_fl_to_rowmajor_kernel(
+    const unsigned* __restrict__ wp,
+    const unsigned short* __restrict__ sc,
+    uint32_t* __restrict__ dst_u32
+) {
+    constexpr int G = K / 32;
+    constexpr int kNumCT = N / 16;
+    constexpr int kTotalTiles = kNumCT * G;
+
+    const int tile_idx = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 6);
+    if (tile_idx >= kTotalTiles) return;
+
+    const int lane = static_cast<int>(threadIdx.x) & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int col_tile = tile_idx / G;
+    const int g = tile_idx - col_tile * G;
+    const int n = col_tile * 16 + col;
+
+    const unsigned packed = wp[static_cast<size_t>(tile_idx) * 64u + lane];
+    const unsigned s16 = sc[static_cast<size_t>(tile_idx) * 16u + col];
+    const B2 scale = __builtin_bit_cast(B2, s16 | (s16 << 16));
+
+    uint32_t* out = dst_u32 + static_cast<size_t>(n) * static_cast<size_t>(K / 2) + static_cast<size_t>(g) * 16u;
+    out[sub + 0]  = unpack(packed, scale);
+    out[sub + 4]  = unpack(packed >> 8, scale);
+    out[sub + 8]  = unpack(packed >> 16, scale);
+    out[sub + 12] = unpack(packed >> 24, scale);
+}
+
+// Fused dequant of BOTH gate [512, 2048] and up [512, 2048] into contiguous [1024, 2048] BF16!
+__global__ __launch_bounds__(256) void dequant_fl_gate_up_kernel(
+    const unsigned* __restrict__ wg_p,
+    const unsigned short* __restrict__ sg_p,
+    const unsigned* __restrict__ wu_p,
+    const unsigned short* __restrict__ su_p,
+    uint32_t* __restrict__ dst_u32  // [1024, 1024] uint32 (= [1024, 2048] bf16)
+) {
+    constexpr int G = kGateG;       // 64
+    constexpr int kHalfTiles = (kGateN / 16) * G;  // 32 * 64 = 2048
+
+    const int tile_all = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 6);
+    if (tile_all >= 2 * kHalfTiles) return;
+
+    const bool is_up = (tile_all >= kHalfTiles);
+    const int tile_idx = is_up ? (tile_all - kHalfTiles) : tile_all;
+    const unsigned* wp = is_up ? wu_p : wg_p;
+    const unsigned short* sc = is_up ? su_p : sg_p;
+
+    const int lane = static_cast<int>(threadIdx.x) & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int col_tile = tile_idx / G;
+    const int g = tile_idx - col_tile * G;
+    const int n = (is_up ? kGateN : 0) + col_tile * 16 + col;
+
+    const unsigned packed = wp[static_cast<size_t>(tile_idx) * 64u + lane];
+    const unsigned s16 = sc[static_cast<size_t>(tile_idx) * 16u + col];
+    const B2 scale = __builtin_bit_cast(B2, s16 | (s16 << 16));
+
+    uint32_t* out = dst_u32 + static_cast<size_t>(n) * static_cast<size_t>(kGateK / 2) + static_cast<size_t>(g) * 16u;
+    out[sub + 0]  = unpack(packed, scale);
+    out[sub + 4]  = unpack(packed >> 8, scale);
+    out[sub + 8]  = unpack(packed >> 16, scale);
+    out[sub + 12] = unpack(packed >> 24, scale);
+}
+
+// Coalesced SiLU(gate) * up epilogue: [2048, 1024] bf16 -> [2048, 512] bf16 (64 uint4/row!)
+__global__ __launch_bounds__(64) void silu_mul_gu_kernel(
+    const uint4* __restrict__ gu_u4,  // [2048, 128] uint4 (first 64 = gate, next 64 = up)
+    uint4* __restrict__ out_u4        // [2048, 64] uint4
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    const int c = static_cast<int>(threadIdx.x);  // 0..63
+    const uint4 gv = gu_u4[static_cast<size_t>(m) * 128u + c];
+    const uint4 uv = gu_u4[static_cast<size_t>(m) * 128u + 64u + c];
+    __bf16 gb[8], ub[8], ob[8];
+    __builtin_memcpy(gb, &gv, sizeof(gb));
+    __builtin_memcpy(ub, &uv, sizeof(ub));
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float g = static_cast<float>(gb[i]);
+        const float u = static_cast<float>(ub[i]);
+        const float sig = 1.0f / (1.0f + __builtin_exp2f(-g * 1.4426950408889634f));
+        const float s = static_cast<float>(__bf16(g * sig));
+        ob[i] = __bf16(s * u);
+    }
+    uint4 ov;
+    __builtin_memcpy(&ov, ob, sizeof(ov));
+    out_u4[static_cast<size_t>(m) * 64u + c] = ov;
+}
+
+struct SharedScratch {
+    cublasHandle_t handle = nullptr;
+    void* w_bf16 = nullptr;   // 1024 * 2048 * 2 = 4 MiB
+    void* gu_bf16 = nullptr;  // 2048 * 1024 * 2 = 4 MiB
+    std::atomic<bool> ready{false};
+};
+
+SharedScratch* get_scratch() {
+    static std::mutex mu;
+    static SharedScratch sc;
+    if (!sc.ready.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!sc.ready.load(std::memory_order_relaxed)) {
+            cublasHandle_t h = nullptr;
+            void* w_buf = nullptr;
+            void* gu_buf = nullptr;
+            if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return nullptr;
+            if (cudaMalloc(&w_buf, 1024u * 2048u * 2u) != cudaSuccess) {
+                cublasDestroy(h);
+                return nullptr;
+            }
+            if (cudaMalloc(&gu_buf, 2048u * 1024u * 2u) != cudaSuccess) {
+                cudaFree(w_buf);
+                cublasDestroy(h);
+                return nullptr;
+            }
+            sc.handle = h;
+            sc.w_bf16 = w_buf;
+            sc.gu_bf16 = gu_buf;
+            sc.ready.store(true, std::memory_order_release);
+        }
+    }
+    return &sc;
+}
+
+}  // namespace fm_shared_mma
+
+extern "C" {
+
+__attribute__((visibility("default"))) int fm_shared_gate_num_cfgs() { return 6; }
+__attribute__((visibility("default"))) int fm_shared_down_num_cfgs() { return 6; }
+
+__attribute__((visibility("default"))) const char* fm_shared_gate_cfg_name(int cfg) {
+    if (cfg >= 0 && cfg < 6) return "cublas_fl_dequant_gate_up";
+    return "invalid";
+}
+
+__attribute__((visibility("default"))) const char* fm_shared_down_cfg_name(int cfg) {
+    if (cfg >= 0 && cfg < 6) return "cublas_fl_dequant_down";
+    return "invalid";
+}
+
+__attribute__((visibility("default"))) int fm_shared_gate(
+    int cfg,
+    const void* x,
+    const void* gate,
+    const void* up,
+    void* y,
+    void* stream
+) {
+    (void)cfg;
+    if (!x || !gate || !up || !y) return -1;
+    fm_shared_mma::SharedScratch* sc = fm_shared_mma::get_scratch();
+    if (!sc) return -10;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (cublasSetStream(sc->handle, st) != CUBLAS_STATUS_SUCCESS) return -11;
+
+    const unsigned* wg_p = static_cast<const unsigned*>(gate);
+    const unsigned short* sg_p = reinterpret_cast<const unsigned short*>(
+        static_cast<const uint8_t*>(gate) + fm_shared_mma::kGateWpBytes
+    );
+    const unsigned* wu_p = static_cast<const unsigned*>(up);
+    const unsigned short* su_p = reinterpret_cast<const unsigned short*>(
+        static_cast<const uint8_t*>(up) + fm_shared_mma::kGateWpBytes
+    );
+
+    // 1) Dequant gate+up -> [1024, 2048] BF16 (4096 tiles / 4 waves = 1024 CTAs)
+    fm_shared_mma::dequant_fl_gate_up_kernel<<<1024, 256, 0, st>>>(
+        wg_p, sg_p, wu_p, su_p, static_cast<uint32_t*>(sc->w_bf16));
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    // 2) Single fused cuBLAS GEMM: [2048, 2048] x [1024, 2048]^T -> [2048, 1024] BF16
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t cst = cublasGemmEx(
+        sc->handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        1024, 2048, 2048,
+        &alpha,
+        sc->w_bf16, CUDA_R_16BF, 2048,
+        x, CUDA_R_16BF, 2048,
+        &beta,
+        sc->gu_bf16, CUDA_R_16BF, 1024,
+        CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (cst != CUBLAS_STATUS_SUCCESS) return -20 - static_cast<int>(cst);
+
+    // 3) SiLU(gate) * up epilogue -> [2048, 512] BF16
+    fm_shared_mma::silu_mul_gu_kernel<<<2048, 64, 0, st>>>(
+        static_cast<const uint4*>(sc->gu_bf16), static_cast<uint4*>(y));
+    return static_cast<int>(cudaGetLastError());
+}
+
+__attribute__((visibility("default"))) int fm_shared_down(
+    int cfg,
+    const void* x,
+    const void* down,
+    void* y,
+    void* stream
+) {
+    (void)cfg;
+    if (!x || !down || !y) return -1;
+    fm_shared_mma::SharedScratch* sc = fm_shared_mma::get_scratch();
+    if (!sc) return -10;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (cublasSetStream(sc->handle, st) != CUBLAS_STATUS_SUCCESS) return -11;
+
+    const unsigned* wd_p = static_cast<const unsigned*>(down);
+    const unsigned short* sd_p = reinterpret_cast<const unsigned short*>(
+        static_cast<const uint8_t*>(down) + fm_shared_mma::kDownWpBytes
+    );
+
+    // 1) Dequant down -> [2048, 512] BF16 (128 * 16 = 2048 tiles / 4 waves = 512 CTAs)
+    fm_shared_mma::dequant_fl_to_rowmajor_kernel<2048, 512><<<512, 256, 0, st>>>(
+        wd_p, sd_p, static_cast<uint32_t*>(sc->w_bf16));
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    // 2) cuBLAS GEMM: [2048, 512] x [2048, 512]^T -> [2048, 2048] FP32!
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t cst = cublasGemmEx(
+        sc->handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        2048, 2048, 512,
+        &alpha,
+        sc->w_bf16, CUDA_R_16BF, 512,
+        x, CUDA_R_16BF, 512,
+        &beta,
+        y, CUDA_R_32F, 2048,
+        CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    return (cst == CUBLAS_STATUS_SUCCESS) ? 0 : (-20 - static_cast<int>(cst));
+}
+
+}  // extern "C"

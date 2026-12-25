@@ -9,8 +9,13 @@ from math import prod
 
 from flagmega.abi.package.vectorization import configured_vector_schedule, vectorization_contract
 from flagmega.codegen.triton.candidates.core import TritonCandidateContext, TritonCandidateProposal
+from flagmega.codegen.triton.layout.single_owner import (
+    corex_g32_diagnostic,
+    corex_norm_apply_recipe,
+    corex_norm_stats_recipe,
+)
 from flagmega.ir import Node
-from flagmega.ir.schemas.execution_mesh import ExecutionMeshKind, effective_execution_mesh
+from flagmega.ir.schemas.execution_mesh import ExecutionMesh, ExecutionMeshKind, effective_execution_mesh
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.types.distributed_inference import tensor_of
 
@@ -30,14 +35,41 @@ class NormStatsCandidateProvider:
     op_names = frozenset({"nn.norm_stats"})
 
     def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
-        value = tensor_of(context.module.node_map[node.inputs[0]].type)
+        source_type = context.module.node_map[node.inputs[0]].type
+        value = tensor_of(source_type)
         axis = _normalize_axis(int(node.attrs["axis"]), value.rank)
         use_mean = bool(node.attrs["use_mean"])
-        mapping = _row_task_mapping(node, context, value.shape[:axis], tile=8)
+        mesh = effective_execution_mesh(context.module, node)
+        corex_recipe = (
+            corex_norm_stats_recipe(source_type, node.type, axis)
+            if (
+                corex_g32_diagnostic(context)
+                and mesh in (None, ExecutionMesh.fixed((1,)))
+                and node.metadata.get("kernel_program_kind") in (None, "ordinary")
+            )
+            else None
+        )
         candidates = tuple(
             context.configure_implementation(
                 implementation,
-                semantic_parameters={"axis": axis, "use_mean": use_mean, **mapping},
+                semantic_parameters={
+                    "axis": axis,
+                    "use_mean": use_mean,
+                    **_row_task_mapping(node, context, value.shape[:axis], tile=8),
+                    **(
+                        {
+                            "corex_norm_stats_tiles": True,
+                            "task_mapping": corex_recipe.to_data(),
+                        }
+                        if (
+                            corex_recipe is not None
+                            and implementation.variant == "local"
+                            and implementation.parameters.get("reduction_algorithm", "tree") == "tree"
+                            and implementation.parameters.get("reduction_layout", "default") == "default"
+                        )
+                        else {}
+                    ),
+                },
                 facts={
                     "additive_statistics": (
                         ("sum", "square_sum") if use_mean else ("square_sum",)
@@ -67,33 +99,62 @@ class NormApplyCandidateProvider:
         axis = _normalize_axis(int(node.attrs["axis"]), value.rank)
         use_mean = bool(node.attrs["use_mean"])
         contract = vectorization_contract(node)
-        candidates = tuple(
-            context.configure_implementation(
-                implementation,
-                semantic_parameters={
-                    "axis": axis,
-                    "use_mean": use_mean,
-                    "bias_mode": "tensor",
-                    "vector_schedule": _vector_schedule(
-                        contract, implementation.parameters),
-                    **_row_task_mapping(
-                        node, context, value.shape, lanes=getattr(value.dtype, "lane_count", 1), tile=4096
-                    ),
-                },
-                facts={
-                    "external_materialized_stats": True,
-                    "local_shard_apply": True,
-                },
-            )
-            for implementation in context.implementations(
-                "norm_apply", supports_mean=True, axis_kind="suffix",
-                bias_mode="tensor",
-            )
-            if context.cooperative_grid
-            or "cooperative_grid" not in implementation.requires
+        mesh = effective_execution_mesh(context.module, node)
+        corex_eligible = (
+            corex_g32_diagnostic(context)
+            and mesh in (None, ExecutionMesh.fixed((1,)))
+            and node.metadata.get("kernel_program_kind") in (None, "ordinary")
+            and len(node.inputs) == 4
         )
+        input_types = (
+            tuple(context.module.node_map[item].type for item in node.inputs)
+            if corex_eligible
+            else ()
+        )
+        candidates = []
+        for implementation in context.implementations(
+            "norm_apply", supports_mean=True, axis_kind="suffix",
+            bias_mode="tensor",
+        ):
+            if not context.cooperative_grid and "cooperative_grid" in implementation.requires:
+                continue
+            schedule = _vector_schedule(contract, implementation.parameters)
+            recipe = (
+                corex_norm_apply_recipe(
+                    *input_types, node.type, int(implementation.parameters["block_size"])
+                )
+                if corex_eligible and implementation.variant == "local"
+                else None
+            )
+            candidates.append(
+                context.configure_implementation(
+                    implementation,
+                    semantic_parameters={
+                        "axis": axis,
+                        "use_mean": use_mean,
+                        "bias_mode": "tensor",
+                        "vector_schedule": schedule,
+                        **_row_task_mapping(
+                            node, context, value.shape, lanes=getattr(value.dtype, "lane_count", 1), tile=4096
+                        ),
+                        **(
+                            {
+                                "corex_norm_apply_tiles": True,
+                                "task_mapping": recipe.to_data(),
+                            }
+                            if recipe is not None
+                            else {}
+                        ),
+                    },
+                    facts={
+                        "external_materialized_stats": True,
+                        "local_shard_apply": True,
+                    },
+                )
+            )
         if not candidates:
             return None
+        candidates = tuple(candidates)
         return TritonCandidateProposal(
             candidates,
             context.choose_default("norm_apply", candidates, node=node),

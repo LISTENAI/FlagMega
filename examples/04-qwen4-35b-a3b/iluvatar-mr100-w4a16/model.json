@@ -1,0 +1,47 @@
+{
+  "schema": "flagmega.example-catalog/v1",
+  "id": "qwen4-35b-a3b-iluvatar-mr100-w4a16",
+  "model": {
+    "name": "Qwen4-35B-A3B",
+    "family": "qwen4",
+    "task": "llm-decode",
+    "checkpoint": "FlagRelease/Qwen4-35B-A3B-W4A16-iluvatar-FlagOS"
+  },
+  "hardware": {
+    "vendor": "Iluvatar",
+    "device": "Iluvatar MR-V100 32 GiB",
+    "target": "iluvatar-mr100",
+    "cards": 1
+  },
+  "precision": {
+    "quantization": "W4A16",
+    "format": "GGUF"
+  },
+  "backend": "triton",
+  "performance": {
+    "metric": "Historical warm median B=1 decode throughput",
+    "value": "74.33",
+    "unit": "tokens/s",
+    "boundary": "Host-visible CUDA-Graph greedy decode on 4096-1 (4096 prompt tokens + 1024 output tokens = 1023 decode intervals, --ignore-eos), warm median over runs 1-3 using the 14-library pure-Jinja MMA bundle.",
+    "flagtree_ref": "0.7.1a2+iluvatar3.6",
+    "workload": "4096+1024 (B=1)",
+    "baseline": null,
+    "note": "Runner snapshot `96e89f5`. The optional MMA binding has a separate artifact identity. The shorter default smoke is reported in the README."
+  },
+  "commands": {
+    "setup": "mkdir -p \"$OUT_DIR\"\nexport FLAGMEGA_QKV_PIPELINE=0 FLAGMEGA_QWEN4_MAX_CONTEXT=5120\nexport FLAGMEGA_AD_SOLVE_WORKERS=8 SOLVE_PROCESSOR_COUNT=8",
+    "compile": "flagmega compile --model \"$MODEL\" --full-model --buckets 1,2-2048 \\\n  --target iluvatar-mr100 --placement x=1/b --codegen-backend triton --emit-executable --no-rdata-cache \\\n  --output \"$ARTIFACT\" --json\nflagmega artifact verify \"$ARTIFACT\" --json",
+    "run": "python examples/04-qwen4-35b-a3b/iluvatar-mr100-w4a16/run.py \\\n  --artifact \"$ARTIFACT\" --tokenizer \"$TOKENIZER\" \\\n  --prompt 'What is FlagMega?' --max-new-tokens 16 --check-prefill"
+  },
+  "figures": [
+    "figures/mr100-qwen4-throughput.svg"
+  ],
+  "published_artifact": null,
+  "flagrelease": {
+    "release_id": "qwen4-35b-a3b-iluvatar-mr100-w4a16",
+    "status": "source_only",
+    "url": null,
+    "sha256": null,
+    "flagtree_ref": null
+  }
+}

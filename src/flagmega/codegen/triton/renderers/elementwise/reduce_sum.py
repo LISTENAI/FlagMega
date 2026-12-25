@@ -2,17 +2,75 @@
 # SPDX-License-Identifier: Apache-2.0
 """FP32 sum over local axes, retaining distributed partial components."""
 
+from math import prod
+
 from flagmega.codegen.triton.layout.fusion import decode_fusion_attrs, emit_body, raw_semantics, triton_type
 from flagmega.codegen.triton.layout.physical_access import emit_local_scalar_offset, emit_scalar_immediate
 from flagmega.codegen.triton.layout.reduction_domain import local_reduction_domain
-from flagmega.codegen.triton.renderers.common import _tensor_type
+from flagmega.codegen.triton.layout.single_owner import corex_complete_view, corex_token_rows
+from flagmega.codegen.triton.renderers.common import _checked_native_views, _tensor_type
 from flagmega.errors import CodegenError
-from flagmega.ir import Node
+from flagmega.ir import Dimension, DType, Node
 from flagmega.ir.fusion.op_fusion import has_ops
 from flagmega.ir.ops.math.reduce_sum import ReduceSum
+from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.types import VectorType
 from flagmega.ir.types.axis import normalize_axis
+from flagmega.ir.types.dim_expr import dim
 from flagmega.ir.types.distributed_inference import tensor_of
+
+
+def corex_hc_recipe(source, result, attrs):
+    if not (corex_complete_view(source) and corex_complete_view(result)):
+        return None
+    source, result = source.tensor, result.tensor
+    if (
+        source.rank not in (2, 3)
+        or source.dtype not in (DType.BFLOAT16, DType.FLOAT32)
+        or result.dtype not in (DType.BFLOAT16, DType.FLOAT32)
+        or attrs.get("output_lanes", ())
+        or not isinstance(attrs.get("keep_dims"), bool)
+        or not corex_token_rows(source.shape[0])
+        or not all(axis.is_fixed and axis.fixed_value > 0 for axis in source.shape[1:])
+    ):
+        return None
+    raw_axes = attrs.get("axes", ())
+    if (
+        not raw_axes
+        or any(type(axis) is not int or not -source.rank <= axis < source.rank for axis in raw_axes)
+    ):
+        return None
+    axes = tuple(normalize_axis(axis, source.rank) for axis in raw_axes)
+    if len(set(axes)) != len(axes) or 0 in axes:
+        return None
+    keep_dims = attrs["keep_dims"]
+    expected_result_shape = tuple(
+        dim(1) if axis in axes else extent
+        for axis, extent in enumerate(source.shape)
+        if keep_dims or axis not in axes
+    )
+    if result.shape != expected_result_shape:
+        return None
+    if (
+        source.rank == 3
+        and tuple(axis.fixed_value for axis in source.shape[1:]) == (4, 2048)
+        and axes == (1,)
+        and not keep_dims
+    ):
+        row_tile = 128
+    elif axes == (source.rank - 1,) and source.shape[-1].fixed_value >= 128:
+        row_tile = 1
+    else:
+        return None
+    outer_factor = prod(
+        (source.shape[axis].fixed_value for axis in range(1, source.rank) if axis not in axes),
+        start=1,
+    )
+    work = source.shape[0] if outer_factor == 1 else source.shape[0] * outer_factor
+    upper = work.maximum if isinstance(work, Dimension) else work
+    if upper is None or upper <= row_tile:
+        return None
+    return TaskLaunchRecipe(work, row_tile, "ordinary")
 
 
 def reduce_sum_call(raw):
@@ -30,8 +88,36 @@ def reduce_sum_call(raw):
     rank = len(source["abi"]["local_capacity_shape"])
     axes = tuple(normalize_axis(axis, rank) for axis in attrs["axes"])
     maximum_tile = int(raw["parameters"]["elements_per_program"])
-    domain = local_reduction_domain(source["abi"], axes, maximum_tile, lane_wise=True)
     tiled = {}
+    if "corex_hc_tiles" in raw["parameters"] or (
+        raw["variant"] == "local" and "task_mapping" in raw["parameters"]
+    ):
+        result_type = _tensor_type(result["abi"])
+        recipe = corex_hc_recipe(input_type, result_type, attrs)
+        if (
+            raw.get("platform") != "iluvatar"
+            or raw["variant"] != "local"
+            or raw["parameters"].get("corex_hc_tiles") is not True
+            or recipe is None
+            or raw["parameters"].get("task_mapping") != recipe.to_data()
+            or maximum_tile < 4
+        ):
+            raise CodegenError("CoreX HC requires its complete ordinary launch.")
+        source_tensor = input_type.tensor
+        result_tensor = result_type.tensor
+        _checked_native_views(raw, {
+            "source": (source, (source_tensor.dtype, (
+                source_tensor.shape[0], *(axis.fixed_value for axis in source_tensor.shape[1:])
+            ))),
+            "result": (result, (result_tensor.dtype, (
+                result_tensor.shape[0], *(axis.fixed_value for axis in result_tensor.shape[1:])
+            ))),
+        }, writable={"result"}, label="CoreX HC", alignment=1, state_aliases=False)
+        tiled = {"corex_hc_tile": recipe.tile_size, "task_launch_recipe": recipe.to_data(),
+                 "requires_task_launch": True}
+    domain = local_reduction_domain(source["abi"], axes, maximum_tile, lane_wise=True,
+                                    dynamic_rows=bool(axes) and raw["variant"] == "local"
+                                    and raw.get("corex_dynamic", False))
     if raw["variant"] == "tiled_rows":
         row_tile = int(raw["parameters"]["row_tile"])
         if row_tile <= 0 or row_tile & (row_tile - 1):

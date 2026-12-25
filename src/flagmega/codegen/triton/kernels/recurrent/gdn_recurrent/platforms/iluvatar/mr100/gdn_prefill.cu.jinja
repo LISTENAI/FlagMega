@@ -1,0 +1,789 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define Q4_GDN_EXPORT __attribute__((visibility("default")))
+#else
+#define Q4_GDN_EXPORT
+#endif
+
+namespace {
+
+// ---- Model / FlagMega IR constants aligned with gdn_ref.py ----
+constexpr int kHiddenDim = 2048;
+constexpr int kProjTileK = 128;
+constexpr int kKeyHeads = 16;
+constexpr int kValueHeads = 32;
+constexpr int kKeyDim = 128;
+constexpr int kValueDim = 128;
+constexpr int kKeyTotal = kKeyHeads * kKeyDim;       // 2048
+constexpr int kValueTotal = kValueHeads * kValueDim; // 4096
+constexpr int kQkvDim = 2 * kKeyTotal + kValueTotal; // 8192
+
+constexpr int64_t kStateLayerFloats = 2097152LL / 4LL; // 524288 fp32 = 32 * 128 * 128
+
+// Workspace BF16 element offsets relative to (workspace_base + workspace_offset)
+constexpr int64_t kWsHeaderBf16 = 16384LL;
+constexpr int64_t kWsQkvTokenStrideBf16 = 8832LL;
+constexpr int64_t kWsXTokenStrideBf16 = 17024LL;
+constexpr int64_t kWsOutTokenStrideBf16 = 19072LL;
+constexpr int64_t kWsZTokenStrideBf16 = 31360LL;
+
+// Rdata byte offsets relative to (rdata_base + rdata_base_offset)
+constexpr int64_t kRdataInProjBBytes = 151003136LL;   // bf16 [32, 2048]
+constexpr int64_t kRdataInProjABytes = 151134208LL;   // bf16 [32, 2048]
+constexpr int64_t kRdataALogBytes = 151265280LL;      // fp32 [32]
+constexpr int64_t kRdataDtBiasBytes = 151265536LL;    // fp32 [32]
+constexpr int64_t kRdataNormWeightBytes = 151265792LL; // fp32 [128]
+
+// Numeric constants matching gdn_ref.py / ref.llir (exact IEEE-754 hex floats)
+constexpr float kQkNormEps = 0x1.0c6f7ap-20f;   // 0x358637BD = 9.999999974752427e-07f
+constexpr float kRmsNormEps = 0x1.0c6f7ap-20f;  // 0x358637BD = 9.999999974752427e-07f
+constexpr float kQueryScale = 0x1.6a09e6p-4f;   // 0x3DB504F3 = 1.0 / sqrt(128.0) in f32
+constexpr float kLog2E = 0x1.715476p+0f;        // 0x3FB8AA3B = log2(e) in ref.llir tl.sigmoid
+constexpr float kInvValueDim = 0.0078125f;      // 1.0f / 128.0f (exact 2^-7)
+
+constexpr int kBlockThreads = 256; // num_warps=4 on wave64 (ivcore11)
+constexpr int kSubwarpSize = 32;
+constexpr int kSubwarpsPerBlock = kBlockThreads / kSubwarpSize; // 8
+constexpr int kRecurrentChunkT = {{ chunk_t }};
+static_assert(kRecurrentChunkT == 8, "MR100 GDN prefill contract");
+
+constexpr int64_t kMaxSupportedTokens = (1LL << 28);
+
+// ---- Scratch layout helper ----
+struct ScratchLayout {
+    uint64_t beta_off;
+    uint64_t decay_off;
+    uint64_t norm_k_off;
+    uint64_t norm_q_off;
+    uint64_t core_off;
+    uint64_t total_bytes;
+};
+
+__host__ __device__ __forceinline__ uint64_t align256(uint64_t n) {
+    return (n + 255ULL) & ~255ULL;
+}
+
+__host__ __device__ __forceinline__ ScratchLayout compute_scratch_layout(int64_t dim_tokens) {
+    ScratchLayout lay{};
+    if (dim_tokens <= 0) {
+        return lay;
+    }
+    const uint64_t T = static_cast<uint64_t>(dim_tokens);
+    const uint64_t beta_bytes = align256(T * static_cast<uint64_t>(kValueHeads) * sizeof(float));
+    const uint64_t decay_bytes = align256(T * static_cast<uint64_t>(kValueHeads) * sizeof(float));
+    const uint64_t nk_bytes = align256(T * static_cast<uint64_t>(kKeyTotal) * sizeof(float));
+    const uint64_t nq_bytes = align256(T * static_cast<uint64_t>(kKeyTotal) * sizeof(float));
+    const uint64_t core_bytes = align256(T * static_cast<uint64_t>(kValueTotal) * sizeof(float));
+
+    lay.beta_off = 0ULL;
+    lay.decay_off = lay.beta_off + beta_bytes;
+    lay.norm_k_off = lay.decay_off + decay_bytes;
+    lay.norm_q_off = lay.norm_k_off + nk_bytes;
+    lay.core_off = lay.norm_q_off + nq_bytes;
+    lay.total_bytes = lay.core_off + core_bytes;
+    return lay;
+}
+
+// ---- Exact IEEE-754 BF16 <-> FP32 bit conversions (header-independent) ----
+__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
+    uint32_t u;
+    __builtin_memcpy(&u, &x, sizeof(uint32_t));
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        // Inf or NaN: preserve Inf, quieten NaN so it never becomes Inf.
+        if ((u & 0x007FFFFFu) != 0u) {
+            return static_cast<uint16_t>((u >> 16) | 0x0040u);
+        }
+        return static_cast<uint16_t>(u >> 16);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    const uint32_t rounding_bias = 0x7FFFu + lsb;
+    u += rounding_bias;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+// ---- Wave64-safe & Wave32-safe 32-lane sub-warp butterfly reduction ----
+// XOR deltas {16, 8, 4, 2, 1} never flip bit 5 (32), so lanes [0..31] and
+// lanes [32..63] reduce independently on wave64 without crossing half-warps.
+// Using auto mask = __activemask() automatically matches 64-bit masks on CoreX
+// wave64 and 32-bit masks on CUDA wave32. Caller must keep all lanes uniform.
+__device__ __forceinline__ float subwarp32_sum(float val) {
+    auto mask = __activemask();
+    val += __shfl_xor_sync(mask, val, 16);
+    val += __shfl_xor_sync(mask, val, 8);
+    val += __shfl_xor_sync(mask, val, 4);
+    val += __shfl_xor_sync(mask, val, 2);
+    val += __shfl_xor_sync(mask, val, 1);
+    return val;
+}
+
+
+extern "C" __device__ float __q4_bi_rsq_f32(float)
+    __asm__("llvm.bi.rsq.f32");
+
+// ---- Exact math helpers matching ref.llir intrinsics & FMA contraction ----
+__device__ __forceinline__ float gdn_fmaf(float a, float b, float c) {
+    return fmaf(a, b, c);
+}
+
+__device__ __forceinline__ float pair_mul_add(float a0, float b0, float a1, float b1) {
+    return fmaf(a0, b0, a1 * b1);
+}
+
+__device__ __forceinline__ float gdn_sigmoidf(float x) {
+    const float neg_x = 0.0f - x;
+    const float e = __builtin_exp2f(neg_x * kLog2E);
+    return 1.0f / (e + 1.0f);
+}
+
+__device__ __forceinline__ float gdn_sqrtf(float x) {
+    return sqrtf(x);
+}
+
+__device__ __forceinline__ float gdn_rsqrtf(float x) {
+    return __q4_bi_rsq_f32(x);
+}
+
+__device__ __forceinline__ int64_t resolve_offset(
+    const int64_t* d_function_offsets,
+    int64_t table_index,
+    int64_t host_offset) {
+    return (d_function_offsets != nullptr) ? d_function_offsets[table_index] : host_offset;
+}
+
+// ============================================================================
+// Stage 1a: Gate projections (in_proj_b, in_proj_a) + beta & decay
+// Grid:  (dim_tokens, 1, 1)
+// Block: (256, 1, 1) -> 4 wave64 warps = 8 sub-warps of 32 lanes
+// ============================================================================
+__global__ __launch_bounds__(kBlockThreads) void gdn_gates_kernel(
+    const uint8_t* __restrict__ rdata_base,
+    int64_t rdata_host_offset,
+    const uint8_t* __restrict__ workspace_base,
+    int64_t workspace_host_offset,
+    const int64_t* __restrict__ d_function_offsets,
+    int64_t call_offsets,
+    int64_t dim_tokens,
+    float* __restrict__ beta_buf,   // [32, T]
+    float* __restrict__ decay_buf   // [32, T]
+) {
+    const int64_t t = static_cast<int64_t>(blockIdx.x);
+    if (t >= dim_tokens) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;   // 0..7
+    const int lane = tid & 31; // 0..31
+
+    const int64_t rdata_off = resolve_offset(d_function_offsets, call_offsets + 1LL, rdata_host_offset);
+    const int64_t ws_off = resolve_offset(d_function_offsets, call_offsets + 4LL, workspace_host_offset);
+
+    const uint8_t* rdata_ptr = rdata_base + rdata_off;
+    const uint16_t* in_proj_b = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjBBytes);
+    const uint16_t* in_proj_a = reinterpret_cast<const uint16_t*>(rdata_ptr + kRdataInProjABytes);
+    const float* a_log = reinterpret_cast<const float*>(rdata_ptr + kRdataALogBytes);
+    const float* dt_bias = reinterpret_cast<const float*>(rdata_ptr + kRdataDtBiasBytes);
+
+    const uint16_t* ws_bf16 = reinterpret_cast<const uint16_t*>(workspace_base + ws_off);
+    const uint16_t* x_row = ws_bf16 + kWsHeaderBf16 + dim_tokens * kWsXTokenStrideBf16 + t * kHiddenDim;
+
+    __shared__ float smem_x[kHiddenDim];
+    for (int k = tid; k < kHiddenDim; k += kBlockThreads) {
+        smem_x[k] = bf16_to_f32(x_row[k]);
+    }
+    __syncthreads();
+
+    // 8 sub-warps x 4 iterations = 32 value heads.
+    for (int hi = 0; hi < 4; ++hi) {
+        const int h = sw + hi * kSubwarpsPerBlock;
+        const uint16_t* wb_row = in_proj_b + static_cast<int64_t>(h) * kHiddenDim;
+        const uint16_t* wa_row = in_proj_a + static_cast<int64_t>(h) * kHiddenDim;
+
+        float acc_b = 0.0f;
+        float comp_b = 0.0f;
+        float acc_a = 0.0f;
+        float comp_a = 0.0f;
+
+        for (int k_start = 0; k_start < kHiddenDim; k_start += kProjTileK) {
+            const int k0 = k_start + lane;
+            const int k1 = k0 + 32;
+            const int k2 = k0 + 64;
+            const int k3 = k0 + 96;
+
+            const float x0 = smem_x[k0];
+            const float x1 = smem_x[k1];
+            const float x2 = smem_x[k2];
+            const float x3 = smem_x[k3];
+
+            const float wb0 = bf16_to_f32(wb_row[k0]);
+            const float wb1 = bf16_to_f32(wb_row[k1]);
+            const float wb2 = bf16_to_f32(wb_row[k2]);
+            const float wb3 = bf16_to_f32(wb_row[k3]);
+
+            const float wa0 = bf16_to_f32(wa_row[k0]);
+            const float wa1 = bf16_to_f32(wa_row[k1]);
+            const float wa2 = bf16_to_f32(wa_row[k2]);
+            const float wa3 = bf16_to_f32(wa_row[k3]);
+
+            // Match ref.llir #blocked2 wave64 reduction tree (bit order 5,4,3,2,1,0,6):
+            //   warp 0 (0..63):  XOR 32 -> (e[j] + e[j+32]), then XOR 16,8,4,2,1
+            //   warp 1 (64..127): XOR 32 -> (e[64+j] + e[96+j]), then XOR 16,8,4,2,1
+            //   cross-warp:      sum_warp0 + sum_warp1
+            // Note: no FMA contraction in ref.llir (product has 2 uses across shfl).
+            const float pb_lo = (wb0 * x0) + (wb1 * x1);
+            const float pb_hi = (wb2 * x2) + (wb3 * x3);
+            const float partial_b = subwarp32_sum(pb_lo) + subwarp32_sum(pb_hi);
+
+            const float pa_lo = (wa0 * x0) + (wa1 * x1);
+            const float pa_hi = (wa2 * x2) + (wa3 * x3);
+            const float partial_a = subwarp32_sum(pa_lo) + subwarp32_sum(pa_hi);
+
+            // Kahan summation across 16 tiles of 128 (matches _flagmega_dense_rows)
+            const float corr_b = partial_b - comp_b;
+            const float upd_b = acc_b + corr_b;
+            comp_b = (upd_b - acc_b) - corr_b;
+            acc_b = upd_b;
+
+            const float corr_a = partial_a - comp_a;
+            const float upd_a = acc_a + corr_a;
+            comp_a = (upd_a - acc_a) - corr_a;
+            acc_a = upd_a;
+        }
+
+        if (lane == 0) {
+            // _flagmega_dense_rows rounds projection result to BF16->FP32
+            const float beta_proj = bf16_to_f32(f32_to_bf16_rn(acc_b));
+            const float a_proj = bf16_to_f32(f32_to_bf16_rn(acc_a));
+
+            // _flagmega_gdn_head_gates: ROUND_BETA=True, GATE_MATH_MODE="accurate"
+            float beta = gdn_sigmoidf(beta_proj);
+            beta = bf16_to_f32(f32_to_bf16_rn(beta));
+
+            const float decay_input = dt_bias[h] + a_proj;
+            const float log_value = a_log[h];
+            const float softplus = (decay_input > 20.0f) ? decay_input : log1pf(expf(decay_input));
+            const float decay_log = (0.0f - expf(log_value)) * softplus;
+            const float decay = expf(decay_log);
+
+            const int64_t g_off = static_cast<int64_t>(h) * dim_tokens + t;
+            beta_buf[g_off] = beta;
+            decay_buf[g_off] = decay;
+        }
+    }
+}
+
+// ============================================================================
+// Stage 1b: Q and K L2 normalization + Q scaling
+// Grid:  (dim_tokens * 2, 1, 1)  [since 16 key heads / 8 sub-warps = 2 CTAs/token]
+// Block: (256, 1, 1)
+// Output layout: norm_k[kh, t, 128], norm_q[kh, t, 128] (key-head-major for
+// contiguous sequential streaming in Stage 2).
+// ============================================================================
+__global__ __launch_bounds__(kBlockThreads) void gdn_qk_prep_kernel(
+    const uint8_t* __restrict__ workspace_base,
+    int64_t workspace_host_offset,
+    const int64_t* __restrict__ d_function_offsets,
+    int64_t call_offsets,
+    int64_t dim_tokens,
+    float* __restrict__ norm_k_buf, // [16, T, 128]
+    float* __restrict__ norm_q_buf  // [16, T, 128]
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;   // 0..7
+    const int lane = tid & 31; // 0..31
+
+    const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * kSubwarpsPerBlock + sw;
+    const int64_t total_pairs = dim_tokens * kKeyHeads;
+    if (pair_idx >= total_pairs) {
+        return;
+    }
+
+    const int64_t t = pair_idx >> 4;        // pair_idx / 16
+    const int64_t kh = pair_idx & 15LL;     // pair_idx % 16
+
+    const int64_t ws_off = resolve_offset(d_function_offsets, call_offsets + 4LL, workspace_host_offset);
+    const uint16_t* ws_bf16 = reinterpret_cast<const uint16_t*>(workspace_base + ws_off);
+    const uint16_t* qkv_t = ws_bf16 + kWsHeaderBf16 + dim_tokens * kWsQkvTokenStrideBf16 + t * kQkvDim;
+
+    const uint16_t* q_ptr = qkv_t + kh * kKeyDim;
+    const uint16_t* k_ptr = qkv_t + kKeyTotal + kh * kKeyDim;
+
+    // Match ref.llir #blocked wave64 layout (sizePerThread=[1,2], threadsPerWarp=[1,64]):
+    //   ref lane L (0..63) owns (2*L, 2*L+1); intra-lane pair sum (bit 0),
+    //   then XOR 32 (bit 6), then XOR 16,8,4,2,1 (bits 5,4,3,2,1).
+    //   Sub-warp lane (0..31) owns ref lanes L=lane and L=lane+32.
+    const int k0 = lane << 1;
+    const int k1 = k0 + 1;
+    const int k2 = k0 + 64;
+    const int k3 = k2 + 1;
+
+    const float q0 = bf16_to_f32(q_ptr[k0]);
+    const float q1 = bf16_to_f32(q_ptr[k1]);
+    const float q2 = bf16_to_f32(q_ptr[k2]);
+    const float q3 = bf16_to_f32(q_ptr[k3]);
+
+    const float k0_val = bf16_to_f32(k_ptr[k0]);
+    const float k1_val = bf16_to_f32(k_ptr[k1]);
+    const float k2_val = bf16_to_f32(k_ptr[k2]);
+    const float k3_val = bf16_to_f32(k_ptr[k3]);
+
+    const float q_ss = subwarp32_sum(pair_mul_add(q0, q0, q1, q1) + pair_mul_add(q2, q2, q3, q3));
+    const float k_ss = subwarp32_sum(pair_mul_add(k0_val, k0_val, k1_val, k1_val) +
+                                     pair_mul_add(k2_val, k2_val, k3_val, k3_val));
+
+    // QK_NORM_ADD=True, QK_NORM_EPS=1e-6, ROUND_NORMALIZED_QK=False
+    const float q_norm = gdn_sqrtf(q_ss + kQkNormEps);
+    const float k_norm = gdn_sqrtf(k_ss + kQkNormEps);
+
+    const int64_t dst_off = (kh * dim_tokens + t) * kKeyDim;
+    norm_k_buf[dst_off + k0] = k0_val / k_norm;
+    norm_k_buf[dst_off + k1] = k1_val / k_norm;
+    norm_k_buf[dst_off + k2] = k2_val / k_norm;
+    norm_k_buf[dst_off + k3] = k3_val / k_norm;
+
+    // Preserve exact order: (query_raw / query_norm) * (1 / sqrt(128))
+    norm_q_buf[dst_off + k0] = (q0 / q_norm) * kQueryScale;
+    norm_q_buf[dst_off + k1] = (q1 / q_norm) * kQueryScale;
+    norm_q_buf[dst_off + k2] = (q2 / q_norm) * kQueryScale;
+    norm_q_buf[dst_off + k3] = (q3 / q_norm) * kQueryScale;
+}
+
+// ============================================================================
+// Stage 2: Multi-V-row parallel register-resident recurrent state update
+// Template parameter R in {1, 2, 4}: value rows owned by each 32-lane sub-warp.
+// B_V = 8 * R value rows per CTA (all belonging to one value head h).
+// Grid:  (32 * (128 / B_V), 1, 1) -> 512 (R=1), 256 (R=2), 128 (R=4) CTAs.
+// Block: (256, 1, 1)
+// ============================================================================
+template <int R>
+__global__ __launch_bounds__(kBlockThreads) void gdn_recurrent_state_kernel(
+    float* __restrict__ state_1,
+    int32_t layer_id,
+    const uint8_t* __restrict__ workspace_base,
+    int64_t workspace_host_offset,
+    const int64_t* __restrict__ d_function_offsets,
+    int64_t call_offsets,
+    int64_t dim_tokens,
+    const float* __restrict__ beta_buf,   // [32, T]
+    const float* __restrict__ decay_buf,  // [32, T]
+    const float* __restrict__ norm_k_buf, // [16, T, 128]
+    const float* __restrict__ norm_q_buf, // [16, T, 128]
+    float* __restrict__ core_buf          // [T, 32, 128]
+) {
+    constexpr int kRowsPerCta = kSubwarpsPerBlock * R; // 8, 16, or 32
+    constexpr int kVTilesPerHead = kValueDim / kRowsPerCta;
+
+    const int bid = static_cast<int>(blockIdx.x);
+    const int h = bid / kVTilesPerHead;
+    const int v_tile = bid % kVTilesPerHead;
+    const int v_base = v_tile * kRowsPerCta;
+    // TILED_VALUE_HEADS=True in gdn_ref.py: key_head = value_head % KEY_HEADS
+    const int kh = h % kKeyHeads;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;   // 0..7
+    const int lane = tid & 31; // 0..31
+
+    const int64_t ws_off = resolve_offset(d_function_offsets, call_offsets + 4LL, workspace_host_offset);
+    const uint16_t* ws_bf16 = reinterpret_cast<const uint16_t*>(workspace_base + ws_off);
+    const uint16_t* qkv_base = ws_bf16 + kWsHeaderBf16 + dim_tokens * kWsQkvTokenStrideBf16;
+
+    float* state_layer = state_1 + static_cast<int64_t>(layer_id) * kStateLayerFloats;
+
+    // Load initial state once into registers: R rows x 4 key elements/lane.
+    const int k0 = lane << 1;
+    const int k1 = k0 + 1;
+    const int k2 = k0 + 64;
+    const int k3 = k2 + 1;
+
+    float s0[R];
+    float s1[R];
+    float s2[R];
+    float s3[R];
+
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int v = v_base + sw * R + r;
+        const int64_t row_off = (static_cast<int64_t>(h) * kValueDim + v) * kKeyDim;
+        s0[r] = state_layer[row_off + k0];
+        s1[r] = state_layer[row_off + k1];
+        s2[r] = state_layer[row_off + k2];
+        s3[r] = state_layer[row_off + k3];
+    }
+
+    __shared__ float smem_nk[kRecurrentChunkT][kKeyDim];
+    __shared__ float smem_nq[kRecurrentChunkT][kKeyDim];
+    __shared__ float smem_beta[kRecurrentChunkT];
+    __shared__ float smem_decay[kRecurrentChunkT];
+    __shared__ float smem_v[kRecurrentChunkT][kRowsPerCta];
+    __shared__ float smem_core[kRecurrentChunkT][kRowsPerCta];
+
+    for (int64_t t0 = 0; t0 < dim_tokens; t0 += kRecurrentChunkT) {
+        const int64_t rem = dim_tokens - t0;
+        const int chunk = static_cast<int>((rem < kRecurrentChunkT) ? rem : kRecurrentChunkT);
+
+        // 1) Cooperative vectorized load of norm_k and norm_q for `chunk` tokens.
+        //    Each thread loads 1 float4 (4 floats); 32 threads cover 128 floats/token.
+        if (tid < chunk * 32) {
+            const int dt = tid >> 5;
+            const int k4 = (tid & 31) << 2;
+            const int64_t qk_off = (static_cast<int64_t>(kh) * dim_tokens + (t0 + dt)) * kKeyDim + k4;
+            const float4 vk = *reinterpret_cast<const float4*>(norm_k_buf + qk_off);
+            const float4 vq = *reinterpret_cast<const float4*>(norm_q_buf + qk_off);
+            smem_nk[dt][k4 + 0] = vk.x;
+            smem_nk[dt][k4 + 1] = vk.y;
+            smem_nk[dt][k4 + 2] = vk.z;
+            smem_nk[dt][k4 + 3] = vk.w;
+            smem_nq[dt][k4 + 0] = vq.x;
+            smem_nq[dt][k4 + 1] = vq.y;
+            smem_nq[dt][k4 + 2] = vq.z;
+            smem_nq[dt][k4 + 3] = vq.w;
+        }
+
+        // 2) Cooperative load of beta and decay scalars.
+        if (tid < chunk) {
+            const int64_t g_off = static_cast<int64_t>(h) * dim_tokens + (t0 + tid);
+            smem_beta[tid] = beta_buf[g_off];
+            smem_decay[tid] = decay_buf[g_off];
+        }
+
+        // 3) Cooperative load of target V values from qkv (BF16 -> FP32).
+        for (int idx = tid; idx < chunk * kRowsPerCta; idx += kBlockThreads) {
+            const int dt = idx / kRowsPerCta;
+            const int dv = idx % kRowsPerCta;
+            const int64_t v_off =
+                (t0 + dt) * kQkvDim + (2LL * kKeyTotal) + static_cast<int64_t>(h) * kValueDim + (v_base + dv);
+            smem_v[dt][dv] = bf16_to_f32(qkv_base[v_off]);
+        }
+
+        __syncthreads();
+
+        // 4) Register-resident recurrence over `chunk` tokens.
+        for (int dt = 0; dt < chunk; ++dt) {
+            const float beta = smem_beta[dt];
+            const float decay = smem_decay[dt];
+
+            const float nk0 = smem_nk[dt][k0];
+            const float nk1 = smem_nk[dt][k1];
+            const float nk2 = smem_nk[dt][k2];
+            const float nk3 = smem_nk[dt][k3];
+
+            const float nq0 = smem_nq[dt][k0];
+            const float nq1 = smem_nq[dt][k1];
+            const float nq2 = smem_nq[dt][k2];
+            const float nq3 = smem_nq[dt][k3];
+
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float d0 = s0[r] * decay;
+                const float d1 = s1[r] * decay;
+                const float d2 = s2[r] * decay;
+                const float d3 = s3[r] * decay;
+
+                const float p_rec = pair_mul_add(nk0, d0, nk1, d1) + pair_mul_add(nk2, d2, nk3, d3);
+                const float recalled = subwarp32_sum(p_rec);
+
+                const float target = smem_v[dt][sw * R + r];
+                const float delta = (target - recalled) * beta;
+
+                const float ns0 = gdn_fmaf(nk0, delta, d0);
+                const float ns1 = gdn_fmaf(nk1, delta, d1);
+                const float ns2 = gdn_fmaf(nk2, delta, d2);
+                const float ns3 = gdn_fmaf(nk3, delta, d3);
+
+                s0[r] = ns0;
+                s1[r] = ns1;
+                s2[r] = ns2;
+                s3[r] = ns3;
+
+                const float p_core = pair_mul_add(nq0, ns0, nq1, ns1) + pair_mul_add(nq2, ns2, nq3, ns3);
+                const float core_val = subwarp32_sum(p_core);
+                if (lane == 0) {
+                    smem_core[dt][sw * R + r] = core_val;
+                }
+            }
+        }
+
+        __syncthreads();
+
+        // 5) Coalesced store of core_buf[t, h, v] (FP32, ROUND_CORE=False).
+        for (int idx = tid; idx < chunk * kRowsPerCta; idx += kBlockThreads) {
+            const int dt = idx / kRowsPerCta;
+            const int dv = idx % kRowsPerCta;
+            const int64_t c_off =
+                (t0 + dt) * kValueTotal + static_cast<int64_t>(h) * kValueDim + (v_base + dv);
+            core_buf[c_off] = smem_core[dt][dv];
+        }
+
+        __syncthreads();
+    }
+
+    // Store final state once back to global memory.
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int v = v_base + sw * R + r;
+        const int64_t row_off = (static_cast<int64_t>(h) * kValueDim + v) * kKeyDim;
+        state_layer[row_off + k0] = s0[r];
+        state_layer[row_off + k1] = s1[r];
+        state_layer[row_off + k2] = s2[r];
+        state_layer[row_off + k3] = s3[r];
+    }
+}
+
+// ============================================================================
+// Stage 3: Per-head RMSNorm + norm_weight + sigmoid(z) output gate -> BF16
+// Grid:  (dim_tokens * 4, 1, 1)  [since 32 value heads / 8 sub-warps = 4 CTAs/token]
+// Block: (256, 1, 1)
+// ============================================================================
+__global__ __launch_bounds__(kBlockThreads) void gdn_rmsnorm_gate_kernel(
+    const uint8_t* __restrict__ rdata_base,
+    int64_t rdata_host_offset,
+    uint8_t* __restrict__ workspace_base,
+    int64_t workspace_host_offset,
+    const int64_t* __restrict__ d_function_offsets,
+    int64_t call_offsets,
+    int64_t dim_tokens,
+    const float* __restrict__ core_buf // [T, 32, 128]
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int sw = tid >> 5;   // 0..7
+    const int lane = tid & 31; // 0..31
+
+    const int64_t head_idx = static_cast<int64_t>(blockIdx.x) * kSubwarpsPerBlock + sw;
+    const int64_t total_heads = dim_tokens * kValueHeads;
+    if (head_idx >= total_heads) {
+        return;
+    }
+
+    const int64_t t = head_idx >> 5;    // head_idx / 32
+    const int64_t h = head_idx & 31LL;  // head_idx % 32
+
+    const int64_t rdata_off = resolve_offset(d_function_offsets, call_offsets + 1LL, rdata_host_offset);
+    const int64_t ws_off = resolve_offset(d_function_offsets, call_offsets + 4LL, workspace_host_offset);
+
+    const float* norm_weight = reinterpret_cast<const float*>(rdata_base + rdata_off + kRdataNormWeightBytes);
+    uint16_t* ws_bf16 = reinterpret_cast<uint16_t*>(workspace_base + ws_off);
+    const uint16_t* z_base = ws_bf16 + kWsHeaderBf16 + dim_tokens * kWsZTokenStrideBf16;
+    uint16_t* out_base = ws_bf16 + kWsHeaderBf16 + dim_tokens * kWsOutTokenStrideBf16;
+
+    const int v0 = lane << 1;
+    const int v1 = v0 + 1;
+    const int v2 = v0 + 64;
+    const int v3 = v2 + 1;
+
+    const int64_t base_off = t * kValueTotal + h * kValueDim;
+    const float c0 = core_buf[base_off + v0];
+    const float c1 = core_buf[base_off + v1];
+    const float c2 = core_buf[base_off + v2];
+    const float c3 = core_buf[base_off + v3];
+
+    const float head_ss = subwarp32_sum(pair_mul_add(c0, c0, c1, c1) + pair_mul_add(c2, c2, c3, c3));
+    const float inv_rms = gdn_rsqrtf(gdn_fmaf(head_ss, kInvValueDim, kRmsNormEps));
+
+    const float nw0 = norm_weight[v0];
+    const float nw1 = norm_weight[v1];
+    const float nw2 = norm_weight[v2];
+    const float nw3 = norm_weight[v3];
+
+    const float g0 = bf16_to_f32(z_base[base_off + v0]);
+    const float g1 = bf16_to_f32(z_base[base_off + v1]);
+    const float g2 = bf16_to_f32(z_base[base_off + v2]);
+    const float g3 = bf16_to_f32(z_base[base_off + v3]);
+
+    // OUTPUT_GATE="sigmoid" in gdn_ref.py: activated = 1 / (1 + exp2((-gate) * log2e))
+    const float act0 = gdn_sigmoidf(g0);
+    const float act1 = gdn_sigmoidf(g1);
+    const float act2 = gdn_sigmoidf(g2);
+    const float act3 = gdn_sigmoidf(g3);
+
+    // Preserve left-to-right multiplication order: ((core * inverse_rms) * norm) * activated
+    const float r0 = ((c0 * inv_rms) * nw0) * act0;
+    const float r1 = ((c1 * inv_rms) * nw1) * act1;
+    const float r2 = ((c2 * inv_rms) * nw2) * act2;
+    const float r3 = ((c3 * inv_rms) * nw3) * act3;
+
+    out_base[base_off + v0] = f32_to_bf16_rn(r0);
+    out_base[base_off + v1] = f32_to_bf16_rn(r1);
+    out_base[base_off + v2] = f32_to_bf16_rn(r2);
+    out_base[base_off + v3] = f32_to_bf16_rn(r3);
+}
+
+int launch_q4_gdn_impl(
+    int cfg,
+    void* state_1,
+    int32_t layer_id,
+    int64_t dim_tokens,
+    const int64_t* d_function_offsets,
+    int64_t call_offsets,
+    const void* rdata_base,
+    int64_t rdata_host_offset,
+    void* workspace_base,
+    int64_t workspace_host_offset,
+    void* scratch,
+    uint64_t scratch_bytes,
+    void* stream_raw) {
+    if (dim_tokens < 0 || dim_tokens > kMaxSupportedTokens || layer_id < 0) {
+        return -1;
+    }
+    if (d_function_offsets != nullptr && call_offsets < 0) {
+        return -1;
+    }
+    if (cfg < 0 || cfg > 2) {
+        return -4;
+    }
+    if (dim_tokens == 0) {
+        return 0;
+    }
+    if (state_1 == nullptr || rdata_base == nullptr || workspace_base == nullptr || scratch == nullptr) {
+        return -2;
+    }
+    const ScratchLayout lay = compute_scratch_layout(dim_tokens);
+    if (scratch_bytes < lay.total_bytes) {
+        return -3;
+    }
+    if ((reinterpret_cast<uintptr_t>(scratch) & 15ULL) != 0ULL) {
+        return -5;
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    uint8_t* scratch_u8 = static_cast<uint8_t*>(scratch);
+    float* beta_buf = reinterpret_cast<float*>(scratch_u8 + lay.beta_off);
+    float* decay_buf = reinterpret_cast<float*>(scratch_u8 + lay.decay_off);
+    float* norm_k_buf = reinterpret_cast<float*>(scratch_u8 + lay.norm_k_off);
+    float* norm_q_buf = reinterpret_cast<float*>(scratch_u8 + lay.norm_q_off);
+    float* core_buf = reinterpret_cast<float*>(scratch_u8 + lay.core_off);
+
+    const uint8_t* rdata_u8 = static_cast<const uint8_t*>(rdata_base);
+    uint8_t* ws_u8 = static_cast<uint8_t*>(workspace_base);
+    float* state_f32 = static_cast<float*>(state_1);
+
+    const dim3 block(kBlockThreads, 1, 1);
+
+    // Stage 1a: Gate projections + beta/decay
+    {
+        const dim3 grid(static_cast<unsigned int>(dim_tokens), 1, 1);
+        gdn_gates_kernel<<<grid, block, 0, stream>>>(
+            rdata_u8, rdata_host_offset,
+            ws_u8, workspace_host_offset,
+            d_function_offsets, call_offsets,
+            dim_tokens, beta_buf, decay_buf);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return static_cast<int>(err);
+        }
+    }
+
+    // Stage 1b: QK normalization + Q scaling
+    {
+        const dim3 grid(static_cast<unsigned int>(dim_tokens * 2LL), 1, 1);
+        gdn_qk_prep_kernel<<<grid, block, 0, stream>>>(
+            ws_u8, workspace_host_offset,
+            d_function_offsets, call_offsets,
+            dim_tokens, norm_k_buf, norm_q_buf);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return static_cast<int>(err);
+        }
+    }
+
+    // Stage 2: Register-resident multi-V-row state recurrence
+    {
+        if (cfg == 0) {
+            constexpr int kR = 2;
+            const dim3 grid(static_cast<unsigned int>(kValueHeads * (kValueDim / (kSubwarpsPerBlock * kR))), 1, 1);
+            gdn_recurrent_state_kernel<kR><<<grid, block, 0, stream>>>(
+                state_f32, layer_id,
+                ws_u8, workspace_host_offset,
+                d_function_offsets, call_offsets,
+                dim_tokens, beta_buf, decay_buf, norm_k_buf, norm_q_buf, core_buf);
+        } else if (cfg == 1) {
+            constexpr int kR = 4;
+            const dim3 grid(static_cast<unsigned int>(kValueHeads * (kValueDim / (kSubwarpsPerBlock * kR))), 1, 1);
+            gdn_recurrent_state_kernel<kR><<<grid, block, 0, stream>>>(
+                state_f32, layer_id,
+                ws_u8, workspace_host_offset,
+                d_function_offsets, call_offsets,
+                dim_tokens, beta_buf, decay_buf, norm_k_buf, norm_q_buf, core_buf);
+        } else {
+            constexpr int kR = 1;
+            const dim3 grid(static_cast<unsigned int>(kValueHeads * (kValueDim / (kSubwarpsPerBlock * kR))), 1, 1);
+            gdn_recurrent_state_kernel<kR><<<grid, block, 0, stream>>>(
+                state_f32, layer_id,
+                ws_u8, workspace_host_offset,
+                d_function_offsets, call_offsets,
+                dim_tokens, beta_buf, decay_buf, norm_k_buf, norm_q_buf, core_buf);
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return static_cast<int>(err);
+        }
+    }
+
+    // Stage 3: RMSNorm + sigmoid output gate
+    {
+        const dim3 grid(static_cast<unsigned int>(dim_tokens * 4LL), 1, 1);
+        gdn_rmsnorm_gate_kernel<<<grid, block, 0, stream>>>(
+            rdata_u8, rdata_host_offset,
+            ws_u8, workspace_host_offset,
+            d_function_offsets, call_offsets,
+            dim_tokens, core_buf);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            return static_cast<int>(err);
+        }
+    }
+
+    return 0;
+}
+
+} // namespace
+
+extern "C" Q4_GDN_EXPORT uint64_t q4_gdn_scratch_bytes(int64_t dim_tokens) {
+    if (dim_tokens <= 0 || dim_tokens > kMaxSupportedTokens) {
+        return 0ULL;
+    }
+    return compute_scratch_layout(dim_tokens).total_bytes;
+}
+extern "C" Q4_GDN_EXPORT int q4_gdn_prefill_dev_offsets(
+    int cfg,
+    void* state_1,
+    int32_t layer_id,
+    int64_t dim_tokens,
+    const void* d_function_offsets,
+    const void* rdata_base,
+    void* workspace_base,
+    int64_t call_offsets,
+    void* scratch,
+    uint64_t scratch_bytes,
+    void* stream) {
+    if (d_function_offsets == nullptr) {
+        return -2;
+    }
+    return launch_q4_gdn_impl(
+        cfg,
+        state_1,
+        layer_id,
+        dim_tokens,
+        static_cast<const int64_t*>(d_function_offsets),
+        call_offsets,
+        rdata_base,
+        0LL,
+        workspace_base,
+        0LL,
+        scratch,
+        scratch_bytes,
+        stream);
+}

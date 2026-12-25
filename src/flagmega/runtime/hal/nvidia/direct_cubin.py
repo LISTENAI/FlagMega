@@ -139,6 +139,7 @@ class DirectCudaDriver:
                     "NVIDIA CUDA driver library (libcuda.so.1) is unavailable for direct cubin launch."
                 ) from error
         self._lib = library
+        self._loaded_modules: dict[tuple[int, str, str, int, bool], tuple[int, int, int, int, int]] = {}
         self._bind_symbols()
 
     def _bind_symbols(self) -> None:
@@ -304,7 +305,6 @@ class DirectCudaDriver:
 
 _DRIVER_LOCK = threading.Lock()
 _DEFAULT_DRIVER: DirectCudaDriver | None = None
-_LOADED_MODULES: dict[tuple[int, int, str, str], tuple[int, int, int, int, int]] = {}
 
 
 def default_cuda_driver() -> DirectCudaDriver:
@@ -397,11 +397,15 @@ class DirectCudaLaunchSession:
         self._attrs = attrs
         num_warps = int(getattr(metadata, "num_warps", 4))
         shared = int(getattr(metadata, "shared", 0))
+        target = getattr(metadata, "target", None)
+        warp_size = getattr(target, "warp_size", 32)
+        if not isinstance(warp_size, int) or warp_size not in (32, 64):
+            raise RuntimeContractError(f"Unsupported cubin warp size: {warp_size!r}")
         self._config = _CULaunchConfig(
             gridDimX=1,
             gridDimY=1,
             gridDimZ=1,
-            blockDimX=32 * num_warps,
+            blockDimX=warp_size * num_warps,
             blockDimY=1,
             blockDimZ=1,
             sharedMemBytes=shared,
@@ -469,18 +473,20 @@ class DirectCudaCompiledKernel:
         cluster = tuple(int(v) for v in getattr(self.metadata, "cluster_dims", (1, 1, 1)))
         cluster_size = cluster[0] * cluster[1] * cluster[2] if len(cluster) == 3 else 1
         num_ctas = int(getattr(self.metadata, "num_ctas", 1) or 1)
-        cache_key = (id(driver), self._device_index, self._cubin_sha256, self.name)
+        shared = int(getattr(self.metadata, "shared", 0))
+        non_portable_cluster = num_ctas == 16 or cluster_size == 16
+        cache_key = (self._device_index, self._cubin_sha256, self.name, shared, non_portable_cluster)
         with _DRIVER_LOCK:
-            cached = _LOADED_MODULES.get(cache_key)
+            cached = driver._loaded_modules.get(cache_key)
             if cached is None:
                 cached = driver.load_binary(
                     self._cubin_bytes,
                     self.name,
-                    shared=int(getattr(self.metadata, "shared", 0)),
+                    shared=shared,
                     device_index=self._device_index,
-                    non_portable_cluster=(num_ctas == 16 or cluster_size == 16),
+                    non_portable_cluster=non_portable_cluster,
                 )
-                _LOADED_MODULES[cache_key] = cached
+                driver._loaded_modules[cache_key] = cached
         self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = cached
         self._loaded = True
 

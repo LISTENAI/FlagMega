@@ -448,7 +448,8 @@ def plan_execution_programs(module, target, kernels):
     ordinary_decode = getattr(target, "ordinary_decode", False)
     sm90_pdl = bool(module.metadata.get("sm90_pdl_ordinary_decode")
                     or getattr(target, "sm90_pdl_ordinary_decode", False))
-    ordinary = ordinary_decode or sm90_pdl
+    single_cta_diagnostic = getattr(target, "single_cta_diagnostic", False)
+    ordinary = ordinary_decode or sm90_pdl or single_cta_diagnostic
     isolated = {node.id for node in kernels if _isolated_native(node)}
     if (
         not ordinary
@@ -506,7 +507,8 @@ def plan_execution_programs(module, target, kernels):
                 plan_function(unit.callee)
                 continue
             group = _extend_program_group(
-                unit, ordinary, isolated, target, name, module, ordinary_decode, group, steps, emit_group
+                unit, ordinary, isolated, target, name, module,
+                ordinary_decode or single_cta_diagnostic, group, steps, emit_group
             )
         if group is not None:
             steps.append(emit_group(name, group))
@@ -614,20 +616,20 @@ def _group_program_emitter(placement, isolated, target, module, programs, sm90_p
     return emit_group
 
 
-def _extend_program_group(unit, ordinary, isolated, target, name, module, ordinary_decode, group, steps, emit_group):
+def _extend_program_group(unit, ordinary, isolated, target, name, module, isolate_calls, group, steps, emit_group):
     identity, (mesh, kind, requested_warps, maxnreg, geometry, static_shared), members = unit
     if ordinary or identity in isolated:
         kind = KernelProgramKind.ORDINARY
     # Native phase entries and independent tiles own their launches.
     # Compatible fixed single-CTA calls can share the entry launch.
-    single_cta_entry = (ordinary and target.codegen_platform != "ascend"
+    single_cta_entry = (ordinary and target.codegen_platform not in {"ascend", "iluvatar"}
                         and name == module.entry and identity not in isolated
                         and mesh.fixed_size == 1 and geometry in (None, (1, 1, 1)))
     if single_cta_entry:
         geometry = (1, 1, 1)
         requested_warps = requested_warps or target.plan_launch(module, members)['num_warps']
     key = (mesh.fusion_key, kind, requested_warps, maxnreg, geometry, static_shared,
-           identity if (ordinary_decode and not single_cta_entry) or identity in isolated else None)
+           identity if (isolate_calls and not single_cta_entry) or identity in isolated else None)
     if group is None or mesh.fusion_key is None or group['key'] != key:
         if group is not None:
             steps.append(emit_group(name, group))

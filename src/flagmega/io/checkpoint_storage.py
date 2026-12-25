@@ -849,9 +849,11 @@ class GgufStorage:
 
     def tensor_byte_range(self, key: str) -> TensorByteRange | None:
         info = self.raw_tensor_meta(key)
-        if info.quant_type is None:
-            return None
         raw = self._aliases.get(key, key)
+        if info.quant_type is None and not (
+            raw == "per_layer_token_embd.weight" and info.dtype_name == "bfloat16"
+        ):
+            return None
         tensor = self._raw[raw]
         offset, size = int(tensor.data_offset), int(tensor.n_bytes)
         if (rows := self._row_slices.get(key)) is not None:

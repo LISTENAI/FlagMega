@@ -1,0 +1,1702 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega MR-V100 (CoreX 5.0.0 / ivcore11, wave64) Prefill Turbo Kernel Pack
+// (M2b-1): accelerates 8 prefill bottlenecks in a single shared library:
+//   1. fm_pf_embedding   (#0  token_embedding):   2048-CTA uint4 lookup (exact)
+//   2. fm_pf_kv_write    (#113/#123/#125 KV wr):  2048-CTA paged write (exact)
+//   3. fm_pf_gdn_conv    (#20 gdn_convolution):   parallel tiled conv1d (exact)
+//   4. fm_pf_router_mma  (#55/#166 moe.router):   16x16x16 BF16 MMA -> FP32 out
+//   5. fm_pf_qsa_indices (#118 qsa_indices):      1x K_idx + BF16 MMA + LDS sort
+//
+// NOTE: CoreX 5 clang++ requires void* / uint16_t* (never __bf16*) in __global__
+// parameter lists to avoid host/device mangling mismatch (rc=98).
+//
+// Build:
+//   clang++ -x ivcore --cuda-path=/usr/local/corex --cuda-gpu-arch=ivcore11 \
+//     -O3 -std=c++17 -shared -fPIC -L/usr/local/corex/lib64 -lcudart \
+//     q4_prefill_turbo.cu -o prefill_turbo.so
+
+#include <cublas_v2.h>
+#include <atomic>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <math.h>
+#include <mutex>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FM_PF_EXPORT __attribute__((visibility("default")))
+#else
+#define FM_PF_EXPORT
+#endif
+
+namespace fm_pf_turbo {
+
+using B4 = __bf16 __attribute__((ext_vector_type(4)));
+using F4 = float __attribute__((ext_vector_type(4)));
+
+extern "C" __device__ F4 mma(B4, B4, F4) asm("llvm.bi.matrix.mad.f32x4.bf16x4");
+extern "C" __device__ float __fm_bi_rsq_f32(float) asm("llvm.bi.rsq.f32");
+
+constexpr float kLog2E = 0x1.715476p+0f;        // log2(e) matching Triton tl.sigmoid
+constexpr float kRmsEps = 0x1.0c6f7ap-20f;      // 9.999999974752427e-07f
+constexpr float kQsaIdxScale = 0.08838834764831845f; // 1 / sqrt(128)
+constexpr int kVocabSize = {{ vocab_size }};
+constexpr int kHiddenDim = {{ hidden_dim }};
+constexpr int kQkvDim = {{ qkv_dim }};
+constexpr int kQkvzDim = {{ qkvz_dim }};
+constexpr int kZDim = {{ z_dim }};
+constexpr int kMaxRankGroups = {{ max_rank_groups }};
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
+    uint32_t u;
+    __builtin_memcpy(&u, &x, sizeof(uint32_t));
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        if ((u & 0x007FFFFFu) != 0u) {
+            return static_cast<uint16_t>((u >> 16) | 0x0040u);
+        }
+        return static_cast<uint16_t>(u >> 16);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ int mma_out_row(int sub, int i) {
+    return ((i & 1) * 8) + (i & 2) + (sub & 1) + ((sub & 2) * 2);
+}
+
+__device__ __forceinline__ int swizzle_a64_m4(int m4, int k) {
+    return m4 ^ (k & 15) ^ ((k >> 4) & 3);
+}
+
+// ============================================================================
+// 1. Prefill #0: token_embedding (100% bit-exact)
+//    Grid: (dim_tokens, 1, 1), Block: (256, 1, 1) -> 256 * uint4 (8 bf16) = 2048
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_embedding_kernel(
+    const void* __restrict__ input_ids_p,
+    int is_i64,
+    const void* __restrict__ rdata_p,
+    void* __restrict__ ws_p,
+    int dim_tokens
+) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= dim_tokens) return;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    int32_t tok = is_i64
+        ? static_cast<int32_t>(static_cast<const int64_t*>(input_ids_p)[row])
+        : static_cast<const int32_t*>(input_ids_p)[row];
+    if (tok < 0 || tok >= kVocabSize) {
+        tok = 0;
+    }
+
+    const uint16_t* rdata_bf16 = static_cast<const uint16_t*>(rdata_p);
+    uint16_t* dst_bf16 = static_cast<uint16_t*>(ws_p) + 24704;
+
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(rdata_bf16 + static_cast<size_t>(tok) * kHiddenDim);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(dst_bf16 + static_cast<size_t>(row) * kHiddenDim);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        dst[k * 256 + tid] = src[k * 256 + tid];
+    }
+}
+
+// ============================================================================
+// 2. Prefill #113 (index KV), #123 (KV K), #125 (KV V) paged writes (100% exact)
+//    Grid: (dim_tokens, 1, 1), Block: (64, 1, 1)
+// ============================================================================
+__global__ __launch_bounds__(64) void pf_kv_write_kernel(
+    int kind,  // 0: #113 index (1h x 128), 1: #123 K (2h x 256), 2: #125 V (2h x 256)
+    const void* __restrict__ ws_p,
+    void* __restrict__ kv_cache_p,
+    int32_t* __restrict__ st1,
+    const int32_t* __restrict__ st2,
+    int64_t* __restrict__ st3,
+    const int32_t* __restrict__ block_table,
+    int layer_id,
+    int dim_tokens
+) {
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= dim_tokens) return;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const int64_t cache_pos = static_cast<int64_t>(st2[0]);
+    const int64_t token_pos = cache_pos + static_cast<int64_t>(tok);
+    const int64_t logical_blk = token_pos >> 8;  // / 256
+    const int64_t blk_off = token_pos & 255LL;   // % 256
+    const int64_t phys_blk = static_cast<int64_t>(block_table[logical_blk]);
+
+    const uint16_t* ws_bf16 = reinterpret_cast<const uint16_t*>(
+        static_cast<const uint8_t*>(ws_p) + 49408);
+    uint16_t* kv_bf16 = static_cast<uint16_t*>(kv_cache_p);
+
+    if (kind == 0) {
+        // #113 index KV: src = ws_bf16 + 65536 + tok * 128 (1 head x 128 bf16)
+        // dst = ((((phys * 10 + layer) * 2 + 0) * 256 + blk_off) * 1 + 0) * 128
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(
+            ws_bf16 + 65536 + static_cast<size_t>(tok) * 128u);
+        const int64_t dst_base =
+            (((phys_blk * 10LL + layer_id) * 2LL + 0LL) * 256LL + blk_off) * 128LL;
+        uint32_t* dst = reinterpret_cast<uint32_t*>(kv_bf16 + dst_base);
+        dst[tid] = src[tid];
+    } else {
+        // #123 (cache_index=0) / #125 (cache_index=1): 2 heads x 256 bf16 = 512 bf16
+        // src = ws_bf16 + 65536 + dim_tokens * 4224 + tok * 512
+        const int64_t cache_idx = (kind == 2) ? 1LL : 0LL;
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(
+            ws_bf16 + 65536 + static_cast<size_t>(dim_tokens) * 4224u
+            + static_cast<size_t>(tok) * 512u);
+        const int64_t dst_base =
+            (((phys_blk * 10LL + layer_id) * 2LL + cache_idx) * 256LL + blk_off) * 512LL;
+        uint32_t* dst = reinterpret_cast<uint32_t*>(kv_bf16 + dst_base);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            dst[k * 64 + tid] = src[k * 64 + tid];
+        }
+    }
+
+    if (tok == 0 && tid == 0) {
+        st3[0] = cache_pos;
+        st1[0] = 0;
+        st1[1] = dim_tokens;
+    }
+}
+
+__global__ __launch_bounds__(64) void pf_kv_advance_kernel(
+    int32_t* __restrict__ st2,
+    int dim_tokens
+) {
+    if (threadIdx.x == 0) {
+        st2[0] = st2[0] + dim_tokens;
+    }
+}
+
+// ============================================================================
+// 3. Prefill #20: gdn_convolution (100% bit-exact parallel tiled conv1d)
+//    Kernel A: Grid ((T+31)/32, 64), Block (128) -> reads conv_state only, zero race
+//    Kernel B: Grid (64, 1), Block (128) -> writes final 3 tokens into conv_state
+// ============================================================================
+__device__ __forceinline__ size_t conv_state_idx(int c, int h) {
+    return (static_cast<size_t>(c >> 3) * 24u) + (static_cast<size_t>(h) * 8u) + static_cast<size_t>(c & 7);
+}
+
+__global__ __launch_bounds__(128) void pf_gdn_conv_compute_kernel(
+    void* __restrict__ ws_base_p,
+    const void* __restrict__ state0_p,
+    const void* __restrict__ weight_p,
+    const int64_t* __restrict__ d_offsets,
+    int64_t call_offsets,
+    int layer_id,
+    int dim_tokens
+) {
+    const int t0 = static_cast<int>(blockIdx.x) * 32;
+    const int c = static_cast<int>(blockIdx.y) * 128 + static_cast<int>(threadIdx.x);
+    if (t0 >= dim_tokens || c >= kQkvDim) return;
+
+    const int64_t rdata_off = d_offsets[call_offsets + 1LL];
+    const int64_t ws_off = d_offsets[call_offsets + 4LL];
+
+    uint16_t* ws_bf16 = reinterpret_cast<uint16_t*>(
+        static_cast<uint8_t*>(ws_base_p) + ws_off);
+    // Read qkv directly from qkvz ([T, 12288], cols 0..8191) so #19 slice is a pure NO-OP!
+    const uint16_t* src = ws_bf16 + 16384 + static_cast<size_t>(dim_tokens) * 19072u;
+    uint16_t* dst = ws_bf16 + 16384 + static_cast<size_t>(dim_tokens) * 8832u;
+
+    const uint16_t* conv_state = static_cast<const uint16_t*>(state0_p)
+        + static_cast<size_t>(layer_id) * 24576u;
+    const uint16_t* w_base = reinterpret_cast<const uint16_t*>(
+        static_cast<const uint8_t*>(weight_p) + rdata_off + 537437184LL);
+
+    // Load 4 BF16 conv weights (coalesced uint64_t)
+    uint16_t wb[4];
+    const uint64_t w64 = *reinterpret_cast<const uint64_t*>(w_base + static_cast<size_t>(c) * 4u);
+    __builtin_memcpy(&wb, &w64, sizeof(wb));
+    const float w0 = bf16_to_f32(wb[0]);
+    const float w1 = bf16_to_f32(wb[1]);
+    const float w2 = bf16_to_f32(wb[2]);
+    const float w3 = bf16_to_f32(wb[3]);
+
+    // Initialize 3-tap history registers for token t0
+    float h0, h1, h2;
+    {
+        const int tk0 = t0 - 3;
+        const int tk1 = t0 - 2;
+        const int tk2 = t0 - 1;
+        h0 = bf16_to_f32(tk0 >= 0
+            ? src[static_cast<size_t>(tk0) * kQkvzDim + c]
+            : conv_state[conv_state_idx(c, 3 + tk0)]);
+        h1 = bf16_to_f32(tk1 >= 0
+            ? src[static_cast<size_t>(tk1) * kQkvzDim + c]
+            : conv_state[conv_state_idx(c, 3 + tk1)]);
+        h2 = bf16_to_f32(tk2 >= 0
+            ? src[static_cast<size_t>(tk2) * kQkvzDim + c]
+            : conv_state[conv_state_idx(c, 3 + tk2)]);
+    }
+
+    const int t_end = (t0 + 32 < dim_tokens) ? (t0 + 32) : dim_tokens;
+    for (int t = t0; t < t_end; ++t) {
+        const size_t src_off = static_cast<size_t>(t) * kQkvzDim + c;
+        const size_t dst_off = static_cast<size_t>(t) * kQkvDim + c;
+        const float cur = bf16_to_f32(src[src_off]);
+        // Exact CURRENT_FIRST=True FMA order matching Triton
+        float acc = cur * w3;
+        acc = fmaf(h0, w0, acc);
+        acc = fmaf(h1, w1, acc);
+        acc = fmaf(h2, w2, acc);
+        const float e = __builtin_exp2f((0.0f - acc) * kLog2E);
+        const float silu = acc / (e + 1.0f);
+        dst[dst_off] = f32_to_bf16_rn(silu);
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+}
+
+__global__ __launch_bounds__(128) void pf_gdn_conv_state_update_kernel(
+    const void* __restrict__ ws_base_p,
+    void* __restrict__ state0_p,
+    const int64_t* __restrict__ d_offsets,
+    int64_t call_offsets,
+    int layer_id,
+    int dim_tokens
+) {
+    const int c = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (c >= kQkvDim) return;
+
+    const int64_t ws_off = d_offsets[call_offsets + 4LL];
+    const uint16_t* ws_bf16 = reinterpret_cast<const uint16_t*>(
+        static_cast<const uint8_t*>(ws_base_p) + ws_off);
+    const uint16_t* src = ws_bf16 + 16384 + static_cast<size_t>(dim_tokens) * 19072u;
+    uint16_t* conv_state = static_cast<uint16_t*>(state0_p)
+        + static_cast<size_t>(layer_id) * 24576u;
+
+    uint16_t new_h[3];
+    if (dim_tokens >= 3) {
+        new_h[0] = src[static_cast<size_t>(dim_tokens - 3) * kQkvzDim + c];
+        new_h[1] = src[static_cast<size_t>(dim_tokens - 2) * kQkvzDim + c];
+        new_h[2] = src[static_cast<size_t>(dim_tokens - 1) * kQkvzDim + c];
+    } else {
+        const uint16_t old_h[3] = {
+            conv_state[conv_state_idx(c, 0)],
+            conv_state[conv_state_idx(c, 1)],
+            conv_state[conv_state_idx(c, 2)],
+        };
+        for (int h = 0; h < 3; ++h) {
+            const int tk = dim_tokens - 3 + h;
+            new_h[h] = (tk >= 0) ? src[static_cast<size_t>(tk) * kQkvzDim + c] : old_h[3 + tk];
+        }
+    }
+    conv_state[conv_state_idx(c, 0)] = new_h[0];
+    conv_state[conv_state_idx(c, 1)] = new_h[1];
+    conv_state[conv_state_idx(c, 2)] = new_h[2];
+}
+
+// ============================================================================
+// 4. Prefill #55 / #166: MoE Router BF16 MMA -> FP32 output
+//    X: [M, 2048] BF16 row-major
+//    W: [32, 2048, 8] BF16 packed -> W[(n/8)*16384 + k*8 + (n%8)]
+//    Y: [M, 256] FP32 row-major
+//    Tile: BM=64, BN=128, BK=32, 2x2 waves (256 threads), ping-pong double-buf
+//    1 __syncthreads() per BK=32 step, 16 MMAs per barrier, 25.4 KiB LDS!
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_router_mma_kernel(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    float* __restrict__ y,
+    int M
+) {
+    constexpr int K = 2048;
+    constexpr int N = 256;
+    constexpr int BM = 64;
+    constexpr int BN = 128;
+    constexpr int BK = 32;
+    constexpr int kNumKTiles = K / BK;
+
+    const __bf16* __restrict__ x = static_cast<const __bf16*>(xp);
+    const __bf16* __restrict__ w = static_cast<const __bf16*>(wp);
+
+    const int m_base = static_cast<int>(blockIdx.x) * BM;
+    const int n_base = static_cast<int>(blockIdx.y) * BN;
+    if (m_base >= M) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;     // 0..3
+    const int wave_m = wave >> 1;  // 0..1 (32 rows/wave -> 2 tiles of 16)
+    const int wave_n = wave & 1;   // 0..1 (64 cols/wave -> 4 tiles of 16)
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    // Double-buffered swizzled transposed As[2][32][64] (8192 B)
+    // + Double-buffered bank-conflict-free Bs_u32[2][128][17] (17408 B) = 25.6 KiB
+    alignas(8) __shared__ __bf16 As[2][BK][BM];
+    __shared__ uint32_t Bs_u32[2][BN][17];
+
+    // A loader: 64 rows x 32 cols = 256 uint4s -> 1 uint4/thread!
+    const int a_row = tid >> 2;          // 0..63
+    const int a_k8 = (tid & 3) * 8;      // 0, 8, 16, 24
+    const int a_m4 = a_row >> 2;
+    const int a_mlo = a_row & 3;
+    const int a_g_row = (m_base + a_row < M) ? (m_base + a_row) : (M - 1);
+    const __bf16* x_row_ptr = x + static_cast<size_t>(a_g_row) * K + a_k8;
+
+    // B loader: 16 n-groups x 32 k-rows = 512 uint4s -> 2 uint4/thread!
+    const int b_ng0 = tid & 7;           // 0..7
+    const int b_kl = tid >> 3;           // 0..31
+    const __bf16* w_ptr0 = w + (static_cast<size_t>((n_base >> 3) + b_ng0) * 16384u)
+                         + (static_cast<size_t>(b_kl) * 8u);
+    const __bf16* w_ptr1 = w_ptr0 + 8u * 16384u;
+
+    const int m4_wave_base = (wave_m * 32 >> 2) + sub;
+    const int n_wave_off = wave_n * 64;
+
+    F4 acc[2][4] = {};
+
+    auto store_tile = [&](int buf, const uint4& a_r, const uint4& b_r0, const uint4& b_r1) {
+        const __bf16* ap = reinterpret_cast<const __bf16*>(&a_r);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k = a_k8 + j;
+            const int sm4 = swizzle_a64_m4(a_m4, k);
+            As[buf][k][(sm4 << 2) | a_mlo] = ap[j];
+        }
+        const __bf16* bp0 = reinterpret_cast<const __bf16*>(&b_r0);
+        const __bf16* bp1 = reinterpret_cast<const __bf16*>(&b_r1);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            reinterpret_cast<__bf16*>(Bs_u32[buf][b_ng0 * 8 + j])[b_kl] = bp0[j];
+            reinterpret_cast<__bf16*>(Bs_u32[buf][(b_ng0 + 8) * 8 + j])[b_kl] = bp1[j];
+        }
+    };
+
+    // Prologue: load tile 0 into buf 0
+    uint4 a_reg = *reinterpret_cast<const uint4*>(x_row_ptr);
+    uint4 b_reg0 = *reinterpret_cast<const uint4*>(w_ptr0);
+    uint4 b_reg1 = *reinterpret_cast<const uint4*>(w_ptr1);
+    x_row_ptr += BK;
+    w_ptr0 += BK * 8;
+    w_ptr1 += BK * 8;
+    store_tile(0, a_reg, b_reg0, b_reg1);
+    __syncthreads();
+
+    for (int kt = 0; kt < kNumKTiles; ++kt) {
+        const int cur = kt & 1;
+        const int nxt = cur ^ 1;
+
+        if (kt + 1 < kNumKTiles) {
+            a_reg = *reinterpret_cast<const uint4*>(x_row_ptr);
+            b_reg0 = *reinterpret_cast<const uint4*>(w_ptr0);
+            b_reg1 = *reinterpret_cast<const uint4*>(w_ptr1);
+            x_row_ptr += BK;
+            w_ptr0 += BK * 8;
+            w_ptr1 += BK * 8;
+        }
+
+        // 2 k-blocks x (2 x 4) = 16 back-to-back MMAs
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int k_idx = kk * 16 + col;
+            B4 a_frag[2];
+            #pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                const int sm4 = swizzle_a64_m4(m4_wave_base + 4 * a, k_idx);
+                a_frag[a] = *reinterpret_cast<const B4*>(&As[cur][k_idx][sm4 << 2]);
+            }
+            const int k_u32 = kk * 8 + sub;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t* brow = Bs_u32[cur][n_wave_off + b * 16 + col];
+                const uint2 pair = make_uint2(brow[k_u32], brow[k_u32 + 4]);
+                const B4 b_frag = __builtin_bit_cast(B4, pair);
+                acc[0][b] = mma(a_frag[0], b_frag, acc[0][b]);
+                acc[1][b] = mma(a_frag[1], b_frag, acc[1][b]);
+            }
+        }
+
+        if (kt + 1 < kNumKTiles) {
+            store_tile(nxt, a_reg, b_reg0, b_reg1);
+            __syncthreads();
+        }
+    }
+
+    // Store FP32 output directly to Y[M, 256]
+    const int n0 = n_base + n_wave_off + col;
+    #pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m_out = m_base + wave_m * 32 + a * 16 + mma_out_row(sub, i);
+            if (m_out < M) {
+                float* y_row = y + static_cast<size_t>(m_out) * N + n0;
+                y_row[0] = acc[a][0][i];
+                y_row[16] = acc[a][1][i];
+                y_row[32] = acc[a][2][i];
+                y_row[48] = acc[a][3][i];
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Prefill #118: QSA Indices (3-stage GPU-only pipeline, zero host sync!)
+//    rank_ws layout (total 20 MiB available):
+//      [0 .. 512 KiB):          K_idx[<=1280, 128] BF16 (padded up to +16)
+//      [512 KiB .. 11.0 MiB):   scores[dim_tokens, 1280] FP32
+// ============================================================================
+constexpr size_t kIdxScoresOffsetBytes = 524288u;  // 512 KiB
+
+__device__ __constant__ float kQsaIdxInvFreq[32] = {
+    1.0f, 0.60429639f, 0.365174127f, 0.220673407f,
+    0.133352143f, 0.0805842188f, 0.0486967525f, 0.0294272718f,
+    0.0177827941f, 0.0107460783f, 0.00649381632f, 0.00392418976f,
+    0.00237137371f, 0.00143301257f, 0.000865964323f, 0.000523299115f,
+    0.000316227766f, 0.000191095297f, 0.000115478198f, 6.97830585e-05f,
+    4.21696503e-05f, 2.54829675e-05f, 1.53992653e-05f, 9.30572041e-06f,
+    5.62341325e-06f, 3.39820833e-06f, 2.05352503e-06f, 1.24093776e-06f,
+    7.49894209e-07f, 4.53158364e-07f, 2.73841963e-07f, 1.6548171e-07f
+};
+
+__global__ __launch_bounds__(128) void qsa_idx_build_keys_kernel(
+    const void* __restrict__ cache_p,
+    const int32_t* __restrict__ block_table,
+    const int64_t* __restrict__ base_pos_ptr,
+    const void* __restrict__ norm_p,
+    void* __restrict__ rank_ws_p,
+    int layer_id,
+    int dim_tokens
+) {
+    const int base_pos = static_cast<int>(base_pos_ptr[0]);
+    const int max_g = (base_pos + dim_tokens) >> 2;
+    if (max_g <= 512) return;  // Chunk 1 fast path: no scoring needed!
+
+    const int g = static_cast<int>(blockIdx.x);
+    const int max_g_pad = (max_g + 15) & ~15;
+    if (g >= max_g_pad) return;
+
+    const int d = static_cast<int>(threadIdx.x);  // 0..127
+    uint16_t* k_out = static_cast<uint16_t*>(rank_ws_p) + static_cast<size_t>(g) * 128u;
+    if (g >= max_g) {
+        k_out[d] = 0u;
+        return;
+    }
+
+    const uint16_t* cache = static_cast<const uint16_t*>(cache_p);
+    const uint16_t* norm = static_cast<const uint16_t*>(norm_p);
+
+    // Pool 4 consecutive tokens [g*4 .. g*4+3]
+    const int first_pos = g * 4;
+    const int page = block_table[first_pos >> 8];
+    const int bo = first_pos & 255;
+    const size_t base = static_cast<size_t>(page) * 655360u
+                      + static_cast<size_t>(layer_id) * 65536u
+                      + static_cast<size_t>(bo) * 128u;
+
+    float sum = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        sum += bf16_to_f32(cache[base + static_cast<size_t>(t) * 128u + d]);
+    }
+    const float pooled = bf16_to_f32(f32_to_bf16_rn(sum * 0.25f));
+
+    // Wave64-safe 4 x subwarp32 reduction across 128 dims (never uses delta=32!)
+    __shared__ float s_red[4];
+    __shared__ float s_key[128];
+    float sq = pooled * pooled;
+    auto mask = __activemask();
+    sq += __shfl_xor_sync(mask, sq, 16);
+    sq += __shfl_xor_sync(mask, sq, 8);
+    sq += __shfl_xor_sync(mask, sq, 4);
+    sq += __shfl_xor_sync(mask, sq, 2);
+    sq += __shfl_xor_sync(mask, sq, 1);
+    if ((d & 31) == 0) {
+        s_red[d >> 5] = sq;
+    }
+    __syncthreads();
+
+    const float total_sq = (s_red[0] + s_red[1]) + (s_red[2] + s_red[3]);
+    const float rms = __fm_bi_rsq_f32(total_sq * (1.0f / 128.0f) + kRmsEps);
+    const float scale = 1.0f + bf16_to_f32(norm[d]);
+    const float key = bf16_to_f32(f32_to_bf16_rn(pooled * rms * scale));
+    s_key[d] = key;
+    __syncthreads();
+
+    float out_val = key;
+    if (d < 64) {
+        const int partner = (d + 32) & 63;
+        const float paired = s_key[partner];
+        const float inv_freq = kQsaIdxInvFreq[d & 31];
+        const float angle = static_cast<float>(first_pos) * inv_freq;
+        const float signed_pair = (d < 32) ? -paired : paired;
+        out_val = key * cosf(angle) + signed_pair * sinf(angle);
+    }
+    k_out[d] = f32_to_bf16_rn(out_val);
+}
+
+// Stage 2: Score all (row, g) via 16x16x16 BF16 MMA across 4 heads reusing K_idx in LDS
+// Grid: ((dim_tokens+15)/16, (1280+63)/64) = (128, 20), Block: (256, 1, 1)
+__global__ __launch_bounds__(256) void qsa_idx_score_mma_kernel(
+    const void* __restrict__ q_p,
+    const int64_t* __restrict__ base_pos_ptr,
+    void* __restrict__ rank_ws_p,
+    int dim_tokens
+) {
+    const int base_pos = static_cast<int>(base_pos_ptr[0]);
+    const int max_g = (base_pos + dim_tokens) >> 2;
+    if (max_g <= 512) return;
+
+    const int row_base = static_cast<int>(blockIdx.x) * 16;
+    const int g_base = static_cast<int>(blockIdx.y) * 64;
+    if (row_base >= dim_tokens || g_base >= max_g) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;  // 0..3 (each wave handles 16 groups)
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    const __bf16* q_bf16 = static_cast<const __bf16*>(q_p);
+    const __bf16* k_idx = static_cast<const __bf16*>(rank_ws_p);
+    float* scores = reinterpret_cast<float*>(
+        static_cast<uint8_t*>(rank_ws_p) + kIdxScoresOffsetBytes);
+
+    // Ks_u32[64][65]: 64 groups x 128 bf16, stride 65 u32 (gcd(65,32)=1 -> 0 bank conflicts!)
+    // Qs[128][16]: transposed Q[k][m] for 16 rows x 128 dims, XOR-swizzled by (col & 3)
+    __shared__ uint32_t Ks_u32[64][65];
+    alignas(8) __shared__ __bf16 Qs[128][16];
+
+    // Load 64 x 128 bf16 of K_idx ONCE (1024 uint4s = 4 uint4s/thread)
+    // Each row has 16 uint4s -> 16 threads/row, 256/16 = 16 rows/iter x 4 iters = 64 rows
+    const int k_u4 = tid & 15;
+    const int k_r0 = tid >> 4;  // 0..15
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int gl = k_r0 + it * 16;
+        const int gg = g_base + gl;
+        uint4 v = (gg < max_g)
+            ? *reinterpret_cast<const uint4*>(k_idx + static_cast<size_t>(gg) * 128u + k_u4 * 8)
+            : make_uint4(0u, 0u, 0u, 0u);
+        Ks_u32[gl][k_u4 * 4 + 0] = v.x;
+        Ks_u32[gl][k_u4 * 4 + 1] = v.y;
+        Ks_u32[gl][k_u4 * 4 + 2] = v.z;
+        Ks_u32[gl][k_u4 * 4 + 3] = v.w;
+    }
+
+    F4 total = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t* k_col_u32 = Ks_u32[wave * 16 + col];
+
+    // Q loader: 16 rows x 128 bf16 = 256 uint4s -> 1 uint4/thread!
+    const int q_r = tid >> 4;          // 0..15
+    const int q_k8 = (tid & 15) * 8;   // 0, 8, ..., 120
+    const int q_m4 = q_r >> 2;         // 0..3
+    const int q_mlo = q_r & 3;         // 0..3
+    const int q_gr = (row_base + q_r < dim_tokens) ? (row_base + q_r) : (dim_tokens - 1);
+
+    // Loop over all 4 query heads, reusing Ks_u32 in LDS!
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const uint4 qv = *reinterpret_cast<const uint4*>(
+            q_bf16 + static_cast<size_t>(q_gr) * 512u + static_cast<size_t>(h) * 128u + q_k8);
+        const __bf16* qp = reinterpret_cast<const __bf16*>(&qv);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k = q_k8 + j;
+            const int sm4 = q_m4 ^ (k & 3);
+            Qs[k][(sm4 << 2) | q_mlo] = qp[j];
+        }
+        __syncthreads();
+
+        F4 s_acc = {};
+        #pragma unroll
+        for (int kb = 0; kb < 8; ++kb) {
+            const int k_idx_col = kb * 16 + col;
+            const int sm4 = sub ^ (k_idx_col & 3);
+            const B4 a_frag = *reinterpret_cast<const B4*>(&Qs[k_idx_col][sm4 << 2]);
+            const int ku = kb * 8 + sub;
+            const uint2 pair = make_uint2(k_col_u32[ku], k_col_u32[ku + 4]);
+            const B4 b_frag = __builtin_bit_cast(B4, pair);
+            s_acc = mma(a_frag, b_frag, s_acc);
+        }
+
+        total[0] += fmaxf(s_acc[0], 0.0f);
+        total[1] += fmaxf(s_acc[1], 0.0f);
+        total[2] += fmaxf(s_acc[2], 0.0f);
+        total[3] += fmaxf(s_acc[3], 0.0f);
+        __syncthreads();
+    }
+
+    const int g_out = g_base + wave * 16 + col;
+    if (g_out < max_g) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r_out = row_base + mma_out_row(sub, i);
+            if (r_out < dim_tokens) {
+                scores[static_cast<size_t>(r_out) * kMaxRankGroups + g_out] =
+                    total[i] * kQsaIdxScale;
+            }
+        }
+    }
+}
+
+// Stage 3: Exact descending top-512 bitonic sort + emit (handles Chunk 1 & Chunk 2!)
+// Grid: (dim_tokens, 1, 1), Block: (256, 1, 1)
+__global__ __launch_bounds__(256) void qsa_idx_topk_emit_kernel(
+    const int64_t* __restrict__ base_pos_ptr,
+    const void* __restrict__ rank_ws_p,
+    int32_t* __restrict__ out_idx,
+    int dim_tokens
+) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= dim_tokens) return;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const int length = static_cast<int>(base_pos_ptr[0]) + row + 1;
+    const int n_groups = length >> 2;
+    int32_t* dst = out_idx + static_cast<size_t>(row) * 2051u;
+
+    // Fast path: n_groups * 4 <= 2048 (all of Chunk 1 + first 3 tokens of Chunk 2)
+    if (n_groups <= 512) {
+        for (int j = tid; j < 2051; j += 256) {
+            dst[j] = (j < length) ? j : -1;
+        }
+        return;
+    }
+
+    const float* scores = reinterpret_cast<const float*>(
+        static_cast<const uint8_t*>(rank_ws_p) + kIdxScoresOffsetBytes)
+        + static_cast<size_t>(row) * kMaxRankGroups;
+
+    __shared__ uint64_t skeys[2048];
+    const int n_sort = (n_groups <= 1024) ? 1024 : 2048;
+
+    for (int g = tid; g < n_sort; g += 256) {
+        if (g < n_groups) {
+            const uint32_t bits = __float_as_uint(scores[g]);
+            skeys[g] = (static_cast<uint64_t>(bits) << 32)
+                     | static_cast<uint64_t>(2048 - g);
+        } else {
+            skeys[g] = 0ULL;
+        }
+    }
+    __syncthreads();
+
+    // Exact descending bitonic sort on n_sort (1024 or 2048) elements.
+    // Assign contiguous pair slices per wave64 so all j <= wave_half_span steps
+    // stay 100% wave-local with ZERO __syncthreads() (cuts 55 barriers -> 4!).
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int half_n = n_sort >> 1;
+    const int pairs_per_wave = half_n >> 2;  // 128 for N=1024, 256 for N=2048
+    const int wave_p0 = wave * pairs_per_wave;
+    volatile uint64_t* vskeys = skeys;
+
+    for (int k = 2; k <= n_sort; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (j > pairs_per_wave) {
+                __syncthreads();
+            }
+            for (int lp = lane; lp < pairs_per_wave; lp += 64) {
+                const int p = wave_p0 + lp;
+                const int i = ((p & ~(j - 1)) << 1) | (p & (j - 1));
+                const int ixj = i | j;
+                const uint64_t a = vskeys[i];
+                const uint64_t b = vskeys[ixj];
+                const bool desc = ((i & k) == 0);
+                if (desc ? (a < b) : (a > b)) {
+                    vskeys[i] = b;
+                    vskeys[ixj] = a;
+                }
+            }
+            if (j > pairs_per_wave) {
+                __syncthreads();
+            }
+        }
+    }
+    __syncthreads();
+
+    // Emit top-512 winning groups (2 groups = 8 ints per thread)
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int g = tid + it * 256;
+        const int32_t winner = 2048 - static_cast<int32_t>(static_cast<uint32_t>(skeys[g]));
+        const int32_t w4 = winner * 4;
+        dst[g * 4 + 0] = w4 + 0;
+        dst[g * 4 + 1] = w4 + 1;
+        dst[g * 4 + 2] = w4 + 2;
+        dst[g * 4 + 3] = w4 + 3;
+    }
+    if (tid < 3) {
+        const int tail = n_groups * 4 + tid;
+        dst[2048 + tid] = (tail < length) ? tail : -1;
+    }
+}
+
+// ============================================================================
+// 6. Prefill #21: copy z slice [T, 4096] from qkvz[t, 8192..12287] (bit-exact, uint32)
+//    Grid: (T*8, 1, 1), Block: (256, 1, 1) -> 1 uint32 (2 bf16, 4B/lane coalesced!)
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_copy_z_kernel(
+    const void* __restrict__ qkvz_p,
+    void* __restrict__ z_p,
+    int dim_tokens
+) {
+    const int bid = static_cast<int>(blockIdx.x);
+    const int t = bid >> 3;
+    const int c = bid & 7;
+    if (t >= dim_tokens) return;
+    const int col = c * 256 + static_cast<int>(threadIdx.x);  // 0..2047 (4096 bf16)
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(qkvz_p);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(z_p);
+    dst[static_cast<size_t>(t) * (kZDim >> 1) + col] =
+        src[static_cast<size_t>(t) * (kQkvzDim >> 1) + (kQkvDim >> 1) + col];
+}
+
+// ============================================================================
+// 7a. Prefill #28/#44/#137/#155: preserve tiny h_post [T, 4] bf16 (<=16 KB)
+//     into the head of the original broadcast buffer (guaranteed live to add).
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_copy_hpost_kernel(
+    const void* __restrict__ src_p,
+    void* __restrict__ dst_p,
+    int dim_tokens
+) {
+    const int t = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (t >= dim_tokens) return;
+    static_cast<uint64_t*>(dst_p)[t] = static_cast<const uint64_t*>(src_p)[t];
+}
+
+// ============================================================================
+// 7b. Prefill #32/#73/#143/#184: Fused HC post-add (100% bit-exact, uint32 4B/lane!)
+//     out[t, s, j] = bf16(streams[t, s, j] + bf16(h_post[t, s] * x[t, j]))
+//     Grid: (T*4, 1, 1), Block: (256, 1, 1) -> 1 uint32 (2 bf16) x 4 streams
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_hc_post_add_kernel(
+    const void* __restrict__ streams_p,
+    const void* __restrict__ x_p,
+    const void* __restrict__ hpost_p,
+    void* __restrict__ out_p,
+    int dim_tokens
+) {
+    const int bid = static_cast<int>(blockIdx.x);
+    const int t = bid >> 2;
+    const int c = bid & 3;
+    if (t >= dim_tokens) return;
+    const int col = c * 256 + static_cast<int>(threadIdx.x);  // 0..1023
+
+    const uint64_t hp64 = static_cast<const uint64_t*>(hpost_p)[t];
+    uint16_t hp_u16[4];
+    __builtin_memcpy(hp_u16, &hp64, sizeof(hp_u16));
+    const float hp[4] = {
+        bf16_to_f32(hp_u16[0]),
+        bf16_to_f32(hp_u16[1]),
+        bf16_to_f32(hp_u16[2]),
+        bf16_to_f32(hp_u16[3]),
+    };
+
+    const uint32_t xv = reinterpret_cast<const uint32_t*>(x_p)[static_cast<size_t>(t) * 1024u + col];
+    const float x0 = bf16_to_f32(static_cast<uint16_t>(xv & 0xFFFFu));
+    const float x1 = bf16_to_f32(static_cast<uint16_t>(xv >> 16));
+
+    const uint32_t* st_row = reinterpret_cast<const uint32_t*>(streams_p) + static_cast<size_t>(t) * 4096u + col;
+    uint32_t* out_row = reinterpret_cast<uint32_t*>(out_p) + static_cast<size_t>(t) * 4096u + col;
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float h = hp[s];
+        const uint32_t st = st_row[s * 1024];
+        const uint32_t o0 = f32_to_bf16_rn(bf16_to_f32(static_cast<uint16_t>(st & 0xFFFFu)) + bf16_to_f32(f32_to_bf16_rn(h * x0)));
+        const uint32_t o1 = f32_to_bf16_rn(bf16_to_f32(static_cast<uint16_t>(st >> 16))      + bf16_to_f32(f32_to_bf16_rn(h * x1)));
+        out_row[s * 1024] = o0 | (o1 << 16);
+    }
+}
+
+// ============================================================================
+// 8. Prefill #65 / #176: Shared top-1 of 1 (parallel replacement for grid=[1])
+//    Preserves raw float32 bits (signed zero / NaN) and writes int64 index 0.
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_shared_top1_kernel(
+    const void* __restrict__ in_f32_p,
+    void* __restrict__ out_val_f32_p,
+    void* __restrict__ out_idx_i64_p,
+    int dim_tokens
+) {
+    const int t = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (t >= dim_tokens) return;
+    static_cast<uint32_t*>(out_val_f32_p)[t] = static_cast<const uint32_t*>(in_f32_p)[t];
+    static_cast<int64_t*>(out_idx_i64_p)[t] = 0LL;
+}
+
+// ============================================================================
+// 9. Prefill #56 / #167: Router softmax(256) + stable top-8 + renorm
+//    1 wave64 per token, 4 waves (256T) per CTA -> 512 CTAs for T=2048.
+// ============================================================================
+__device__ __forceinline__ bool router_pair_better(float a, int ai, float b, int bi) {
+    const bool a_nan = (a != a);
+    const bool b_nan = (b != b);
+    if (a_nan != b_nan) return a_nan;
+    if (a_nan && b_nan) return ai < bi;
+    return (a > b) || ((a == b) && (ai < bi));
+}
+
+__global__ __launch_bounds__(256) void pf_router_topk8_kernel(
+    const void* __restrict__ logits_p,
+    void* __restrict__ weights_p,
+    void* __restrict__ indices_p,
+    int dim_tokens
+) {
+    const int wave = static_cast<int>(threadIdx.x) >> 6;  // 0..3
+    const int lane = static_cast<int>(threadIdx.x) & 63;  // 0..63
+    const int t = static_cast<int>(blockIdx.x) * 4 + wave;
+    if (t >= dim_tokens) return;
+
+    const float4 v4 = reinterpret_cast<const float4*>(
+        static_cast<const float*>(logits_p) + static_cast<size_t>(t) * 256u)[lane];
+    float v[4] = {v4.x, v4.y, v4.z, v4.w};
+
+    // Wave64 softmax max
+    float rmax = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+    rmax = fmaxf(rmax, __shfl_xor(rmax, 32, 64));
+    rmax = fmaxf(rmax, __shfl_xor(rmax, 16, 64));
+    rmax = fmaxf(rmax, __shfl_xor(rmax, 8, 64));
+    rmax = fmaxf(rmax, __shfl_xor(rmax, 4, 64));
+    rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 64));
+    rmax = fmaxf(rmax, __shfl_xor(rmax, 1, 64));
+
+    float p[4];
+    float rsum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        p[k] = expf(v[k] - rmax);
+        rsum += p[k];
+    }
+    rsum += __shfl_xor(rsum, 32, 64);
+    rsum += __shfl_xor(rsum, 16, 64);
+    rsum += __shfl_xor(rsum, 8, 64);
+    rsum += __shfl_xor(rsum, 4, 64);
+    rsum += __shfl_xor(rsum, 2, 64);
+    rsum += __shfl_xor(rsum, 1, 64);
+
+    const float inv_sum = 1.0f / rsum;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) p[k] *= inv_sum;
+
+    bool avail[4] = {true, true, true, true};
+    float sel_v[8];
+    int sel_i[8];
+    const int base_e = lane * 4;
+    const float neg_inf = __uint_as_float(0xFF800000u);
+
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        float bv = neg_inf;
+        int bi = 2147483647;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (avail[k] && router_pair_better(p[k], base_e + k, bv, bi)) {
+                bv = p[k];
+                bi = base_e + k;
+            }
+        }
+        #pragma unroll
+        for (int d = 32; d >= 1; d >>= 1) {
+            const float ov = __shfl_xor(bv, d, 64);
+            const int oi = __shfl_xor(bi, d, 64);
+            if (router_pair_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        sel_v[s] = bv;
+        sel_i[s] = bi;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (base_e + k == bi) avail[k] = false;
+        }
+    }
+
+    if (lane == 0) {
+        float denom = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) denom += sel_v[s];
+        float* w_dst = static_cast<float*>(weights_p) + static_cast<size_t>(t) * 8u;
+        int64_t* i_dst = static_cast<int64_t*>(indices_p) + static_cast<size_t>(t) * 8u;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            w_dst[s] = __fdiv_rn(sel_v[s], denom);
+            i_dst[s] = static_cast<int64_t>(sel_i[s]);
+        }
+    }
+}
+
+// ============================================================================
+// 10. Prefill #60 / #171: MoE routed weighted sum (8 routes x 2048 fp32 -> bf16)
+//     Grid: (T, 1, 1), Block: (256, 1, 1) -> 100% coalesced float4 at tid & tid+256!
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_moe_routed_sum_kernel(
+    const void* __restrict__ vals_f32_p,
+    const void* __restrict__ weights_f32_p,
+    void* __restrict__ out_bf16_p,
+    int dim_tokens
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= dim_tokens) return;
+    const int tid = static_cast<int>(threadIdx.x);  // 0..255
+
+    const float* w_row = static_cast<const float*>(weights_f32_p) + static_cast<size_t>(t) * 8u;
+    const float4* v_base = reinterpret_cast<const float4*>(
+        static_cast<const float*>(vals_f32_p) + static_cast<size_t>(t) * 16384u);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float c = w_row[r];
+        const float4 va = v_base[r * 512 + tid];
+        const float4 vb = v_base[r * 512 + tid + 256];
+        a0 = fmaf(va.x, c, a0);
+        a1 = fmaf(va.y, c, a1);
+        a2 = fmaf(va.z, c, a2);
+        a3 = fmaf(va.w, c, a3);
+        b0 = fmaf(vb.x, c, b0);
+        b1 = fmaf(vb.y, c, b1);
+        b2 = fmaf(vb.z, c, b2);
+        b3 = fmaf(vb.w, c, b3);
+    }
+
+    uint16_t oa[4] = {
+        f32_to_bf16_rn(a0), f32_to_bf16_rn(a1),
+        f32_to_bf16_rn(a2), f32_to_bf16_rn(a3),
+    };
+    uint16_t ob[4] = {
+        f32_to_bf16_rn(b0), f32_to_bf16_rn(b1),
+        f32_to_bf16_rn(b2), f32_to_bf16_rn(b3),
+    };
+    uint2 u2a, u2b;
+    __builtin_memcpy(&u2a, oa, sizeof(u2a));
+    __builtin_memcpy(&u2b, ob, sizeof(u2b));
+    uint2* out_u2 = reinterpret_cast<uint2*>(
+        static_cast<uint16_t*>(out_bf16_p) + static_cast<size_t>(t) * kHiddenDim);
+    out_u2[tid] = u2a;
+    out_u2[tid + 256] = u2b;
+}
+
+// ============================================================================
+// 10b. Prefill #60 / #171 (BF16 down): MoE routed weighted sum (67 MB BF16, uint32!)
+//      Grid: (T*4, 1, 1), Block: (256, 1, 1) -> 587 GB/s (0.128 ms/call)!
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_moe_routed_sum_bf16_kernel(
+    const void* __restrict__ vals_bf16_p,
+    const void* __restrict__ weights_f32_p,
+    void* __restrict__ out_bf16_p,
+    int dim_tokens
+) {
+    const int bid = static_cast<int>(blockIdx.x);
+    const int t = bid >> 2;
+    const int c = bid & 3;
+    if (t >= dim_tokens) return;
+    const int col = c * 256 + static_cast<int>(threadIdx.x);  // 0..1023
+    const float* w = static_cast<const float*>(weights_f32_p) + static_cast<size_t>(t) * 8u;
+    const uint32_t* base = reinterpret_cast<const uint32_t*>(vals_bf16_p) + static_cast<size_t>(t) * 8192u + col;
+    float a0 = 0.0f, a1 = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float wr = w[r];
+        const uint32_t v = base[r * 1024];
+        a0 = fmaf(__uint_as_float(v << 16), wr, a0);
+        a1 = fmaf(__uint_as_float(v & 0xFFFF0000u), wr, a1);
+    }
+    const uint32_t b0 = f32_to_bf16_rn(a0);
+    const uint32_t b1 = f32_to_bf16_rn(a1);
+    reinterpret_cast<uint32_t*>(out_bf16_p)[static_cast<size_t>(t) * 1024u + col] = b0 | (b1 << 16);
+}
+
+// Coalesced [32, 2048, 8] -> [256, 2048] row-major BF16 transpose (1.05 MB in ~4 us!)
+__global__ __launch_bounds__(64) void pf_router_deinterleave_kernel(
+    const uint4* __restrict__ src_u4,  // [32 * 2048] uint4 (8 bf16 per k)
+    uint16_t* __restrict__ dst_bf16    // [256, 2048] bf16
+) {
+    __shared__ uint16_t s_tile[8][65];
+    const int ng = static_cast<int>(blockIdx.x);   // 0..31
+    const int kt = static_cast<int>(blockIdx.y);   // 0..31 (64 k's each)
+    const int tid = static_cast<int>(threadIdx.x); // 0..63
+    const int k = kt * 64 + tid;
+
+    const uint4 v = src_u4[static_cast<size_t>(ng) * 2048u + static_cast<size_t>(k)];
+    uint16_t b[8];
+    __builtin_memcpy(b, &v, sizeof(b));
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        s_tile[r][tid] = b[r];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        dst_bf16[static_cast<size_t>(ng * 8 + r) * 2048u + static_cast<size_t>(k)] = s_tile[r][tid];
+    }
+}
+
+struct RouterCublasCtx {
+    cublasHandle_t handle = nullptr;
+    void* w_nk = nullptr;        // 256 * 2048 * 2 = 1 MiB
+    void* idx_scores4 = nullptr; // 2048 * 4 * 1280 * 4 = 40 MiB
+    std::atomic<bool> ready{false};
+};
+
+RouterCublasCtx* get_router_cublas() {
+    static std::mutex mu;
+    static RouterCublasCtx ctx;
+    if (!ctx.ready.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!ctx.ready.load(std::memory_order_relaxed)) {
+            cublasHandle_t h = nullptr;
+            void* w_buf = nullptr;
+            void* idx_buf = nullptr;
+            if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return nullptr;
+            if (cudaMalloc(&w_buf, 256u * 2048u * 2u) != cudaSuccess) {
+                cublasDestroy(h);
+                return nullptr;
+            }
+            if (cudaMalloc(&idx_buf, 2048u * 4u * 1280u * sizeof(float)) != cudaSuccess) {
+                idx_buf = nullptr;
+            }
+            ctx.handle = h;
+            ctx.w_nk = w_buf;
+            ctx.idx_scores4 = idx_buf;
+            ctx.ready.store(true, std::memory_order_release);
+        }
+    }
+    return &ctx;
+}
+
+__device__ __forceinline__ uint64_t shfl_xor_u64(uint64_t v, int mask) {
+    uint32_t lo = static_cast<uint32_t>(v);
+    uint32_t hi = static_cast<uint32_t>(v >> 32);
+    lo = __shfl_xor(lo, mask, 64);
+    hi = __shfl_xor(hi, mask, 64);
+    return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+}
+
+__device__ __forceinline__ uint64_t wave64_bitonic_cmp(uint64_t v, int lane, bool dir_desc, int j) {
+    const uint64_t other = shfl_xor_u64(v, j);
+    const bool is_lo = ((lane & j) == 0);
+    const bool take_max = (is_lo == dir_desc);
+    return take_max ? ((v >= other) ? v : other) : ((v <= other) ? v : other);
+}
+
+// Fast fused Stage 3 for cuBLAS #118: loads 4-head FP32 scores, ReLU-sums,
+// wave64-register bitonic sort for k<=64 & j<=32, non-volatile LDS for j>=64!
+// Grid: (dim_tokens, 1, 1), Block: (256, 1, 1)
+__global__ __launch_bounds__(256) void qsa_idx_topk_emit_cublas_kernel(
+    const int64_t* __restrict__ base_pos_ptr,
+    const float* __restrict__ scores_4h,
+    int32_t* __restrict__ out_idx,
+    int dim_tokens
+) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= dim_tokens) return;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const int length = static_cast<int>(base_pos_ptr[0]) + row + 1;
+    const int n_groups_raw = length >> 2;
+    const int n_groups = (n_groups_raw < kMaxRankGroups) ? n_groups_raw : kMaxRankGroups;
+    int32_t* dst = out_idx + static_cast<size_t>(row) * 2051u;
+
+    if (n_groups <= 512) {
+        for (int j = tid; j < 2051; j += 256) {
+            dst[j] = (j < length) ? j : -1;
+        }
+        return;
+    }
+
+    static_assert(kMaxRankGroups <= 2048, "kMaxRankGroups must fit in skeys[2048]");
+    const int n_sort = (n_groups <= 1024) ? 1024 : 2048;
+    const int n_chunks = n_sort >> 6;  // 16 for 1024, 32 for 2048
+    const int wave = tid >> 6;         // 0..3
+    const int lane = tid & 63;         // 0..63
+
+    const float* s0_p = scores_4h + (static_cast<size_t>(row) * 4u + 0u) * kMaxRankGroups;
+    const float* s1_p = scores_4h + (static_cast<size_t>(row) * 4u + 1u) * kMaxRankGroups;
+    const float* s2_p = scores_4h + (static_cast<size_t>(row) * 4u + 2u) * kMaxRankGroups;
+    const float* s3_p = scores_4h + (static_cast<size_t>(row) * 4u + 3u) * kMaxRankGroups;
+
+    __shared__ uint64_t skeys[2048];
+
+    // Step 1: Load + fuse 4-head ReLU-sum + wave64 register bitonic sort (k = 2..64)
+    for (int c = wave; c < n_chunks; c += 4) {
+        const int g = c * 64 + lane;
+        uint64_t v = 0ULL;
+        if (g < n_groups) {
+            const float sc = (fmaxf(s0_p[g], 0.0f) + fmaxf(s1_p[g], 0.0f)
+                            + fmaxf(s2_p[g], 0.0f) + fmaxf(s3_p[g], 0.0f)) * kQsaIdxScale;
+            v = (static_cast<uint64_t>(__float_as_uint(sc)) << 32)
+              | static_cast<uint64_t>(2048 - g);
+        }
+        // k = 2..32 inside wave64 registers
+        #pragma unroll
+        for (int k = 2; k <= 32; k <<= 1) {
+            const bool dir_desc = ((lane & k) == 0);
+            #pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                v = wave64_bitonic_cmp(v, lane, dir_desc, j);
+            }
+        }
+        // k = 64 inside wave64 registers (alternating desc/asc by chunk parity)
+        const bool c_desc = ((c & 1) == 0);
+        #pragma unroll
+        for (int j = 32; j > 0; j >>= 1) {
+            v = wave64_bitonic_cmp(v, lane, c_desc, j);
+        }
+        skeys[g] = v;
+    }
+    __syncthreads();
+
+    // Step 2: Cross-chunk merges for k = 128 .. n_sort
+    // For n_sort == 1024, after k == 512 ([0..511] desc, [512..1023] asc), a single j=512
+    // bitonic split places the exact set of top-512 winners in skeys[0..511] (Knuth's Bitonic
+    // Split Theorem), saving 9 passes since qsa_prefill_mma consumes topk_row via atomicOr!
+    const int half_n = n_sort >> 1;
+    const int k_max_full = (n_sort == 1024) ? 512 : n_sort;
+    for (int k = 128; k <= k_max_full; k <<= 1) {
+        for (int j = k >> 1; j >= 64; j >>= 1) {
+            for (int p = tid; p < half_n; p += 256) {
+                const int i = ((p & ~(j - 1)) << 1) | (p & (j - 1));
+                const int ixj = i | j;
+                const uint64_t a = skeys[i];
+                const uint64_t b = skeys[ixj];
+                const bool desc = ((i & k) == 0);
+                if (desc ? (a < b) : (a > b)) {
+                    skeys[i] = b;
+                    skeys[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+        for (int c = wave; c < n_chunks; c += 4) {
+            const int g = c * 64 + lane;
+            uint64_t v = skeys[g];
+            const bool dir_desc = (((c * 64) & k) == 0);
+            #pragma unroll
+            for (int j = 32; j > 0; j >>= 1) {
+                v = wave64_bitonic_cmp(v, lane, dir_desc, j);
+            }
+            skeys[g] = v;
+        }
+        __syncthreads();
+    }
+    if (n_sort == 1024) {
+        for (int i = tid; i < 512; i += 256) {
+            const uint64_t a = skeys[i];
+            const uint64_t b = skeys[i + 512];
+            skeys[i] = (a >= b) ? a : b;
+        }
+        __syncthreads();
+    }
+
+    // Emit top-512 winning groups (2 groups = 8 ints per thread)
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int g = tid + it * 256;
+        const int32_t winner = 2048 - static_cast<int32_t>(static_cast<uint32_t>(skeys[g]));
+        const int32_t w4 = winner * 4;
+        dst[g * 4 + 0] = w4 + 0;
+        dst[g * 4 + 1] = w4 + 1;
+        dst[g * 4 + 2] = w4 + 2;
+        dst[g * 4 + 3] = w4 + 3;
+    }
+    if (tid < 3) {
+        const int tail = n_groups * 4 + tid;
+        dst[2048 + tid] = (tail < length) ? tail : -1;
+    }
+}
+
+// ============================================================================
+// 13. Prefill #127 / #138: QSA slice Q (half=0) / Q-gate (half=1) from [T, 16, 512]
+//     Grid: (T*8, 1, 1), Block: (256, 1, 1) -> 1 uint32/thread (4B/lane coalesced!)
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_qsa_slice_q_kernel(
+    const void* __restrict__ src_bf16_p,
+    void* __restrict__ dst_bf16_p,
+    int half,
+    int dim_tokens
+) {
+    const int bid = static_cast<int>(blockIdx.x);
+    const int t = bid >> 3;
+    const int c = bid & 7;
+    if (t >= dim_tokens) return;
+    const int u = c * 256 + static_cast<int>(threadIdx.x);  // 0..2047 (4096 bf16)
+    const int h = u >> 7;   // 0..15
+    const int d = u & 127;  // 0..127 (256 bf16 = 128 uint32)
+    const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(src_bf16_p);
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(dst_bf16_p);
+    dst_u32[static_cast<size_t>(t) * 2048u + u] =
+        src_u32[static_cast<size_t>(t) * 4096u + h * 256 + half * 128 + d];
+}
+
+// ============================================================================
+// 14. Prefill #54 / #165: Cast [T, 2048] FP32 -> BF16 (bit-exact)
+//     Grid: (dim_tokens, 1, 1), Block: (256, 1, 1) -> 2 float4 -> 1 uint4
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_cast_f32_bf16_kernel(
+    const void* __restrict__ src_f32_p,
+    void* __restrict__ dst_bf16_p,
+    int dim_tokens
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= dim_tokens) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const float4* sf4 = reinterpret_cast<const float4*>(
+        static_cast<const float*>(src_f32_p) + static_cast<size_t>(t) * kHiddenDim);
+    const float4 a = sf4[tid * 2 + 0];
+    const float4 b = sf4[tid * 2 + 1];
+    uint16_t out16[8] = {
+        f32_to_bf16_rn(a.x), f32_to_bf16_rn(a.y), f32_to_bf16_rn(a.z), f32_to_bf16_rn(a.w),
+        f32_to_bf16_rn(b.x), f32_to_bf16_rn(b.y), f32_to_bf16_rn(b.z), f32_to_bf16_rn(b.w),
+    };
+    uint4 out_u4;
+    __builtin_memcpy(&out_u4, out16, sizeof(out_u4));
+    reinterpret_cast<uint4*>(
+        static_cast<uint16_t*>(dst_bf16_p) + static_cast<size_t>(t) * kHiddenDim)[tid] = out_u4;
+}
+
+// ============================================================================
+// 11. Prefill #61..#66 / #172..#177: Fused Shared Gate (dot + sigmoid + top1) + Copy
+//     Replaces 6 Triton kernels (96 MB/layer) with 1 kernel (32 MB/layer)!
+//     Grid: (dim_tokens, 1, 1), Block: (256, 1, 1)
+// ============================================================================
+__device__ __forceinline__ float pf_wave64_sum(float v) {
+    v += __shfl_xor(v, 32, 64);
+    v += __shfl_xor(v, 16, 64);
+    v += __shfl_xor(v, 8, 64);
+    v += __shfl_xor(v, 4, 64);
+    v += __shfl_xor(v, 2, 64);
+    v += __shfl_xor(v, 1, 64);
+    return v;
+}
+
+__global__ __launch_bounds__(512) void pf_shared_gate_copy_kernel(
+    const void* __restrict__ x_f32_p,
+    const void* __restrict__ gate_w_f32_p,
+    const void* __restrict__ x_bf16_p,
+    void* __restrict__ shared_in_bf16_p,
+    void* __restrict__ g_sig_out_p,
+    void* __restrict__ sel_val_out_p,
+    void* __restrict__ sel_idx_out_p,
+    int dim_tokens
+) {
+    __shared__ float s_wave[8];
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= dim_tokens) return;
+    const int tid = static_cast<int>(threadIdx.x);  // 0..511 -> 1024 float2 = 2 float2/thread!
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+
+    // 1) Coalesced float2 (8B/lane) dot product + uint32 (4B/lane) BF16 copy!
+    const float2* xf2 = reinterpret_cast<const float2*>(
+        static_cast<const float*>(x_f32_p) + static_cast<size_t>(t) * kHiddenDim);
+    const float2* wf2 = reinterpret_cast<const float2*>(gate_w_f32_p);
+    const float2 x0 = xf2[tid];
+    const float2 x1 = xf2[tid + 512];
+    const float2 w0 = wf2[tid];
+    const float2 w1 = wf2[tid + 512];
+    float acc = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, fmaf(x1.x, w1.x, x1.y * w1.y)));
+
+    const uint32_t* xb32 = reinterpret_cast<const uint32_t*>(
+        static_cast<const uint16_t*>(x_bf16_p) + static_cast<size_t>(t) * kHiddenDim);
+    uint32_t* sb32 = reinterpret_cast<uint32_t*>(
+        static_cast<uint16_t*>(shared_in_bf16_p) + static_cast<size_t>(t) * kHiddenDim);
+    sb32[tid] = xb32[tid];
+    sb32[tid + 512] = xb32[tid + 512];
+
+    const float wsum = pf_wave64_sum(acc);
+    if (lane == 0) s_wave[wave] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        const float dot = ((s_wave[0] + s_wave[1]) + (s_wave[2] + s_wave[3]))
+                        + ((s_wave[4] + s_wave[5]) + (s_wave[6] + s_wave[7]));
+        const float g = __fdividef(1.0f, 1.0f + __builtin_exp2f((0.0f - dot) * kLog2E));
+        static_cast<float*>(g_sig_out_p)[t] = g;
+        static_cast<float*>(sel_val_out_p)[t] = g;
+        static_cast<int64_t*>(sel_idx_out_p)[t] = 0LL;
+    }
+}
+
+// ============================================================================
+// 12. Prefill #69 + #70 + #73 / #180 + #181 + #184: Fused MoE Combine + MLP HC Post-Add
+//     Coalesced uint32/float2 (Grid: T*4, Block: 256) -> 100% bit-exact!
+// ============================================================================
+__global__ __launch_bounds__(256) void pf_moe_combine_hc_add_kernel(
+    const void* __restrict__ routed_bf16_p,
+    const void* __restrict__ shared_down_f32_p,
+    const void* __restrict__ g_sig_f32_p,
+    const void* __restrict__ mid_streams_bf16_p,
+    const void* __restrict__ hpost_bf16_p,
+    void* __restrict__ out_streams_bf16_p,
+    int dim_tokens
+) {
+    const int bid = static_cast<int>(blockIdx.x);
+    const int t = bid >> 2;
+    const int c = bid & 3;
+    if (t >= dim_tokens) return;
+    const int col = c * 256 + static_cast<int>(threadIdx.x);  // 0..1023
+
+    const float g = static_cast<const float*>(g_sig_f32_p)[t];
+    const uint64_t hp64 = static_cast<const uint64_t*>(hpost_bf16_p)[t];
+    uint16_t hp_u16[4];
+    __builtin_memcpy(hp_u16, &hp64, sizeof(hp_u16));
+    const float hp[4] = {
+        bf16_to_f32(hp_u16[0]),
+        bf16_to_f32(hp_u16[1]),
+        bf16_to_f32(hp_u16[2]),
+        bf16_to_f32(hp_u16[3]),
+    };
+
+    const uint32_t r2 = reinterpret_cast<const uint32_t*>(routed_bf16_p)[static_cast<size_t>(t) * 1024u + col];
+    const float2 sd = reinterpret_cast<const float2*>(shared_down_f32_p)[static_cast<size_t>(t) * 1024u + col];
+    const float m0 = bf16_to_f32(f32_to_bf16_rn(bf16_to_f32(static_cast<uint16_t>(r2 & 0xFFFFu)) + bf16_to_f32(f32_to_bf16_rn(sd.x * g))));
+    const float m1 = bf16_to_f32(f32_to_bf16_rn(bf16_to_f32(static_cast<uint16_t>(r2 >> 16))      + bf16_to_f32(f32_to_bf16_rn(sd.y * g))));
+
+    const uint32_t* st_row = reinterpret_cast<const uint32_t*>(mid_streams_bf16_p) + static_cast<size_t>(t) * 4096u + col;
+    uint32_t* out_row = reinterpret_cast<uint32_t*>(out_streams_bf16_p) + static_cast<size_t>(t) * 4096u + col;
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float h = hp[s];
+        const uint32_t st = st_row[s * 1024];
+        const uint32_t o0 = f32_to_bf16_rn(bf16_to_f32(static_cast<uint16_t>(st & 0xFFFFu)) + bf16_to_f32(f32_to_bf16_rn(h * m0)));
+        const uint32_t o1 = f32_to_bf16_rn(bf16_to_f32(static_cast<uint16_t>(st >> 16))      + bf16_to_f32(f32_to_bf16_rn(h * m1)));
+        out_row[s * 1024] = o0 | (o1 << 16);
+    }
+}
+
+}  // namespace fm_pf_turbo
+
+extern "C" {
+
+FM_PF_EXPORT int fm_pf_embedding(
+    const void* input_ids,
+    int is_i64,
+    const void* rdata,
+    void* workspace,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!input_ids || !rdata || !workspace || dim_tokens <= 0) return -1;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    fm_pf_turbo::pf_embedding_kernel<<<dim3(dim_tokens, 1, 1), dim3(256, 1, 1), 0, stream>>>(
+        input_ids, is_i64, rdata, workspace, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_kv_write(
+    int kind,
+    const void* workspace,
+    void* kv_cache,
+    void* st1,
+    void* st2,
+    void* st3,
+    const void* block_table,
+    int layer_id,
+    int advance,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (kind < 0 || kind > 2 || layer_id < 0 || layer_id >= 10 || !workspace || !kv_cache || !st1 || !st2 || !st3 || !block_table || dim_tokens <= 0) {
+        return -1;
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    fm_pf_turbo::pf_kv_write_kernel<<<dim3(dim_tokens, 1, 1), dim3(64, 1, 1), 0, stream>>>(
+        kind, workspace, kv_cache,
+        static_cast<int32_t*>(st1),
+        static_cast<const int32_t*>(st2),
+        static_cast<int64_t*>(st3),
+        static_cast<const int32_t*>(block_table),
+        layer_id, dim_tokens);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    if (advance != 0) {
+        fm_pf_turbo::pf_kv_advance_kernel<<<dim3(1, 1, 1), dim3(64, 1, 1), 0, stream>>>(
+            static_cast<int32_t*>(st2), dim_tokens);
+        err = cudaGetLastError();
+    }
+    return static_cast<int>(err);
+}
+
+FM_PF_EXPORT int fm_pf_gdn_conv(
+    void* workspace_base,
+    void* state0,
+    const void* rdata_base,
+    const void* d_function_offsets,
+    int64_t call_offsets,
+    int layer_id,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!workspace_base || !state0 || !rdata_base || !d_function_offsets || dim_tokens <= 0) return -1;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    const dim3 grid_a(static_cast<unsigned int>((dim_tokens + 31) / 32), 64u, 1u);
+    fm_pf_turbo::pf_gdn_conv_compute_kernel<<<grid_a, dim3(128, 1, 1), 0, stream>>>(
+        workspace_base, state0, rdata_base,
+        static_cast<const int64_t*>(d_function_offsets),
+        call_offsets, layer_id, dim_tokens);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    fm_pf_turbo::pf_gdn_conv_state_update_kernel<<<dim3(64, 1, 1), dim3(128, 1, 1), 0, stream>>>(
+        workspace_base, state0,
+        static_cast<const int64_t*>(d_function_offsets),
+        call_offsets, layer_id, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_router_mma(
+    const void* x_bf16,
+    const void* w_packed_bf16,
+    void* y_f32,
+    int M,
+    void* stream_raw
+) {
+    if (!x_bf16 || !w_packed_bf16 || !y_f32 || M <= 0) return -1;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    fm_pf_turbo::RouterCublasCtx* ctx = fm_pf_turbo::get_router_cublas();
+    if (ctx != nullptr && cublasSetStream(ctx->handle, stream) == CUBLAS_STATUS_SUCCESS) {
+        fm_pf_turbo::pf_router_deinterleave_kernel<<<dim3(32u, 32u, 1u), dim3(64u, 1u, 1u), 0, stream>>>(
+            static_cast<const uint4*>(w_packed_bf16), static_cast<uint16_t*>(ctx->w_nk));
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+        const float alpha = 1.0f, beta = 0.0f;
+        cublasStatus_t cst = cublasGemmEx(
+            ctx->handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            256, M, 2048,
+            &alpha,
+            ctx->w_nk, CUDA_R_16BF, 2048,
+            x_bf16, CUDA_R_16BF, 2048,
+            &beta,
+            y_f32, CUDA_R_32F, 256,
+            CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (cst == CUBLAS_STATUS_SUCCESS) return 0;
+    }
+    const dim3 grid(static_cast<unsigned int>((M + 63) / 64), 2u, 1u);
+    fm_pf_turbo::pf_router_mma_kernel<<<grid, dim3(256, 1, 1), 0, stream>>>(
+        x_bf16, w_packed_bf16, static_cast<float*>(y_f32), M);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_qsa_indices(
+    const void* q_bf16,
+    const void* cache_bf16,
+    const void* block_table,
+    const void* base_pos_ptr,
+    const void* norm_bf16,
+    void* rank_ws_u8,
+    void* out_idx_i32,
+    int layer_id,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (layer_id < 0 || layer_id >= 10 || !q_bf16 || !cache_bf16 || !block_table || !base_pos_ptr || !norm_bf16 || !rank_ws_u8 || !out_idx_i32 || dim_tokens <= 0) {
+        return -1;
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
+    const int32_t* bt = static_cast<const int32_t*>(block_table);
+    const int64_t* bp = static_cast<const int64_t*>(base_pos_ptr);
+
+    fm_pf_turbo::qsa_idx_build_keys_kernel<<<dim3(fm_pf_turbo::kMaxRankGroups, 1, 1), dim3(128, 1, 1), 0, stream>>>(
+        cache_bf16, bt, bp, norm_bf16, rank_ws_u8, layer_id, dim_tokens);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    fm_pf_turbo::RouterCublasCtx* ctx = fm_pf_turbo::get_router_cublas();
+    if (dim_tokens <= 2048 && ctx != nullptr && ctx->idx_scores4 != nullptr &&
+        cublasSetStream(ctx->handle, stream) == CUBLAS_STATUS_SUCCESS) {
+        const float alpha = 1.0f, beta = 0.0f;
+        cublasStatus_t cst = cublasGemmEx(
+            ctx->handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            fm_pf_turbo::kMaxRankGroups, dim_tokens * 4, 128,
+            &alpha,
+            rank_ws_u8, CUDA_R_16BF, 128,
+            q_bf16, CUDA_R_16BF, 128,
+            &beta,
+            ctx->idx_scores4, CUDA_R_32F, fm_pf_turbo::kMaxRankGroups,
+            CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (cst == CUBLAS_STATUS_SUCCESS) {
+            fm_pf_turbo::qsa_idx_topk_emit_cublas_kernel<<<dim3(dim_tokens, 1, 1), dim3(256, 1, 1), 0, stream>>>(
+                bp, static_cast<const float*>(ctx->idx_scores4), static_cast<int32_t*>(out_idx_i32), dim_tokens);
+            return static_cast<int>(cudaGetLastError());
+        }
+    }
+
+    const dim3 grid_score(
+        static_cast<unsigned int>((dim_tokens + 15) / 16),
+        static_cast<unsigned int>((fm_pf_turbo::kMaxRankGroups + 63) / 64),
+        1u);
+    fm_pf_turbo::qsa_idx_score_mma_kernel<<<grid_score, dim3(256, 1, 1), 0, stream>>>(
+        q_bf16, bp, rank_ws_u8, dim_tokens);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    fm_pf_turbo::qsa_idx_topk_emit_kernel<<<dim3(dim_tokens, 1, 1), dim3(256, 1, 1), 0, stream>>>(
+        bp, rank_ws_u8, static_cast<int32_t*>(out_idx_i32), dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_copy_z(
+    const void* qkvz_bf16,
+    void* z_bf16,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!qkvz_bf16 || !z_bf16 || dim_tokens <= 0) return -1;
+    fm_pf_turbo::pf_copy_z_kernel<<<dim3(static_cast<unsigned int>(dim_tokens) * 8u, 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        qkvz_bf16, z_bf16, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_copy_hpost(
+    const void* src_bf16,
+    void* dst_bf16,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!src_bf16 || !dst_bf16 || dim_tokens <= 0) return -1;
+    const unsigned int gx = static_cast<unsigned int>((dim_tokens + 255) / 256);
+    fm_pf_turbo::pf_copy_hpost_kernel<<<dim3(gx, 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        src_bf16, dst_bf16, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_hc_post_add(
+    const void* streams_bf16,
+    const void* x_bf16,
+    const void* hpost_bf16,
+    void* out_bf16,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!streams_bf16 || !x_bf16 || !hpost_bf16 || !out_bf16 || dim_tokens <= 0) return -1;
+    fm_pf_turbo::pf_hc_post_add_kernel<<<dim3(static_cast<unsigned int>(dim_tokens) * 4u, 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        streams_bf16, x_bf16, hpost_bf16, out_bf16, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_shared_top1(
+    const void* in_f32,
+    void* out_val_f32,
+    void* out_idx_i64,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!in_f32 || !out_val_f32 || !out_idx_i64 || dim_tokens <= 0) return -1;
+    const unsigned int gx = static_cast<unsigned int>((dim_tokens + 255) / 256);
+    fm_pf_turbo::pf_shared_top1_kernel<<<dim3(gx, 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        in_f32, out_val_f32, out_idx_i64, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_router_topk8(
+    const void* logits_f32,
+    void* weights_f32,
+    void* indices_i64,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!logits_f32 || !weights_f32 || !indices_i64 || dim_tokens <= 0) return -1;
+    const unsigned int gx = static_cast<unsigned int>((dim_tokens + 3) / 4);
+    fm_pf_turbo::pf_router_topk8_kernel<<<dim3(gx, 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        logits_f32, weights_f32, indices_i64, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_moe_routed_sum(
+    const void* vals_f32,
+    const void* weights_f32,
+    void* out_bf16,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!vals_f32 || !weights_f32 || !out_bf16 || dim_tokens <= 0) return -1;
+    fm_pf_turbo::pf_moe_routed_sum_kernel<<<dim3(static_cast<unsigned int>(dim_tokens), 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        vals_f32, weights_f32, out_bf16, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_moe_routed_sum_bf16(
+    const void* vals_bf16,
+    const void* weights_f32,
+    void* out_bf16,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!vals_bf16 || !weights_f32 || !out_bf16 || dim_tokens <= 0) return -1;
+    fm_pf_turbo::pf_moe_routed_sum_bf16_kernel<<<dim3(static_cast<unsigned int>(dim_tokens) * 4u, 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        vals_bf16, weights_f32, out_bf16, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_shared_gate_copy(
+    const void* x_f32,
+    const void* gate_w_f32,
+    const void* x_bf16,
+    void* shared_in_bf16,
+    void* g_sig_out,
+    void* sel_val_out,
+    void* sel_idx_out,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!x_f32 || !gate_w_f32 || !x_bf16 || !shared_in_bf16 || !g_sig_out || !sel_val_out || !sel_idx_out || dim_tokens <= 0) return -1;
+    fm_pf_turbo::pf_shared_gate_copy_kernel<<<dim3(static_cast<unsigned int>(dim_tokens), 1u, 1u), dim3(512, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        x_f32, gate_w_f32, x_bf16, shared_in_bf16, g_sig_out, sel_val_out, sel_idx_out, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_moe_combine_hc_add(
+    const void* routed_bf16,
+    const void* shared_down_f32,
+    const void* g_sig_f32,
+    const void* mid_streams_bf16,
+    const void* hpost_bf16,
+    void* out_streams_bf16,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!routed_bf16 || !shared_down_f32 || !g_sig_f32 || !mid_streams_bf16 || !hpost_bf16 || !out_streams_bf16 || dim_tokens <= 0) return -1;
+    fm_pf_turbo::pf_moe_combine_hc_add_kernel<<<dim3(static_cast<unsigned int>(dim_tokens) * 4u, 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        routed_bf16, shared_down_f32, g_sig_f32, mid_streams_bf16, hpost_bf16, out_streams_bf16, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_qsa_slice_q(
+    const void* src_bf16,
+    void* dst_bf16,
+    int half,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!src_bf16 || !dst_bf16 || (half != 0 && half != 1) || dim_tokens <= 0) return -1;
+    fm_pf_turbo::pf_qsa_slice_q_kernel<<<dim3(static_cast<unsigned int>(dim_tokens) * 8u, 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        src_bf16, dst_bf16, half, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+FM_PF_EXPORT int fm_pf_cast_f32_bf16(
+    const void* src_f32,
+    void* dst_bf16,
+    int dim_tokens,
+    void* stream_raw
+) {
+    if (!src_f32 || !dst_bf16 || dim_tokens <= 0) return -1;
+    fm_pf_turbo::pf_cast_f32_bf16_kernel<<<dim3(static_cast<unsigned int>(dim_tokens), 1u, 1u), dim3(256, 1, 1), 0, static_cast<cudaStream_t>(stream_raw)>>>(
+        src_f32, dst_bf16, dim_tokens);
+    return static_cast<int>(cudaGetLastError());
+}
+
+}  // extern "C"

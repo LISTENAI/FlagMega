@@ -130,7 +130,7 @@ class TritonImplementation:
         object.__setattr__(self, "shared_workspaces", shared_workspaces)
 
     def prefill_task_work(self, node, module):
-        """Return independent work only for the SM120 single-sequence prefill ABI."""
+        """Return independent work for a supported single-sequence prefill ABI."""
         if self.contract.get("prefill_op") != node.op:
             return None
         from flagmega.ir.types.distributed_inference import tensor_of
@@ -144,7 +144,7 @@ class TritonImplementation:
             from flagmega.codegen.triton.candidates.recurrent.gdn import gdn_prefill_work
             return gdn_prefill_work(node, module)
         from flagmega.codegen.triton.candidates.attention.attention_primitives import attention_prefill_work
-        return attention_prefill_work(node, module)
+        return attention_prefill_work(node, module, corex=self.variant == "bi_v150_prefill")
 
     def matches_whole_head_domain(self, node, module) -> bool:
         if self.facts.get("whole_head_cta") is not True:

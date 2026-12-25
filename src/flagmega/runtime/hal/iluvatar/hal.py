@@ -1,9 +1,10 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""COREX BI-V150 device validation and resident launch contract."""
+"""COREX device validation and resident launch contract."""
 
 import logging
 import os
+import re
 from dataclasses import replace
 
 from flagmega.errors import RuntimeContractError
@@ -12,7 +13,7 @@ from flagmega.runtime.hal.base import BaseDeviceHal
 
 class IluvatarDeviceHal(BaseDeviceHal):
     platform = "iluvatar"
-    shared_memory_limits = {"iluvatar-bi-v150": 131072}
+    shared_memory_limits = {"iluvatar-bi-v150": 131072, "iluvatar-mr100": 131072}
     warp_size = 64
 
     def prepare_process_environment(self, target):
@@ -27,7 +28,11 @@ class IluvatarDeviceHal(BaseDeviceHal):
         if capability != (7, 1):
             raise RuntimeContractError(f"Artifact target {target} requires capability (7, 1), got {capability}.")
         if not getattr(torch, "corex", False):
-            raise RuntimeContractError("Artifact target iluvatar-bi-v150 requires COREX PyTorch.")
+            raise RuntimeContractError(f"Artifact target {target} requires COREX PyTorch.")
+        if target == "iluvatar-mr100":
+            name = torch.cuda.get_device_properties(torch.device(device)).name
+            if re.fullmatch(r"(?:iluvatar[ _-]*)?mr[ _-]*v?100", name.strip(), re.IGNORECASE) is None:
+                raise RuntimeContractError(f"Artifact target {target} requires an MR100, got {name!r}.")
 
     def build_resource_contract(self, codegen, target, *, requires_grid_wide_sync=False, device=None, **kwargs):
         available_sm_count = None

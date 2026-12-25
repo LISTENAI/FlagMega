@@ -11,6 +11,7 @@ from flagmega.codegen.triton.candidates.core import (
     TritonCandidateProposal,
     propose_ragged,
 )
+from flagmega.codegen.triton.layout.single_owner import corex_dsa_decode_recipe, corex_g32_diagnostic
 from flagmega.ir import Candidate, DType, Node, RefType
 from flagmega.ir.schemas.execution_mesh import (
     ExecutionMesh,
@@ -155,12 +156,30 @@ class AttentionPrimitiveSemanticTIRCandidateProvider:
             if optimized:
                 allowed = optimized
                 if node.op == "nn.dsa_paged_attention":
-                    allowed += tuple(impl for impl in implementations
-                                     if not impl.facts.get("whole_head_cta")
-                                     and impl.variant not in ("prefill_rows", "query_norm_rope"))
+                    allowed += tuple(
+                        impl
+                        for impl in implementations
+                        if not impl.facts.get("whole_head_cta") and not impl.facts.get("phased_dsa_corex")
+                        and impl.variant not in ("prefill_rows", "query_norm_rope")
+                    )
                 candidates = tuple(context.configure_implementation(impl) for impl in allowed)
                 return TritonCandidateProposal(candidates, context.choose_default(family, candidates, node=node))
-        candidate = Candidate(f"semantic.{node.op}", {}, {})
+        parameters = {}
+        if context is not None and node.op == "nn.dsa_paged_attention" and corex_g32_diagnostic(context):
+            recipe = _corex_dsa_decode_work(node, context.module)
+            if recipe is not None:
+                phased = tuple(
+                    impl
+                    for impl in context.implementations(
+                        "dsa_paged_attention", node=node, mode="decode", corex_g32_decode=True
+                    )
+                    if impl.facts.get("phased_dsa_corex")
+                )
+                if phased:
+                    candidates = tuple(context.configure_implementation(impl) for impl in phased)
+                    return TritonCandidateProposal(candidates, candidates[0].id)
+                parameters = {"corex_decode_heads": True, "task_mapping": recipe.to_data()}
+        candidate = Candidate(f"semantic.{node.op}", parameters, {})
         return TritonCandidateProposal(
             (candidate,), candidate.id, selection_kind="semantic_tir"
         )
@@ -173,6 +192,7 @@ _PREFILL_FAMILIES = {
     "nn.update_paged_attention_kv_cache_pair": "update_paged_attention_kv_cache_pair",
     "nn.qsa_indexer": "qsa_indexer",
     "nn.dsa_paged_attention_gated": "dsa_paged_attention",
+    "nn.dsa_paged_attention": "dsa_paged_attention",
 }
 
 
@@ -185,7 +205,19 @@ def _propose_sm120_prefill(node, context):
     return None
 
 
-def attention_prefill_work(node, module):
+def _corex_dsa_decode_work(node, module):
+    query, topk, state, _ = (module.node_map[value].type for value in node.inputs)
+    recipe = corex_dsa_decode_recipe(query, topk, node.type, node.attrs)
+    if recipe is None or not isinstance(state, RefType) or is_ragged_paged_type(state):
+        return None
+    config = paged_attention_state_config_from_type(state)
+    if ((config.cache_dtype, config.block_size, config.num_kv_heads, config.head_dim, config.lanes)
+            == (DType.BFLOAT16, 256, 2, 256, 8) and config.pooled_ratio is None):
+        return recipe
+    return None
+
+
+def attention_prefill_work(node, module, *, corex=False):
     family = _PREFILL_FAMILIES[node.op]
     inputs = tuple(module.node_map[i].type for i in node.inputs)
     shape = tensor_of(inputs[0]).shape
@@ -206,12 +238,20 @@ def attention_prefill_work(node, module):
         config = paged_attention_state_config_from_type(state)
         if config.cache_dtype not in (DType.BFLOAT16, DType.UINT8) or config.block_size != 256:
             return None
+        if corex and (config.cache_dtype != DType.BFLOAT16 or config.pooled_ratio is not None):
+            return None
         if family == "rotary_embedding":
             work = tokens * (attrs["head_dim"] // (2 if attrs.get("compact") else 1))
             return work, 128
         if family == "dsa_paged_attention":
             topk = tensor_of(inputs[1])
             lanes = getattr(tensor_of(inputs[0]).dtype, "lane_count", 1)
+            if corex:
+                if (node.op != "nn.dsa_paged_attention" or config.head_dim not in (64, 128, 256)
+                        or shape[-1].fixed_value * lanes != config.head_dim or topk.shape[0] != tokens
+                        or attrs.get("index_traversal", "slots") != "slots"):
+                    return None
+                return tokens * shape[1].fixed_value, 1
             if ((config.num_kv_heads, config.head_dim) != (2, 256) or shape[1].fixed_value != 16
                     or shape[-1].fixed_value * lanes != 256 or topk.shape[0] != tokens
                     or topk.shape[1].fixed_value != 2051
@@ -221,6 +261,15 @@ def attention_prefill_work(node, module):
 
             work = ceil_div(tokens, 4) * 2 if config.max_sequence_length > 2048 else ceil_div(tokens, 64) * 16
         elif family == "qsa_indexer":
+            if corex:
+                # The unpooled kernel indexes one rank workspace per query row.
+                ratio, budget = attrs["compress_ratio"], attrs["token_budget"]
+                if (config.num_kv_heads != 1 or shape[1].fixed_value not in (2, 4)
+                        or config.head_dim not in (64, 128) or ratio not in (2, 4)
+                        or budget % ratio or not ratio <= budget <= 2048
+                        or config.max_sequence_length // ratio > 8192):
+                    return None
+                return tokens, 1
             if ((config.num_kv_heads, config.head_dim) != (1, 128)
                     or shape[1].fixed_value != 4 or attrs["compress_ratio"] != 4
                     or attrs["token_budget"] != 2048):

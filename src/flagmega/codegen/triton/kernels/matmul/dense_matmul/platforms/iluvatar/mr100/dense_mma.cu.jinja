@@ -1,0 +1,1496 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// FlagMega native BF16 dense prefill MMA kernel template for single Iluvatar
+// MR100 (CoreX5 / ivcore11, wave64).
+//
+// Generated from dense_mma.cu.jinja (Jinja2 StrictUndefined) with explicit
+// bounded shapes and three architectural variants:
+//   1. lds_a_shfl_w : 1x4 wave CTA, swizzled transposed double-buffered A in
+//                     LDS (8 KiB) + 100%-coalesced B4 global W loads with
+//                     3-shuffle wave64 register transpose & W reg-pipelining.
+//   2. lds_ab_2d    : 2x2 wave CTA (2x A reuse + 2x B reuse), BK=32 ping-pong
+//                     double-buffered swizzled A & B in LDS + global-to-reg
+//                     prefetch overlapped with 32 MMAs per barrier.
+//   3. lds_ab_pipe  : 2x2 wave CTA, BK=16 ultra-compact ping-pong LDS
+//                     (12-16 KiB) with compile-time 0/1 unrolled pipeline and
+//                     tight back-to-back outer-product MMA bursts.
+//
+// Preserves the exact R41 (q4_dense.cu cfg1) BF16 MMA accumulation order
+// (k_blk = 0 .. K/16 - 1, llvm.bi.matrix.mad.f32x4.bf16x4, FP32 acc -> BF16)
+// and fm_dense C ABI with zero extra allocations, zero host sync, and full
+// 2B/4B legal-alignment fallback.
+
+#include <atomic>
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <mutex>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef FM_DENSE_B_PERM
+#define FM_DENSE_B_PERM {{ default_b_perm }}
+#endif
+
+namespace fm_dense_mma {
+
+using B2 = __bf16 __attribute__((ext_vector_type(2)));
+using B4 = __bf16 __attribute__((ext_vector_type(4)));
+using F4 = float __attribute__((ext_vector_type(4)));
+using U2 = unsigned __attribute__((ext_vector_type(2)));
+
+constexpr int kMTotal = {{ m_total }};
+constexpr int kWaveSize = {{ wave_size }};
+constexpr int kWavesPerCta = {{ waves_per_cta }};
+constexpr int kThreadsPerCta = kWavesPerCta * kWaveSize;
+constexpr int kGroupM = {{ group_m }};
+constexpr int kNumCfgs = {{ configs | length }};
+
+constexpr uintptr_t kBf16Align = 2u;
+#if FM_DENSE_B_PERM == 1
+constexpr uintptr_t kWeightAlign = 8u;
+#elif FM_DENSE_B_PERM == 2
+constexpr uintptr_t kWeightAlign = 2u;
+#else
+constexpr uintptr_t kWeightAlign = 4u;
+#endif
+
+extern "C" __device__ F4 mma(B4, B4, F4) asm("llvm.bi.matrix.mad.f32x4.bf16x4");
+
+__device__ __forceinline__ int output_row_in_tile(int sub, int i) {
+    return ((i & 1) * 8) + (i & 2) + (sub & 1) + ((sub & 2) * 2);
+}
+
+// Bank-conflict-free swizzle for transposed A in LDS: As[k][m].
+// Both 4-wide B4 global-load scatters and 64-lane B4 MMA reads hit disjoint
+// 32-bit LDS banks across every half-wave.
+template <int BM>
+__device__ __forceinline__ int swizzle_a_m4(int m4, int k) {
+    return (BM == 32)
+        ? (m4 ^ (k & 7) ^ ((k >> 3) & 1))
+        : (m4 ^ (k & 15) ^ ((k >> 4) & 3));
+}
+
+template <bool FastAlign>
+__device__ __forceinline__ B4 load_b4_gmem(const __bf16* __restrict__ p) {
+    if (FastAlign) {
+        return *reinterpret_cast<const B4*>(p);
+    }
+    B4 v = {p[0], p[1], p[2], p[3]};
+    return v;
+}
+
+template <bool FastAlign>
+__device__ __forceinline__ B4 load_b4_wmem(const __bf16* __restrict__ p) {
+    if (FastAlign) {
+        return *reinterpret_cast<const B4*>(p);
+    }
+#if FM_DENSE_B_PERM == 2
+    B4 v = {p[0], p[1], p[2], p[3]};
+    return v;
+#else
+    const B2* __restrict__ p2 = reinterpret_cast<const B2*>(p);
+    const B2 lo = p2[0];
+    const B2 hi = p2[1];
+    B4 v = {lo[0], lo[1], hi[0], hi[1]};
+    return v;
+#endif
+}
+
+template <int K, int BM, int BK, bool FastAlign>
+__device__ __forceinline__ void load_a_tile_regs(
+    const __bf16* __restrict__ x_base,
+    int tid,
+    B4 (&regs)[(BM * (BK / 4)) / kThreadsPerCta]
+) {
+    constexpr int kVecsPerRow = BK / 4;
+    constexpr int kRowsPerIter = kThreadsPerCta / kVecsPerRow;
+    constexpr int kIters = BM / kRowsPerIter;
+    static_assert((kVecsPerRow & (kVecsPerRow - 1)) == 0, "BK/4 must be power of 2");
+    static_assert((BM % kRowsPerIter) == 0, "BM must be divisible by kRowsPerIter");
+
+    const int row0 = tid / kVecsPerRow;
+    const int k4 = tid & (kVecsPerRow - 1);
+    const __bf16* __restrict__ p = x_base + (static_cast<size_t>(row0) * K) + (4 * k4);
+
+    #pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        regs[it] = load_b4_gmem<FastAlign>(p + (static_cast<size_t>(it * kRowsPerIter) * K));
+    }
+}
+
+template <int BM, int BK>
+__device__ __forceinline__ void store_a_regs_to_lds(
+    __bf16 (*As_buf)[BM],
+    int tid,
+    const B4 (&regs)[(BM * (BK / 4)) / kThreadsPerCta]
+) {
+    constexpr int kVecsPerRow = BK / 4;
+    constexpr int kRowsPerIter = kThreadsPerCta / kVecsPerRow;
+    constexpr int kIters = BM / kRowsPerIter;
+    static_assert((kRowsPerIter % 4) == 0, "kRowsPerIter must be divisible by 4");
+
+    const int row0 = tid / kVecsPerRow;
+    const int k0 = (tid & (kVecsPerRow - 1)) * 4;
+    const int m_lo = row0 & 3;
+
+    #pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        const int m4 = (row0 + (it * kRowsPerIter)) >> 2;
+        const B4 v = regs[it];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int k = k0 + j;
+            const int sm4 = swizzle_a_m4<BM>(m4, k);
+            As_buf[k][(sm4 << 2) | m_lo] = v[j];
+        }
+    }
+}
+
+// Coalesced B4 epilogue via wave-private LDS staging (zero extra LDS bytes,
+// reuses As/Bs storage after the K-loop) with exact static_cast<__bf16>.
+template <int N, int kA, int kB, int NW, bool FastAlign>
+__device__ __forceinline__ void store_epilogue(
+    const F4 (&acc)[kA][kB],
+    __bf16 (*Ys)[16][NW],
+    __bf16* __restrict__ y,
+    int m_wave,
+    int n_wave,
+    int wave,
+    int lane,
+    int col,
+    int sub
+) {
+    if (FastAlign && NW == 64) {
+        const int r_base = lane >> 4;
+        const int c4 = lane & 15;
+        __syncthreads();
+        #pragma unroll
+        for (int a = 0; a < kA; ++a) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row_16 = output_row_in_tile(sub, i);
+                #pragma unroll
+                for (int b = 0; b < kB; ++b) {
+                    Ys[wave][row_16][(b * 16) + col] = static_cast<__bf16>(acc[a][b][i]);
+                }
+            }
+            __syncthreads();
+            __bf16* __restrict__ y_tile = y
+                + (static_cast<size_t>(m_wave + (16 * a)) * N)
+                + n_wave
+                + (4 * c4);
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const int r = r_base + (4 * rr);
+                const B4 out_v = *reinterpret_cast<const B4*>(&Ys[wave][r][4 * c4]);
+                *reinterpret_cast<B4*>(y_tile + (static_cast<size_t>(r) * N)) = out_v;
+            }
+            if (a + 1 < kA) {
+                __syncthreads();
+            }
+        }
+        return;
+    }
+
+    __bf16* __restrict__ y_base = y + (static_cast<size_t>(m_wave) * N) + n_wave + col;
+    #pragma unroll
+    for (int a = 0; a < kA; ++a) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row_in_wave = (16 * a) + output_row_in_tile(sub, i);
+            __bf16* __restrict__ y_row = y_base + (static_cast<size_t>(row_in_wave) * N);
+            #pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                y_row[b * 16] = static_cast<__bf16>(acc[a][b][i]);
+            }
+        }
+    }
+}
+
+{% if "lds_a_shfl_w" in active_archs %}
+// ---------------------------------------------------------------------------
+// Variant 1: lds_a_shfl_w
+//   - 1x4 wave grid, 8 KiB double-buffered swizzled transposed A in LDS
+//   - 100%-coalesced B4 global W loads (512 contiguous bytes per wave)
+//   - 3-shuffle wave64 register transpose into exact R41 B-fragment layout
+//   - In-register W prefetch across k_blk + A prefetch across BK tiles
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ B4 shfl_w_frag(B4 raw, int lane, int col, int sub, int src_lane) {
+    const U2 raw_u = __builtin_bit_cast(U2, raw);
+#if FM_DENSE_B_PERM == 0 || FM_DENSE_B_PERM == 3
+    // Stage 1: local lane^2 swap pairs (k=0..1, k=8..9) / (k=2..3, k=10..11) etc.
+    const unsigned send = (lane & 2) ? raw_u[0] : raw_u[1];
+    const unsigned recv = __shfl(send, lane ^ 2, kWaveSize);
+    const unsigned p_lo = (lane & 2) ? recv : raw_u[0];
+    const unsigned p_hi = (lane & 2) ? raw_u[1] : recv;
+    // Stage 2: route (lo, hi) to MMA lane (16*sub + col) via 2 wave64 shuffles.
+    const unsigned lo = __shfl(p_lo, src_lane, kWaveSize);
+    const unsigned hi = __shfl(p_hi, src_lane, kWaveSize);
+#if FM_DENSE_B_PERM == 0
+    return __builtin_bit_cast(B4, U2{lo, hi});
+#else
+    const B2 lo_b = __builtin_bit_cast(B2, lo);
+    const B2 hi_b = __builtin_bit_cast(B2, hi);
+    return B4{lo_b[0], hi_b[0], lo_b[1], hi_b[1]};
+#endif
+#elif FM_DENSE_B_PERM == 1
+    const int src1 = (4 * col) + sub;
+    const unsigned lo = __shfl(raw_u[0], src1, kWaveSize);
+    const unsigned hi = __shfl(raw_u[1], src1, kWaveSize);
+    return __builtin_bit_cast(B4, U2{lo, hi});
+#elif FM_DENSE_B_PERM == 2
+    B4 out;
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int srcq = (4 * col) + q;
+        const unsigned u0 = __shfl(raw_u[0], srcq, kWaveSize);
+        const unsigned u1 = __shfl(raw_u[1], srcq, kWaveSize);
+        const unsigned word = (sub & 2) ? u1 : u0;
+        const B2 pair = __builtin_bit_cast(B2, word);
+        out[q] = pair[sub & 1];
+    }
+    return out;
+#else
+#error "Unsupported FM_DENSE_B_PERM value"
+#endif
+}
+
+template <int K, int N, int BM, int BN, int WM, int WN, int BK, int Unroll, bool FastAlign>
+__global__ __launch_bounds__(kThreadsPerCta) void dense_kernel_lds_a_shfl_w(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    void* __restrict__ yp
+) {
+    static_assert(WM == 1 && WN == kWavesPerCta, "lds_a_shfl_w requires 1x4 wave grid");
+    static_assert((kMTotal % BM) == 0 && (N % BN) == 0, "Tile must divide M and N");
+    static_assert((K % BK) == 0 && (K / BK) >= 2, "K must be >= 2*BK and divisible by BK");
+    static_assert((BK % 16) == 0, "BK must be a multiple of 16");
+
+    constexpr int kMW = BM / WM;
+    constexpr int kNW = BN / WN;
+    constexpr int kA = kMW / 16;
+    constexpr int kB = kNW / 16;
+    constexpr int kBlocksPerTile = BK / 16;
+    constexpr int kNumKTiles = K / BK;
+    constexpr int kItersA = (BM * (BK / 4)) / kThreadsPerCta;
+    constexpr int kGridM = kMTotal / BM;
+    constexpr int kGridN = N / BN;
+    constexpr int kGroupSize = kGroupM * kGridN;
+    constexpr size_t kWStride = static_cast<size_t>(N) * 16u;
+
+    static_assert((kGridM % kGroupM) == 0, "kGridM must be divisible by kGroupM");
+
+    constexpr size_t kABytes = 2u * static_cast<size_t>(BK) * static_cast<size_t>(BM) * sizeof(__bf16);
+    constexpr size_t kYBytes = static_cast<size_t>(kWavesPerCta) * 16u * static_cast<size_t>(kNW) * sizeof(__bf16);
+    constexpr size_t kSmemBytes = (kABytes > kYBytes) ? kABytes : kYBytes;
+    alignas(8) __shared__ uint32_t smem_raw[kSmemBytes / sizeof(uint32_t)];
+    auto* As = reinterpret_cast<__bf16 (*)[BK][BM]>(smem_raw);
+    auto* Ys = reinterpret_cast<__bf16 (*)[16][kNW]>(smem_raw);
+
+    const __bf16* __restrict__ x = static_cast<const __bf16*>(xp);
+    const __bf16* __restrict__ w = static_cast<const __bf16*>(wp);
+    __bf16* __restrict__ y = static_cast<__bf16*>(yp);
+
+    const int pid = static_cast<int>(blockIdx.x);
+    const int group_id = pid / kGroupSize;
+    const int in_group = pid % kGroupSize;
+    const int tile_m = (group_id * kGroupM) + (in_group % kGroupM);
+    const int tile_n = in_group / kGroupM;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    const int m_base = tile_m * BM;
+    const int n_base = tile_n * BN;
+    const int n_wave = n_base + (wave * kNW);
+
+    const int w_src_lane = (4 * col) + (((sub & 1) << 1) | (sub >> 1));
+
+    const __bf16* __restrict__ x_tile = x + (static_cast<size_t>(m_base) * K);
+    const __bf16* __restrict__ w_k = w + (static_cast<size_t>(n_wave) * 16u) + (4 * lane);
+
+    F4 acc[kA][kB] = {};
+
+    // Prologue: load A tile 0 -> As[0] and prefetch W for k_blk = 0.
+    B4 a_regs[kItersA];
+    load_a_tile_regs<K, BM, BK, FastAlign>(x_tile, tid, a_regs);
+    store_a_regs_to_lds<BM, BK>(As[0], tid, a_regs);
+    x_tile += BK;
+
+    B4 w_cur[kB];
+    #pragma unroll
+    for (int b = 0; b < kB; ++b) {
+        w_cur[b] = load_b4_wmem<FastAlign>(w_k + (b * 256));
+    }
+    w_k += kWStride;
+
+    __syncthreads();
+
+    // Main branch-free pipelined loop over kt = 0 .. kNumKTiles - 2.
+    #pragma unroll Unroll
+    for (int kt = 0; kt < kNumKTiles - 1; ++kt) {
+        const int cur = kt & 1;
+        const int nxt = cur ^ 1;
+
+        // Issue next A tile global B4 loads while computing all kBlocksPerTile of cur.
+        load_a_tile_regs<K, BM, BK, FastAlign>(x_tile, tid, a_regs);
+        x_tile += BK;
+
+        #pragma unroll
+        for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+            B4 w_nxt[kB];
+            #pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                w_nxt[b] = load_b4_wmem<FastAlign>(w_k + (b * 256));
+            }
+            w_k += kWStride;
+
+            const int k_idx = (16 * kk) + col;
+            B4 x_frag[kA];
+            #pragma unroll
+            for (int a = 0; a < kA; ++a) {
+                const int m4 = (4 * a) + sub;
+                const int sm4 = swizzle_a_m4<BM>(m4, k_idx);
+                x_frag[a] = *reinterpret_cast<const B4*>(&As[cur][k_idx][sm4 << 2]);
+            }
+
+            #pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                const B4 wf = shfl_w_frag(w_cur[b], lane, col, sub, w_src_lane);
+                #pragma unroll
+                for (int a = 0; a < kA; ++a) {
+                    acc[a][b] = mma(x_frag[a], wf, acc[a][b]);
+                }
+                w_cur[b] = w_nxt[b];
+            }
+        }
+
+        store_a_regs_to_lds<BM, BK>(As[nxt], tid, a_regs);
+        __syncthreads();
+    }
+
+    // Final tile kt = kNumKTiles - 1 (no out-of-bounds A or W prefetch).
+    {
+        constexpr int kLastBuf = (kNumKTiles - 1) & 1;
+        #pragma unroll
+        for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+            B4 w_nxt[kB];
+            if (kk + 1 < kBlocksPerTile) {
+                #pragma unroll
+                for (int b = 0; b < kB; ++b) {
+                    w_nxt[b] = load_b4_wmem<FastAlign>(w_k + (b * 256));
+                }
+                w_k += kWStride;
+            }
+
+            const int k_idx = (16 * kk) + col;
+            B4 x_frag[kA];
+            #pragma unroll
+            for (int a = 0; a < kA; ++a) {
+                const int m4 = (4 * a) + sub;
+                const int sm4 = swizzle_a_m4<BM>(m4, k_idx);
+                x_frag[a] = *reinterpret_cast<const B4*>(&As[kLastBuf][k_idx][sm4 << 2]);
+            }
+
+            #pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                const B4 wf = shfl_w_frag(w_cur[b], lane, col, sub, w_src_lane);
+                #pragma unroll
+                for (int a = 0; a < kA; ++a) {
+                    acc[a][b] = mma(x_frag[a], wf, acc[a][b]);
+                }
+                if (kk + 1 < kBlocksPerTile) {
+                    w_cur[b] = w_nxt[b];
+                }
+            }
+        }
+    }
+
+    store_epilogue<N, kA, kB, kNW, FastAlign>(acc, Ys, y, m_base, n_wave, wave, lane, col, sub);
+}
+{% endif %}
+
+{% if ("lds_ab_2d" in active_archs) or ("lds_ab_pipe" in active_archs) %}
+// Shared B-tile loader/storer into bank-conflict-free swizzled LDS layout:
+//   Bs[buf][kk][tile_b][16*sub + (col ^ ((sub & 2) << 2))][0..1]
+// Allows both 100%-coalesced B4 global loads AND single zero-conflict B4 LDS
+// reads per wave with zero shuffles in the MMA loop.
+template <int N, int BN, int BK, bool FastAlign>
+__device__ __forceinline__ void load_b_tile_regs(
+    const __bf16* __restrict__ w_base,
+    int tid,
+    B4 (&regs)[(BK / 16) * ((BN * 4) / kThreadsPerCta)]
+) {
+    constexpr int kBlocksPerTile = BK / 16;
+    constexpr int kNPerIter = kThreadsPerCta / 4;
+    constexpr int kNIters = BN / kNPerIter;
+    constexpr size_t kWStride = static_cast<size_t>(N) * 16u;
+    static_assert((BN % kNPerIter) == 0, "BN must be divisible by kNPerIter");
+
+    const int n0 = tid >> 2;
+    const int q = tid & 3;
+    const __bf16* __restrict__ p = w_base + (static_cast<size_t>(n0) * 16u) + (4 * q);
+
+    #pragma unroll
+    for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+        const __bf16* __restrict__ pk = p + (static_cast<size_t>(kk) * kWStride);
+        #pragma unroll
+        for (int ni = 0; ni < kNIters; ++ni) {
+            regs[(kk * kNIters) + ni] = load_b4_wmem<FastAlign>(
+                pk + (static_cast<size_t>(ni * kNPerIter) * 16u)
+            );
+        }
+    }
+}
+
+template <int BN, int BK>
+__device__ __forceinline__ void store_b_regs_to_lds(
+    uint32_t (*Bs_buf)[BN / 16][64][2],
+    int tid,
+    const B4 (&regs)[(BK / 16) * ((BN * 4) / kThreadsPerCta)]
+) {
+    constexpr int kBlocksPerTile = BK / 16;
+    constexpr int kNPerIter = kThreadsPerCta / 4;
+    constexpr int kNIters = BN / kNPerIter;
+
+    const int n0 = tid >> 2;
+    const int q = tid & 3;
+    const int col = n0 & 15;
+
+    #pragma unroll
+    for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+        #pragma unroll
+        for (int ni = 0; ni < kNIters; ++ni) {
+            const int n_local = n0 + (ni * kNPerIter);
+            const int tile_b = n_local >> 4;
+            const B4 raw = regs[(kk * kNIters) + ni];
+#if FM_DENSE_B_PERM == 0 || FM_DENSE_B_PERM == 3
+            const U2 raw_u = __builtin_bit_cast(U2, raw);
+            const int half = q >> 1;
+            const int sub0 = (q & 1) << 1;
+            const int col_s = col ^ ((sub0 & 2) << 2);
+            Bs_buf[kk][tile_b][((sub0 + 0) * 16) + col_s][half] = raw_u[0];
+            Bs_buf[kk][tile_b][((sub0 + 1) * 16) + col_s][half] = raw_u[1];
+#elif FM_DENSE_B_PERM == 1
+            const int col_s = col ^ ((q & 2) << 2);
+            *reinterpret_cast<B4*>(&Bs_buf[kk][tile_b][(q * 16) + col_s][0]) = raw;
+#elif FM_DENSE_B_PERM == 2
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int col_s = col ^ ((s & 2) << 2);
+                __bf16* dst = reinterpret_cast<__bf16*>(&Bs_buf[kk][tile_b][(s * 16) + col_s][0]);
+                dst[q] = raw[s];
+            }
+#else
+#error "Unsupported FM_DENSE_B_PERM value"
+#endif
+        }
+    }
+}
+
+__device__ __forceinline__ B4 load_b_frag_lds(const uint32_t* slot_ptr) {
+    B4 wf = *reinterpret_cast<const B4*>(slot_ptr);
+#if FM_DENSE_B_PERM == 3
+    wf = B4{wf[0], wf[2], wf[1], wf[3]};
+#endif
+    return wf;
+}
+{% endif %}
+
+{% if "lds_ab_2d" in active_archs %}
+// ---------------------------------------------------------------------------
+// Variant 2: lds_ab_2d
+//   - 2x2 wave grid (2x A reuse + 2x B reuse inside every CTA)
+//   - BK=32 double-buffered swizzled A & B in LDS (halves barrier count)
+//   - Global->register prefetch for tile kt+1 overlapped across 32 MMAs,
+//     with 2-stage register-pipelined B LDS reads inside each k_blk
+// ---------------------------------------------------------------------------
+
+template <int K, int N, int BM, int BN, int WM, int WN, int BK, int Unroll, bool FastAlign>
+__global__ __launch_bounds__(kThreadsPerCta) void dense_kernel_lds_ab_2d(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    void* __restrict__ yp
+) {
+    static_assert(WM == 2 && WN == 2, "lds_ab_2d requires 2x2 wave grid");
+    static_assert((kMTotal % BM) == 0 && (N % BN) == 0, "Tile must divide M and N");
+    static_assert((K % BK) == 0 && (K / BK) >= 2 && ((K / BK) % 2) == 0, "K/BK must be even and >= 2");
+    static_assert((BK % 16) == 0, "BK must be a multiple of 16");
+
+    constexpr int kMW = BM / WM;
+    constexpr int kNW = BN / WN;
+    constexpr int kA = kMW / 16;
+    constexpr int kB = kNW / 16;
+    constexpr int kBlocksPerTile = BK / 16;
+    constexpr int kNumKTiles = K / BK;
+    constexpr int kItersA = (BM * (BK / 4)) / kThreadsPerCta;
+    constexpr int kItersB = kBlocksPerTile * ((BN * 4) / kThreadsPerCta);
+    constexpr int kGridM = kMTotal / BM;
+    constexpr int kGridN = N / BN;
+    constexpr int kGroupSize = kGroupM * kGridN;
+    constexpr size_t kWStride = static_cast<size_t>(N) * 16u;
+    constexpr size_t kWTileStride = kWStride * static_cast<size_t>(kBlocksPerTile);
+
+    static_assert((kGridM % kGroupM) == 0, "kGridM must be divisible by kGroupM");
+
+    constexpr size_t kABytes = 2u * static_cast<size_t>(BK) * static_cast<size_t>(BM) * sizeof(__bf16);
+    constexpr size_t kBBytes = 2u * static_cast<size_t>(kBlocksPerTile) * static_cast<size_t>(BN / 16) * 64u * 8u;
+    constexpr size_t kYBytes = static_cast<size_t>(kWavesPerCta) * 16u * static_cast<size_t>(kNW) * sizeof(__bf16);
+    constexpr size_t kSmemBytes = ((kABytes + kBBytes) > kYBytes) ? (kABytes + kBBytes) : kYBytes;
+    static_assert((kABytes % 8u) == 0u, "Bs must remain 8-byte aligned");
+
+    alignas(8) __shared__ uint32_t smem_raw[kSmemBytes / sizeof(uint32_t)];
+    auto* As = reinterpret_cast<__bf16 (*)[BK][BM]>(smem_raw);
+    auto* Bs = reinterpret_cast<uint32_t (*)[kBlocksPerTile][BN / 16][64][2]>(smem_raw + (kABytes / sizeof(uint32_t)));
+    auto* Ys = reinterpret_cast<__bf16 (*)[16][kNW]>(smem_raw);
+
+    const __bf16* __restrict__ x = static_cast<const __bf16*>(xp);
+    const __bf16* __restrict__ w = static_cast<const __bf16*>(wp);
+    __bf16* __restrict__ y = static_cast<__bf16*>(yp);
+
+    const int pid = static_cast<int>(blockIdx.x);
+    const int group_id = pid / kGroupSize;
+    const int in_group = pid % kGroupSize;
+    const int tile_m = (group_id * kGroupM) + (in_group % kGroupM);
+    const int tile_n = in_group / kGroupM;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int wave_m = wave >> 1;
+    const int wave_n = wave & 1;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    const int m_base = tile_m * BM;
+    const int n_base = tile_n * BN;
+    const int m_wave_in_cta = wave_m * kMW;
+    const int m_wave = m_base + m_wave_in_cta;
+    const int n_wave = n_base + (wave_n * kNW);
+    const int b_off = wave_n * kB;
+    const int m4_wave_base = (m_wave_in_cta >> 2) + sub;
+    const int b_read_idx = (sub * 16) + (col ^ ((sub & 2) << 2));
+
+    const __bf16* __restrict__ x_tile = x + (static_cast<size_t>(m_base) * K);
+    const __bf16* __restrict__ w_tile = w + (static_cast<size_t>(n_base) * 16u);
+
+    F4 acc[kA][kB] = {};
+    B4 a_regs[kItersA];
+    B4 b_regs[kItersB];
+
+    // Prologue: stage tile 0 into buf 0.
+    load_a_tile_regs<K, BM, BK, FastAlign>(x_tile, tid, a_regs);
+    load_b_tile_regs<N, BN, BK, FastAlign>(w_tile, tid, b_regs);
+    store_a_regs_to_lds<BM, BK>(As[0], tid, a_regs);
+    store_b_regs_to_lds<BN, BK>(Bs[0], tid, b_regs);
+    x_tile += BK;
+    w_tile += kWTileStride;
+    __syncthreads();
+
+    // Main pipelined loop over kt = 0 .. kNumKTiles - 2.
+    #pragma unroll Unroll
+    for (int kt = 0; kt < kNumKTiles - 1; ++kt) {
+        const int cur = kt & 1;
+        const int nxt = cur ^ 1;
+
+        // Issue global B4 prefetch for kt + 1 before executing all MMAs of kt.
+        load_a_tile_regs<K, BM, BK, FastAlign>(x_tile, tid, a_regs);
+        load_b_tile_regs<N, BN, BK, FastAlign>(w_tile, tid, b_regs);
+        x_tile += BK;
+        w_tile += kWTileStride;
+
+        #pragma unroll
+        for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+            const int k_idx = (16 * kk) + col;
+            B4 x_frag[kA];
+            #pragma unroll
+            for (int a = 0; a < kA; ++a) {
+                const int sm4 = swizzle_a_m4<BM>(m4_wave_base + (4 * a), k_idx);
+                x_frag[a] = *reinterpret_cast<const B4*>(&As[cur][k_idx][sm4 << 2]);
+            }
+
+            // 2-stage register-pipelined B LDS reads interleaved with MMA issue.
+            B4 wf_cur = load_b_frag_lds(&Bs[cur][kk][b_off][b_read_idx][0]);
+            #pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                B4 wf_nxt;
+                if (b + 1 < kB) {
+                    wf_nxt = load_b_frag_lds(&Bs[cur][kk][b_off + b + 1][b_read_idx][0]);
+                }
+                #pragma unroll
+                for (int a = 0; a < kA; ++a) {
+                    acc[a][b] = mma(x_frag[a], wf_cur, acc[a][b]);
+                }
+                if (b + 1 < kB) {
+                    wf_cur = wf_nxt;
+                }
+            }
+        }
+
+        store_a_regs_to_lds<BM, BK>(As[nxt], tid, a_regs);
+        store_b_regs_to_lds<BN, BK>(Bs[nxt], tid, b_regs);
+        __syncthreads();
+    }
+
+    // Final tile kt = kNumKTiles - 1 (always buf 1 since kNumKTiles is even).
+    {
+        constexpr int kLastBuf = (kNumKTiles - 1) & 1;
+        #pragma unroll
+        for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+            const int k_idx = (16 * kk) + col;
+            B4 x_frag[kA];
+            #pragma unroll
+            for (int a = 0; a < kA; ++a) {
+                const int sm4 = swizzle_a_m4<BM>(m4_wave_base + (4 * a), k_idx);
+                x_frag[a] = *reinterpret_cast<const B4*>(&As[kLastBuf][k_idx][sm4 << 2]);
+            }
+
+            B4 wf_cur = load_b_frag_lds(&Bs[kLastBuf][kk][b_off][b_read_idx][0]);
+            #pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                B4 wf_nxt;
+                if (b + 1 < kB) {
+                    wf_nxt = load_b_frag_lds(&Bs[kLastBuf][kk][b_off + b + 1][b_read_idx][0]);
+                }
+                #pragma unroll
+                for (int a = 0; a < kA; ++a) {
+                    acc[a][b] = mma(x_frag[a], wf_cur, acc[a][b]);
+                }
+                if (b + 1 < kB) {
+                    wf_cur = wf_nxt;
+                }
+            }
+        }
+    }
+
+    store_epilogue<N, kA, kB, kNW, FastAlign>(acc, Ys, y, m_wave, n_wave, wave, lane, col, sub);
+}
+{% endif %}
+
+{% if "lds_ab_pipe" in active_archs %}
+// ---------------------------------------------------------------------------
+// Variant 3: lds_ab_pipe
+//   - 2x2 wave grid, BK=16 ultra-compact double-buffered LDS (12-16 KiB)
+//     for higher CTA residency per CU and half the prefetch VGPR footprint
+//   - Explicitly unrolled 2-step ping-pong loop with compile-time buffer
+//     literals (0 and 1) and full fragment preload + tight MMA outer burst
+// ---------------------------------------------------------------------------
+
+template <int BM, int BN, int kA, int kB>
+__device__ __forceinline__ void compute_kblk_burst(
+    const __bf16 (*As_buf)[BM],
+    const uint32_t (*Bs_buf)[BN / 16][64][2],
+    int m4_wave_base,
+    int col,
+    int b_off,
+    int b_read_idx,
+    F4 (&acc)[kA][kB]
+) {
+    B4 x_frag[kA];
+    #pragma unroll
+    for (int a = 0; a < kA; ++a) {
+        const int sm4 = swizzle_a_m4<BM>(m4_wave_base + (4 * a), col);
+        x_frag[a] = *reinterpret_cast<const B4*>(&As_buf[col][sm4 << 2]);
+    }
+
+    B4 w_frag[kB];
+    #pragma unroll
+    for (int b = 0; b < kB; ++b) {
+        w_frag[b] = load_b_frag_lds(&Bs_buf[0][b_off + b][b_read_idx][0]);
+    }
+
+    #pragma unroll
+    for (int b = 0; b < kB; ++b) {
+        #pragma unroll
+        for (int a = 0; a < kA; ++a) {
+            acc[a][b] = mma(x_frag[a], w_frag[b], acc[a][b]);
+        }
+    }
+}
+
+template <int K, int N, int BM, int BN, int WM, int WN, int BK, int Unroll, bool FastAlign>
+__global__ __launch_bounds__(kThreadsPerCta) void dense_kernel_lds_ab_pipe(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    void* __restrict__ yp
+) {
+    static_assert(WM == 2 && WN == 2 && BK == 16, "lds_ab_pipe requires 2x2 wave grid and BK=16");
+    static_assert((kMTotal % BM) == 0 && (N % BN) == 0, "Tile must divide M and N");
+    static_assert((K % 32) == 0 && (K / 16) >= 4, "K must be multiple of 32 and >= 64");
+
+    constexpr int kMW = BM / WM;
+    constexpr int kNW = BN / WN;
+    constexpr int kA = kMW / 16;
+    constexpr int kB = kNW / 16;
+    constexpr int kNumKTiles = K / 16;
+    constexpr int kItersA = (BM * 4) / kThreadsPerCta;
+    constexpr int kItersB = (BN * 4) / kThreadsPerCta;
+    constexpr int kGridM = kMTotal / BM;
+    constexpr int kGridN = N / BN;
+    constexpr int kGroupSize = kGroupM * kGridN;
+    constexpr size_t kWStride = static_cast<size_t>(N) * 16u;
+
+    static_assert((kGridM % kGroupM) == 0, "kGridM must be divisible by kGroupM");
+
+    constexpr size_t kABytes = 2u * 16u * static_cast<size_t>(BM) * sizeof(__bf16);
+    constexpr size_t kBBytes = 2u * 1u * static_cast<size_t>(BN / 16) * 64u * 8u;
+    constexpr size_t kYBytes = static_cast<size_t>(kWavesPerCta) * 16u * static_cast<size_t>(kNW) * sizeof(__bf16);
+    constexpr size_t kSmemBytes = ((kABytes + kBBytes) > kYBytes) ? (kABytes + kBBytes) : kYBytes;
+    static_assert((kABytes % 8u) == 0u, "Bs must remain 8-byte aligned");
+
+    alignas(8) __shared__ uint32_t smem_raw[kSmemBytes / sizeof(uint32_t)];
+    auto* As = reinterpret_cast<__bf16 (*)[16][BM]>(smem_raw);
+    auto* Bs = reinterpret_cast<uint32_t (*)[1][BN / 16][64][2]>(smem_raw + (kABytes / sizeof(uint32_t)));
+    auto* Ys = reinterpret_cast<__bf16 (*)[16][kNW]>(smem_raw);
+
+    const __bf16* __restrict__ x = static_cast<const __bf16*>(xp);
+    const __bf16* __restrict__ w = static_cast<const __bf16*>(wp);
+    __bf16* __restrict__ y = static_cast<__bf16*>(yp);
+
+    const int pid = static_cast<int>(blockIdx.x);
+    const int group_id = pid / kGroupSize;
+    const int in_group = pid % kGroupSize;
+    const int tile_m = (group_id * kGroupM) + (in_group % kGroupM);
+    const int tile_n = in_group / kGroupM;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int wave_m = wave >> 1;
+    const int wave_n = wave & 1;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    const int m_base = tile_m * BM;
+    const int n_base = tile_n * BN;
+    const int m_wave_in_cta = wave_m * kMW;
+    const int m_wave = m_base + m_wave_in_cta;
+    const int n_wave = n_base + (wave_n * kNW);
+    const int b_off = wave_n * kB;
+    const int m4_wave_base = (m_wave_in_cta >> 2) + sub;
+    const int b_read_idx = (sub * 16) + (col ^ ((sub & 2) << 2));
+
+    const __bf16* __restrict__ x_tile = x + (static_cast<size_t>(m_base) * K);
+    const __bf16* __restrict__ w_tile = w + (static_cast<size_t>(n_base) * 16u);
+
+    F4 acc[kA][kB] = {};
+    B4 a_regs[kItersA];
+    B4 b_regs[kItersB];
+
+    // Prologue: load k_blk = 0 -> buf 0.
+    load_a_tile_regs<K, BM, 16, FastAlign>(x_tile, tid, a_regs);
+    load_b_tile_regs<N, BN, 16, FastAlign>(w_tile, tid, b_regs);
+    store_a_regs_to_lds<BM, 16>(As[0], tid, a_regs);
+    store_b_regs_to_lds<BN, 16>(Bs[0], tid, b_regs);
+    x_tile += 16;
+    w_tile += kWStride;
+    __syncthreads();
+
+    // Compile-time 0/1 ping-pong loop covering k_blk = 0 .. kNumKTiles - 3.
+    #pragma unroll Unroll
+    for (int kt = 0; kt < kNumKTiles - 2; kt += 2) {
+        // Step A: prefetch kt + 1, compute kt from buf 0, stage kt + 1 -> buf 1.
+        load_a_tile_regs<K, BM, 16, FastAlign>(x_tile, tid, a_regs);
+        load_b_tile_regs<N, BN, 16, FastAlign>(w_tile, tid, b_regs);
+        x_tile += 16;
+        w_tile += kWStride;
+
+        compute_kblk_burst<BM, BN, kA, kB>(As[0], Bs[0], m4_wave_base, col, b_off, b_read_idx, acc);
+
+        store_a_regs_to_lds<BM, 16>(As[1], tid, a_regs);
+        store_b_regs_to_lds<BN, 16>(Bs[1], tid, b_regs);
+        __syncthreads();
+
+        // Step B: prefetch kt + 2, compute kt + 1 from buf 1, stage kt + 2 -> buf 0.
+        load_a_tile_regs<K, BM, 16, FastAlign>(x_tile, tid, a_regs);
+        load_b_tile_regs<N, BN, 16, FastAlign>(w_tile, tid, b_regs);
+        x_tile += 16;
+        w_tile += kWStride;
+
+        compute_kblk_burst<BM, BN, kA, kB>(As[1], Bs[1], m4_wave_base, col, b_off, b_read_idx, acc);
+
+        store_a_regs_to_lds<BM, 16>(As[0], tid, a_regs);
+        store_b_regs_to_lds<BN, 16>(Bs[0], tid, b_regs);
+        __syncthreads();
+    }
+
+    // Drain last 2 tiles: kNumKTiles - 2 (in buf 0) and kNumKTiles - 1 (in buf 1).
+    load_a_tile_regs<K, BM, 16, FastAlign>(x_tile, tid, a_regs);
+    load_b_tile_regs<N, BN, 16, FastAlign>(w_tile, tid, b_regs);
+    compute_kblk_burst<BM, BN, kA, kB>(As[0], Bs[0], m4_wave_base, col, b_off, b_read_idx, acc);
+    store_a_regs_to_lds<BM, 16>(As[1], tid, a_regs);
+    store_b_regs_to_lds<BN, 16>(Bs[1], tid, b_regs);
+    __syncthreads();
+
+    compute_kblk_burst<BM, BN, kA, kB>(As[1], Bs[1], m4_wave_base, col, b_off, b_read_idx, acc);
+
+    store_epilogue<N, kA, kB, kNW, FastAlign>(acc, Ys, y, m_wave, n_wave, wave, lane, col, sub);
+}
+{% endif %}
+
+inline bool ranges_overlap(uintptr_t a, size_t a_len, uintptr_t b, size_t b_len) {
+    if (a <= b) {
+        return (b - a) < a_len;
+    }
+    return (a - b) < b_len;
+}
+
+template <int K, int N, bool FastAlign>
+int launch_shape_aligned(
+    int cfg,
+    const void* x,
+    const void* w,
+    void* y,
+    cudaStream_t st
+) {
+    switch (cfg) {
+{% for c in configs %}
+        case {{ c.cfg }}: {
+            // {{ c.name }} ({{ c.arch }}, CTA {{ c.BM }}x{{ c.BN }}, waves {{ c.WM }}x{{ c.WN }}, BK={{ c.BK }})
+            if constexpr ((N % {{ c.BN }}) == 0) {
+                constexpr int kNumBlocks = (kMTotal / {{ c.BM }}) * (N / {{ c.BN }});
+                dense_kernel_{{ c.arch }}<K, N, {{ c.BM }}, {{ c.BN }}, {{ c.WM }}, {{ c.WN }}, {{ c.BK }}, {{ c.unroll }}, FastAlign>
+                    <<<dim3(kNumBlocks), kThreadsPerCta, 0, st>>>(x, w, y);
+                return static_cast<int>(cudaGetLastError());
+            } else {
+                return -2;
+            }
+        }
+{% endfor %}
+        default:
+            return -1;
+    }
+}
+
+template <int K, int N>
+int launch_shape(
+    int cfg,
+    bool fast_align,
+    const void* x,
+    const void* w,
+    void* y,
+    cudaStream_t st
+) {
+    if (fast_align) {
+        return launch_shape_aligned<K, N, true>(cfg, x, w, y, st);
+    }
+    return launch_shape_aligned<K, N, false>(cfg, x, w, y, st);
+}
+
+// Tailed lds_ab_2d specialization for HC-Down (M=2048, K=8192, N=264; BM=64, BN=128, BK=32).
+// Reuses the exact 16 TFLOPS bank-conflict-free swizzled A & B LDS pipeline with n < 264 guards.
+template <bool FastAlign>
+__global__ __launch_bounds__(kThreadsPerCta) void dense_kernel_hcdown_264(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    void* __restrict__ yp
+) {
+    constexpr int K = 8192;
+    constexpr int N = 264;
+    constexpr int BM = 64;
+    constexpr int BN = 128;
+    constexpr int BK = 32;
+    constexpr int kMW = 32;
+    constexpr int kNW = 64;
+    constexpr int kA = 2;
+    constexpr int kB = 4;
+    constexpr int kBlocksPerTile = 2;
+    constexpr int kNumKTiles = K / BK;  // 256
+    constexpr int kItersA = (BM * (BK / 4)) / kThreadsPerCta;  // 2
+    constexpr int kItersB = kBlocksPerTile * ((BN * 4) / kThreadsPerCta);  // 4
+    constexpr int kNPerIter = kThreadsPerCta / 4;  // 64
+    constexpr int kNIters = BN / kNPerIter;        // 2
+    constexpr size_t kWStride = static_cast<size_t>(N) * 16u;
+    constexpr size_t kWTileStride = kWStride * 2u;
+
+    constexpr size_t kABytes = 2u * static_cast<size_t>(BK) * static_cast<size_t>(BM) * sizeof(__bf16);
+    constexpr size_t kBBytes = 2u * static_cast<size_t>(kBlocksPerTile) * static_cast<size_t>(BN / 16) * 64u * 8u;
+    constexpr size_t kSmemBytes = kABytes + kBBytes;
+
+    alignas(8) __shared__ uint32_t smem_raw[kSmemBytes / sizeof(uint32_t)];
+    auto* As = reinterpret_cast<__bf16 (*)[BK][BM]>(smem_raw);
+    auto* Bs = reinterpret_cast<uint32_t (*)[kBlocksPerTile][BN / 16][64][2]>(smem_raw + (kABytes / sizeof(uint32_t)));
+
+    const __bf16* __restrict__ x = static_cast<const __bf16*>(xp);
+    const __bf16* __restrict__ w = static_cast<const __bf16*>(wp);
+    __bf16* __restrict__ y = static_cast<__bf16*>(yp);
+
+    const int tile_m = static_cast<int>(blockIdx.x);  // 0..31
+    const int tile_n = static_cast<int>(blockIdx.y);  // 0..2 (tile 2: n=256..263 valid)
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;
+    const int wave_m = wave >> 1;
+    const int wave_n = wave & 1;
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+
+    const int m_base = tile_m * BM;
+    const int n_base = tile_n * BN;
+    const int m_wave_in_cta = wave_m * kMW;
+    const int m_wave = m_base + m_wave_in_cta;
+    const int n_wave = n_base + (wave_n * kNW);
+    const int b_off = wave_n * kB;
+    const int m4_wave_base = (m_wave_in_cta >> 2) + sub;
+    const int b_read_idx = (sub * 16) + (col ^ ((sub & 2) << 2));
+
+    const int n0 = tid >> 2;
+    const int q = tid & 3;
+    const B4 zero_b4 = {static_cast<__bf16>(0.0f), static_cast<__bf16>(0.0f), static_cast<__bf16>(0.0f), static_cast<__bf16>(0.0f)};
+
+    const __bf16* __restrict__ x_tile = x + (static_cast<size_t>(m_base) * K);
+    const __bf16* __restrict__ w_tile_base = w;
+
+    auto load_b_guarded = [&](const __bf16* w_kt, B4 (&regs)[kItersB]) {
+        #pragma unroll
+        for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+            const __bf16* pk = w_kt + (static_cast<size_t>(kk) * kWStride) + (4 * q);
+            #pragma unroll
+            for (int ni = 0; ni < kNIters; ++ni) {
+                const int ng = n_base + n0 + (ni * kNPerIter);
+                regs[(kk * kNIters) + ni] = (ng < N)
+                    ? load_b4_wmem<FastAlign>(pk + (static_cast<size_t>(ng) * 16u))
+                    : zero_b4;
+            }
+        }
+    };
+
+    F4 acc[kA][kB] = {};
+    B4 a_regs[kItersA];
+    B4 b_regs[kItersB];
+
+    load_a_tile_regs<K, BM, BK, FastAlign>(x_tile, tid, a_regs);
+    load_b_guarded(w_tile_base, b_regs);
+    store_a_regs_to_lds<BM, BK>(As[0], tid, a_regs);
+    store_b_regs_to_lds<BN, BK>(Bs[0], tid, b_regs);
+    x_tile += BK;
+    w_tile_base += kWTileStride;
+    __syncthreads();
+
+    #pragma unroll 2
+    for (int kt = 0; kt < kNumKTiles - 1; ++kt) {
+        const int cur = kt & 1;
+        const int nxt = cur ^ 1;
+        load_a_tile_regs<K, BM, BK, FastAlign>(x_tile, tid, a_regs);
+        load_b_guarded(w_tile_base, b_regs);
+        x_tile += BK;
+        w_tile_base += kWTileStride;
+
+        #pragma unroll
+        for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+            const int k_idx = (16 * kk) + col;
+            B4 x_frag[kA];
+            #pragma unroll
+            for (int a = 0; a < kA; ++a) {
+                const int sm4 = swizzle_a_m4<BM>(m4_wave_base + (4 * a), k_idx);
+                x_frag[a] = *reinterpret_cast<const B4*>(&As[cur][k_idx][sm4 << 2]);
+            }
+            B4 wf_cur = load_b_frag_lds(&Bs[cur][kk][b_off][b_read_idx][0]);
+            #pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                B4 wf_nxt;
+                if (b + 1 < kB) {
+                    wf_nxt = load_b_frag_lds(&Bs[cur][kk][b_off + b + 1][b_read_idx][0]);
+                }
+                #pragma unroll
+                for (int a = 0; a < kA; ++a) {
+                    acc[a][b] = mma(x_frag[a], wf_cur, acc[a][b]);
+                }
+                if (b + 1 < kB) {
+                    wf_cur = wf_nxt;
+                }
+            }
+        }
+        store_a_regs_to_lds<BM, BK>(As[nxt], tid, a_regs);
+        store_b_regs_to_lds<BN, BK>(Bs[nxt], tid, b_regs);
+        __syncthreads();
+    }
+
+    constexpr int kLastBuf = (kNumKTiles - 1) & 1;
+    #pragma unroll
+    for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+        const int k_idx = (16 * kk) + col;
+        B4 x_frag[kA];
+        #pragma unroll
+        for (int a = 0; a < kA; ++a) {
+            const int sm4 = swizzle_a_m4<BM>(m4_wave_base + (4 * a), k_idx);
+            x_frag[a] = *reinterpret_cast<const B4*>(&As[kLastBuf][k_idx][sm4 << 2]);
+        }
+        B4 wf_cur = load_b_frag_lds(&Bs[kLastBuf][kk][b_off][b_read_idx][0]);
+        #pragma unroll
+        for (int b = 0; b < kB; ++b) {
+            B4 wf_nxt;
+            if (b + 1 < kB) {
+                wf_nxt = load_b_frag_lds(&Bs[kLastBuf][kk][b_off + b + 1][b_read_idx][0]);
+            }
+            #pragma unroll
+            for (int a = 0; a < kA; ++a) {
+                acc[a][b] = mma(x_frag[a], wf_cur, acc[a][b]);
+            }
+            if (b + 1 < kB) {
+                wf_cur = wf_nxt;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int a = 0; a < kA; ++a) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = m_wave + (16 * a) + output_row_in_tile(sub, i);
+            __bf16* __restrict__ y_row = y + (static_cast<size_t>(row) * N);
+            #pragma unroll
+            for (int b = 0; b < kB; ++b) {
+                const int n_out = n_wave + (b * 16) + col;
+                if (n_out < N) {
+                    y_row[n_out] = static_cast<__bf16>(acc[a][b][i]);
+                }
+            }
+        }
+    }
+}
+
+// Single-pass lds_a_shfl_w specialization for HC-Down (M=2048, K=8192, N=264):
+//   - Reads X (32 MB) ONLY ONCE (grid.y = 1, 1x4 wave grid across all 264 cols!)
+//   - Waves 0..2 own 64 cols each (kB=4); Wave 3 owns 72 cols (kB=5, cols 192..263)
+//   - Ultra-compact 4-8 KiB LDS (zero B LDS!) + 3-shuffle wave64 W register transpose!
+template <int BM, bool FastAlign>
+__global__ __launch_bounds__(kThreadsPerCta) void dense_kernel_hcdown_264_shfl(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    void* __restrict__ yp
+) {
+    constexpr int K = 8192;
+    constexpr int N = 264;
+    constexpr int BK = 32;
+    constexpr int kA = BM / 16;         // 2 (BM=32) or 4 (BM=64)
+    constexpr int kMaxB = 5;            // waves 0..2 use 4, wave 3 uses 5 (cols 256..263)
+    constexpr int kBlocksPerTile = 2;   // BK / 16
+    constexpr int kNumKTiles = K / BK;  // 256
+    constexpr int kItersA = (BM * (BK / 4)) / kThreadsPerCta;
+    constexpr size_t kWStride = static_cast<size_t>(N) * 16u;
+
+    constexpr size_t kABytes = 2u * static_cast<size_t>(BK) * static_cast<size_t>(BM) * sizeof(__bf16);
+    alignas(8) __shared__ uint32_t smem_raw[kABytes / sizeof(uint32_t)];
+    auto* As = reinterpret_cast<__bf16 (*)[BK][BM]>(smem_raw);
+
+    const __bf16* __restrict__ x = static_cast<const __bf16*>(xp);
+    const __bf16* __restrict__ w = static_cast<const __bf16*>(wp);
+    __bf16* __restrict__ y = static_cast<__bf16*>(yp);
+
+    const int tile_m = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6;          // 0..3
+    const int lane = tid & 63;
+    const int col = lane & 15;
+    const int sub = lane >> 4;
+    const int m_base = tile_m * BM;
+    const int n_wave = wave * 64;
+    const bool is_w3 = (wave == 3);
+    const bool valid_b4 = is_w3 && ((lane >> 2) < 8);
+    const int w_src_lane = (4 * col) + (((sub & 1) << 1) | (sub >> 1));
+    const B4 zero_b4 = {
+        static_cast<__bf16>(0.0f), static_cast<__bf16>(0.0f),
+        static_cast<__bf16>(0.0f), static_cast<__bf16>(0.0f),
+    };
+
+    const __bf16* __restrict__ x_tile = x + (static_cast<size_t>(m_base) * K);
+    const __bf16* __restrict__ w_k = w + (static_cast<size_t>(n_wave) * 16u) + (4 * lane);
+
+    F4 acc[kA][kMaxB] = {};
+    B4 a_regs[kItersA];
+    load_a_tile_regs<K, BM, BK, FastAlign>(x_tile, tid, a_regs);
+    store_a_regs_to_lds<BM, BK>(As[0], tid, a_regs);
+    x_tile += BK;
+
+    B4 w_cur[kMaxB];
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        w_cur[b] = load_b4_wmem<FastAlign>(w_k + (b * 256));
+    }
+    w_cur[4] = valid_b4 ? load_b4_wmem<FastAlign>(w_k + (4 * 256)) : zero_b4;
+    w_k += kWStride;
+    __syncthreads();
+
+    #pragma unroll 2
+    for (int kt = 0; kt < kNumKTiles - 1; ++kt) {
+        const int cur = kt & 1;
+        const int nxt = cur ^ 1;
+        load_a_tile_regs<K, BM, BK, FastAlign>(x_tile, tid, a_regs);
+        x_tile += BK;
+
+        #pragma unroll
+        for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+            B4 w_nxt[kMaxB];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                w_nxt[b] = load_b4_wmem<FastAlign>(w_k + (b * 256));
+            }
+            w_nxt[4] = valid_b4 ? load_b4_wmem<FastAlign>(w_k + (4 * 256)) : zero_b4;
+            w_k += kWStride;
+
+            const int k_idx = (16 * kk) + col;
+            B4 x_frag[kA];
+            #pragma unroll
+            for (int a = 0; a < kA; ++a) {
+                const int sm4 = swizzle_a_m4<BM>((4 * a) + sub, k_idx);
+                x_frag[a] = *reinterpret_cast<const B4*>(&As[cur][k_idx][sm4 << 2]);
+            }
+
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const B4 wf = shfl_w_frag(w_cur[b], lane, col, sub, w_src_lane);
+                #pragma unroll
+                for (int a = 0; a < kA; ++a) {
+                    acc[a][b] = mma(x_frag[a], wf, acc[a][b]);
+                }
+            }
+            if (is_w3) {
+                const B4 wf4 = shfl_w_frag(w_cur[4], lane, col, sub, w_src_lane);
+                #pragma unroll
+                for (int a = 0; a < kA; ++a) {
+                    acc[a][4] = mma(x_frag[a], wf4, acc[a][4]);
+                }
+            }
+            #pragma unroll
+            for (int b = 0; b < kMaxB; ++b) w_cur[b] = w_nxt[b];
+        }
+        store_a_regs_to_lds<BM, BK>(As[nxt], tid, a_regs);
+        __syncthreads();
+    }
+
+    constexpr int kLastBuf = (kNumKTiles - 1) & 1;
+    #pragma unroll
+    for (int kk = 0; kk < kBlocksPerTile; ++kk) {
+        B4 w_nxt[kMaxB];
+        if (kk + 1 < kBlocksPerTile) {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                w_nxt[b] = load_b4_wmem<FastAlign>(w_k + (b * 256));
+            }
+            w_nxt[4] = valid_b4 ? load_b4_wmem<FastAlign>(w_k + (4 * 256)) : zero_b4;
+            w_k += kWStride;
+        }
+        const int k_idx = (16 * kk) + col;
+        B4 x_frag[kA];
+        #pragma unroll
+        for (int a = 0; a < kA; ++a) {
+            const int sm4 = swizzle_a_m4<BM>((4 * a) + sub, k_idx);
+            x_frag[a] = *reinterpret_cast<const B4*>(&As[kLastBuf][k_idx][sm4 << 2]);
+        }
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const B4 wf = shfl_w_frag(w_cur[b], lane, col, sub, w_src_lane);
+            #pragma unroll
+            for (int a = 0; a < kA; ++a) {
+                acc[a][b] = mma(x_frag[a], wf, acc[a][b]);
+            }
+        }
+        if (is_w3) {
+            const B4 wf4 = shfl_w_frag(w_cur[4], lane, col, sub, w_src_lane);
+            #pragma unroll
+            for (int a = 0; a < kA; ++a) {
+                acc[a][4] = mma(x_frag[a], wf4, acc[a][4]);
+            }
+        }
+        if (kk + 1 < kBlocksPerTile) {
+            #pragma unroll
+            for (int b = 0; b < kMaxB; ++b) w_cur[b] = w_nxt[b];
+        }
+    }
+
+    #pragma unroll
+    for (int a = 0; a < kA; ++a) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = m_base + (16 * a) + output_row_in_tile(sub, i);
+            __bf16* __restrict__ y_row = y + (static_cast<size_t>(row) * N) + n_wave + col;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                y_row[b * 16] = static_cast<__bf16>(acc[a][b][i]);
+            }
+            if (is_w3 && col < 8) {
+                y_row[64] = static_cast<__bf16>(acc[a][4][i]);
+            }
+        }
+    }
+}
+
+}  // namespace fm_dense_mma
+
+namespace {
+
+__global__ __launch_bounds__(256) void unpack_tiled16_kernel(
+    const uint4* __restrict__ src_u4,
+    uint4* __restrict__ dst_u4,
+    int K,
+    int N,
+    size_t total_u4
+) {
+    const size_t u = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if (u >= total_u4) return;
+    const size_t n2 = static_cast<size_t>(N) * 2u;
+    const size_t kb = u / n2;
+    const size_t rem = u - kb * n2;
+    const size_t n = rem >> 1;
+    const size_t half = rem & 1u;
+    const size_t k_u4 = static_cast<size_t>(K >> 3);
+    dst_u4[n * k_u4 + kb * 2u + half] = src_u4[u];
+}
+
+cublasHandle_t get_cublas_handle() {
+    static std::mutex mu;
+    static cublasHandle_t handle = nullptr;
+    if (handle == nullptr) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (handle == nullptr) {
+            if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS) {
+                handle = nullptr;
+            }
+        }
+    }
+    return handle;
+}
+
+int run_cublas_bf16_gemm(
+    int M,
+    int K,
+    int N,
+    const void* x,
+    const void* w_nk,
+    void* y,
+    cudaStream_t st
+) {
+    cublasHandle_t h = get_cublas_handle();
+    if (h == nullptr) return -10;
+    if (cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return -11;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    cublasStatus_t status = cublasGemmEx(
+        h,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        N,
+        M,
+        K,
+        &alpha,
+        w_nk,
+        CUDA_R_16BF,
+        K,
+        x,
+        CUDA_R_16BF,
+        K,
+        &beta,
+        y,
+        CUDA_R_16BF,
+        N,
+        CUDA_R_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
+    return (status == CUBLAS_STATUS_SUCCESS) ? 0 : (-20 - static_cast<int>(status));
+}
+
+void* get_onthefly_w_buf() {
+    static std::mutex mu;
+    static std::atomic<void*> buf{nullptr};
+    void* cur = buf.load(std::memory_order_acquire);
+    if (cur == nullptr) {
+        std::lock_guard<std::mutex> lock(mu);
+        cur = buf.load(std::memory_order_relaxed);
+        if (cur == nullptr) {
+            if (cudaMalloc(&cur, 2048u * 8192u * 2u) != cudaSuccess) {
+                cur = nullptr;
+            }
+            buf.store(cur, std::memory_order_release);
+        }
+    }
+    return cur;
+}
+
+int run_cublas_tiled16_onthefly(
+    int M,
+    int K,
+    int N,
+    const void* x,
+    const void* w_tiled,
+    void* y,
+    cudaStream_t st
+) {
+    if (M <= 0 || K <= 0 || N <= 0 || (K % 16) != 0) return -1;
+    if ((reinterpret_cast<uintptr_t>(w_tiled) & 15u) != 0u) return -5;
+    const size_t bytes = static_cast<size_t>(K) * static_cast<size_t>(N) * 2u;
+    if (bytes > 2048u * 8192u * 2u) return -2;
+    void* tmp = get_onthefly_w_buf();
+    if (tmp == nullptr) return -12;
+    const size_t total_u4 = bytes >> 4;
+    const unsigned int blocks = static_cast<unsigned int>((total_u4 + 255u) >> 8);
+    unpack_tiled16_kernel<<<blocks, 256u, 0, st>>>(
+        static_cast<const uint4*>(w_tiled),
+        static_cast<uint4*>(tmp),
+        K,
+        N,
+        total_u4
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    return run_cublas_bf16_gemm(M, K, N, x, tmp, y, st);
+}
+
+}  // namespace
+
+extern "C" int fm_unpack_tiled16_inplace(
+    void* w_ptr,
+    void* tmp_ptr,
+    int K,
+    int N,
+    void* stream
+) {
+    if (!w_ptr || !tmp_ptr || K <= 0 || N <= 0 || (K % 16) != 0) return -1;
+    const size_t bytes = static_cast<size_t>(K) * static_cast<size_t>(N) * 2u;
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(w_ptr);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(tmp_ptr);
+    if (((pa | pb) & 15u) != 0u) return -5;
+    if ((pa < pb + bytes) && (pb < pa + bytes)) return -3;
+    const size_t total_u4 = bytes >> 4;
+    const unsigned int blocks = static_cast<unsigned int>((total_u4 + 255u) >> 8);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    unpack_tiled16_kernel<<<blocks, 256u, 0, st>>>(
+        static_cast<const uint4*>(w_ptr),
+        static_cast<uint4*>(tmp_ptr),
+        K,
+        N,
+        total_u4
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    err = cudaMemcpyAsync(w_ptr, tmp_ptr, bytes, cudaMemcpyDeviceToDevice, st);
+    return static_cast<int>(err);
+}
+
+extern "C" int fm_dense(
+    int cfg,
+    int k,
+    int n,
+    const void* x,
+    const void* w,
+    void* y,
+    cudaStream_t st
+) {
+    if (x == nullptr || w == nullptr || y == nullptr) {
+        return -1;
+    }
+    if (y == x || y == w) {
+        return -1;
+    }
+    if (cfg == 100) {
+        return run_cublas_bf16_gemm(fm_dense_mma::kMTotal, k, n, x, w, y, st);
+    }
+    if (cfg == 101) {
+        return run_cublas_tiled16_onthefly(fm_dense_mma::kMTotal, k, n, x, w, y, st);
+    }
+    if (cfg < 0 || cfg >= fm_dense_mma::kNumCfgs) {
+        return -1;
+    }
+
+    const uintptr_t x_addr = reinterpret_cast<uintptr_t>(x);
+    const uintptr_t w_addr = reinterpret_cast<uintptr_t>(w);
+    const uintptr_t y_addr = reinterpret_cast<uintptr_t>(y);
+
+    if ((x_addr & (fm_dense_mma::kBf16Align - 1u)) != 0u) {
+        return -1;
+    }
+    if ((w_addr & (fm_dense_mma::kWeightAlign - 1u)) != 0u) {
+        return -1;
+    }
+    if ((y_addr & (fm_dense_mma::kBf16Align - 1u)) != 0u) {
+        return -1;
+    }
+
+    const bool fast_align = ((x_addr & 7u) == 0u) && ((w_addr & 7u) == 0u) && ((y_addr & 7u) == 0u);
+
+{% for sh in shapes %}
+    if (k == {{ sh.K }} && n == {{ sh.N }}) {
+        constexpr size_t kXBytes = static_cast<size_t>(fm_dense_mma::kMTotal) * {{ sh.K }}u * sizeof(__bf16);
+        constexpr size_t kWBytes = static_cast<size_t>({{ sh.K }}u) * {{ sh.N }}u * sizeof(__bf16);
+        constexpr size_t kYBytes = static_cast<size_t>(fm_dense_mma::kMTotal) * {{ sh.N }}u * sizeof(__bf16);
+        if (fm_dense_mma::ranges_overlap(y_addr, kYBytes, x_addr, kXBytes) ||
+            fm_dense_mma::ranges_overlap(y_addr, kYBytes, w_addr, kWBytes)) {
+            return -1;
+        }
+        return fm_dense_mma::launch_shape<{{ sh.K }}, {{ sh.N }}>(cfg, fast_align, x, w, y, st);
+    }
+{% endfor %}
+
+    return -2;
+}
+
+extern "C" int fm_hcdown(
+    int cfg,
+    const void* x,
+    const void* w,
+    void* y,
+    void* stream
+) {
+    if (x == nullptr || w == nullptr || y == nullptr || y == x || y == w) {
+        return -1;
+    }
+    const uintptr_t x_addr = reinterpret_cast<uintptr_t>(x);
+    const uintptr_t w_addr = reinterpret_cast<uintptr_t>(w);
+    const uintptr_t y_addr = reinterpret_cast<uintptr_t>(y);
+    const bool fast_align = ((x_addr & 7u) == 0u) && ((w_addr & 7u) == 0u) && ((y_addr & 7u) == 0u);
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (cfg == 100) {
+        return run_cublas_bf16_gemm(fm_dense_mma::kMTotal, 8192, 264, x, w, y, st);
+    }
+    if (cfg == 98) {
+        if (fast_align) {
+            fm_dense_mma::dense_kernel_hcdown_264_shfl<32, true><<<dim3(64), fm_dense_mma::kThreadsPerCta, 0, st>>>(x, w, y);
+        } else {
+            fm_dense_mma::dense_kernel_hcdown_264_shfl<32, false><<<dim3(64), fm_dense_mma::kThreadsPerCta, 0, st>>>(x, w, y);
+        }
+    } else if (cfg == 99) {
+        if (fast_align) {
+            fm_dense_mma::dense_kernel_hcdown_264<true><<<dim3(32, 3), fm_dense_mma::kThreadsPerCta, 0, st>>>(x, w, y);
+        } else {
+            fm_dense_mma::dense_kernel_hcdown_264<false><<<dim3(32, 3), fm_dense_mma::kThreadsPerCta, 0, st>>>(x, w, y);
+        }
+    } else {
+        // Default: single-pass BM=64 lds_a_shfl_w (X read once, 264/272=97% eff!)
+        if (fast_align) {
+            fm_dense_mma::dense_kernel_hcdown_264_shfl<64, true><<<dim3(32), fm_dense_mma::kThreadsPerCta, 0, st>>>(x, w, y);
+        } else {
+            fm_dense_mma::dense_kernel_hcdown_264_shfl<64, false><<<dim3(32), fm_dense_mma::kThreadsPerCta, 0, st>>>(x, w, y);
+        }
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fm_extra(
+    int entry_id,
+    int cfg,
+    const void* x,
+    const void* w,
+    void* y,
+    void* stream
+) {
+    (void)cfg;
+    int n = 0;
+    if (entry_id == 112) {
+        n = 128;
+    } else if (entry_id == 114 || entry_id == 119 || entry_id == 124) {
+        n = 512;
+    } else if (entry_id == 89) {
+        n = 2048;
+    } else if (entry_id == 74) {
+        n = 8192;
+    } else {
+        return -2;
+    }
+    return fm_dense(101, 2048, n, x, w, y, static_cast<cudaStream_t>(stream));
+}

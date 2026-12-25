@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Independent SM120 prefill tasks for PLE convolution and gates."""
+"""Independent prefill tasks for PLE convolution and gates."""
 
 from flagmega.codegen.triton.candidates.attention.attention_primitives import (
     AttentionPrimitiveSemanticTIRCandidateProvider,
@@ -10,19 +10,24 @@ from flagmega.codegen.triton.implementation import TritonImplementation
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 from flagmega.ir.types.distributed_inference import tensor_of
 
-SM120_PLE_PREFILL = tuple(
-    TritonImplementation(
-        f"tir.{family}.prefill", family, "prefill", parameters,
-        {"mode": "prefill", "architecture": "sm120"},
-        facts={"required_codegen_backend": "triton", "internal_grid_barriers": 0},
+
+def ple_prefill_implementations(architecture):
+    return tuple(
+        TritonImplementation(
+            f"tir.{family}.prefill", family, "prefill", parameters,
+            {"mode": "prefill", "architecture": architecture},
+            facts={"required_codegen_backend": "triton", "internal_grid_barriers": 0},
+        )
+        for family, parameters in (
+            ("ple_short_conv", {"channel_tile": 256, "compute_num_warps": 4}),
+            ("ple_gate", {"elements_per_program": 128, "compute_num_warps": 4}),
+            ("ple_grouped_gate", {"tile_d": 32, "compute_num_warps": 4}),
+            ("ple_gated_norm", {"tile_d": 32, "compute_num_warps": 4}),
+        )
     )
-    for family, parameters in (
-        ("ple_short_conv", {"channel_tile": 256, "compute_num_warps": 4}),
-        ("ple_gate", {"elements_per_program": 128, "compute_num_warps": 4}),
-        ("ple_grouped_gate", {"tile_d": 32, "compute_num_warps": 4}),
-        ("ple_gated_norm", {"tile_d": 32, "compute_num_warps": 4}),
-    )
-)
+
+
+SM120_PLE_PREFILL = ple_prefill_implementations("sm120")
 
 
 class PlePrefillCandidateProvider(AttentionPrimitiveSemanticTIRCandidateProvider):

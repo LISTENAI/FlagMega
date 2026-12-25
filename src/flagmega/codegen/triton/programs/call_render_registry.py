@@ -414,6 +414,25 @@ def prepare_kernel_calls(
             }
             call["arguments"].extend(runtime_dimensions.values())
             call["signature"] = ", ".join(call["arguments"])
+        if platform == "iluvatar" and runtime_dimensions:
+            encoder_raw = {**encoder_raw, "corex_dynamic": True}
+        if family in {
+            "sparse_experts_gate_up", "sparse_experts_down", "sparse_experts_dispatch", "sparse_experts_weighted_sum",
+        } and "task_mapping" in raw["parameters"]:
+            encoder_raw = {**encoder_raw, "platform": platform}
+        if family == "dsa_paged_attention" and (
+            raw["parameters"].get("corex_decode_heads") is True
+            or raw["variant"] == "bi_v150_decode_phased"
+        ):
+            encoder_raw = {**encoder_raw, "platform": platform}
+        if platform == "iluvatar" and (
+            family in {
+                "dense_matmul", "elementwise", "reduce_sum", "gdn_convolution", "gdn_recurrent", "slice",
+                "norm_stats", "norm_apply", "staged_routing",
+            }
+            and "task_mapping" in raw["parameters"]
+        ):
+            encoder_raw = {**encoder_raw, "platform": platform}
         if platform == "ascend":
             encoder_raw = _ascend_encoder_arguments(encoder_raw)
         elif platform is not None:

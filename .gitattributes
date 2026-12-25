@@ -6,3 +6,6 @@ src/flagmega/ir/functional.pyi text eol=lf
 src/flagmega/pattern_match/functional.pyi text eol=lf
 examples/**/benchmark/*.json text eol=lf
 examples/**/figures/*.svg text eol=lf
+examples/**/benchmark/*.jsonl text eol=lf
+examples/**/figures/sources/*.json text eol=lf
+examples/**/figures/render_figures.py text eol=lf
