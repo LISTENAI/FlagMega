@@ -28,6 +28,7 @@ from flagmega.errors import ArtifactError, IRSchemaError, RuntimeContractError
 from flagmega.ir import logical_type
 from flagmega.ir.formats.host_fp8 import (
     dequantize_fp8_rows,
+    dequantize_iq4_nl_rows,
     dequantize_q8_0_rows,
     dequantize_row,
     fp8_values,
@@ -99,12 +100,28 @@ class _HostRowFile:
         self.fd = None
         self._lock = Lock()
 
+    def _open_fd(self):
+        fd = self.fd
+        if fd is not None:
+            return fd
+        with self._lock:
+            if self.fd is None:
+                self.fd = os.open(self.path, os.O_RDONLY)
+            return self.fd
+
+    def advise_willneed(self, offset, nbytes):
+        if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_WILLNEED") or nbytes <= 0:
+            return
+        page_size = mmap.PAGESIZE
+        page_start = (offset // page_size) * page_size
+        page_len = ((offset + nbytes + page_size - 1) // page_size) * page_size - page_start
+        if page_len > 0:
+            with suppress(OSError):
+                os.posix_fadvise(self._open_fd(), page_start, page_len, os.POSIX_FADV_WILLNEED)
+
     def read(self, offset, nbytes):
         try:
-            with self._lock:
-                if self.fd is None:
-                    self.fd = os.open(self.path, os.O_RDONLY)
-                data = os.pread(self.fd, nbytes, offset)
+            data = os.pread(self._open_fd(), nbytes, offset)
         except OSError as error:
             raise RuntimeContractError(f"Cannot read host staging row from {self.path}: {error}.") from error
         if len(data) != nbytes:
@@ -142,7 +159,11 @@ class ArtifactHostLookupTable:
         self._native_encoding = descriptor.get("ggml_type") if descriptor.get("encoding") == "gguf" else None
         self._row_files = {}
         # The staging ABI can flatten all heads into a single activation row.
-        self._out_row_bytes = self._host_bytes.nbytes // len(self._sizes) if self._q8_0 else 0
+        self._out_row_bytes = (
+            self._host_bytes.nbytes // len(self._sizes)
+            if (self._q8_0 or self._native_encoding is not None)
+            else 0
+        )
         self._cache = OrderedDict()
         self._cached_row = lru_cache(maxsize=self._CACHE_ROWS)(self._read_row)
         for path in dict.fromkeys(sources[shard["source"]] for shard in shards):
@@ -220,6 +241,9 @@ class ArtifactHostLookupTable:
         if self._q8_0:
             self._gather_q8_rows(rows, out_bytes, prefetched=prefetched)
             return
+        if self._native_encoding is not None:
+            self._gather_native_rows(rows, out_bytes, prefetched=prefetched)
+            return
         self._read_ahead(rows)
         if self._fp8 is not None:
             table, values = self._fp8
@@ -255,6 +279,9 @@ class ArtifactHostLookupTable:
         indices = rows.flatten().numpy()
         destination = output.view(_torch().uint8).numpy().reshape(indices.size, -1)
         if self._row_files:
+            if self._native_encoding is not None:
+                self._gather_native_batch(indices, destination)
+                return
             for position, row in enumerate(indices.tolist()):
                 destination[position] = np.frombuffer(self._cached_row(row), dtype=np.uint8)
             return
@@ -384,19 +411,25 @@ class ArtifactHostLookupTable:
                 mapping.madvise(mmap.MADV_WILLNEED, page_start, page_end - page_start)
 
     def _prefetch_locations(self, locations):
-        if not hasattr(mmap, "MADV_WILLNEED"):
-            return
         page_size = mmap.PAGESIZE
         row_bytes = self._row_bytes
+        has_madvise = hasattr(mmap, "MADV_WILLNEED")
         for shard, local in locations:
-            mapped = self._files.get(self._sources[shard["source"]])
+            path = self._sources[shard["source"]]
+            offset = shard["offset"] + local * row_bytes
+            row_file = self._row_files.get(path)
+            if row_file is not None:
+                row_file.advise_willneed(offset, row_bytes)
+                continue
+            if not has_madvise:
+                continue
+            mapped = self._files.get(path)
             if mapped is None:
                 continue
             mapping, _ = mapped
             limit = len(mapping)
             if not hasattr(mapping, "madvise") or limit < (1 << 20):
                 continue
-            offset = shard["offset"] + local * row_bytes
             page_start = (offset // page_size) * page_size
             page_end = min(limit, ((offset + row_bytes + page_size - 1) // page_size) * page_size)
             if page_end > page_start:
@@ -409,13 +442,13 @@ class ArtifactHostLookupTable:
             token, context, eos=self._eos, multipliers=self._multipliers, sizes=self._sizes,
             offsets=self._offsets, heads_per_ngram=self._heads_per_ngram,
         )
-        if not self._q8_0:
+        if not self._q8_0 and self._native_encoding is None:
             return rows, True
         cached = self._cache
         return rows, all(row in cached for row in rows)
 
     def is_cached(self, token, context):
-        if not self._q8_0:
+        if not self._q8_0 and self._native_encoding is None:
             return True
         rows = ngram_rows(
             token, context, eos=self._eos, multipliers=self._multipliers, sizes=self._sizes,
@@ -423,6 +456,66 @@ class ArtifactHostLookupTable:
         )
         cached = self._cache
         return all(row in cached for row in rows)
+
+    def _decode_native_packed(self, packed, count):
+        dtype = self._descriptor["host_dtype"]
+        if self._native_encoding == "IQ4_NL":
+            return dequantize_iq4_nl_rows(packed, count, dtype)
+        if self._native_encoding == "Q8_0":
+            return dequantize_q8_0_rows(packed, count, dtype)
+        torch = _torch()
+        tensor = torch.frombuffer(bytearray(packed), dtype=torch.uint8).reshape(count, self._row_bytes)
+        decoded = decode_native_rows(tensor, self._native_encoding)
+        if dtype == "bfloat16":
+            return decoded.to(torch.bfloat16).view(torch.uint8).numpy().tobytes()
+        return decoded.numpy().tobytes()
+
+    def _gather_native_rows(self, rows, out_bytes, *, prefetched=False):
+        cached = self._cache
+        payloads = [cached.get(row) for row in rows]
+        missing = dict.fromkeys(row for row, payload in zip(rows, payloads, strict=False) if payload is None)
+        stride = self._out_row_bytes
+        if missing:
+            locations = [self._row_location(row) for row in missing]
+            if not prefetched and len(locations) > 1:
+                self._prefetch_locations(locations)
+            packed = bytearray(len(missing) * self._row_bytes)
+            for i, (shard, local) in enumerate(locations):
+                start = i * self._row_bytes
+                with self._read(shard, local * self._row_bytes, self._row_bytes) as payload:
+                    packed[start:start + self._row_bytes] = payload
+            decoded = self._decode_native_packed(packed, len(missing))
+            for i, row in enumerate(missing):
+                start = i * stride
+                missing[row] = decoded[start:start + stride]
+            cached.update(missing)
+            while len(cached) > self._CACHE_ROWS:
+                cached.popitem(last=False)
+        for head, (row, payload) in enumerate(zip(rows, payloads, strict=False)):
+            start = head * stride
+            out_bytes[start:start + stride] = missing[row] if payload is None else payload
+
+    def _gather_native_batch(self, indices, destination):
+        if indices.size == 0:
+            return
+        unique, inverse = np.unique(indices, return_inverse=True)
+        locations = [self._row_location(int(row)) for row in unique.tolist()]
+        if len(locations) > 1:
+            self._prefetch_locations(locations)
+        width = destination.shape[1]
+        decoded = np.empty((len(unique), width), dtype=np.uint8)
+        rows_per_chunk = max(1, 256)
+        for chunk_start in range(0, len(locations), rows_per_chunk):
+            chunk_end = min(chunk_start + rows_per_chunk, len(locations))
+            count = chunk_end - chunk_start
+            packed = bytearray(count * self._row_bytes)
+            for i, (shard, local) in enumerate(locations[chunk_start:chunk_end]):
+                pos = i * self._row_bytes
+                with self._read(shard, local * self._row_bytes, self._row_bytes) as payload:
+                    packed[pos:pos + self._row_bytes] = payload
+            chunk_bytes = self._decode_native_packed(packed, count)
+            decoded[chunk_start:chunk_end] = np.frombuffer(chunk_bytes, dtype=np.uint8).reshape(count, width)
+        np.take(decoded, inverse, axis=0, out=destination, mode="clip")
 
     def _gather_q8_rows(self, rows, out_bytes, *, prefetched=False):
         cached = self._cache
@@ -603,29 +696,83 @@ class ArtifactHostTokenEmbedding:
 class ExternalHostTokenEmbedding:
     """Decode only the requested Q8_0 rows, using bounded reads from SSD."""
 
+    _CACHE_ROWS = 4096
+
     def __init__(self, path, descriptor):
         self._source = _HostRowFile(path)
         self._descriptor = descriptor
-        dtype = getattr(_torch(), descriptor.get("host_dtype", "bfloat16"))
-        self._zeros = bytes(descriptor["host_shape"][1] * dtype.itemsize)
+        self._host_dtype = descriptor.get("host_dtype", "bfloat16")
+        dtype = getattr(_torch(), self._host_dtype)
+        self._out_row_bytes = descriptor["host_shape"][1] * dtype.itemsize
+        self._zeros = bytes(self._out_row_bytes)
+        self._cache = OrderedDict()
 
     def gather_into(self, token, context, out_bytes):
         descriptor = self._descriptor
         if token == descriptor["padding_idx"]:
             out_bytes[:] = self._zeros
             return
+        cached = self._cache.get(token)
+        if cached is not None:
+            self._cache.move_to_end(token)
+            out_bytes[:] = cached
+            return
         row_bytes = descriptor["row_bytes"]
         relative = token * row_bytes
         if relative < 0 or relative + row_bytes > descriptor["nbytes"]:
             raise RuntimeContractError("Host token embedding index is out of bounds.")
         payload = self._source.read(descriptor["offset"] + relative, row_bytes)
-        out_bytes[:] = dequantize_q8_0_rows(payload, 1, descriptor.get("host_dtype", "bfloat16"))
+        decoded = dequantize_q8_0_rows(payload, 1, self._host_dtype)
+        self._cache[token] = decoded
+        if len(self._cache) > self._CACHE_ROWS:
+            self._cache.popitem(last=False)
+        out_bytes[:] = decoded
 
     def gather_batch_into(self, tokens, context, output):
-        for token, row in zip(tokens.tolist(), output, strict=True):
-            self.gather_into(token, context, memoryview(row.view(_torch().uint8).numpy()).cast("B"))
+        torch = _torch()
+        descriptor = self._descriptor
+        row_bytes = descriptor["row_bytes"]
+        base_offset = descriptor["offset"]
+        nbytes = descriptor["nbytes"]
+        padding_idx = descriptor["padding_idx"]
+        indices = tokens.to(device="cpu", dtype=torch.int64).reshape(-1).numpy()
+        destination = output.view(torch.uint8).numpy().reshape(indices.size, self._out_row_bytes)
+        if indices.size == 0:
+            return
+        unique, inverse = np.unique(indices, return_inverse=True)
+        for token in unique.tolist():
+            if token == padding_idx:
+                continue
+            relative = token * row_bytes
+            if relative < 0 or relative + row_bytes > nbytes:
+                raise RuntimeContractError("Host token embedding index is out of bounds.")
+            self._source.advise_willneed(base_offset + relative, row_bytes)
+        decoded = np.empty((len(unique), self._out_row_bytes), dtype=np.uint8)
+        valid_positions = []
+        packed = bytearray()
+        for pos, token in enumerate(unique.tolist()):
+            if token == padding_idx:
+                decoded[pos] = 0
+                continue
+            cached = self._cache.get(token)
+            if cached is not None:
+                decoded[pos] = np.frombuffer(cached, dtype=np.uint8)
+                continue
+            packed.extend(self._source.read(base_offset + token * row_bytes, row_bytes))
+            valid_positions.append((pos, token))
+        if valid_positions:
+            raw_decoded = dequantize_q8_0_rows(packed, len(valid_positions), self._host_dtype)
+            stride = self._out_row_bytes
+            for idx, (pos, token) in enumerate(valid_positions):
+                row_slice = raw_decoded[idx * stride:(idx + 1) * stride]
+                decoded[pos] = np.frombuffer(row_slice, dtype=np.uint8)
+                self._cache[token] = row_slice
+            while len(self._cache) > self._CACHE_ROWS:
+                self._cache.popitem(last=False)
+        np.take(decoded, inverse, axis=0, out=destination, mode="clip")
 
     def close(self):
+        self._cache.clear()
         self._source.close()
 
 
@@ -986,7 +1133,7 @@ class HostStagedDecodeEntry:
         self._require_loaded()
         torch = _torch()
         if preserve_graphs:
-            if state.length % 2:
+            if self._staging_device and state.length % 2:
                 state.history, state.next_history = state.next_history, state.history
         else:
             self._clear_cuda_graphs()
@@ -1822,7 +1969,11 @@ class HostStagedDecodeEntry:
                             inner._scratch_stream = None
                 self._copy_rows(state, staging)
                 self._launch_bound_eager(self._binding_values(input_ids, state, logits, next_token))
-        state.history, state.next_history = state.next_history, state.history
+        if self._staging_device:
+            state.history, state.next_history = state.next_history, state.history
+        else:
+            for dst, src in zip(state.history, state.next_history, strict=True):
+                dst.copy_(src)
         tokens = token if isinstance(token, list) else [token]
         state.step_context = (list(state.context), tokens)
         for value in tokens:

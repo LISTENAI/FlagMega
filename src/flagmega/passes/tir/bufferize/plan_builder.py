@@ -122,9 +122,12 @@ class BufferizationOptions:
             raise ValueError("Bufferization barrier_fixpoint_rounds must be a positive integer.")
 
     @classmethod
-    def generic(cls, *, alignment: int = 256) -> BufferizationOptions:
+    def generic(cls, *, alignment: int = 256, rdata_alignment: int | None = None) -> BufferizationOptions:
         if alignment <= 0 or alignment & (alignment - 1):
             raise IRVerificationError(f"Buffer alignment must be a positive power of two, got {alignment}.")
+        ro_alignment = alignment if rdata_alignment is None else rdata_alignment
+        if ro_alignment <= 0 or ro_alignment & (ro_alignment - 1):
+            raise IRVerificationError(f"Readonly buffer alignment must be a positive power of two, got {ro_alignment}.")
         maximum = (1 << 62) - 1
         return cls(
             (
@@ -141,7 +144,7 @@ class BufferizationOptions:
                 MemorySpace(
                     "rdata",
                     "readonly_device",
-                    alignment,
+                    ro_alignment,
                     maximum,
                     AllocationStrategy.LINEAR,
                     AllocationPolicy.GRANULARITY_ALIGNED,

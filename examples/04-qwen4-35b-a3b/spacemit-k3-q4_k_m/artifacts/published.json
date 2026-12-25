@@ -1,13 +1,13 @@
 {
   "entries": {
     ".": {
-      "artifact_path": "/Users/sunnycase/Documents/repos/FlagMega/examples/04-qwen4-35b-a3b/spacemit-k3-q4_k_m/.local/bw90/winner-artifact",
-      "artifact_sha256": "c66166a78f9070808ec572b0eff5bfe120e4371ec99a10329f62c5785128a702",
+      "artifact_path": "/mnt/nvme/flagmega-serve/qwen4-k3-64k-v2-full",
+      "artifact_sha256": "42b4de983a644286ac9772a836aef6c685a94c075dc979219128212a077dcf52",
       "files": {
-        "generated/generated_kernels.cpp": "c0dc963c5f6b2879880869f31234c0176c620893b64867cd33e9c259e475f1b4",
-        "ir/buckets/decode/bufferized_tir/final.script": "4424e4c1b14db539db09acbaf41b864b5c354aebc996001d04bbed633a25b6c1",
-        "ir/buckets/prefill/bufferized_tir/final.script": "2d0d6071ccbe793e746bb4a8f491d7ba58b7f7eb884f1b8f06238aa05df13fbe",
-        "ir/bufferized_tir/final.script": "2d0d6071ccbe793e746bb4a8f491d7ba58b7f7eb884f1b8f06238aa05df13fbe"
+        "generated/generated_kernels.cpp": "e1ad12c54ac0bb9c86906c83b54d4c26dcfe99f870bb318ab7672dc10f46bebb",
+        "ir/buckets/decode/bufferized_tir/final.script": "6af091cb0dc168657010385a61e6f35e697b0a5c2426101e3b844a382a9fe5a8",
+        "ir/buckets/prefill/bufferized_tir/final.script": "d7100e10f5e417648d4c8ee22c4c5ec6d0728a039a13cd19d635e16f3b8fde5d",
+        "ir/bufferized_tir/final.script": "d7100e10f5e417648d4c8ee22c4c5ec6d0728a039a13cd19d635e16f3b8fde5d"
       },
       "target": "spacemit-k3"
     }

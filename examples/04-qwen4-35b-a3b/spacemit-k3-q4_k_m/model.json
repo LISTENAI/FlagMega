@@ -19,44 +19,50 @@
   },
   "backend": "cpp-ftt",
   "performance": {
-    "metric": "Median tg128 decode throughput (co-measured with pp512 prefill, no MTP)",
-    "value": "8.5094",
+    "metric": "Median tg128 decode throughput at 64K context (co-measured with pp512 prefill, no MTP)",
+    "value": "8.6289",
     "unit": "tokens/s",
-    "boundary": "Warm batch-1 greedy `pp512 / tg128` (no MTP) on idle `baai-k3` with NVMe SSD staging enabled, excluding model load, compilation, and 1 warmup run (`>= 3` measured runs).",
+    "boundary": "Warm batch-1 greedy `pp64..512 / tg128@d64..512` (no MTP) on idle `baai-k3` (`55–59 °C`) with NVMe SSD staging enabled, excluding model load, compilation, and 1 warmup run (`3` measured runs). Every FlagMega `tg128@dN` run times 128 decode steps **after** prefilling the `N`-token prompt (`KV = N..N+128`).",
     "flagtree_ref": null,
-    "workload": "pp512 / tg128 (3 warm runs, no MTP)",
+    "workload": "pp64..512 / tg128@d64..512 (64K context, 3 warm runs, no MTP)",
     "baseline": {
-      "name": "llama.cpp + ggml-flagos@fb09cbc (sota_e2e-8fed19)",
-      "value": "6.9037",
-      "speedup": "+23.26%"
+      "name": "llama.cpp + ggml-flagos@fb09cbc (multi-scenario tg128@d512)",
+      "value": "6.9558",
+      "speedup": "+24.05%"
     },
     "additional_baselines": [
       {
-        "name": "FlagMega Previous Published S2 Winner (g003-candidate; pp512: 80.53 -> 80.01 tok/s)",
+        "name": "FlagMega Previous Published 4K External-GGUF Winner (g004, c66166a7; tg128@d512, 16x smaller context)",
+        "value": "8.4813",
+        "speedup": "+1.74%"
+      },
+      {
+        "name": "FlagMega S1 Published Winner (g001, 2ee29b)",
         "value": "6.9804",
-        "speedup": "+21.90%"
+        "speedup": "+23.62%"
       },
       {
-        "name": "llama.cpp + ggml-flagos-qwen4 (pp512: 71.13 -> 80.01 tok/s, +12.5%)",
-        "value": "6.7351",
-        "speedup": "+26.34%"
+        "name": "llama.cpp + ggml-flagos-qwen4 (tg128@d512; pp512: 70.28 -> 79.22 tok/s, +12.7%)",
+        "value": "6.8752",
+        "speedup": "+25.51%"
       },
       {
-        "name": "spacemit-com/llama.cpp@a6d4a24 SPACEMIT0 (pp512: 33.39 -> 80.01 tok/s, 2.40x)",
-        "value": "6.4664",
-        "speedup": "+31.59%"
+        "name": "spacemit-com/llama.cpp@a6d4a24 SPACEMIT0 (tg128@d512; pp512: 33.96 -> 79.22 tok/s, 2.33x)",
+        "value": "6.7999",
+        "speedup": "+26.90%"
       },
       {
-        "name": "FlagMega S0 Native Baseline (baseline-156681; pp512: 1.006 -> 80.01 tok/s, 79.5x)",
-        "value": "0.898",
-        "speedup": "9.47x"
+        "name": "FlagMega S0 Native Baseline (baseline-156681; pp512: 1.006 -> 79.22 tok/s, 78.7x)",
+        "value": "0.8981",
+        "speedup": "9.61x"
       }
     ]
   },
   "commands": {
     "setup": "export PATH=\"$PWD/.venv/bin:$PATH\"\nWORK_DIR=\"examples/04-qwen4-35b-a3b/spacemit-k3-q4_k_m\"\nOUT_DIR=\"$WORK_DIR/.local/repro-artifact\"",
-    "compile": "python \"$WORK_DIR/compile.py\" --checkpoint \"/mnt/nvme/models/ggml-org-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf\" --output \"$OUT_DIR\"",
-    "run": "python \"$WORK_DIR/benchmark/benchmark.py\" \\\n  --artifact \"$OUT_DIR\" \\\n  --runs 3 --warmup 1 \\\n  --output \"$WORK_DIR/.local/repro-bench\""
+    "compile": "FLAGMEGA_K3_Q8_BF16_PANELS=1 FLAGMEGA_K3_Q8_ROUTER_PANEL=1 FLAGMEGA_QWEN4_MAX_CONTEXT=65536 \\\n  python \"$WORK_DIR/compile.py\" \\\n    --checkpoint \"/mnt/nvme/models/ggml-org-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf\" \\\n    --output \"$OUT_DIR\"",
+    "serve": "flagmega serve FlagRelease/Qwen4-35B-A3B-FlagMega",
+    "run": "\"$OUT_DIR/k3_runner\" \"$OUT_DIR\" \"<prompt-token-ids>\" --steps 128 --runs 3 --warmup 1"
   },
   "figures": [
     "figures/comparison-prefill.svg",

@@ -2673,3 +2673,52 @@ int main(int argc, char **argv) {
     for mode in ("0", "1"):
         monkeypatch.setenv("FLAGMEGA_K3_ATTN_PV_F16", mode)
         subprocess.run([str(binary), mode], check=True, timeout=30)
+
+
+def test_k3_dense_matmul_transposed_f32_decode_matches_reference(tmp_path):
+    """Unpacked transposed FP32 GEMV/small-batch path matches scalar reference."""
+    import shutil
+    import subprocess
+
+    from flagmega.codegen.cpp.build import FTT_INCLUDE_DIR
+
+    compiler = shutil.which("clang++") or shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++20 compiler unavailable")
+    source = tmp_path / "f32_gemv.cc"
+    binary = tmp_path / "f32_gemv"
+    source.write_text("""
+#include <cassert>
+#include <cmath>
+#include <vector>
+#include <ftt/arch/spacemit/kernels.h>
+
+using namespace ftt::k3;
+
+int main() {
+    for (Index rows : {Index(1), Index(2), Index(4)}) {
+        constexpr Index cols = 67, width = 256;
+        std::vector<float> a(rows * width), b(cols * width), out(rows * cols, 0.f);
+        for (Index i = 0; i < rows * width; ++i) a[i] = ((i * 17 % 97) - 48) * 0.031f;
+        for (Index i = 0; i < cols * width; ++i) b[i] = ((i * 13 % 89) - 44) * 0.029f;
+        const Tensor ta(reinterpret_cast<Byte *>(a.data()), Type::f32, {rows, width}, {width, 1});
+        const Tensor tb(reinterpret_cast<Byte *>(b.data()), Type::f32, {cols, width}, {width, 1});
+        const Tensor to(reinterpret_cast<Byte *>(out.data()), Type::f32, {rows, cols}, {cols, 1});
+        hc_projection({ta, tb}, {to});
+        for (Index r = 0; r < rows; ++r) {
+            for (Index c = 0; c < cols; ++c) {
+                float expected = 0.f;
+                for (Index k = 0; k < width; ++k) expected += a[r * width + k] * b[c * width + k];
+                assert(std::abs(out[r * cols + c] - expected) < 1e-3f);
+            }
+        }
+    }
+    return 0;
+}
+""")
+    subprocess.run([
+        compiler, "-std=c++20", "-O2", "-pthread", "-DFTT_ARCH_SPACEMIT_K3",
+        "-I", str(FTT_INCLUDE_DIR), str(source), "-o", str(binary),
+    ], check=True)
+    subprocess.run([str(binary)], check=True, timeout=30)
+

@@ -271,7 +271,7 @@ def test_gguf_host_rows_read_only_requested_ranges(tmp_path, monkeypatch):
         assert torch.equal(rows, torch.full_like(rows, -127))
         embedding.gather_batch_into(torch.tensor([0, 0]), [0], rows)
         assert torch.equal(rows, torch.full_like(rows, 6))
-        assert reads == [(18, 128), (34, 146), (34, 146)]
+        assert reads == [(18, 128), (34, 146)]
     finally:
         embedding.close()
         ple.close()
@@ -307,3 +307,73 @@ def test_routed_banks_keep_token_routes_separate():
     })
     expected = torch.nn.functional.silu(torch.tensor([[1.0], [4.0]])) * torch.tensor([[1.0], [4.0]])
     torch.testing.assert_close(result, expected)
+
+
+def test_k3_pack_weights_preserves_output_lanes_on_q8_block_scaled_matmul():
+    from flagmega.targets.spacemit.k3.passes.pack_weights import pack_k3_weights
+
+    class Q8VectorOut(ir.Module):
+        def forward(self):
+            x = self.input("x", ir.tensor_type("float32", (1, 2048)))
+            w = self.weight("v_proj", ir.tensor_type("uint8", (512, 2176)), source="memory", key="v_proj")
+            scale = ir.F.builtin.splat_const(ir.tensor_type("float32", (512, 64)), 1.0)
+            y = ir.F.math.block_scaled_matmul(
+                x, w, scale,
+                weight_block_n=1, weight_block_k=32, weight_encoding="Q8_0",
+                activation_quantization="q8_0_rne_f32", output_lanes=(8,),
+            )
+            self.function("main", (x,), (y,))
+
+    module = ir.verify_module(Q8VectorOut(dialect="high_level", stage="imported", entry="main").build())
+    packed = ir.verify_module(pack_k3_weights(module))
+    packed_ops = [n for n in packed.nodes if n.op == "spacemit_k3.packed_block_scaled_matmul"]
+    assert len(packed_ops) == 1
+    node = packed_ops[0]
+    assert node.attrs["panel_kind"] == "q8_panel_v2"
+    assert node.attrs["output_lanes"] == (8,)
+    assert node.type == ir.tensor_type(ir.VectorType(ir.DType.FLOAT32, (8,)), (1, 64))
+
+
+def test_k3_pack_weights_packs_fixed_m1_bf16_reduce_sum_gemv(monkeypatch):
+    from flagmega.targets.spacemit.k3.passes.pack_weights import pack_k3_weights
+
+    class FinalHcGemv(ir.Module):
+        def forward(self):
+            x = self.input("x", ir.tensor_type("float32", (1, 8192)))
+            w_down = self.weight("hc_down", ir.tensor_type("bfloat16", (256, 8192)), source="memory", key="hc_down")
+            w_up = self.weight("hc_up", ir.tensor_type("bfloat16", (8192, 256)), source="memory", key="hc_up")
+            d_f32 = ir.F.tensors.cast(w_down, "float32")
+            d_out = ir.F.tensors.reshape(
+                ir.F.math.reduce_sum(
+                    ir.F.math.mul(ir.F.tensors.broadcast_to(x, shape=(256, 8192)), d_f32),
+                    axes=(-1,), keep_dims=False,
+                ),
+                (1, 256),
+            )
+            u_f32 = ir.F.tensors.cast(w_up, "float32")
+            u_out = ir.F.tensors.reshape(
+                ir.F.math.reduce_sum(
+                    ir.F.math.mul(ir.F.tensors.broadcast_to(d_out, shape=(8192, 256)), u_f32),
+                    axes=(-1,), keep_dims=False,
+                ),
+                (1, 8192),
+            )
+            self.function("main", (x,), (u_out,))
+
+    monkeypatch.setenv("FLAGMEGA_K3_Q8_BF16_PANELS", "1")
+    module = ir.verify_module(FinalHcGemv(dialect="high_level", stage="imported", entry="main").build())
+    packed = ir.verify_module(pack_k3_weights(module))
+    packed_mm = [n for n in packed.nodes if n.op == "spacemit_k3.packed_matmul"]
+    assert len(packed_mm) == 2
+    assert {n.attrs["panel_kind"] for n in packed_mm} == {"dense_q8", "bf16_ime2_dual_q8"}
+    assert not any(n.op == "math.reduce_sum" for n in packed.nodes)
+
+
+def test_k3_machine_page_aligns_rdata_entries():
+    from flagmega.targets.spacemit.k3.machine import SpacemitK3Machine
+
+    options = SpacemitK3Machine().bufferization_options()
+    spaces = {space.name: space for space in options.memory_spaces}
+    assert spaces["workspace"].granularity == 64
+    assert spaces["rdata"].granularity == 4096
+

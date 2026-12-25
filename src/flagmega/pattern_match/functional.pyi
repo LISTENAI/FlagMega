@@ -2905,6 +2905,7 @@ class _spacemit_k3:
         activation_quantization: Any = ...,
         weight_shape: Any = ...,
         panel_kind: Any = ...,
+        output_lanes: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,

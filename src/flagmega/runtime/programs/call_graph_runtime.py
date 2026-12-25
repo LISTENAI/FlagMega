@@ -1356,8 +1356,7 @@ class BaseCallGraphRuntime(RuntimeModule):
             if getattr(torch.version, "hip", None) and torch.device(device).type == "cuda":
                 pool = _stream_readonly_image(torch, dense_path, 0, segment_nbytes, device)
                 return self._transform_readonly_pool(pool)
-            host = torch.from_file(str(dense_path), shared=False, size=segment_nbytes, dtype=torch.uint8)
-            pool = host.to(device=device)
+            pool = self._map_readonly_file(torch, dense_path, offset=0, nbytes=segment_nbytes, device=device)
             return self._transform_readonly_pool(pool)
         assets = self.artifact / "assets"
         published = read_rdata_index(assets)
@@ -1391,21 +1390,43 @@ class BaseCallGraphRuntime(RuntimeModule):
             pool = _stream_readonly_image(torch, self.artifact / "assets" / str(index["image"]),
                                           chip * segment_nbytes, segment_nbytes, device)
             return self._transform_readonly_pool(pool)
-        if (torch.device(device).type == "cpu"
-                and self.codegen.get("triton_readonly_device_layout") is None):
-            pool = _map_readonly_rdata(
-                torch, self.artifact / "assets" / str(index["image"]),
-                int(index["nbytes"]), chip * segment_nbytes, segment_nbytes,
-                entries=published.get("entries", ()))
-        else:
-            host = torch.from_file(
-                str(self.artifact / "assets" / str(index["image"])),
-                shared=False,
-                size=int(index["nbytes"]),
-                dtype=torch.uint8,
-            )
-            pool = host.narrow(0, chip * segment_nbytes, segment_nbytes).to(device=device)
+        pool = self._map_readonly_file(
+            torch,
+            self.artifact / "assets" / str(index["image"]),
+            offset=chip * segment_nbytes,
+            nbytes=segment_nbytes,
+            device=device,
+            total_nbytes=int(index["nbytes"]),
+            entries=published.get("entries", ()),
+        )
         return self._transform_readonly_pool(pool)
+
+    def _map_readonly_file(
+        self,
+        torch,
+        path: Path,
+        *,
+        offset: int,
+        nbytes: int,
+        device,
+        total_nbytes: int | None = None,
+        entries=(),
+    ):
+        file_nbytes = int(total_nbytes) if total_nbytes is not None else offset + nbytes
+        if (
+            torch.device(device).type == "cpu"
+            and self.codegen.get("triton_readonly_device_layout") is None
+        ):
+            return _map_readonly_rdata(
+                torch,
+                path,
+                file_nbytes,
+                offset,
+                nbytes,
+                entries=entries,
+            )
+        host = torch.from_file(str(path), shared=False, size=file_nbytes, dtype=torch.uint8)
+        return host.narrow(0, offset, nbytes).to(device=device)
 
     def _release_resources(self) -> None:
         self._clear_step_graphs()

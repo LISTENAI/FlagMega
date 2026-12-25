@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from math import prod
 
 from flagmega.dialects.hardware.spacemit.k3.ops.pack_panel import PANEL_KINDS, packed_panel_nbytes
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.memory_effect import MemoryEffect
 from flagmega.ir.core.model import SBP, DistributedType, DType, IRType, Node, TupleType, tensor_type
+from flagmega.ir.formats.block_scaled import normalize_output_lanes
 from flagmega.ir.formats.quantized import BLOCK_BYTES, block_elements
 from flagmega.ir.ops.core import (
     OpDefinition,
@@ -18,6 +20,7 @@ from flagmega.ir.ops.core import (
     op_definition,
     variadic_input_parameter,
 )
+from flagmega.ir.types import VectorType
 from flagmega.ir.types.distributed_inference import placement_of, tensor_of
 from flagmega.ir.types.type_pattern import has_rank, is_ref, is_tensor
 
@@ -124,6 +127,7 @@ class PackedBlockScaledMatMul(OpDefinition):
     activation_quantization = attribute_parameter(default="ggml_q8_1")
     weight_shape = attribute_parameter()
     panel_kind = attribute_parameter()
+    output_lanes = attribute_parameter(default=())
     result_memory_effects = (MemoryEffect.CHIP_WRITE,)
     supports_broadcast_lifting = False
     const_evaluable = False
@@ -142,12 +146,18 @@ class PackedBlockScaledMatMul(OpDefinition):
         allowed = ("q4_panel_v2",) if encoding == "Q4_K" else ("q8_panel_v2", "q8_panel_v2_tail")
         if kind not in allowed:
             raise IRSchemaError(f"PackedBlockScaledMatMul {encoding} requires panel_kind in {allowed}, got {kind!r}.")
+        lanes = normalize_output_lanes(attrs.get("output_lanes", ()), "PackedBlockScaledMatMul")
         return {
             "weight_encoding": encoding,
             "activation_quantization": act_quant,
             "weight_shape": shape,
             "panel_kind": kind,
+            "output_lanes": lanes,
         }
+
+    @classmethod
+    def ir_attrs(cls, attrs: Mapping[str, object]) -> Mapping[str, object]:
+        return {key: value for key, value in attrs.items() if key != "output_lanes" or value}
 
     @classmethod
     def infer_type(cls, inputs: Sequence[Node], attrs: Mapping[str, object]) -> IRType:
@@ -160,7 +170,14 @@ class PackedBlockScaledMatMul(OpDefinition):
         if a.dtype != DType.FLOAT32 or stride % BLOCK_BYTES[encoding] or a.shape[1].fixed_value != expected_k:
             raise IRSchemaError(f"PackedBlockScaledMatMul expects FP32 input with K={expected_k}, got {a}.")
         _check_packed_tensor(w_type, (rows, stride), DType.UINT8, attrs["panel_kind"], "PackedBlockScaledMatMul")
-        result = tensor_type(DType.FLOAT32, (a.shape[0], rows))
+        lanes = tuple(attrs.get("output_lanes", ()))
+        if lanes:
+            lane_count = prod(lanes)
+            if rows % lane_count:
+                raise IRSchemaError("PackedBlockScaledMatMul N must be divisible by output_lanes.")
+            result = tensor_type(VectorType(DType.FLOAT32, lanes), (a.shape[0], rows // lane_count))
+        else:
+            result = tensor_type(DType.FLOAT32, (a.shape[0], rows))
         return _broadcast_distributed(result, (a_type, w_type))
 
 
