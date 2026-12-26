@@ -188,6 +188,7 @@ def check_runtime(sources: Mapping[str, PythonSource]) -> Iterator[Finding]:
     for source in sources.values():
         if source.path.parts[0] != "runtime":
             continue
+        reported: set[int] = set()
         for edge in source.imports:
             target = edge.resolve(modules)
             if not matches_module(target, "flagmega"):
@@ -200,10 +201,51 @@ def check_runtime(sources: Mapping[str, PythonSource]) -> Iterator[Finding]:
                 "codegen", "codegen.cpp", "codegen.triton", "targets", "importer", "rules", "egraph", "evaluator",
             }:
                 yield source.finding(RUNTIME_ISOLATION, edge.line, f"Runtime imports compiler module {target}")
-        yield from _runtime_structure(source)
+                reported.add(edge.line)
+            elif vendor := _foreign_vendor_platform(source.path, target):
+                yield source.finding(
+                    RUNTIME_ISOLATION, edge.line,
+                    f"Runtime imports another vendor's ABI platform package {target} ({vendor})",
+                )
+                reported.add(edge.line)
+        yield from _runtime_structure(source, reported)
 
 
-def _runtime_structure(source: PythonSource) -> Iterator[Finding]:
+_VENDOR_OWNED_RUNTIME_ROOTS = (
+    # A vendor owns the runtime code under these roots; anything else in the
+    # runtime is shared and must not reach into a vendor's ABI package.
+    ("runtime", "hal"),
+    ("runtime", "backends"),
+)
+
+
+def _foreign_vendor_platform(path: Path, target: str) -> str | None:
+    """The vendor whose ABI package a generic runtime module reaches into.
+
+    ``abi.platforms.<vendor>`` holds one vendor's concrete ABI facts (dtype
+    layouts, pool views, launch geometry). Only runtime code owned by that same
+    vendor may import it: the vendor name must appear under a recognised
+    ownership root, so a shared module that merely happens to sit in a directory
+    called ``nvidia`` does not get a free pass. A generic runtime module
+    importing ``abi.platforms.listenai`` would bake one vendor into the shared
+    runtime, which is the leak this rule exists to catch. Lazy imports count:
+    the edge is recorded but importing it on demand still couples the runtime to
+    that vendor.
+    """
+    package = "flagmega.abi.platforms"
+    if not target.startswith(package + "."):
+        return None  # The dispatcher package itself names no vendor.
+    vendor = target[len(package) + 1:].split(".", 1)[0]
+    if not vendor:
+        return None
+    owned = any(
+        path.parts[:len(root)] == root and vendor in path.parts[len(root):]
+        for root in _VENDOR_OWNED_RUNTIME_ROOTS
+    )
+    return None if owned else vendor
+
+
+def _runtime_structure(source: PythonSource, reported: set[int] | None = None) -> Iterator[Finding]:
     backend = {
         Path("runtime/backends/triton/runtime.py"): "TritonCallGraphRuntime",
         Path("runtime/backends/cpp/runtime.py"): "CppCallGraphRuntime",
@@ -215,7 +257,9 @@ def _runtime_structure(source: PythonSource) -> Iterator[Finding]:
             yield source.finding(RUNTIME_ISOLATION, 1, f"{name} must directly subclass BaseCallGraphRuntime")
     if source.path.parts[:3] == ("runtime", "hal", "nvidia"):
         for edge in source.imports:
-            if _OTHER_HAL.search(edge.name):
+            # The generic vendor check already reports a foreign abi.platforms
+            # import on this line; do not restate it with the HAL-specific rule.
+            if (reported is None or edge.line not in reported) and _OTHER_HAL.search(edge.name):
                 yield source.finding(RUNTIME_ISOLATION, edge.line, f"Non-NVIDIA import in NVIDIA HAL: {edge.name}")
         for node in ast.walk(source.tree):
             value = node.value if isinstance(node, ast.Constant) else name_of(node)

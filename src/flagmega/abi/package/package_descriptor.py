@@ -9,6 +9,7 @@ from dataclasses import dataclass, fields
 from types import MappingProxyType
 
 from flagmega.abi.memory.function_pool_abi import bank_row_strides, function_pool_origins
+from flagmega.abi.package.conventions import pool_function_arguments_for_module
 from flagmega.abi.package.package_plan import plain_package_value, require_package_plan
 from flagmega.abi.package.runtime_binding import describe_function_runtime_binding
 from flagmega.abi.programs.schedule import describe_function_schedule
@@ -98,10 +99,15 @@ def _thaw(value):
 
 
 def describe_execution_package(
-    module: IRModule, *, pool_function_arguments: bool = True,
+    module: IRModule, *, pool_function_arguments: bool | None = None,
     capability_snapshot: Mapping[str, object] | None = None,
 ) -> ExecutionPackageDescriptor:
-    """Project the verified TIR and its selected launch plan into a portable ABI."""
+    """Project verified TIR and its launch plan into a portable ABI.
+
+    ``pool_function_arguments`` explicitly overrides the convention. When it is
+    ``None``, the value is derived from the template target's platform through
+    ``flagmega.abi.platforms``; metadata is not consulted.
+    """
     try:
         verify_module(module)
     except IRVerificationError as error:
@@ -110,6 +116,8 @@ def describe_execution_package(
     target = module.metadata.get("codegen_template_target")
     if not isinstance(target, Mapping):
         raise CodegenError("Selected TIR has no target-owned codegen_template_target metadata.", stage=module.stage)
+    if pool_function_arguments is None:
+        pool_function_arguments = pool_function_arguments_for_module(module)
     platform = str(target.get("platform", ""))
     architecture = str(target.get("architecture", ""))
     package_plan = require_package_plan(module, "tir_call_graph")

@@ -58,6 +58,22 @@ _VECTORIZABLE_SEMANTIC_OPS = frozenset({
     "tensors.cast"})
 
 
+def codegen_template_target_metadata(target) -> dict[str, object]:
+    """Build the target-owned template namespace written into TIR metadata.
+
+    The calling convention is a platform fact, not a per-model one, so it is not
+    serialized here: readers derive it from ``platform`` through
+    ``abi.platforms``. Keeping it out of the metadata means a target that does
+    not need a non-default convention keeps byte-identical IR, cache keys and
+    artifact identity, and a new model on an existing platform inherits the
+    convention without restating it.
+    """
+    return {
+        "platform": target.codegen_platform,
+        "architecture": target.codegen_architecture,
+    }
+
+
 def _apply_corex_task_launch(module, node, target, placement_data, parameters, launch_metadata):
     corex_owner = (
         getattr(target, "single_cta_diagnostic", False)
@@ -300,10 +316,7 @@ class TritonTirLoweringPolicy:
                 implementation_catalog_for(target).snapshot()
             ),
             **getattr(target, "execution_metadata", lambda: {})(),
-            "codegen_template_target": {
-                "platform": target.codegen_platform,
-                "architecture": target.codegen_architecture,
-            },
+            "codegen_template_target": codegen_template_target_metadata(target),
             "launch_contract": {
                 "kind":
                 "single_prepared_entry",

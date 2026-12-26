@@ -152,6 +152,13 @@ Set `ARTIFACT` to the local artifact directory before verifying it. The source g
 the runtime import surface. The runtime architecture test also exercises verified artifact
 loading with compiler imports blocked.
 
+`arch/runtime-isolation` also rejects a generic runtime module importing a specific
+vendor's `abi.platforms.<vendor>` package. Those packages hold one vendor's concrete ABI
+facts (dtype layouts, pool views, launch geometry); only runtime code owned by that vendor
+— a module whose path carries the vendor name — may import them, and lazy imports inside a
+function count too. Importing the `abi.platforms` dispatcher package itself names no vendor
+and stays allowed.
+
 ```sh
 python -m pytest tests/architecture/test_runtime_compiler_isolation.py -q
 ```

@@ -15,6 +15,8 @@ LAYER_DAG = "arch/layer-dag"
 _DYNAMIC_LOADERS = {
     "flagmega", "flagmega.hosting",
     "flagmega.hosting.compiler_host", "flagmega.dialects", "flagmega.targets",
+    # The ABI platform dispatcher is the sole optional vendor-contract loader.
+    "flagmega.abi.platforms",
 }
 
 def matches_module(name: str, prefix: str) -> bool:

@@ -31,12 +31,10 @@ def _counter_contract(platform, architecture):
 
 
 def _collect_source_roots(platform, bindings):
-    """Collect derived source roots for platforms that expose typed pool aliases."""
-    if platform != "listenai":
-        return ()
-    from flagmega.abi.platforms.listenai.source_roots import collect_source_roots
+    """Delegate optional source-root policies to the platform-owned package."""
+    from flagmega.abi.platforms import collect_source_roots
 
-    return collect_source_roots(bindings)
+    return collect_source_roots(platform, bindings)
 
 
 @cache

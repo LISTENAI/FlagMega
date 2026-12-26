@@ -6,8 +6,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from flagmega.abi.package.conventions import pool_function_arguments_for_module
 from flagmega.abi.package.dim_format import emit_host_grid
-from flagmega.abi.package.package_descriptor import TIR_PACKAGE_DESCRIPTOR_SCHEMA, describe_execution_package
+from flagmega.abi.package.package_descriptor import (
+    TIR_PACKAGE_DESCRIPTOR_SCHEMA,
+    describe_execution_package,
+)
 from flagmega.abi.package.package_descriptor import _verify_package_call_closure as _verify_package_call_closure
 from flagmega.abi.package.runtime_binding import runtime_dimension_arguments
 from flagmega.codegen.source_package import (
@@ -81,7 +85,7 @@ def describe_tir_package(
 ) -> dict[str, object]:
     """Derive source-generation facts from executable TIR contracts."""
     platform, architecture = module_template_target(module)
-    pool_function_arguments = pool_function_arguments and platform not in {"ascend", "listenai"}
+    pool_function_arguments = pool_function_arguments and pool_function_arguments_for_module(module)
     abi = describe_execution_package(module, pool_function_arguments=pool_function_arguments)
     registry = TritonTemplateRegistry()
 

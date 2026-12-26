@@ -82,6 +82,11 @@ def test_jinja_accepts_a_symlinked_source_root(tmp_path):
          "arch/plugin-isolation", "flagmega.codegen.triton.renderer"),
         ("runtime/probe.py", 'from importlib import import_module\nimport_module("flagmega.targets.ftt.ftt")',
          "arch/runtime-isolation", "flagmega.targets.ftt.ftt"),
+        ("runtime/probe.py", "from flagmega.abi.platforms.listenai import typed_pool_views\n",
+         "arch/runtime-isolation", "another vendor's ABI platform package"),
+        ("runtime/probe.py",
+         "def load():\n    from flagmega.abi.platforms.ascend.geometry import ascend_npu_options\n    return None\n",
+         "arch/runtime-isolation", "another vendor's ABI platform package"),
         ("ir/probe.py", 'from importlib import import_module\nimport_module(f"flagmega.{name}")',
          "arch/layer-dag", "Dynamic import"),
         ("targets/probe.py", "target.for_module(module)", "arch/plugin-isolation", "target build context"),
@@ -101,6 +106,78 @@ def test_architecture_imports_and_declarations(tmp_path, path, source, rule, mes
     file.write_text(source + "\n")
     result = evaluate_lint_gate(tmp_path, rules=(rule,))
     assert any(message in finding["message"] for finding in result["findings"])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "runtime/hal/listenai/probe.py",
+        "runtime/hal/ascend/probe.py",
+        "runtime/backends/triton/kernels/nvidia/sm120/probe.py",
+    ],
+)
+def test_vendor_runtime_reads_its_own_abi_platform_facts(tmp_path, path):
+    """Vendor-owned runtime code may import its own platform ABI package."""
+    vendor = next(part for part in Path(path).parts if part in {"listenai", "ascend", "nvidia"})
+    file = tmp_path / "src" / "flagmega" / path
+    file.parent.mkdir(parents=True)
+    file.write_text(f"from flagmega.abi.platforms.{vendor}.geometry import rules\n")
+    result = evaluate_lint_gate(tmp_path, rules=("arch/runtime-isolation",))
+    assert result["ok"], result["findings"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "runtime/nvidia/shared_helper.py",
+        "runtime/programs/listenai/__init__.py",
+    ],
+)
+def test_a_directory_named_after_a_vendor_is_not_ownership(tmp_path, path):
+    """Ownership comes from an ownership root, not from any path segment.
+
+    A shared runtime module that merely happens to sit in a directory called
+    ``nvidia`` must not be allowed to import NVIDIA's ABI package.
+    """
+    vendor = "nvidia" if "nvidia" in path else "listenai"
+    file = tmp_path / "src" / "flagmega" / path
+    file.parent.mkdir(parents=True)
+    file.write_text(f"from flagmega.abi.platforms.{vendor}.geometry import rules\n")
+    result = evaluate_lint_gate(tmp_path, rules=("arch/runtime-isolation",))
+    messages = [finding["message"] for finding in result["findings"]]
+    assert any("another vendor's ABI platform package" in message for message in messages), messages
+
+
+def test_abi_platform_dispatcher_is_not_itself_a_vendor_import(tmp_path):
+    """Importing the dispatcher package names no vendor, so the rule stays silent."""
+    file = tmp_path / "src" / "flagmega/runtime/probe.py"
+    file.parent.mkdir(parents=True)
+    file.write_text("from flagmega.abi.platforms import pool_function_arguments_for_platform\n")
+    result = evaluate_lint_gate(tmp_path, rules=("arch/runtime-isolation",))
+    assert result["ok"], result["findings"]
+
+
+def test_foreign_vendor_abi_import_is_reported_exactly_once(tmp_path):
+    """A vendor HAL importing another vendor's ABI facts is one finding, not two.
+
+    The generic vendor check and the NVIDIA-HAL _OTHER_HAL probe both match this
+    line; reporting it twice would double-count a single defect.
+    """
+    file = tmp_path / "src" / "flagmega/runtime/hal/nvidia/probe.py"
+    file.parent.mkdir(parents=True)
+    file.write_text("from flagmega.abi.platforms.ascend.geometry import ascend_npu_options\n")
+    result = evaluate_lint_gate(tmp_path, rules=("arch/runtime-isolation",))
+    assert len(result["findings"]) == 1, result["findings"]
+
+
+def test_non_platform_foreign_hal_import_still_reports(tmp_path):
+    """Suppressing the duplicate must not hide the HAL-specific check."""
+    file = tmp_path / "src" / "flagmega/runtime/hal/nvidia/probe.py"
+    file.parent.mkdir(parents=True)
+    file.write_text("from flagmega.runtime.hal.ascend.hal import hal\n")
+    result = evaluate_lint_gate(tmp_path, rules=("arch/runtime-isolation",))
+    messages = [finding["message"] for finding in result["findings"]]
+    assert any("Non-NVIDIA import in NVIDIA HAL" in message for message in messages), messages
 
 
 def test_style_checks_unchanged_files_outside_former_strict_directories(tmp_path):

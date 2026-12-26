@@ -21,7 +21,10 @@ from flagmega.abi.package.launch_attestation import (
     launch_facts,
     verify_launch_identity,
 )
-from flagmega.abi.package.package_descriptor import ExecutionPackageDescriptor, describe_execution_package
+from flagmega.abi.package.package_descriptor import (
+    ExecutionPackageDescriptor,
+    describe_execution_package,
+)
 from flagmega.abi.package.package_plan import plain_package_value
 from flagmega.abi.programs.validation import verify_launch_resources, verify_triton_programs
 from flagmega.artifacts.host_staging import (
@@ -208,8 +211,7 @@ def _verify_executable_abi(artifact, manifest, module, backend_name, sections, r
             return VerifiedExecutionPackage(parsed_abi, codegen[DIGEST_FIELD])
         data = parsed_abi.to_data()
         abi = describe_execution_package(
-            module, pool_function_arguments=(backend_name != "cpp"
-                and module.metadata.get("codegen_template_target", {}).get("platform") not in {"ascend", "listenai"}),
+            module, pool_function_arguments=False if backend_name == "cpp" else None,
         )
         if data != abi.to_data():
             raise ArtifactError("Execution package ABI differs from the artifact IR launch contract.")

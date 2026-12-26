@@ -107,9 +107,13 @@ def _load_single_output(work_dir: Path) -> tuple[torch.Tensor, torch.Tensor]:
 def check(work_dir: Path, workload: str, *, tolerance: float = 0.0) -> None:
     _, label = _WORKLOADS[workload]
     actual, expected = _load_single_output(work_dir)
-    torch.testing.assert_close(
-        actual.reshape_as(expected), expected, rtol=tolerance, atol=tolerance,
-    )
+    # Check shape before values so a reshaped output cannot pass through a reshape.
+    if tuple(actual.shape) != tuple(expected.shape):
+        raise AssertionError(
+            f"ListenAI simulator {label} output shape {tuple(actual.shape)} "
+            f"does not match the reference shape {tuple(expected.shape)}."
+        )
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
     if tolerance == 0.0:
         print(f"ListenAI simulator {label} matches the reference exactly")
     else:

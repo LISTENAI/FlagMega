@@ -15,6 +15,7 @@ consumes FlagTree's Triton compiler and runtime interfaces.
 | FP32 NormApply and GEMV templates | `src/flagmega/codegen/triton/kernels/{norm/norm_apply,matmul/dense_matmul}/platforms/listenai/nebula/` |
 | Target tests | `tests/targets/test_listenai_target.py` |
 | Runtime tests | `tests/runtime/test_listenai_hal.py` |
+| Operator smoke harness and its vendor checks | `examples/listenai/simulator_smoke.py`, `tests/listenai/test_simulator_smoke.py` |
 
 FlagTree sources remain in the FlagTree checkout. The FlagMega target uses the `listenai`
 Triton platform and the `listenai-nebula` target identity. The current catalog starts from
@@ -63,6 +64,12 @@ and target lowering.
 Two FP32 workloads exercise the simulator. Both compile an editable IR checkpoint, verify the
 emitted artifact, run it through the simulator, and compare the output with a PyTorch reference.
 
+The runnable harness remains under `examples/listenai/simulator_smoke.py`.
+`tests/listenai/test_simulator_smoke.py` covers its
+reference generation and comparison so the harness itself is exercised without a simulator.
+The comparison checks the output shape before the values, so a transposed or otherwise
+reshaped output fails instead of passing through a reshape.
+
 | Workload | Shape | What it exercises |
 | --- | --- | --- |
 | `add` | two `[16]` vectors | Compile, artifact verification, simulator run, output transfer; the artifact has an empty pool list. |
@@ -85,7 +92,7 @@ cmake -S "$FLAGTREE_SRC" -B "$FLAGTREE_BUILD" -DLISTENAI_USE_FLIR=OFF
 cmake --build "$FLAGTREE_BUILD" --target triton -j16
 
 # 3. Point FlagMega at that build and at the simulator assets.
-export PYTHONPATH "$PWD/src:$FLAGTREE_BUILD/staged-python:$FLAGTREE_SRC:${PYTHONPATH:-}"
+export PYTHONPATH="$PWD/src:$FLAGTREE_BUILD/staged-python:$FLAGTREE_SRC:${PYTHONPATH:-}"
 export FLAGTREE_BACKEND=listenai
 export TRITON_BACKENDS_IN_TREE=1
 ```
