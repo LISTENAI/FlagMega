@@ -39,6 +39,7 @@ from flagmega.serving.protocol import (
     anthropic_stop_reason,
     anthropic_to_chat_messages,
     anthropic_usage,
+    strict_json_loads,
 )
 from flagmega.serving.store import ModelStore
 
@@ -96,7 +97,7 @@ class _OllamaRequestHandler(BaseHTTPRequestHandler):
         super().log_message(format, *args)
 
     def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
-        body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        body = (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -123,17 +124,17 @@ class _OllamaRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _write_ndjson(self, payload: Mapping[str, Any]) -> None:
-        line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        line = (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
         self.wfile.write(line)
         self.wfile.flush()
 
     def _write_sse(self, data: str | Mapping[str, Any]) -> None:
-        serialized = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+        serialized = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, allow_nan=False)
         self.wfile.write(f"data: {serialized}\n\n".encode())
         self.wfile.flush()
 
     def _write_sse_event(self, event: str, data: Mapping[str, Any]) -> None:
-        serialized = json.dumps(data, ensure_ascii=False)
+        serialized = json.dumps(data, ensure_ascii=False, allow_nan=False)
         self.wfile.write(f"event: {event}\ndata: {serialized}\n\n".encode())
         self.wfile.flush()
 
@@ -149,7 +150,7 @@ class _OllamaRequestHandler(BaseHTTPRequestHandler):
             return {}
         body = self.rfile.read(length)
         try:
-            parsed = json.loads(body.decode("utf-8"))
+            parsed = strict_json_loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as error:
             raise ServingRequestError(f"Invalid JSON request body: {error}") from error
         if not isinstance(parsed, dict):
@@ -755,7 +756,7 @@ class _AnthropicStreamWriter:
                 "index": self._block_index,
                 "delta": {
                     "type": "input_json_delta",
-                    "partial_json": json.dumps(call.arguments, ensure_ascii=False),
+                    "partial_json": json.dumps(call.arguments, ensure_ascii=False, allow_nan=False),
                 },
             })
             self._handler._write_sse_event("content_block_stop", {
