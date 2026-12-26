@@ -1351,6 +1351,43 @@ def dense_row_abi(abi, dtype):
     return shape
 
 
+def verify_q8_planes(binding, k):
+    """Interleaved int32 words followed by interleaved FP16 scales."""
+    abi = binding["abi"]
+    from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T
+    from flagmega.ir.types.dim_expr import is_bounded_rows
+
+    rows, _ = _logical_dimensions(abi)
+    if (not is_bounded_rows(rows, max_rows=MAX_SMALL_T)
+            or dense_token_abi(abi, "uint8")[1:] != (k // 32 * 36,)
+            or abi["alignment_bytes"] % 16 or abi["pool_byte_offset"] % 16):
+        raise CodegenError("Small-token Q8_1 requires a dense, 16-byte aligned packed buffer.")
+    pointer = _pointer(binding)
+    return {
+        "q8_words": f"({pointer}).to(tl.pointer_type(tl.int32))",
+        "q8_scales": f"(({pointer}) + {(-(-rows.maximum // 8) * 8) * k}).to(tl.pointer_type(tl.float16))",
+    }
+
+
+def verify_split_outputs(raw, width, *, row_axis=None):
+    """Bind direct writes to dense scalar or vector column slices."""
+    result = []
+    for index, (start, end) in enumerate(raw["parameters"].get("verify_output_splits", ())):
+        binding = _buffer(raw, "outputs", f"result_{index}")
+        abi = binding["abi"]
+        row_dim, col_dim = _logical_dimensions(abi)
+        rows, cols = row_dim.maximum, col_dim.fixed_value
+        lanes = abi["scalar_lane_count"]
+        row_matches = row_dim.value == 8 if row_axis is None else row_dim == row_axis
+        if (not 0 <= start < end <= width or not row_matches or cols * lanes != end - start
+                or _static_shape(abi, "local_capacity_shape") != (rows, cols)
+                or tuple(abi["scalar_storage_strides"]) != (end - start, lanes)
+                or tuple(abi["storage_coordinate_expressions"]) != ("local_coord_0", "local_coord_1")):
+            raise CodegenError("Projection splits require complete dense column ranges.")
+        result.append((_pointer(binding), start, end))
+    return result
+
+
 _FAMILY_ENCODERS = {}
 _LOCAL_FAMILY_ENCODERS = {}
 

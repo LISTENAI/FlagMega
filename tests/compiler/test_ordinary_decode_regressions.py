@@ -4,24 +4,25 @@
 
 from tests.compiler_host import compiler_for_target
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
-import subprocess
-import sys
 
 import pytest
 
+from flagmega import cli as flagmega_cli
 from flagmega import ir
 from flagmega.compiler import Compiler
 from flagmega.targets import NvidiaSm89Target, NvidiaSm90Target, NvidiaSm120Target
 
 
 def _cli(*args):
-    result = subprocess.run(
-        [sys.executable, "-m", "flagmega", *map(str, args), "--json"],
-        capture_output=True, text=True,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    return json.loads(result.stdout)
+    argv = [*map(str, args), "--json"]
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = flagmega_cli.main(argv)
+    assert rc == 0, out.getvalue() + err.getvalue()
+    return json.loads(out.getvalue())
 
 
 def _dense_decode(tmp_path, dtype):

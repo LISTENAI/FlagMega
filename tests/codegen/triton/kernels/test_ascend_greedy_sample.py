@@ -1,13 +1,14 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
-import subprocess
-import sys
 
 import pytest
 
+from flagmega import cli as flagmega_cli
 from flagmega import ir
 from flagmega.ir.schemas.execution_mesh import ExecutionMesh
 
@@ -35,10 +36,12 @@ def write_greedy_graph(path, vocab, *, batch=1, dtype="float32"):
 
 
 def flagmega(*args):
-    command = [sys.executable, "-m", "flagmega", *map(str, args), "--json"]
-    result = subprocess.run(command, capture_output=True, text=True)
-    assert result.returncode == 0, (command, result.stdout, result.stderr)
-    return json.loads(result.stdout)
+    argv = [*map(str, args), "--json"]
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = flagmega_cli.main(argv)
+    assert rc == 0, (argv, out.getvalue(), err.getvalue())
+    return json.loads(out.getvalue())
 
 
 def compile_greedy(tmp_path, vocab, *, topology="ascend-910c-24aic", batch=1, dtype="float32"):

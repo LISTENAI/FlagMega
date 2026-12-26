@@ -19,6 +19,13 @@ Python checkpoint.
 4. Use [`flagmega query`](docs/reference/cli.md#query) for source lookup before grepping.
 5. For optimization work: [`skills/flagmega-developer/SKILL.md`](skills/flagmega-developer/SKILL.md).
 
+## Reviewing and submitting changes
+
+Before reviewing a PR or opening or updating one, read the [PR review guide](docs/guides/reviewing-changes.md)
+and apply its relevant checks to the exact revision under review. Start with existing entry points
+and ownership, then verify the affected runtime or example path and the evidence behind any
+performance claim. Record what you verified, including any checks that were skipped or blocked.
+
 ## Hard rules
 
 1. **Use the CLI for compiler actions.** Add `--json` when parsing. Do not import internal
@@ -112,7 +119,10 @@ unsupported selection, 30 review required, 40 codegen, 50 artifact, 60 runtime, 
 - `flagmega lint --json` (all 16 rules across `arch`, `taxonomy`, `static`, `style`),
   `ruff check src/flagmega`, `python scripts/generate_op_stubs.py --check`, and
   `python scripts/check_docs_links.py` pass with zero findings.
-- The CPU suite passes; GPU claims name the hardware and FlagTree revision.
+- The CPU suite passes before final handoff or PR submission (during intermediate optimization
+  iterations, run only targeted tests for affected modules and reserve the full non-GPU CPU
+  `pytest` suite for a single final run once the optimization goal is met); GPU claims name the
+  hardware and FlagTree revision.
 - No verification was weakened.
 - Docs and CLI behavior agree.
 

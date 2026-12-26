@@ -137,10 +137,13 @@ To prevent multi-hour single-kernel turns while keeping every verification gate
    `$FLAGMEGA_JOB_DIR/triton-cache` (e.g. via `cp -al`) from a shared warmed
    cubin seed cache so unmodified background programs do not cold-compile.
 4. **Scoped Small-Loop Testing & Conditional Heavy Profiling**: Run targeted
-   unit tests (`< 5s`) during iteration. Run the full non-GPU CPU `pytest` suite
-   once on the final `INTEGRATE` diff, and only if it changes `src/flagmega/`.
-   Jobs limited to `examples/` and intermediate `KERNEL_LOOPS` attempts use
-   targeted tests. Do not re-measure baseline E2E inside `KERNEL_LOOPS`. Run
+   unit tests (`< 5s` / affected modules only) during iteration, including
+   intermediate multi-wave optimization jobs even while the run is in
+   `INTEGRATE`. Run the full non-GPU CPU `pytest` suite **once** at final
+   closure / handoff after the performance goal is met, and only if the final
+   diff changes `src/flagmega/`. Jobs limited to `examples/` and intermediate
+   `KERNEL_LOOPS` or multi-wave attempts must never re-run the full CPU suite.
+   Do not re-measure baseline E2E inside `KERNEL_LOOPS`. Run
    heavy `ncu --set full` only when a kernel misses its target and needs
    hardware stall counters to guide the next attempt; keep `report.md` concise
    (`<= 100` lines of key tables and log paths).

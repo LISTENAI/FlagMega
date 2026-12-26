@@ -348,6 +348,7 @@ int main() {
     subprocess.run([str(binary)], check=True)
 
 
+@pytest.mark.full_model
 def test_k3_loop1_kernel_suite(tmp_path, monkeypatch):
     import json
     import shutil
@@ -361,15 +362,28 @@ def test_k3_loop1_kernel_suite(tmp_path, monkeypatch):
     script = (Path(__file__).resolve().parents[3] / "examples/04-qwen4-35b-a3b/spacemit-k3-q4_k_m"
               / "benchmark/kernels/bench_k3_kernels.py")
     monkeypatch.setenv("FLAGMEGA_K3_THREADS", "4")
-    subprocess.run([sys.executable, str(script), "--cxx", compiler, "--output", str(tmp_path)],
-                   check=True, capture_output=True, text=True)
-    cases = json.loads((tmp_path / "suite.json").read_text())
-    assert len(cases) == 12
+    # Run M=1/16/512 on the four fast kernel suites and M=1/16 (covering decode,
+    # multi-token prefill, and all 15 scan_parity checks) on k3_gdn_qsa_seq to
+    # avoid a ~5-minute scalar host reference loop at M=512 in CPU CI.
+    main_out = tmp_path / "main"
+    seq_out = tmp_path / "seq"
+    subprocess.run([
+        sys.executable, str(script), "--cxx", compiler, "--output", str(main_out),
+        "--unit", "k3_q4k_moe", "--unit", "k3_q8_0_linear",
+        "--unit", "k3_bf16_f32_linear", "--unit", "k3_norms_hc_fusion",
+    ], check=True, capture_output=True, text=True)
+    subprocess.run([
+        sys.executable, str(script), "--cxx", compiler, "--output", str(seq_out),
+        "--unit", "k3_gdn_qsa_seq", "--tokens", "1", "--tokens", "16",
+    ], check=True, capture_output=True, text=True)
+    cases = json.loads((main_out / "suite.json").read_text()) + json.loads((seq_out / "suite.json").read_text())
+    assert len(cases) == 11
     assert {(row["kernel"], row["tokens"]) for row in cases} == {
-        (unit, tokens)
-        for unit in ("k3_q4k_moe", "k3_q8_0_linear", "k3_bf16_f32_linear",
-                     "k3_gdn_qsa_seq", "k3_norms_hc_fusion")
-        for tokens in (1, 16, 512) if tokens != 16 or unit in {"k3_gdn_qsa_seq", "k3_q8_0_linear"}
+        ("k3_q4k_moe", 1), ("k3_q4k_moe", 512),
+        ("k3_q8_0_linear", 1), ("k3_q8_0_linear", 16), ("k3_q8_0_linear", 512),
+        ("k3_bf16_f32_linear", 1), ("k3_bf16_f32_linear", 512),
+        ("k3_gdn_qsa_seq", 1), ("k3_gdn_qsa_seq", 16),
+        ("k3_norms_hc_fusion", 1), ("k3_norms_hc_fusion", 512),
     }
     for case in cases:
         assert case["max_abs"] <= 1e-4

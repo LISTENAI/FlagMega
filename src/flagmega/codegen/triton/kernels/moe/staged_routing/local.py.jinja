@@ -76,7 +76,12 @@ def {{ call.symbol }}({{ call.signature }}):
             _fm_candidate_indices = tl.where(_fm_available, _fm_offsets, 2147483647)
             _fm_candidate_score, _fm_winner_index = tl.reduce((_fm_candidate_values, _fm_candidate_indices), 0, _flagmega_staged_routing_pair_max)
 {% endif %}
+{% if not ascend and not call.has_bias and call.reuse_unbiased_score | default(false) %}
+            # Match the unbiased max reduction's handling of a selected NaN.
+            _fm_score = tl.where(_fm_candidate_score != _fm_candidate_score, -float("inf"), _fm_candidate_score)
+{% else %}
             _fm_score = tl.max(tl.where(_fm_offsets == _fm_winner_index, _fm_probabilities, -float("inf")), 0)
+{% endif %}
             _fm_selected_values = tl.where(_fm_selected_offsets == _fm_selection, _fm_score, _fm_selected_values)
 {% if ascend %}
 {% set index_offset = call.indices_offset | replace("_fm_selected_offsets", "_fm_selection") %}

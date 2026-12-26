@@ -1,5 +1,61 @@
 # flagmega-kernel: hc_pre_norm/local platform=generic
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro update_injected(call, load_args) %}
+gate = tl.load({{ call.injection }} + token * {{ call.hc_count }} + stream)
+{% if call.routed is defined %}
+{% if call.routed_scores is defined %}
+parts = {{ call.routed }} + token * {{ call.routes * call.width }} + col
+scores = {{ call.routed_scores }} + token * {{ call.routes }}
+routed = libdevice.mul_rn(tl.load(parts{{ load_args }}).to(tl.float32), tl.load(scores))
+{% if call.routed_zero_start %}
+routed = libdevice.add_rn(0.0, routed)
+{% endif %}
+for route in tl.static_range(1, {{ call.routes }}):
+    part = tl.load(parts + route * {{ call.width }}{{ load_args }}).to(tl.float32)
+    routed = libdevice.add_rn(routed, libdevice.mul_rn(part, tl.load(scores + route)))
+{% else %}
+routed = tl.load({{ call.routed }} + token * {{ call.width }} + col{{ load_args }}).to(tl.float32)
+{% if call.routed_acc_inverse is defined %}
+routed *= {{ call.routed_acc_inverse }}
+{% endif %}
+{% endif %}
+shared = tl.load({{ call.residual }} + token * {{ call.width }} + col{{ load_args }}).to(tl.float32)
+logit = tl.load({{ call.shared_logit }} + token)
+delta = libdevice.add_rn(libdevice.mul_rn(tl.sigmoid(logit), shared), routed)
+{% else %}
+delta = tl.load({{ call.residual }} + token * {{ call.width }} + col{{ load_args }})
+{% endif %}
+{% if call.round_residual_product | default(false) and platform | default("") == "nvidia" %}
+x = libdevice.add_rn(x, libdevice.mul_rn(gate, delta))
+{% else %}
+x = x + gate * delta
+{% endif %}
+{% endmacro %}
+{% macro update_stream(call, load_mask, store_mask, write_back=true) %}
+{% if call.injection is defined %}
+{{ update_injected(call, load_mask) }}
+{% else %}
+x = x + tl.load({{ call.residual }} + offset{{ load_mask }}).to(tl.float32)
+{% endif %}
+{% if call.stream_bf16 | default(false) %}
+x_bf16 = x.to(tl.bfloat16)
+{% if write_back %}
+tl.store({{ call.updated }} + offset, x_bf16{{ store_mask }})
+{% endif %}
+x = x_bf16.to(tl.float32)
+{% else %}
+{% if call.round_output_bf16 | default(false) %}
+x = x.to(tl.bfloat16).to(tl.float32)
+{% endif %}
+{% if write_back %}
+tl.store({{ call.updated }} + offset, x{{ store_mask }})
+{% endif %}
+{% endif %}
+{% endmacro %}
+{% macro load_affine(call, load_mask) %}
+affine = tl.load({{ call.weight }} + token * {{ call.weight_stride }}
+                 + stream * {{ call.width }} + col{{ load_mask }}, eviction_policy="evict_last").to(tl.float32)
+{% endmacro %}
 {% macro normalize_stream(call) %}
 base = token * {{ call.packed }} + stream * {{ call.width }}
 {% if call.width <= 4096 %}
@@ -7,56 +63,132 @@ base = token * {{ call.packed }} + stream * {{ call.width }}
 {% set store_mask = ", col < " ~ call.width if call.width != call.block_width else "" %}
 col = tl.arange(0, {{ call.block_width }})
 {% if call.block_width >= 4 %}
-# Keep BF16 weights and FP32 stream loads and stores on the same lane layout.
+# Keep weight and stream accesses on the same lane layout.
 col = tl.max_contiguous(col, 4)
 {% endif %}
 offset = base + col
-x = tl.load({{ call.streams }} + offset{{ load_mask }})
-{% if call.injection is defined %}
-x = x + tl.load({{ call.injection }} + token * {{ call.hc_count }} + stream) * tl.load({{ call.residual }} + token * {{ call.width }} + col{{ load_mask }})
-tl.store({{ call.updated }} + offset, x{{ store_mask }})
-{% elif call.residual is defined %}
-x = x + tl.load({{ call.residual }} + offset{{ load_mask }})
-tl.store({{ call.updated }} + offset, x{{ store_mask }})
+x = tl.load({{ call.streams }} + offset{{ load_mask }}).to(tl.float32)
+{% if call.residual is defined %}
+{{ update_stream(call, load_mask, store_mask) }}
+{% endif %}
+{% set early_affine = target_architecture | default("") == "sm120" and call.injection is defined
+                      and call.packed_output is defined %}
+{% set emit_inv_rms = call.emit_inv_rms | default(false) %}
+{% set need_affine = not emit_inv_rms or call.packed_output is defined %}
+{% if need_affine and early_affine %}
+# Issue the affine load before the CTA reduction to overlap their latency.
+{{ load_affine(call, load_mask) }}
 {% endif %}
 inverse = tl.rsqrt(tl.sum(x * x, 0) * {{ 1.0 / call.width }} + {{ call.epsilon }})
-affine = tl.load({{ call.weight }} + token * {{ call.weight_stride }}
-                 + stream * {{ call.width }} + col{{ load_mask }}, eviction_policy="evict_last").to(tl.float32)
-tl.store({{ call.result }} + offset, ((x * inverse) * (affine + {{ call.weight_bias }})).to(({{ call.result }}).dtype.element_ty){{ store_mask }})
+{% if emit_inv_rms %}
+tl.store({{ call.result }} + token * {{ call.hc_count }} + stream, inverse)
+{% endif %}
+{% if need_affine %}
+{% if not early_affine %}
+{{ load_affine(call, load_mask) }}
+{% endif %}
+{% if emit_inv_rms %}
+v = ((x * inverse) * (affine + {{ call.weight_bias }})).to(tl.{{ call.output_dtype }})
+{% else %}
+v = ((x * inverse) * (affine + {{ call.weight_bias }})).to(({{ call.result }}).dtype.element_ty)
+tl.store({{ call.result }} + offset, v{{ store_mask }})
+{% endif %}
+{% endif %}
+{% if call.packed_output is defined %}
+v = v.to(tl.float32)
+amax = tl.max(tl.abs(v), 0)
+scale = tl.where(amax > 0.0, amax / 127.0, 1.0)
+codes = libdevice.rint(v / scale).to(tl.int8)
+packed_row = {{ call.packed_output }} + token * {{ call.packed + 16 }}
+tl.store(packed_row.to(tl.pointer_type(tl.int8)) + stream * {{ call.width }} + col, codes)
+tl.store((packed_row + {{ call.packed }}).to(tl.pointer_type(tl.float32)) + stream, scale)
+{% endif %}
 {% else %}
 lane = tl.arange(0, {{ call.tile }})
+{% set load_mask = ", col < " ~ call.width ~ ", 0." %}
+{% set store_mask = ", col < " ~ call.width %}
+{% set emit_inv_rms = call.emit_inv_rms | default(false) %}
 squares = tl.full(({{ call.tile }},), 0., tl.float32)
 for start in tl.range(0, {{ call.width }}, {{ call.tile }}):
     col = start + lane
     offset = base + col
-    x = tl.load({{ call.streams }} + offset, col < {{ call.width }}, 0.)
-{% if call.injection is defined %}
-    x = x + tl.load({{ call.injection }} + token * {{ call.hc_count }} + stream) * tl.load({{ call.residual }} + token * {{ call.width }} + col, col < {{ call.width }}, 0.)
-    tl.store({{ call.updated }} + offset, x, col < {{ call.width }})
-{% elif call.residual is defined %}
-    x = x + tl.load({{ call.residual }} + offset, col < {{ call.width }}, 0.)
-    tl.store({{ call.updated }} + offset, x, col < {{ call.width }})
+    x = tl.load({{ call.streams }} + offset{{ load_mask }}).to(tl.float32)
+{% if call.residual is defined %}
+{{ update_stream(call, load_mask, store_mask, write_back=emit_inv_rms) | indent(4, true) }}
 {% endif %}
     squares += x * x
 inverse = tl.rsqrt(tl.sum(squares, 0) * {{ 1.0 / call.width }} + {{ call.epsilon }})
+{% if emit_inv_rms %}
+tl.store({{ call.result }} + token * {{ call.hc_count }} + stream, inverse)
+{% else %}
 for start in tl.range(0, {{ call.width }}, {{ call.tile }}):
     col = start + lane
     offset = base + col
-    x = tl.load({{ call.streams }} + offset, col < {{ call.width }}, 0.)
-{% if call.injection is defined %}
-    x = x + tl.load({{ call.injection }} + token * {{ call.hc_count }} + stream) * tl.load({{ call.residual }} + token * {{ call.width }} + col, col < {{ call.width }}, 0.)
-{% elif call.residual is defined %}
-    x = x + tl.load({{ call.residual }} + offset, col < {{ call.width }}, 0.)
+    x = tl.load({{ call.streams }} + offset{{ load_mask }}).to(tl.float32)
+{% if call.residual is defined %}
+{{ update_stream(call, load_mask, store_mask) | indent(4, true) }}
 {% endif %}
     affine = tl.load({{ call.weight }} + token * {{ call.weight_stride }}
                      + stream * {{ call.width }} + col, col < {{ call.width }}, 0., eviction_policy="evict_last").to(tl.float32)
     tl.store({{ call.result }} + offset, ((x * inverse) * (affine + {{ call.weight_bias }})).to(({{ call.result }}).dtype.element_ty), col < {{ call.width }})
 {% endif %}
+{% endif %}
+{% endmacro %}
+{% macro normalize_route_pair(call) %}
+task = tl.program_id(0)
+token = task // 2
+stream = (task % 2) * 2 + tl.arange(0, 2)
+col = tl.arange(0, {{ call.width }})
+parts = {{ call.routed }} + token * {{ call.routes * call.width }} + col
+scores = {{ call.routed_scores }} + token * {{ call.routes }}
+routed = tl.full(({{ call.width }},), 0.0, tl.float32)
+for route in tl.static_range({{ call.routes }}):
+    part = tl.load(parts + route * {{ call.width }}).to(tl.float32)
+    routed = libdevice.add_rn(routed, libdevice.mul_rn(part, tl.load(scores + route)))
+shared = tl.load({{ call.residual }} + token * {{ call.width }} + col).to(tl.float32)
+logit = tl.load({{ call.shared_logit }} + token)
+delta = libdevice.add_rn(libdevice.mul_rn(tl.sigmoid(logit), shared), routed)
+offset = (token * {{ call.hc_count }} + stream[:, None]) * {{ call.width }} + col[None, :]
+x = tl.load({{ call.streams }} + offset).to(tl.float32)
+gate = tl.load({{ call.injection }} + token * {{ call.hc_count }} + stream)
+{% if call.round_residual_product | default(false) %}
+updated = libdevice.add_rn(x, libdevice.mul_rn(gate[:, None], delta[None, :])).to(tl.bfloat16)
+{% else %}
+updated = (x + gate[:, None] * delta[None, :]).to(tl.bfloat16)
+{% endif %}
+tl.store({{ call.updated }} + offset, updated)
+x = updated.to(tl.float32)
+{% set emit_inv_rms = call.emit_inv_rms | default(false) %}
+{% if not emit_inv_rms or call.packed_output is defined %}
+affine = tl.load({{ call.weight }} + token * {{ call.weight_stride }}
+                 + stream[:, None] * {{ call.width }} + col[None, :], eviction_policy="evict_last").to(tl.float32)
+{% endif %}
+inverse = tl.rsqrt(tl.sum(x * x, 1) * {{ 1.0 / call.width }} + {{ call.epsilon }})
+{% if emit_inv_rms %}
+tl.store({{ call.result }} + token * {{ call.hc_count }} + stream, inverse)
+{% endif %}
+{% if not emit_inv_rms or call.packed_output is defined %}
+v = ((x * inverse[:, None]) * (affine + {{ call.weight_bias }})).to(tl.{{ call.output_dtype }})
+{% if not emit_inv_rms %}
+tl.store({{ call.result }} + offset, v)
+{% endif %}
+{% endif %}
+{% if call.packed_output is defined %}
+v = v.to(tl.float32)
+amax = tl.max(tl.abs(v), 1)
+scale = tl.where(amax > 0.0, amax / 127.0, 1.0)
+codes = libdevice.rint(v / scale[:, None]).to(tl.int8)
+packed_row = {{ call.packed_output }} + token * {{ call.packed + 16 }}
+tl.store(packed_row.to(tl.pointer_type(tl.int8)) + stream[:, None] * {{ call.width }} + col[None, :], codes)
+tl.store((packed_row + {{ call.packed }}).to(tl.pointer_type(tl.float32)) + stream, scale)
+{% endif %}
 {% endmacro %}
 {% for call in render_calls if call.family == "hc_pre_norm" %}
 {{ entry.kernel_decorator(call, prefer_inline=True) }}
 def {{ call.symbol }}({{ call.signature }}):
-{% if call.dynamic_grid %}
+{% if call.route_pair | default(false) %}
+{{ normalize_route_pair(call) | indent(4, true) }}
+{% elif call.dynamic_grid %}
 {% if call.tokens == 1 %}
     token = 0
     stream = tl.program_id(0)

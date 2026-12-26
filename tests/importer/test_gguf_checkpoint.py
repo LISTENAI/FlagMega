@@ -124,6 +124,7 @@ def test_plain_checkpoint_byte_range_still_requires_exact_allocation(tmp_path):
         _write_rdata_range(io.BytesIO(), buffer, TensorByteRange(backing, 0, 3))
 
 
+@pytest.mark.full_model
 def test_dense_gguf_imports_all_layers_with_exact_packed_storage(checkpoint, tmp_path):
     from math import prod
     from flagmega.importer.core.model import import_model

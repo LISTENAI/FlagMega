@@ -280,11 +280,19 @@ def allocate_affine_pool(
     # enforcing o_i >= o_j + c_j proves 2-component dominance for all T >= 0
     # while letting mixed callee frames reuse linear strides with non-overlapping
     # pure-linear buffers.
+    avoid = {frozenset(pair) for pair in avoid_reuse}
+    reused_fixed_storage = False
     dynamic_placed: list[tuple[BufferLifetime, int, int, int, int]] = []
     for item in sorted(dynamic_items, key=lambda entry: (linear_strides[entry.id], entry.live_start, entry.id)):
         k = linear_strides[item.id]
         c, a = specs_by_id[item.id]
-        o_floor = fixed_height
+        o_floor = max((
+            fixed_offsets[other.id] + other.nbytes
+            for other in fixed_items
+            if (other.live_start <= item.live_end and item.live_start <= other.live_end)
+            or frozenset((other.id, item.id)) in avoid
+        ), default=0)
+        reused_fixed_storage |= o_floor < fixed_height
         for other, oo, ok, oc, oa in dynamic_placed:
             if other.live_start <= item.live_end and item.live_start <= other.live_end and ok + oa <= k:
                 o_floor = max(o_floor, oo + oc)
@@ -298,11 +306,34 @@ def allocate_affine_pool(
     pool_linear = space.allocation_bytes(max((k + a for _, _, k, _, a in placed), default=0))
     if pool_linear <= 0:
         return None
+    terms: tuple[tuple[int, int], ...] = ()
+    if reused_fixed_storage:
+        candidates = {
+            (space.allocation_bytes(o + c), space.allocation_bytes(k + a))
+            for _, o, k, c, a in placed
+        }
+        # In descending stride order, a previously retained term with at
+        # least as large an intercept dominates this one for every T >= 0.
+        retained = []
+        highest_base = -1
+        for base, stride in sorted(candidates, key=lambda term: (term[1], term[0]), reverse=True):
+            if base > highest_base:
+                retained.append((base, stride))
+                highest_base = base
+        terms = tuple(retained)
+        low = max(base + stride * lower for base, stride in terms)
+        high = max(base + stride * upper for base, stride in terms)
+        # The maximum of affine terms is convex. The secant bounds it
+        # on the full interval. Round the slope down while anchoring at
+        # the upper endpoint, preserving the concrete frame size.
+        pool_linear = (high - low) // (upper - lower)
+        pool_fixed = high - pool_linear * upper
+
     pool_max = pool_fixed + pool_linear * upper
     if pool_max > space.maximum_bytes:
         return None
 
-    pool_affine = AffinePoolSize(symbol, lower, upper, pool_fixed, pool_linear)
+    pool_affine = AffinePoolSize(symbol, lower, upper, pool_fixed, pool_linear, terms)
     concrete_offsets = tuple(
         (lifetime.id, placements[lifetime.id].start_at(upper))
         for lifetime in lifetimes

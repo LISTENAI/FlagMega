@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from flagmega.ir import DimConst, DType, TensorType, tensor_type, verify_module
 from flagmega.ir.ops.tensors.slice import Slice
+from flagmega.ir.types.dim_expr import is_bounded_rows
 from flagmega.rules.neutral.helpers.utility import make_node
 
 _GATE_CONSTANTS = {"builtin.const_asset", "builtin.scalar_const", "builtin.splat_const"}
@@ -91,8 +92,7 @@ def match_gated_segments(concat, nodes, uses):
             gate_node = nodes[sliced.inputs[0]]
             value_node = nodes[value_id]
             if (not isinstance(value_node.type, TensorType) or value_node.type.dtype != DType.FLOAT32
-                    or value_node.type.rank != 2 or value_node.type.shape[0].minimum is None
-                    or value_node.type.shape[0].minimum < 1
+                    or value_node.type.rank != 2 or not is_bounded_rows(value_node.type.shape[0])
                     or value_node.type != broadcast.type
                     or not isinstance(gate_node.type, TensorType) or gate_node.type.dtype != DType.FLOAT32
                     or gate_node.type.shape != (value_node.type.shape[0], DimConst(gates))
@@ -146,7 +146,7 @@ def form_hyper_inject(module):
         if not isinstance(value.type, TensorType) or value.type.rank != 2:
             continue
         tokens, width = value.type.shape
-        if tokens.minimum is None or tokens.minimum < 1 or not width.is_fixed:
+        if not is_bounded_rows(tokens) or not width.is_fixed:
             continue
         tokens, width = tokens.value if tokens.is_fixed else tokens, width.fixed_value
         if view.type.shape != tensor_type(value.type.dtype, (tokens, gates, width)).shape:
@@ -180,7 +180,8 @@ def _match_hyper_inject_concats(module, removed, nodes, uses, replacements, alia
             continue
         value, gate, chain = matched
         metadata = {"formed_by": "FormHyperInject"}
-        if (len(concat.inputs) == 4 and value.type.shape[0].value == 1
+        rows = value.type.shape[0]
+        if (len(concat.inputs) == 4 and rows.is_fixed and is_bounded_rows(rows, max_rows=1)
                 and _iq4_projection(value) and uses[value.id] == len(concat.inputs)):
             projection = make_node(
                 "nn.gated_block_scaled_matmul", value.id, tuple(nodes[i] for i in value.inputs) + (gate,),

@@ -41,6 +41,7 @@ def artifacts(tmp_path_factory):
     return workload, artifact
 
 
+@pytest.mark.full_model
 def test_ascend_s2_projection_and_routed_programs(artifacts):
     _, artifact = artifacts
     manifest = json.loads((artifact / "artifact.json").read_text())
@@ -103,6 +104,7 @@ def hc_down_gate_artifact(tmp_path):
     return workload, SUITE["compile_artifact"](workload, tmp_path / "candidate")
 
 
+@pytest.mark.full_model
 def test_ascend_hc_down_gate_fuses_after_full_k(hc_down_gate_artifact):
     _, artifact = hc_down_gate_artifact
     manifest = json.loads((artifact / "artifact.json").read_text())

@@ -102,7 +102,7 @@ def tensor_transform_call(raw):
         "pad_value":
         _transform_fill(input_abi, attrs.get("pad_value", 0)),
         "tile":
-        fixed_tile or tile,
+        fixed_tile or raw["parameters"].get("task_mapping", {}).get("tile_size", tile),
     }
 
 

@@ -81,6 +81,16 @@ class TritonCandidateContext:
         facts: Mapping[str, object] | None = None,
     ) -> Candidate:
         semantic = dict(semantic_parameters or {})
+        from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
+
+        if is_transactional_verify(self.module.metadata) and implementation.family in (
+            "gdn_convolution", "gdn_recurrent", "update_paged_attention_kv_cache",
+            "update_paged_attention_kv_cache_pair", "ple_short_conv", "qsa_indexer",
+        ):
+            semantic["transactional_verify"] = True
+            if (implementation.family == "gdn_recurrent"
+                    and self.module.metadata.get("sm120_lazy_gdn_commit") is True):
+                semantic["lazy_gdn_commit"] = True
         conflicts = {
             name: (value, semantic[name])
             for name, value in implementation.parameters.items()
@@ -209,7 +219,7 @@ def _proposal(
 
 
 
-def propose_ragged(node, context, family, work, *, tile=1, implementations=None):
+def propose_ragged(node, context, family, work, *, tile=1, implementations=None, semantic_parameters=None):
     if implementations is None:
         implementations = context.implementations(family, node=node)
     if context.codegen_backend not in (None, "triton") or not implementations:
@@ -217,8 +227,9 @@ def propose_ragged(node, context, family, work, *, tile=1, implementations=None)
     from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 
     recipe = TaskLaunchRecipe(work, tile, "ordinary")
+    params = {**(semantic_parameters or {}), "task_mapping": recipe.to_data()}
     return _proposal(tuple(
-        context.configure_implementation(implementation, semantic_parameters={"task_mapping": recipe.to_data()})
+        context.configure_implementation(implementation, semantic_parameters=params)
         for implementation in implementations
     ))
 

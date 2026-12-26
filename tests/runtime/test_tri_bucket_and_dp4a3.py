@@ -16,6 +16,7 @@ from flagmega.evaluator.providers.nn.quantized import evaluate_pack_int8_weight
 from flagmega.ir import DType, Module, tensor_type
 from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
 from flagmega.ir.ops.nn.quantized.pack_int8_weight import PackInt8Weight
+from flagmega.ir.schemas.shape_bucket import BINDING_KEY, SPECULATIVE_VERIFY_ROLE, ShapeBucketSpec
 from flagmega.runtime.memory.expert_cache import (
     cache_tables,
     repack_resident_for_kv_borrowing,
@@ -130,7 +131,7 @@ def test_repack_resident_for_kv_borrowing_promotes_cold_experts_cleanly(tmp_path
 
 def test_host_staged_multi_bucket_validates_tri_bucket_and_rejects_gaps():
     def _make_bucket(bid, idx, lo, hi, mode, ws_bytes):
-        spec = SimpleNamespace(id=bid, index=idx, fix_var_map={})
+        spec = SimpleNamespace(id=bid, index=idx, fix_var_map={}, role=None)
         desc = {
             "id": bid,
             "ranges": {"tokens": [lo, hi]},
@@ -139,7 +140,8 @@ def test_host_staged_multi_bucket_validates_tri_bucket_and_rejects_gaps():
             "workspace_nbytes": ws_bytes,
             "workspace_pools": {"workspace": {"offset": 0, "nbytes": ws_bytes, "alignment": 256}},
         }
-        rt = SimpleNamespace(_expert_bank=None, buffer_plan=SimpleNamespace(buffers=()))
+        rt = SimpleNamespace(_expert_bank=None, buffer_plan=SimpleNamespace(buffers=()),
+                             ir_module=SimpleNamespace(metadata={}))
         return spec, desc, rt
 
     b_dec = _make_bucket("decode", 0, 1, 1, "cuda_graph", 4096)
@@ -177,6 +179,35 @@ def test_host_staged_multi_bucket_validates_tri_bucket_and_rejects_gaps():
         )
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_transactional_host_staging_bucket_selection(legacy):
+    intervals = (
+        [("decode", 1, 1, None), ("verify", 8, 8, SPECULATIVE_VERIFY_ROLE), ("prefill", 2, 2048, None)]
+        if legacy else [("small_t", 1, 16, SPECULATIVE_VERIFY_ROLE), ("prefill", 17, 2048, None)]
+    )
+    buckets, descriptors = [], []
+    for index, (name, low, high, role) in enumerate(intervals):
+        mode = "eager_dynamic" if name == "prefill" else "cuda_graph"
+        spec = ShapeBucketSpec(index, name, {"tokens": (low, high)}, {}, mode, role)
+        metadata = {"speculative_state_abi": 1, BINDING_KEY: {"role": role}}
+        buckets.append((spec, SimpleNamespace(ir_module=SimpleNamespace(metadata=metadata))))
+        descriptors.append({
+            "id": name, "ranges": {"tokens": [low, high]}, "execution_mode": mode,
+            "runtime_dim_symbols": [] if low == high else ["tokens"],
+        })
+    runtime = HostStagedMultiBucketRuntime(
+        None, {"anchor_bucket_id": "prefill", "buckets": descriptors}, None,
+        {"arguments": [], "dim_bounds": {"tokens": [1, 2048]}}, buckets,
+    )
+    assert runtime.has_dflash2_verify
+    assert runtime._small_t_bucket_id == ("decode" if legacy else "small_t")
+    assert runtime._verify_bucket_id == ("verify" if legacy else "small_t")
+    assert runtime.select_bucket({"tokens": 1}) == runtime._small_t_bucket_id
+    assert runtime.select_bucket({"tokens": 8}) == ("prefill" if legacy else "small_t")
+    assert runtime.select_bucket({"tokens": 16}) == ("prefill" if legacy else "small_t")
+    assert runtime.select_bucket({"tokens": 17}) == "prefill"
+
+
 def test_sparse_prefill_d2d_admission_promotes_cold_and_skips_tail_shadows():
     import ctypes
 
@@ -186,11 +217,13 @@ def test_sparse_prefill_d2d_admission_promotes_cold_and_skips_tail_shadows():
     stager = object.__new__(ColdExpertPrefillStager)
     stager.experts = 8
     stager.slot_bytes = 256
-    stager._original_cold_bytes = 1024
+    stager._original_cold_bytes = 768
+    stager._reclaim_shadow_start = 1024
+    stager._reclaim_shadow_end = 1280
     stager._resident_base_ptr = 0x100000
     stager._layer_res_bases = (0,)
-    # Expert 5 is genuinely cold (source=0 < 1024); expert 6 is a tail shadow (source=1024 >= 1024).
-    stager.sources = ({5: 0, 6: 1024},)
+    # Expert 5 was trimmed to the host, expert 6 is a tail shadow, and expert 7 is a CLOCK victim.
+    stager.sources = ({5: 768, 6: 1024, 7: 1280},)
     offsets_arr = (ctypes.c_int32 * 9)(0, 2, 2, 2, 2, ~2, ~6, ~8, 8)
     stager._offsets = offsets_arr
 
@@ -199,9 +232,11 @@ def test_sparse_prefill_d2d_admission_promotes_cold_and_skips_tail_shadows():
         admit_offsets[2 * e] = e * 256
         admit_offsets[2 * e + 1] = -1
     admit_offsets[2 * 5] = -1
-    admit_offsets[2 * 5 + 1] = 0
+    admit_offsets[2 * 5 + 1] = 768
     admit_offsets[2 * 6] = -1
     admit_offsets[2 * 6 + 1] = 1024
+    admit_offsets[2 * 7] = -1
+    admit_offsets[2 * 7 + 1] = 1280
     stager._admit_offsets_c = admit_offsets
 
     cache_stride = CACHE_HEADER + MAX_SLOTS + 2
@@ -236,6 +271,29 @@ def test_sparse_prefill_d2d_admission_promotes_cold_and_skips_tail_shadows():
     assert state2["admitted"] == 0
     assert admit_cache[CACHE_HEADER + 0] == 5
     assert admit_cache[CACHE_HEADER + 1] == 4
+
+    offsets_arr[8] = 10
+    admit_cache[HAND] = state["hand"]
+    admit_cache[REFERENCES] = 0
+    state3 = stager._prepare_sparse_admit(0)
+    assert state3 is not None and state3["targets"] == {7: 2}
+    stager._admit_chunk_experts(0, 0, [6, 7], state3, SimpleNamespace(cuda_stream=99))
+    assert state3["admitted"] == 1
+    assert admit_offsets[2 * 6] == -1
+    assert admit_offsets[2 * 7] == 4 * 256
+    assert admit_cache[CACHE_HEADER + 1] == 7
+
+    # Sparse admission protects every resident expert used by the prompt.
+    stager.sources[0][3] = 1536
+    offsets_arr[:] = (0, 0, 0, ~0, 7, 7, 8, 8, 19)
+    admit_cache[HAND] = 1
+    admit_cache[REFERENCES] = 0
+    final = stager._prepare_sparse_admit(0)
+    assert final["targets"] == {3: 7}
+    stager._admit_chunk_experts(0, 0, [3], final, SimpleNamespace(cuda_stream=99))
+    assert final["admitted"] == 0
+    assert admit_cache[CACHE_HEADER + 0] == 5
+    assert admit_cache[CACHE_HEADER + 1] == 7
 
 
 def test_ple_split_plan_defers_pure_pre_projection_past_layer0():
@@ -515,6 +573,7 @@ def test_vmm_kv_growth_keeps_fixed_va_and_zero_graph_recaptures():
         ),
         history=(torch.zeros(2),),
         next_history=(torch.zeros(2),),
+        history_swapped=False,
         context=[0],
         staged_token=None,
         staged_token_value=None,

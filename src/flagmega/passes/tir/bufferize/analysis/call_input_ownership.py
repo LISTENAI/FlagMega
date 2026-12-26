@@ -8,6 +8,8 @@ every call site. Structural view/passthrough aliases are tracked independently
 of SAT placement and optional arithmetic in-place decisions.
 """
 
+from collections import Counter
+
 from flagmega.ir import RefType, TupleType, logical_type
 from flagmega.ir.core.graph_walk import callee_first_functions, function_nodes
 from flagmega.ir.schemas.program_order import program_ancestors
@@ -94,6 +96,8 @@ def _propagate_non_consumable_formals(uses, protected, module, ancestors, progra
             for parameter in protected[name]:
                 unavailable.update(_roots(parameters[parameter]))
             for index, call_id, callee, arguments in calls:
+                occurrences = Counter(root for actual in arguments for root in _roots(origins[actual]))
+                shared = {root for root, count in occurrences.items() if count > 1}
                 for formal, actual in zip(callee.parameters, arguments, strict=True):
                     if isinstance(logical_type(module.node_map[formal].type), RefType):
                         continue
@@ -111,7 +115,7 @@ def _propagate_non_consumable_formals(uses, protected, module, ancestors, progra
                             for position, reader in readers.get(root, ())) for root in roots)
                     else:
                         borrowed = any(last_use.get(root, index) > index for root in roots)
-                    if (roots & unavailable or borrowed) and formal not in protected[callee.name]:
+                    if (roots & (unavailable | shared) or borrowed) and formal not in protected[callee.name]:
                         protected[callee.name].add(formal)
                         changed = True
 

@@ -3,11 +3,29 @@
 from flagmega.runtime.backends.triton.kernels.nvidia.sm90.gdn_whole_head_phased import (
     _sm90_load4, _sm90_sigmoid_v5, normalized_qk_v5 as _normalized_qk_v5,
 )
+{% if render_calls | selectattr("verify_trace_k", "defined") | list %}
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.verify_state import _verify_scan
+{% endif %}
+
+{% if render_calls | selectattr("q8_words", "defined") | list %}
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.verify_dense_m8 import _store_q8_1_m8
+{% endif %}
 
 {% for call in render_calls if call.family == "gdn_recurrent" and call.variant == "sm120_token_scan" %}
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if call.verify_trace_k is defined %}
+    _verify_scan({{ call.state }}, {{ call.qkv }}, {{ call.z }}, {{ call.beta }}, {{ call.decay }},
+                 {{ call.a_log }}, {{ call.dt_bias }}, {{ call.norm }}, {{ call.result }},
+                 {{ call.verify_trace_k }}, {{ call.verify_trace_delta }}, {{ call.verify_trace_decay }},
+                 0, ((0, {{ call.qkv_strides[0] }}), (0, {{ call.z_strides[0] }}),
+                     (0, {{ call.beta_strides[0] }}), (0, {{ call.decay_strides[0] }}),
+                     (0, {{ call.result_strides[0] }})), {{ num_warps }}, {{ call.tiled_value_heads }},
+                 {{ call.qk_epsilon }}, {{ call.epsilon }}{% if call.q8_words is defined %},
+                 {{ call.q8_words }}, {{ call.q8_scales }}, _store_q8_1_m8{% endif %}{% if call.tokens != 8 and call.tokens != "8" or call.trace_tokens != 8 %},
+                 tokens={{ call.tokens }}, TRACE_TOKENS={{ call.trace_tokens }}{% endif %}{% if call.parameters.lazy_gdn_commit | default(false) %}, LAZY_GDN=True{% endif %})
+{% else %}
     head = tl.program_id(0)
     key_head = {{ 'head % 16' if call.tiled_value_heads else 'head // 2' }}
     state_layout: tl.constexpr = tle.gpu.BlockEncoding([2, 1], [1, 32], [{{ num_warps }}, 1], [1, 0])
@@ -74,4 +92,5 @@ def {{ call.symbol }}({{ call.signature }}):
     tl.store(state_ptr + 1, s1)
     tl.store(state_ptr + 2, s2)
     tl.store(state_ptr + 3, s3)
+{% endif %}
 {% endfor %}

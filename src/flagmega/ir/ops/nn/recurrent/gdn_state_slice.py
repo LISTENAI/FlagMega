@@ -22,6 +22,7 @@ from flagmega.ir.schemas.states.gdn import (
     gdn_state_config_from_type,
     is_ragged_gdn_type,
 )
+from flagmega.ir.schemas.states.speculative_verify import GDN_TRACE_LAYOUT, split_verify_trace
 from flagmega.ir.types import VectorType
 from flagmega.ir.types.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 
@@ -52,7 +53,8 @@ class GatedDeltaNetStateSlice(OpDefinition):
                     and not 0 <= layer.attrs["value"] < config.num_layers):
                 raise IRSchemaError("GatedDeltaNetStateSlice layer is outside the state pool.")
             return replace(config, num_layers=1).ref_type
-        fields = dict(source.fields)
+        base, _ = split_verify_trace(source, GDN_TRACE_LAYOUT)
+        fields = dict(base.fields)
         if set(fields) != {"convolution", "recurrent"}:
             raise IRSchemaError("GatedDeltaNetStateSlice requires convolution/recurrent fields.")
         result = []
@@ -68,7 +70,9 @@ class GatedDeltaNetStateSlice(OpDefinition):
             result.append((name, tensor_type(field.dtype, (1, *field.shape[1:]), layout=field.layout)))
         if fields["convolution"].shape[0] != fields["recurrent"].shape[0]:
             raise IRSchemaError("GatedDeltaNetStateSlice fields must have the same layer extent.")
-        return RefType(source.name, tuple(result))
+        traces = ((name, tensor_type(field.dtype, (1, *field.shape[1:]), layout=field.layout))
+                  for name, field in source.fields[len(base.fields):])
+        return RefType(source.name, (*result, *traces))
 
     @classmethod
     def cost(cls, node):

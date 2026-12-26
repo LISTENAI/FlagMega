@@ -172,3 +172,20 @@ def test_frozen_mapping_get_does_not_use_the_mapping_abc_fallback():
         assert (key in frozen) == (key in values)
     assert dict(frozen) == values
     assert len(frozen) == len(values)
+
+
+@pytest.mark.parametrize(("axis", "lower", "upper", "positive", "small"), [
+    (fm.DimConst(1), 1, 1, True, True),
+    (fm.DimVar("small_t", 1, 16), 1, 16, True, True),
+    (fm.DimVar("prefill", 2, 2048), 2, 2048, True, False),
+    (fm.DimVar("unbounded", 1), 1, None, True, False),
+    (fm.DimVar("unspecified"), None, None, False, False),
+    (fm.unknown_dim(), None, None, False, False),
+])
+def test_row_bounds(axis, lower, upper, positive, small):
+    from flagmega.ir.types.dim_expr import dim_lower_bound, dim_upper_bound, is_bounded_rows
+
+    assert dim_lower_bound(axis) == lower
+    assert dim_upper_bound(axis) == upper
+    assert is_bounded_rows(axis) is positive
+    assert is_bounded_rows(axis, max_rows=16) is small

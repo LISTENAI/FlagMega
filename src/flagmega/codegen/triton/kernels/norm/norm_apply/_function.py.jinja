@@ -6,6 +6,10 @@ def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% if call.corex_norm_apply_tiles | default(false) %}
     norm_apply_start = tl.program_id(0) * {{ call.tile }}
+{% elif call.parameters.verify_row_tasks | default(false) %}
+    row_begin = tl.program_id(0) * {{ call.normalization_size }}
+    row_end = tl.minimum(row_begin + {{ call.normalization_size }}, {{ call.active_elements | default(call.local_capacity) }})
+    for norm_apply_start in tl.range(row_begin, row_end, {{ call.tile }}):
 {% else %}
     for norm_apply_start in tl.range(
         0, {{ call.active_elements | default(call.local_capacity) }}, {{ call.tile }}
@@ -17,6 +21,9 @@ norm_apply_local_offsets = (
 )
 norm_apply_mask = (
     (norm_apply_local_offsets < {{ call.local_capacity }})
+{% if call.parameters.verify_row_tasks | default(false) and call.normalization_size % call.tile %}
+    & (norm_apply_local_offsets < row_end)
+{% endif %}
     & ({{ call.active }})
 )
 norm_apply_inner_count = {{ call.normalization_size }} + 0.0

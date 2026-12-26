@@ -1,17 +1,17 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Fuse the one-to-six-token GDN state update with its sole Q8_1 preparation."""
+"""Fuse a short static GDN state update with its sole Q8_1 preparation."""
 
 from collections import defaultdict
 from dataclasses import replace
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.ops.core import get_definition
+from flagmega.ir.types.dim_expr import is_bounded_rows
 from flagmega.ir.types.distributed_inference import tensor_of
 
 CONV_ATTRS = get_definition("nn.gdn_fused_q8").convolution_attributes
 RECURRENT_ATTRS = get_definition("nn.gdn_fused_q8").recurrent_attributes
-GDN_ROWS = get_definition("nn.gdn_fused_q8").supported_rows
 GdnFusedQ8 = get_definition("nn.gdn_fused_q8")
 geometry_from_types = get_definition("nn.gdn_fused_q8").geometry_from_types
 native_geometry_supported = get_definition("nn.gdn_fused_q8").native_geometry_supported
@@ -65,7 +65,7 @@ def _match_gdn_q8_producers(module, nodes, users, positions, defaults, replaceme
             continue
         qkv, state, weight, *state_out = (nodes[source] for source in conv.inputs)
         shape = tensor_of(qkv.type).shape
-        if not shape[0].is_fixed or shape[0].fixed_value not in GDN_ROWS:
+        if not shape[0].is_fixed or not is_bounded_rows(shape[0], max_rows=16):
             continue
         dead = {conv.id, convolved.id, recurrent.id, gated.id}
         if state_out:

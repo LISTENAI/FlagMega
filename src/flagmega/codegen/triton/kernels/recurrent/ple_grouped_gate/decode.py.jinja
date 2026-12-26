@@ -5,7 +5,7 @@
     active = d < {{ call.width }}
     offset = group * {{ call.width }} + d
     key = tl.load({{ call.key }} + offset, mask=active, other=0.)
-    query = tl.load({{ call.query }} + offset, mask=active, other=0.)
+    query = tl.load({{ call.query }} + offset, mask=active, other=0.).to(tl.float32)
     key_scale_group = group{% if call.key_scale_broadcast %} % {{ call.groups }}{% endif %}
 
     query_scale_group = group{% if call.query_scale_broadcast %} % {{ call.groups }}{% endif %}

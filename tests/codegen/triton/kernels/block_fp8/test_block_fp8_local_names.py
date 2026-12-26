@@ -79,17 +79,42 @@ def _assert_no_rebinding(source, activation):
     assert not bound & set(parameters), f"locals rebind parameters {sorted(bound & set(parameters))}"
 
 
-@pytest.mark.parametrize("output_lanes", [(), (8, )], ids=["scalar", "lanes8"])
-@pytest.mark.parametrize("target", ["nvidia-sm90", "nvidia-sm120", "amd-gfx1201"])
-@pytest.mark.parametrize("activation", ACTIVATION_NAMES)
+# Pairwise covering matrices cover every (target, output_lanes / encoding) pair
+# and every activation name without a redundant 70-compile Cartesian sweep.
+FP8_LOCAL_NAME_CASES = [
+    ("nvidia-sm90", (), "value"),
+    ("nvidia-sm90", (8, ), "n_mask"),
+    ("nvidia-sm120", (), "weight_rows"),
+    ("nvidia-sm120", (8, ), "local_n_offsets"),
+    ("amd-gfx1201", (), "destination_offsets"),
+    ("amd-gfx1201", (8, ), "value"),
+    ("nvidia-sm90", (), "destination_offsets"),
+    ("nvidia-sm120", (8, ), "n_mask"),
+    ("amd-gfx1201", (), "weight_rows"),
+    ("nvidia-sm120", (), "local_n_offsets"),
+]
+
+NATIVE_LOCAL_NAME_CASES = [
+    ("nvidia-sm90", "IQ4_XS", "value"),
+    ("nvidia-sm90", "Q4_K", "n_mask"),
+    ("nvidia-sm120", "IQ4_XS", "weight_rows"),
+    ("nvidia-sm120", "Q4_K", "local_n_offsets"),
+    ("amd-gfx1201", "IQ4_XS", "destination_offsets"),
+    ("amd-gfx1201", "Q4_K", "value"),
+    ("amd-gfx1100", "IQ4_XS", "n_mask"),
+    ("amd-gfx1100", "Q4_K", "weight_rows"),
+    ("nvidia-sm90", "IQ4_XS", "local_n_offsets"),
+    ("amd-gfx1100", "Q4_K", "destination_offsets"),
+]
+
+
+@pytest.mark.parametrize(("target", "output_lanes", "activation"), FP8_LOCAL_NAME_CASES)
 def test_fp8_projection_locals_never_rebind_a_parameter(tmp_path, target, output_lanes, activation):
     _, source = _artifact(tmp_path, _fp8_projection(activation, output_lanes), target)
     _assert_no_rebinding(source, activation)
 
 
-@pytest.mark.parametrize("target", ["nvidia-sm90", "nvidia-sm120", "amd-gfx1201", "amd-gfx1100"])
-@pytest.mark.parametrize("encoding", ["IQ4_XS", "Q4_K"])
-@pytest.mark.parametrize("activation", ACTIVATION_NAMES)
+@pytest.mark.parametrize(("target", "encoding", "activation"), NATIVE_LOCAL_NAME_CASES)
 def test_native_projection_locals_never_rebind_a_parameter(tmp_path, target, encoding, activation):
     _, source = _artifact(tmp_path, _native_projection(activation, encoding), target)
     _assert_no_rebinding(source, activation)

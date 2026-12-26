@@ -1,0 +1,10 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: ple_short_conv/verify platform=nvidia architecture=sm120
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.verify_state import _verify_ple
+
+{% for call in render_calls if call.family == "ple_short_conv" and call.variant == "verify" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    _verify_ple({{ call.arguments | join(", ") }})
+
+{% endfor %}

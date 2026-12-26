@@ -4,7 +4,9 @@
 
 import pytest
 
+from flagmega.errors import ArtifactError
 from flagmega.runtime.hal.nvidia.launch import compilation_options
+from flagmega.runtime.hal.nvidia.residency import apply_program_compile_options
 from flagmega.runtime.core.prepared import ResourceContract
 
 
@@ -23,3 +25,27 @@ def test_strict_numerical_contract_preserves_separate_rounding(target):
     strict = compilation_options(contract, target, floating_point_contract="strict")
     assert strict["enable_fp_fusion"] is False
     assert "enable_fp_fusion" not in compilation_options(contract, target)
+
+
+@pytest.mark.parametrize("declared", [
+    {"enable_fp_fusion": False},
+    {"num_stages": 1},
+    {"num_stages": 2, "enable_fp_fusion": True},
+])
+def test_checked_program_compile_options_accept_simple_options(declared):
+    options = {"num_warps": 4}
+    apply_program_compile_options(None, {"compile_options": declared}, "nvidia-sm120", options)
+    assert options == {"num_warps": 4, **declared}
+
+
+@pytest.mark.parametrize("declared", [
+    {},
+    {"enable_fp_fusion": False, "unknown": 1},
+    {"enable_fp_fusion": 0},
+    {"num_stages": True},
+    {"num_stages": 0},
+    {"num_stages": 1, "enable_fp_fusion": "false"},
+])
+def test_checked_program_compile_options_reject_invalid_simple_options(declared):
+    with pytest.raises(ArtifactError, match="Invalid checked program compile options"):
+        apply_program_compile_options(None, {"compile_options": declared}, "nvidia-sm120", {})

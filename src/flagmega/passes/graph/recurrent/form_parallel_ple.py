@@ -193,6 +193,45 @@ def _fold_residual_epilogues(module):
     )))
 
 
+def _fuse_gated_convolution(module):
+    nodes = module.node_map
+    use_counts = defaultdict(int)
+    for node in module.nodes:
+        for value in node.inputs:
+            use_counts[value] += 1
+    for function in module.functions:
+        for value in function.outputs:
+            use_counts[value] += 1
+
+    replaced = {}
+    dead = set()
+    for conv in module.nodes:
+        if conv.op != "nn.ple_short_conv" or len(conv.inputs) != 5:
+            continue
+        normalized, history, weight, gated, residual = conv.inputs
+        norm, raw = nodes[normalized], nodes[gated]
+        if (norm.op != "builtin.get_item" or raw.op != "builtin.get_item"
+                or norm.attrs["index"] != 1 or raw.attrs["index"] != 0 or norm.inputs != raw.inputs):
+            continue
+        producer = nodes[norm.inputs[0]]
+        shape = _shape(norm)
+        if (producer.op != "nn.ple_gated_norm" or not shape or not isinstance(shape[0], DimVar)
+                or use_counts[normalized] != 1 or use_counts[gated] != 1 or use_counts[producer.id] != 2):
+            continue
+        gate, value, scale = producer.inputs
+        replaced[conv.id] = make_node(
+            "nn.ple_gated_short_conv", conv.id, tuple(nodes[arg] for arg in
+                (value, history, weight, gate, scale, residual)),
+            {**conv.attrs, **producer.attrs}, conv.metadata,
+        )
+        dead.update((normalized, gated, producer.id))
+    if not replaced:
+        return module
+    return verify_module(replace(module, nodes=tuple(
+        replaced.get(node.id, node) for node in module.nodes if node.id not in dead
+    )))
+
+
 def _matchable_ple_nodes(module, prefill):
     return (node for node in module.nodes if prefill or not any(isinstance(dim, DimVar) for dim in _shape(node)))
 
@@ -274,14 +313,16 @@ def form_parallel_ple(module, *, prefill=False):
             result.append(node)
             live.update(node.inputs)
     formed = verify_module(replace(module, nodes=tuple(reversed(result))))
-    return _fold_residual_epilogues(formed)
+    folded = _fold_residual_epilogues(formed)
+    return _fuse_gated_convolution(folded) if prefill else folded
 
 
 def mark_parallel_ple_domains(module: IRModule) -> IRModule:
-    short_convs = {node.id for node in module.nodes if node.op == "nn.ple_short_conv"}
+    short_convs = {node.id for node in module.nodes if node.op in {"nn.ple_short_conv", "nn.ple_gated_short_conv"}}
     residuals = {node.id for node in module.nodes if node.op == "builtin.get_item"
                  and node.attrs["index"] == 0 and node.inputs[0] in short_convs}
-    warps = {"nn.ple_grouped_gate": 8, "nn.ple_gated_norm": 8, "nn.ple_short_conv": 4}
+    warps = {"nn.ple_grouped_gate": 8, "nn.ple_gated_norm": 8, "nn.ple_short_conv": 4,
+             "nn.ple_gated_short_conv": 8}
     updated = []
     for node in module.nodes:
         add = (node.op == "math.add" or (node.op == "math.vectorized_binary" and

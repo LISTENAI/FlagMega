@@ -216,13 +216,13 @@ def _rms_norm_rope_call(raw) -> dict[str, object]:
     result = _buffer(raw, "outputs", "result")
     attrs = raw["semantic_attrs"]
 
-    shape = _static_shape(result["abi"], "logical_shape")
+    shape = _static_shape(result["abi"], "local_capacity_shape")
     dim = shape[-1] * int(result["abi"].get("scalar_lane_count", 1))
     value_pointer, value_strides = _head_window_pointer(value, attrs.get("value_window"))
     tasks = min(shape[-2], int(raw["parameters"].get("vector_cores", shape[-2])))
     rope_type = _triton_dtype(attrs.get("norm_dtype") or attrs.get("rope_input_dtype") or result["abi"]["scalar_dtype"])
-    cos_shape = _static_shape(cos["abi"], "logical_shape")
-    sin_shape = _static_shape(sin["abi"], "logical_shape")
+    cos_shape = _static_shape(cos["abi"], "local_capacity_shape")
+    sin_shape = _static_shape(sin["abi"], "local_capacity_shape")
     prefill = raw["variant"] in ("sm120_prefill", "bi_v150_prefill")
     return {
         "value": value_pointer,

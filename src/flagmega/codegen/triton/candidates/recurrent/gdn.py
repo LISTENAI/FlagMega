@@ -46,6 +46,7 @@ class GdnCandidateProvider:
             prefill = context.implementations(family, node=node, mode="prefill")
             prefill = tuple(impl for impl in prefill
                             if impl.variant != "sm120_token_scan" or _supports_fp32_scan(node, context.module))
+            prefill = _verify_prefill_candidates(node, context, family, prefill)
             if prefill and (work := prefill[0].prefill_task_work(node, context.module)):
                 return _propose_sm120_prefill(node, context, family, prefill, work)
         if ragged and (not singleton or len(node.inputs) in (4, 10)
@@ -102,6 +103,17 @@ class GdnCandidateProvider:
         return _proposal(candidates, default)
 
 
+def _verify_prefill_candidates(node, context, family, prefill):
+    from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
+
+    if family != "gdn_recurrent" or not is_transactional_verify(context.module.metadata):
+        return prefill
+    candidates = tuple(impl for impl in prefill if impl.variant == "sm120_token_scan")
+    if not candidates:
+        raise CodegenError("The transactional GDN path requires the FP32 token scan.", node_id=node.id)
+    return candidates
+
+
 def _supports_fp32_scan(node, module):
     if len(node.inputs) != 9 or node.attrs.get("round_core") or node.attrs.get("round_normalized_qk"):
         return False
@@ -109,19 +121,32 @@ def _supports_fp32_scan(node, module):
 
 
 def _propose_sm120_prefill(node, context, family, implementations, work):
-    if family != "gdn_recurrent":
-        return propose_ragged(node, context, family, work[0], tile=work[1], implementations=implementations)
     from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+    from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
     from flagmega.ir.types.dim_expr import ceil_div
 
     tokens = tensor_of(node.type.fields[0]).shape[0]
+    if family != "gdn_recurrent":
+        parameters = {}
+        tasks = work[0]
+        if not is_transactional_verify(context.module.metadata):
+            if not tokens.is_fixed and tokens.maximum >= 8192:
+                parameters["conv_inplace"] = True
+            else:
+                parameters["conv_parallel_rows"] = 32
+                tasks *= ceil_div(tokens, parameters["conv_parallel_rows"])
+        return propose_ragged(
+            node, context, family, tasks, tile=work[1], implementations=implementations,
+            semantic_parameters=parameters,
+        )
     mapping = {"task_mapping": TaskLaunchRecipe(work[0], work[1], "ordinary").to_data()}
     chunk_recipe = TaskLaunchRecipe(ceil_div(tokens, 32) * 32, 1, "ordinary")
+    wy = {"wy_chunk_recipe": chunk_recipe.to_data(), "wy_shared_qk": True}
+    if (not tokens.is_fixed and tokens.maximum >= 8192
+            and not is_transactional_verify(context.module.metadata)):
+        wy.update(wy_subchunk_tokens=1024, wy_rows=tokens.to_data(), wy_dedup_prepare=True)
     return _proposal(tuple(context.configure_implementation(
-        impl, semantic_parameters={
-            **mapping,
-            **({"wy_chunk_recipe": chunk_recipe.to_data()} if impl.variant == "sm120_chunked_wy" else {}),
-        },
+        impl, semantic_parameters=mapping | (wy if impl.variant == "sm120_chunked_wy" else {}),
     ) for impl in implementations))
 
 

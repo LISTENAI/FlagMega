@@ -7,13 +7,13 @@ name = "flagmega"
 dynamic = ["version"]
 description = "A staged model compiler and runtime for FlagTree"
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
     "jinja2>=3.1",
     "numpy>=1.26",
-    "ortools==9.10.4067; platform_system != 'Windows' or platform_machine != 'ARM64'",
+    "ortools==9.10.4067; (platform_system != 'Windows' or platform_machine != 'ARM64') and platform_machine != 'riscv64' and python_version < '3.13'",
     "pyyaml>=6",
 ]
 
@@ -21,7 +21,15 @@ dependencies = [
 safetensors = ["safetensors"]
 gguf = ["gguf"]
 chat = ["transformers"]
-test = ["pytest", "pytest-xdist>=3.2", "safetensors", "gguf", "ruff>=0.15,<0.16"]
+test = [
+    "pytest",
+    "pytest-xdist>=3.2",
+    "safetensors",
+    "gguf",
+    "ruff>=0.15,<0.16",
+    "packaging",
+    "tomli; python_version < '3.11'",
+]
 
 [project.scripts]
 flagmega = "flagmega.__main__:main"
@@ -52,6 +60,7 @@ flagmega = [
     "optimize/assets/**/*",
     "runtime/device/hexagon_host/**/*",
     "runtime/native/**/*",
+    "runtime/backends/triton/cpu_nvfp4_experts.c",
 ]
 
 [tool.pytest.ini_options]
@@ -64,6 +73,7 @@ markers = [
     "amd: requires the AMD FlagTree backend",
     "requires_reflink: needs a filesystem that supports reflinks",
     "requires_flagcx: needs the FlagCX distributed runtime",
+    "full_model: full-model or example-scale compilation tests covered by FlagTree flow / nightly runs",
 ]
 
 [tool.ruff]

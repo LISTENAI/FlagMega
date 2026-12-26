@@ -22,6 +22,8 @@ def _pack_broadcast(node, module):
         return None
     source = module.node_map[broadcast.inputs[0]]
     input_tensor, expanded, output = tensor_of(source.type), tensor_of(broadcast.type), tensor_of(node.type)
+    if any(not dim.is_fixed for dim in output.shape):
+        return None
     lanes = tuple(node.attrs["lanes"])
     axes = normalize_axes(tuple(node.attrs.get("axes", (node.attrs.get("axis", -1), ) * len(lanes))), expanded.rank)
     offset = expanded.rank - input_tensor.rank

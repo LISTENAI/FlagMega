@@ -31,6 +31,8 @@ def main() -> int:
                         help="Output executable artifact directory.")
     parser.add_argument("--enable-prefill", action="store_true",
                         help="Compile single-token decode and 2–2048-token prefill into one executable.")
+    parser.add_argument("--enable-dflash2-verify", action="store_true",
+                        help="Compile transactional CUDA Graphs for 1–16 tokens and eager prefill above 16.")
     parser.add_argument("--placement", help="Override the nvidia-sm120 target's default placement.")
     parser.add_argument("--expert-profile", type=Path,
                         help="Frequency-ranked expert profile used for GPU resident tier assignment.")
@@ -52,7 +54,8 @@ def main() -> int:
     parser.add_argument("--int8-fp32-streams", action="store_true",
                         help="Use FP32 streams and fused FP16-scale INT8 projections with x=1/b.")
     parser.add_argument("--dynamic-expert-slots", type=int, choices=(0, 8, 16, 24, 32, 48, 64, 96, 128),
-                        help="Use this many evictable resident slots per layer in the INT8 FP32 profile (default 16).")
+                        help="Evictable resident slots per layer (default 64 for DFlash2 verification, "
+                             "24 for other hybrid Q6_K/Q8 builds, and 16 for other INT8 FP32 builds).")
     parser.add_argument("--screen-dp4a3", action="store_true",
                         help="Pack the LM head in DP4A 3+3+2 bit planes for lossless 3-bit SM120 screening.")
     parser.add_argument("--prefill-short-max", type=int,
@@ -69,6 +72,8 @@ def main() -> int:
                       help="Pack the language-model head in Q6_K with --pack-dense-nvfp4.")
     parser.add_argument("--dump-stages",
                         help="Stage dump selector forwarded to flagmega compile (e.g. 'distribution_candidates,distributed').")
+    parser.add_argument("--bufferize-opt-level", choices=("fast", "optimized"),
+                        help="Select fast first-fit or optimized SAT buffer allocation.")
     parser.add_argument("--no-rdata-cache", action="store_true",
                         help="Write freshly packed weights directly to the artifact.")
     parser.add_argument("--reuse-weights-from", type=Path,
@@ -79,12 +84,22 @@ def main() -> int:
                         help="Replacement bufferized IR for --reuse-weights-from.")
     args = parser.parse_args()
 
+    if args.enable_dflash2_verify:
+        if args.baseline or args.pack_dense_int8 or args.pack_dense_nvfp4:
+            parser.error("--enable-dflash2-verify requires the hybrid Q6_K/Q8 profile.")
+        if args.dynamic_expert_slots is None:
+            args.dynamic_expert_slots = 64
+        args.hybrid_q6k_q8 = args.enable_prefill = args.screen_dp4a3 = True
+        if args.weight_budget_mib is None:
+            args.weight_budget_mib = 14650
+
     if not (args.hybrid_q6k_q8 or args.baseline or args.pack_dense_int8 or args.pack_dense_nvfp4
             or (args.reuse_weights_from is not None and not args.int8_fp32_streams)):
         args.hybrid_q6k_q8 = True
 
     if args.hybrid_q6k_q8:
-        if args.placement not in (None, "x=1/b") or args.dynamic_expert_slots not in (None, 24, 32, 48, 64, 96, 128):
+        if (args.placement not in (None, "x=1/b") or (not args.enable_dflash2_verify
+                and args.dynamic_expert_slots not in (None, 24, 32, 48, 64, 96, 128))):
             parser.error("--hybrid-q6k-q8 requires x=1/b and >= 24 dynamic expert slots.")
         args.pack_dense_int8 = args.int8_fp32_streams = args.sm120_decode_tuning = True
         args.placement = "x=1/b"
@@ -121,6 +136,12 @@ def main() -> int:
     env["FLAGMEGA_QWEN4_WEIGHT_BUDGET_MIB"] = str(args.weight_budget_mib or 13100)
     if args.enable_prefill:
         env["FLAGMEGA_QWEN4_ENABLE_PREFILL"] = "1"
+    if args.enable_dflash2_verify:
+        env["FLAGMEGA_QWEN4_DFLASH_VERIFY"] = "1"
+        env["FLAGMEGA_QWEN4_DFLASH_TAPS"] = "20,24,28,32,36"
+        env.setdefault("FLAGMEGA_QWEN4_PREFILL_MAX_TOKENS", "8192")
+        env["FLAGMEGA_QWEN4_KV_QUANT"] = "int8_g64"
+        env.pop("FLAGMEGA_QWEN4_PREFILL_SHORT_MAX", None)
     if args.prefill_short_max is not None:
         env["FLAGMEGA_QWEN4_PREFILL_SHORT_MAX"] = str(args.prefill_short_max)
     if args.screen_dp4a3:
@@ -159,6 +180,8 @@ def main() -> int:
     compile_model = [sys.executable, "-m", "flagmega", "compile", "--model", str(args.checkpoint.resolve()),
                      "--full-model", "--target", "nvidia-sm120", "--topology",
                      "nvidia-rtx5060ti", *placement, *dump_stages, "--codegen-backend", "triton", "--json"]
+    if args.bufferize_opt_level is not None:
+        compile_model += ["--bufferize-opt-level", args.bufferize_opt_level]
     if args.checkpoint_integrity_report is not None:
         compile_model += ["--checkpoint-integrity-report", str(args.checkpoint_integrity_report.resolve())]
     if args.reuse_weights_from is not None:

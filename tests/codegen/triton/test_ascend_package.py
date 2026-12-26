@@ -66,6 +66,7 @@ def test_ascend_generated_package_excludes_gpu_intrinsics(tmp_path, op):
         assert forbidden not in source
 
 
+@pytest.mark.full_model
 def test_ascend_generated_hybrid_gguf_package(tmp_path, capsys):
     from flagmega.cli import main
     from tests.importer.test_qwen4_gguf import build_split_checkpoint

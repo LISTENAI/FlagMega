@@ -98,7 +98,8 @@ def hyper_inject_call(raw):
         "global_lane": output["global_scalar"], "active": output["active"],
         "stream_offset": source["offset"], "value_offset": contribution["offset"], "result_offset": output["offset"],
         "writer_active": _canonical_writer_active(result_abi),
-        "round_output_bf16": raw["semantic_attrs"].get("round_output_bf16", False),
+        "round_output_bf16": (raw["semantic_attrs"].get("round_output_bf16", False)
+                              and result_abi["scalar_dtype"] != "bfloat16"),
         # Only prefill calls carry the key: small-T manifests stay as they were.
         **({"cpp_task_mapping": "independent-cta"} if raw["parameters"].get("task_mapping") else {}),
     }

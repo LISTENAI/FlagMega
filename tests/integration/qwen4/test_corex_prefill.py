@@ -77,16 +77,28 @@ def build_wide(path):
     write_shard(path, tensors, metadata=meta)
 
 
-def test_compile_corex_w4a16(tmp_path, capsys):
+@pytest.fixture(scope="module")
+def wide_gguf(tmp_path_factory):
+    model = tmp_path_factory.mktemp("corex_wide") / "wide.gguf"
+    build_wide(model)
+    return model
+
+
+@pytest.fixture(scope="module")
+def rdata_cache(tmp_path_factory):
+    return tmp_path_factory.mktemp("corex_rdata_cache")
+
+
+@pytest.mark.full_model
+def test_compile_corex_w4a16(wide_gguf, rdata_cache, tmp_path, capsys):
     import json
 
     from flagmega import cli
 
-    model = tmp_path / "wide.gguf"
-    build_wide(model)
     artifact = tmp_path / "compiled"
-    assert cli.main(["compile", "--model", str(model), "--full-model", "--buckets", "1,2-2048",
-                     "--target", "iluvatar-bi-v150", "--emit-executable", "--no-rdata-cache",
+    assert cli.main(["compile", "--model", str(wide_gguf), "--full-model", "--buckets", "1,2-2048",
+                     "--target", "iluvatar-bi-v150", "--placement", "x=4/b",
+                     "--emit-executable", "--rdata-cache-dir", str(rdata_cache),
                      "--output", str(artifact), "--json"]) == 0, capsys.readouterr()
     for bucket in ("decode", "prefill"):
         final = artifact / "buckets" / bucket / "ir" / "final.py"
@@ -364,20 +376,19 @@ def _collect_packed_projections_by_grid_k(artifact, bucket):
     return by_key
 
 
-def test_compile_corex_w4a16_single_owner_qkvz_m_tiled(tmp_path, capsys):
+@pytest.mark.full_model
+def test_compile_corex_w4a16_single_owner_qkvz_m_tiled(wide_gguf, rdata_cache, tmp_path, capsys):
     import json
 
     from flagmega import cli
     from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
     from flagmega.ir.types.dim_expr import DimVar, ceil_div
 
-    model = tmp_path / "wide.gguf"
-    build_wide(model)
     artifact = tmp_path / "compiled-x1"
     assert cli.main([
-        "compile", "--model", str(model), "--full-model", "--buckets", "1,2-2048",
+        "compile", "--model", str(wide_gguf), "--full-model", "--buckets", "1,2-2048",
         "--target", "iluvatar-bi-v150", "--placement", "x=1/b",
-        "--emit-executable", "--no-rdata-cache",
+        "--emit-executable", "--rdata-cache-dir", str(rdata_cache),
         "--output", str(artifact), "--json",
     ]) == 0, capsys.readouterr()
     for bucket in ("decode", "prefill"):

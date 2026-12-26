@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import lru_cache
 from importlib.util import module_from_spec, spec_from_file_location
 import re
 import subprocess
@@ -63,10 +64,15 @@ def _values(k):
             "scale": torch.ones((2048, k // 256)), "gate": torch.tensor([[0.2, 0.5, -0.9, 1.0]])}
 
 
+@lru_cache(maxsize=2)
+def _proposed_4096(gated):
+    compiler = Compiler()
+    return compiler, compiler.compile(_projection(4096, gated=gated), stop_after="propose-tir").module
+
+
 @pytest.mark.parametrize(("variant", "tile"), VARIANTS)
 def test_gated_iq4_disjoint_whole_rows(tmp_path, variant, tile):
-    compiler = Compiler()
-    proposed = compiler.compile(_projection(4096), stop_after="propose-tir").module
+    compiler, proposed = _proposed_4096(True)
     selected = apply_plan(proposed, override_plan(proposed, (
         ("tir.projection", variant), ("launch.projection", f"{variant}.maxnreg-40"),
     )))
@@ -97,8 +103,7 @@ def test_gated_iq4_numpy_matches_torch():
 def test_iq4_v2_renders_inline_row_tasks(tmp_path, gated, suffix, tile, warps):
     family = "gated_block_fp8" if gated else "block_fp8"
     variant = f"tir.{family}.iq4_xs_dp4a_v2{suffix}"
-    compiler = Compiler()
-    proposed = compiler.compile(_projection(4096, gated=gated), stop_after="propose-tir").module
+    compiler, proposed = _proposed_4096(gated)
     selected = apply_plan(proposed, override_plan(proposed, (
         ("tir.projection", variant), ("launch.projection", f"{variant}.maxnreg-56"),
     )))

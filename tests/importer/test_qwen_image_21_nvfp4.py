@@ -227,6 +227,7 @@ def _compile(checkpoint, entry, tokens, tmp_path, capsys, placement):
     return ir.load_module(imported), output
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize(("component", "entry", "tokens"), [
     ("text", "main", 3), ("dit", "encode_condition", 3), ("dit", "denoise_step", 3), ("vae", "main", None),
 ])

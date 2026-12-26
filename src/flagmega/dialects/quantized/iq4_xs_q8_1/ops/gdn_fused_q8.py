@@ -26,7 +26,6 @@ STATE_VIEWS = {
     "recurrent": (VectorType(DType.FLOAT32, (4,)), (1, 48, 128, 32)),
 }
 CONV_WEIGHT_SHAPES = ((10240, 4), (10240, 1, 4))
-GDN_ROWS = range(1, 7)
 
 
 @dataclass(frozen=True)
@@ -141,7 +140,6 @@ RECURRENT_ATTRS = ("epsilon", "qk_norm_mode", "qk_norm_epsilon", "round_beta", "
 class GdnFusedQ8(OpDefinition):
     convolution_attributes = CONV_ATTRS
     recurrent_attributes = RECURRENT_ATTRS
-    supported_rows = GDN_ROWS
     geometry_from_types = staticmethod(geometry_from_types)
     functional_optional_operand = "state_out"
 

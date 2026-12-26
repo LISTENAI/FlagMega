@@ -10,6 +10,7 @@ from flagmega.ir.ops.nn.attention.rms_norm_rope import scalar_tensor
 from flagmega.ir.ops.nn.norm.norm_common import scalar_dtype
 from flagmega.ir.ops.tensors.slice import Slice
 from flagmega.ir.schemas.states.paged_attention import paged_attention_state_config_from_type
+from flagmega.ir.types.dim_expr import is_bounded_rows
 from flagmega.rules.neutral.helpers.utility import make_node
 
 _ATTENTION = "nn.dsa_paged_attention"
@@ -44,7 +45,8 @@ def _head_window(value, nodes, uses, *, private_uses=1):
     parent = nodes[sliced.inputs[0]]
     shape = logical_type(parent.type).shape
     out = logical_type(value.type).shape
-    if (not all(dim.is_fixed for dim in (*shape, *out)) or len(out) != 3
+    if (len(shape) not in (3, 4) or len(out) != 3 or not is_bounded_rows(out[0])
+            or not all(dim.is_fixed for dim in (*shape[1:], *out[1:]))
             or shape[:2] != out[:2] or getattr(logical_type(parent.type).dtype, "lanes", ())):
         return value, None, set()
     ranges = Slice.ranges(logical_type(parent.type), sliced.attrs)
@@ -62,7 +64,7 @@ def _head_window(value, nodes, uses, *, private_uses=1):
     return parent, (window.start * stride, len(window) * stride), {sliced.id, value.id}
 
 
-def _query_fusion(query, nodes, uses, *, extended=False):
+def _query_fusion(query, nodes, uses, *, extended, batched):
     packed = query.op == "tensors.pack" and query.attrs.get("axis") == -1 and uses[query.id] == 1
     rotary_output = nodes[query.inputs[0]] if packed else query
     cast = (extended and rotary_output.op == "tensors.cast" and uses[rotary_output.id] == 1
@@ -77,7 +79,9 @@ def _query_fusion(query, nodes, uses, *, extended=False):
     source = nodes[value]
     logical = scalar_tensor(source.type)
     if (logical.dtype != DType.FLOAT32 or logical.rank != 3
-            or logical.shape[0].value != 1 or not all(dim.is_fixed for dim in logical.shape)):
+            or not is_bounded_rows(logical.shape[0], max_rows=None if batched else 1)
+            or not batched and not logical.shape[0].is_fixed
+            or not all(dim.is_fixed for dim in logical.shape[1:])):
         return None
     extent = logical.shape[-1]
     if any(scalar_tensor(nodes[arg].type).shape != (extent,) for arg in (weight, *bias)):
@@ -103,6 +107,8 @@ def _decode_attention(node, nodes):
     if node.op != _ATTENTION or tuple(node.attrs["layout"]) != ("seq", "head", "dim"):
         return False
     query = scalar_tensor(nodes[node.inputs[0]].type)
+    # Whole-head decode binds one query row. Batched QSA uses its own
+    # prefix-top-k attention schedule with a different cache contract.
     return query.shape[0].value == 1 and query.dtype == DType.FLOAT32
 
 
@@ -123,14 +129,14 @@ def _cache_slots(update, nodes, uses):
     return value, {slots.id, cast.id}
 
 
-def form_dsa_attention_blocks(module: IRModule, *, extended=False) -> IRModule:
+def form_dsa_attention_blocks(module: IRModule, *, extended=False, batched_query=False) -> IRModule:
     nodes = dict(module.node_map)
     order = {node.id: index for index, node in enumerate(module.nodes)}
     uses = Counter(value for node in module.nodes for value in node.inputs)
     uses.update(value for function in module.functions for value in (*function.parameters, *function.outputs))
     removed, rewritten = set(), set()
 
-    _find_dsa_scaled_score_users(module, nodes, extended, uses, rewritten, removed)
+    _find_dsa_scaled_score_users(module, nodes, extended, batched_query, uses, rewritten, removed)
 
     for output in module.nodes:
         if (output.op != "math.mul"
@@ -184,15 +190,16 @@ def form_dsa_attention_blocks(module: IRModule, *, extended=False) -> IRModule:
     ))
 
 
-def _find_dsa_scaled_score_users(module, nodes, extended, uses, rewritten, removed):
+def _find_dsa_scaled_score_users(module, nodes, extended, batched_query, uses, rewritten, removed):
     for consumer in module.nodes:
         standard = _decode_attention(consumer, nodes)
+        batched = batched_query and consumer.op in (_ATTENTION, _GATED)
         indexer = extended and consumer.op == "nn.qsa_indexer"
         update = extended and consumer.op == "nn.update_paged_attention_kv_cache"
-        if not (standard or indexer or update):
+        if not (standard or batched or indexer or update):
             continue
         query = nodes[consumer.inputs[0]]
-        fusion = _query_fusion(query, nodes, uses, extended=extended)
+        fusion = _query_fusion(query, nodes, uses, extended=extended, batched=batched)
         if fusion is not None:
             fused, dead = fusion
             nodes[fused.id] = fused

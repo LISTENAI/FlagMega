@@ -167,6 +167,9 @@ def paged_attention_state_config_from_type(
         raise IRSchemaError(
             "Expected a configured paged-attention cache reference."
         )
+    from flagmega.ir.schemas.states.speculative_verify import INDEX_TRACE_LAYOUT, split_verify_trace
+
+    value_type, _ = split_verify_trace(value_type, INDEX_TRACE_LAYOUT)
     fields = dict(value_type.fields)
     cache = fields.get("kv_caches")
     if not isinstance(cache, TensorType) or not isinstance(cache.dtype, VectorType):

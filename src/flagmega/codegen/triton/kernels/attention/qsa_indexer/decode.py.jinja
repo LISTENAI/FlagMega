@@ -1,5 +1,17 @@
+{% macro pooled_query_head(call, head, suffix="") %}
+    qf{{ suffix }} = tl.load(
+        {{ call.query }} + (q_start + q_idx[:, None]) * {{ call.query_stride }}
+        + {{ head }} * {{ call.query_head_stride }} + d[None, :],
+        mask=q_valid[:, None], other=0.0,
+    ).to(tl.float32)
+    qsc{{ suffix }} = tl.maximum(tl.max(tl.abs(qf{{ suffix }}), axis=1) / 127.0, 1e-12)
+    qi{{ suffix }} = libdevice.rint(qf{{ suffix }} / qsc{{ suffix }}[:, None]).to(tl.int8)
+{% endmacro %}
 # flagmega-kernel: qsa_indexer/decode
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% if render_calls | selectattr("verify_index_raw", "defined") | list %}
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.verify_state import _index_pool
+{% endif %}
 {% for call in render_calls %}
 {% if call.family == "qsa_indexer" and call.variant in ("decode", "decode_phased", "sm120_prefill", "bi_v150_prefill") %}
 {% set ascend = platform | default("") == "ascend" %}
@@ -204,6 +216,14 @@ def {{ call.symbol }}({{ call.signature }}):
 {% if call.pooled_index %}
 {% set qphase = call.qsa_phase | default("") %}
 {% if qphase == "commit" %}
+{% if call.verify_index_raw is defined %}
+    layer = {{ call.layer }}
+    base = tl.load({{ call.verify_index_base }} + layer).to(tl.int64)
+    _index_pool({{ call.cache }}, {{ call.table }}, {{ call.norm }}, {{ call.verify_index_raw }} + layer * {{ call.trace_tokens * 128 }},
+                {{ call.verify_index_tail }} + layer * 384, layer, base, {{ call.active_tokens }}, 128,
+                {{ call.rotary_half }}, {{ call.theta }}, {{ call.epsilon }}, 0, False,
+                {% if call.verify_parallel_rows %}tl.program_id(0){% else %}None{% endif %})
+{% else %}
     base = tl.load({{ call.position }}).to(tl.int64)
     g_start = base // {{ call.ratio }}
     g_end = (base + {{ call.active_tokens }}) // {{ call.ratio }}
@@ -248,6 +268,7 @@ def {{ call.symbol }}({{ call.signature }}):
             ki = libdevice.rint(out / ksc).to(tl.int8)
             tl.store(page_i8_base + sub_g * {{ call.dim }} + d, ki, mask=valid_d)
             tl.store(scale_ptr + sub_g, ksc)
+{% endif %}
 {% elif qphase == "pooled_score" %}
     q_start: tl.constexpr = {{ call.strip_start }}
     tokens = {{ call.active_tokens }}
@@ -259,19 +280,30 @@ def {{ call.symbol }}({{ call.signature }}):
     if max_total_groups * {{ call.ratio }} <= {{ call.budget }}:
         return
     pid = tl.program_id(0)
-    tiles_m: tl.constexpr = {{ (call.pooled_strip + 31) // 32 }}
+    query_tile: tl.constexpr = {{ call.query_tile }}
+{% if call.pooled_split_heads | default(false) %}
+    page_tile = tl.where(base_pos + q_start + t_strip >= 65536, {{ call.page_tile }}, 4)
+{% else %}
+    page_tile: tl.constexpr = {{ call.page_tile }}
+{% endif %}
+    tiles_m: tl.constexpr = ({{ call.pooled_strip }} + query_tile - 1) // query_tile
     pid_m = pid % tiles_m
     pid_n = pid // tiles_m
-    q_idx = pid_m * 32 + tl.arange(0, 32)
+    q_idx = pid_m * query_tile + tl.arange(0, query_tile)
     q_valid = q_idx < t_strip
-    max_q_pos = base_pos + q_start + tl.minimum(pid_m * 32 + 31, t_strip - 1)
+    max_q_pos = base_pos + q_start + tl.minimum(pid_m * query_tile + query_tile - 1, t_strip - 1)
     max_q_groups = (max_q_pos + 1) // {{ call.ratio }}
-    page_start = pid_n * 16
+    page_start = pid_n * page_tile
     if page_start * 64 >= max_q_groups or max_q_groups * {{ call.ratio }} <= {{ call.budget }}:
         return
     d = tl.arange(0, 128)
-    q_row = tl.arange(0, 128)
-    q_tok = pid_m * 32 + q_row // 4
+{% if call.pooled_split_heads | default(false) %}
+{% for h in range(4) %}
+{{ pooled_query_head(call, h, "_" ~ h) }}
+{% endfor %}
+{% else %}
+    q_row = tl.arange(0, query_tile * 4)
+    q_tok = pid_m * query_tile + q_row // 4
     q_head = q_row % 4
     qf = tl.load(
         {{ call.query }} + (q_start + q_tok[:, None]) * {{ call.query_stride }}
@@ -280,13 +312,18 @@ def {{ call.symbol }}({{ call.signature }}):
     ).to(tl.float32)
     qsc = tl.maximum(tl.max(tl.abs(qf), axis=1) / 127.0, 1e-12)
     qi = libdevice.rint(qf / qsc[:, None]).to(tl.int8)
+{% endif %}
     q_groups = (base_pos + q_start + q_idx + 1) // {{ call.ratio }}
     gn = tl.arange(0, 64)
     score_u8 = {{ call.rank_keys }}.to(tl.pointer_type(tl.uint8))
     groups_per_page: tl.constexpr = {{ call.page_size // call.ratio }}
     row_byte_stride: tl.constexpr = {{ call.dim }}
     scale_byte_offset: tl.constexpr = (groups_per_page + {{ call.ratio - 1 }}) * {{ call.cache_strides[3] * 2 }}
-    for it in tl.range(16, num_stages=2):
+{% if call.pooled_split_heads | default(false) %}
+    for it in tl.range(tl.minimum(page_tile, tl.cdiv(max_q_groups, 64) - page_start), num_stages=2):
+{% else %}
+    for it in tl.range(page_tile, num_stages=2):
+{% endif %}
         pg_idx = page_start + it
         g_start = pg_idx * 64
         if g_start < max_total_groups and g_start < max_q_groups:
@@ -298,8 +335,16 @@ def {{ call.symbol }}({{ call.signature }}):
             ki = tl.load(k_i8_base + gn[:, None] * row_byte_stride + d[None, :], mask=g_valid[:, None], other=0)
             ksc = tl.load((k_i8_base + scale_byte_offset).to(tl.pointer_type(tl.float32)) + gn,
                           mask=g_valid, other=0.0)
+{% if call.pooled_split_heads | default(false) %}
+{% for h in range(4) %}
+            dots_{{ h }} = tl.dot(qi_{{ h }}, tl.trans(ki), out_dtype=tl.int32).to(tl.float32)
+            head_{{ h }} = tl.maximum(dots_{{ h }} * (qsc_{{ h }}[:, None] * ksc[None, :]), 0.0)
+{% endfor %}
+            acc = ((head_0 + head_1) + (head_2 + head_3)) * {{ call.scale }}
+{% else %}
             dots = tl.dot(qi, tl.trans(ki), out_dtype=tl.int32).to(tl.float32) * (qsc[:, None] * ksc[None, :])
-            acc = tl.sum(tl.maximum(dots, 0.0).reshape(32, 4, 64), axis=1) * {{ call.scale }}
+            acc = tl.sum(tl.maximum(dots, 0.0).reshape(query_tile, 4, 64), axis=1) * {{ call.scale }}
+{% endif %}
             causal_ok = g_idx[None, :] < q_groups[:, None]
             bits = acc.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
             key7 = tl.where(causal_ok, tl.maximum(tl.minimum((bits - 0x3D00) >> 4, 127), 0), 0).to(tl.uint8)
@@ -316,6 +361,10 @@ def {{ call.symbol }}({{ call.signature }}):
         return
     length = base_pos + q_start + row + 1
     n_groups = length // {{ call.ratio }}
+{% if call.parallel_rank_rows | default(0) %}
+    if tokens <= {{ call.parallel_rank_rows }} and n_groups >= {{ call.parallel_rank_min_groups }}:
+        return
+{% endif %}
     destination = {{ call.result }} + (q_start + row) * {{ call.output_stride }}
     if n_groups * {{ call.ratio }} <= {{ call.budget }}:
         lane = tl.arange(0, {{ call.output_tile }})
@@ -324,12 +373,23 @@ def {{ call.symbol }}({{ call.signature }}):
     k_groups: tl.constexpr = {{ call.budget // call.ratio }}
     s_base = {{ call.rank_keys }}.to(tl.pointer_type(tl.uint8)) + row * {{ call.groups }}
     bins = tl.arange(0, 128)
+{% if call.pooled_chunk_max | default(false) %}
+    maxima = tle.gpu.alloc((64,), tl.uint8, nv_mma_shared_layout=False)
+    shared_keys = tle.gpu.local_ptr(maxima, (0,))
+{% endif %}
     hist = tl.zeros((128,), tl.int32)
     for off in range(0, n_groups, 1024):
         g = off + tl.arange(0, 1024)
         valid = g < n_groups
         k = tl.load(s_base + g, mask=valid, other=0).to(tl.int32)
         hist += tl.histogram(k, 128, mask=valid)
+{% if call.pooled_chunk_max | default(false) %}
+        if off < 65536:
+            tl.store(shared_keys + off // 1024, tl.max(k, 0).to(tl.uint8))
+{% endif %}
+{% if call.pooled_chunk_max | default(false) %}
+    tl.debug_barrier()
+{% endif %}
     tot = tl.sum(hist, axis=0)
     sa = tot - tl.cumsum(hist, axis=0)
     thresh = tl.maximum(tl.max(tl.where(sa + hist >= k_groups, bins, -1), axis=0), 0)
@@ -337,10 +397,21 @@ def {{ call.symbol }}({{ call.signature }}):
     tie_budget = k_groups - above
     written = tl.zeros((), tl.int32)
     ties_used = tl.zeros((), tl.int32)
+{% if call.pooled_chunk_max | default(false) %}
+    off = 0
+    while off < n_groups and written < k_groups:
+        peak = tl.load(shared_keys + off // 1024, mask=off < 65536, other=127).to(tl.int32)
+        if peak >= thresh:
+            g = off + tl.arange(0, 1024)
+            valid = g < n_groups
+            k = tl.load(s_base + g, mask=valid, other=0).to(tl.int32)
+{% else %}
     for off in range(0, n_groups, 1024):
         g = off + tl.arange(0, 1024)
         valid = g < n_groups
         k = tl.load(s_base + g, mask=valid, other=0).to(tl.int32)
+{% endif %}
+{% filter indent(4 if call.pooled_chunk_max | default(false) else 0, true) %}
         is_gt = valid & (k > thresh)
         is_eq = valid & (k == thresh)
         packed = (is_gt.to(tl.int32) << 16) | is_eq.to(tl.int32)
@@ -359,11 +430,85 @@ def {{ call.symbol }}({{ call.signature }}):
         used_eq = tl.minimum(tot_eq, rem_ties)
         written += tot_gt + used_eq
         ties_used += used_eq
+{% endfilter %}
+{% if call.pooled_chunk_max | default(false) %}
+        off += 1024
+{% endif %}
 {% if call.ratio > 1 %}
     token = tl.arange(0, {{ call.ratio_tile }})
     tail = n_groups * {{ call.ratio }} + token
     tl.store(destination + {{ call.budget }} + token, tl.where(tail < length, tail, -1),
              mask=token < {{ call.ratio - 1 }})
+{% endif %}
+{% elif qphase in ("parallel_histogram", "parallel_threshold", "parallel_selection") %}
+    row = tl.program_id(0)
+    part = tl.program_id(1)
+    q_start: tl.constexpr = {{ call.strip_start }}
+    parts: tl.constexpr = {{ call.radix_parts }}
+    tokens = {{ call.active_tokens }}
+    if row >= tokens or tokens > {{ call.parallel_rank_rows }}:
+        return
+    base = tl.load({{ call.position }}).to(tl.int32)
+    length = base + q_start + row + 1
+    n_groups = length // {{ call.ratio }}
+    if n_groups < {{ call.parallel_rank_min_groups }}:
+        return
+    scores = {{ call.rank_keys }}.to(tl.pointer_type(tl.uint8))
+    histograms = (scores + tokens * {{ call.groups }}).to(tl.pointer_type(tl.int32))
+    metadata = histograms + tokens * parts * 128 + row * parts * 4
+    s_base = scores + row * {{ call.groups }}
+    k_groups: tl.constexpr = {{ call.budget // call.ratio }}
+{% if qphase == "parallel_histogram" %}
+    if part * {{ call.parallel_rank_tile }} >= n_groups:
+        return
+    groups = part * {{ call.parallel_rank_tile }} + tl.arange(0, {{ call.parallel_rank_tile }})
+    live = groups < n_groups
+    keys = tl.load(s_base + groups, live, 0).to(tl.int32)
+    hist = tl.histogram(keys, 128, mask=live)
+    bins = tl.arange(0, 128)
+    tl.store(histograms + (row * parts + part) * 128 + bins, hist)
+{% elif qphase == "parallel_threshold" %}
+    bins = tl.arange(0, 128)
+    p = tl.arange(0, {{ call.radix_part_tile }})
+    active = p * {{ call.parallel_rank_tile }} < n_groups
+    hist = tl.load(histograms + (row * parts + p[:, None]) * 128 + bins[None, :],
+                   active[:, None], 0)
+    totals = tl.sum(hist, axis=0)
+    above = n_groups - tl.cumsum(totals)
+    threshold = tl.max(tl.where(above + totals >= k_groups, bins, -1), axis=0)
+    gt = tl.sum(tl.where(bins[None, :] > threshold, hist, 0), axis=1)
+    eq = tl.sum(tl.where(bins[None, :] == threshold, hist, 0), axis=1)
+    prefix_gt = tl.cumsum(gt) - gt
+    prefix_eq = tl.cumsum(eq) - eq
+    tie_budget = k_groups - tl.sum(gt, 0)
+    tl.store(metadata + p * 4, threshold, active)
+    tl.store(metadata + p * 4 + 1, prefix_gt, active)
+    tl.store(metadata + p * 4 + 2, tl.minimum(tie_budget, prefix_eq), active)
+    tl.store(metadata + p * 4 + 3, tl.maximum(0, tie_budget - prefix_eq), active)
+{% else %}
+    destination = {{ call.result }} + (q_start + row) * {{ call.output_stride }}
+    if part * {{ call.parallel_rank_tile }} >= n_groups:
+        return
+    threshold = tl.load(metadata + part * 4)
+    prefix_gt = tl.load(metadata + part * 4 + 1)
+    prefix_eq = tl.load(metadata + part * 4 + 2)
+    ties = tl.load(metadata + part * 4 + 3)
+    groups = part * {{ call.parallel_rank_tile }} + tl.arange(0, {{ call.parallel_rank_tile }})
+    live = groups < n_groups
+    keys = tl.load(s_base + groups, live, 0).to(tl.int32)
+    gt = live & (keys > threshold)
+    eq = live & (keys == threshold)
+    counts = tl.cumsum((gt.to(tl.int32) << 16) | eq.to(tl.int32))
+    local_ties = counts & 0xFFFF
+    dst = prefix_gt + prefix_eq + (counts >> 16) + tl.minimum(local_ties, ties) - 1
+    keep = (gt | (eq & (local_ties <= ties))) & (dst < k_groups)
+    for token in tl.static_range({{ call.ratio }}):
+        tl.store(destination + dst * {{ call.ratio }} + token, groups * {{ call.ratio }} + token, keep)
+    if part == 0:
+        tail_lane = tl.arange(0, {{ call.ratio_tile }})
+        tail = n_groups * {{ call.ratio }} + tail_lane
+        tl.store(destination + {{ call.budget }} + tail_lane, tl.where(tail < length, tail, -1),
+                 mask=tail_lane < {{ call.ratio - 1 }})
 {% endif %}
 {% elif qphase == "pooled_decode_score" %}
     length = tl.load({{ call.position }}).to(tl.int32) + 1

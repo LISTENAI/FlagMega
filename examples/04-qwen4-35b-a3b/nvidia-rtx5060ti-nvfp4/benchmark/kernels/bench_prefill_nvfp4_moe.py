@@ -69,7 +69,8 @@ def grouped_runner(case, roots, layout, layer, device, scratch=None, *, output=N
     def run():
         for entry, kernel, args, constants in launches:
             try:
-                kernel(*args, **constants, num_warps=4, enable_fp_fusion=False)
+                warps = constants.get("WARPS_M", 1) * constants.get("WARPS_N", 4)
+                kernel(*args, **constants, num_warps=warps, enable_fp_fusion=False)
             except RuntimeError as error:
                 raise RuntimeError(f"Grouped NVFP4 phase {entry} ({constants}) failed") from error
         return output

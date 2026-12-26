@@ -86,6 +86,19 @@ def graph(tmp_path):
     return source, checkpoint, values
 
 
+def _inprocess_flagmega(*args):
+    from contextlib import redirect_stderr, redirect_stdout
+    import io
+
+    from flagmega import cli as flagmega_cli
+
+    argv = [*map(str, args), "--json"]
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = flagmega_cli.main(argv)
+    assert rc == 0, (argv, out.getvalue(), err.getvalue())
+
+
 @pytest.mark.nvidia
 def test_sm120_shared_activation_and_generated_programs(graph, tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
@@ -93,7 +106,11 @@ def test_sm120_shared_activation_and_generated_programs(graph, tmp_path, monkeyp
     monkeypatch.syspath_prepend(str(BENCHMARK))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("FLAGMEGA_JOB_DIR", str(tmp_path))
-    from projection_artifact import ProjectionArtifact, compile_artifact, flagmega
+    import projection_artifact
+    from projection_artifact import ProjectionArtifact, compile_artifact
+
+    monkeypatch.setattr(projection_artifact, "flagmega", _inprocess_flagmega)
+    flagmega = _inprocess_flagmega
 
     source, checkpoint, values = graph
     boundary = tmp_path / "boundary"
@@ -136,7 +153,10 @@ def test_sm120_shared_activation_and_generated_programs(graph, tmp_path, monkeyp
 
 def test_non_sm120_portable_fallback(graph, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(BENCHMARK))
+    import projection_artifact
     from projection_artifact import compile_artifact
+
+    monkeypatch.setattr(projection_artifact, "flagmega", _inprocess_flagmega)
 
     source, checkpoint, _ = graph
     artifact = tmp_path / "sm90"
@@ -360,8 +380,12 @@ def test_fused_producer_verified_artifact(family, tmp_path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("FLAGMEGA_JOB_DIR", str(tmp_path))
 
+    import projection_artifact
     from bench_fused_producer_nvfp4_quant import audit_artifact_offline
-    from projection_artifact import ProjectionArtifact, compile_artifact, flagmega
+    from projection_artifact import ProjectionArtifact, compile_artifact
+
+    monkeypatch.setattr(projection_artifact, "flagmega", _inprocess_flagmega)
+    flagmega = _inprocess_flagmega
 
     checkpoint = tmp_path / "weights.safetensors"
     module = _producer_graph(family, 17, 128, checkpoint=checkpoint.name)

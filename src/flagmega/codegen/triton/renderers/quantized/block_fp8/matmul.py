@@ -9,6 +9,8 @@ from collections.abc import Mapping, Sequence
 from math import prod
 
 from flagmega.abi.programs.prefill_projection import (
+    HC8_VERIFY_SPLITS,
+    HC8_VERIFY_TILE,
     Q6_K_CAST_BLOCK,
     Q6_K_UNPACK_ROWS,
     hc8_affine_projection,
@@ -16,6 +18,10 @@ from flagmega.abi.programs.prefill_projection import (
     hc8_unpack_tasks,
     prefill_projection_recipe,
     q6_k_affine_projection,
+    q6_k_affine_row_bytes,
+    q6_k_affine_value_bytes,
+    q6_k_direct_unpack_recipe,
+    q6_k_m8_tuning,
     q6_k_prefill_tile,
     q6_k_unpack_tasks,
 )
@@ -39,6 +45,8 @@ from flagmega.codegen.triton.renderers.common import (
     _semantic_weight_block_shape,
     _static_shape,
     _triton_dtype,
+    verify_q8_planes,
+    verify_split_outputs,
 )
 from flagmega.codegen.triton.renderers.distributed.boxing import _canonical_writer_active
 from flagmega.errors import (
@@ -153,20 +161,24 @@ def _q6_k_q8_1_prepare_call(raw):
 def _batched_q6_k_call(raw):
     value = _buffer(raw, "inputs", "value")
     weight = _buffer(raw, "inputs", "weight")
-    result = _buffer(raw, "outputs", "result")
     paired = raw["semantic_attrs"].get("paired_swiglu", False)
     params = raw["parameters"]
+    packed_k = params.get("verify_q8_input_k")
     m, k_dim = _logical_dimensions(value["abi"])
-    k = k_dim.fixed_value
-    n = _scalar_logical_axis_extent(result["abi"], -1)
+    k = packed_k or k_dim.fixed_value
+    split_width = params.get("verify_output_width")
+    q8_output = params.get("verify_q8_output")
+    result = None if split_width else _buffer(raw, "outputs", "result" if q8_output is None else "result_0")
+    n = split_width or _scalar_logical_axis_extent(result["abi"], -1)
     weight_rows = n * (2 if paired else 1)
     row_bytes = k // 256 * 210
-    active_rows = emit_active_extent(result["abi"], 0)
-    for binding, shape, row_stride in (
-        (value, (m.maximum, k), k),
-        (weight, (weight_rows, row_bytes), row_bytes),
-        (result, (m.maximum, _logical_dimensions(result["abi"])[1].fixed_value), n),
-    ):
+    active_rows = emit_active_extent((result or value)["abi"], 0)
+    bindings = [(weight, (weight_rows, row_bytes), row_bytes)]
+    if not packed_k:
+        bindings.append((value, (m.maximum, k), k))
+    if result is not None:
+        bindings.append((result, (m.maximum, _logical_dimensions(result["abi"])[1].fixed_value), n))
+    for binding, shape, row_stride in bindings:
         abi = binding["abi"]
         if (_static_shape(abi, "local_capacity_shape") != shape
                 or tuple(abi["scalar_storage_strides"]) != (row_stride, abi.get("scalar_lane_count", 1))):
@@ -176,9 +188,52 @@ def _batched_q6_k_call(raw):
     recipe = TaskLaunchRecipe.from_data(params["task_mapping"])
     if recipe != TaskLaunchRecipe(tasks, 1, "ordinary") or emit_active_extent(value["abi"], 0) != active_rows:
         raise CodegenError("SM120 Q6_K MMA launch must cover all active projection rows.")
+    if params.get("verify_m8"):
+        from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T
+        from flagmega.ir.types.dim_expr import is_bounded_rows
+
+        if not is_bounded_rows(m, max_rows=MAX_SMALL_T) or k % 512:
+            raise CodegenError("SM120 Q6_K verification requires bounded contiguous rows and paired K256 blocks.")
+        tile_n = 8 if n >= 1024 else 4
+        warps, token_tiles, epilogue = 4, 1, {}
+        if q8_output is not None:
+            if not paired or n % 32 or split_width:
+                raise CodegenError("Q8_1 output requires complete SwiGLU tiles.")
+            tile_n, warps = 32, 8
+            token_tiles = 2 if params.get("verify_q8_token_quads") else 1
+            out = verify_q8_planes(_buffer(raw, "outputs", f"result_{q8_output}"), n)
+            epilogue = {"out_q8_words": out["q8_words"], "out_q8_scales": out["q8_scales"]}
+        planes = verify_q8_planes(value, k) if packed_k else {
+            "q8_words": _pointer(_buffer(raw, "workspaces", "q8_words")),
+            "q8_scales": _pointer(_buffer(raw, "workspaces", "q8_scales")),
+        }
+        unroll, preload, maxnreg = q6_k_m8_tuning(n, k, paired)
+        return {
+            "value": _pointer(value), "weight": _pointer(weight), "result": _pointer(result) if result else "None",
+            "q6_unroll": unroll, "q6_preload": preload, "q6_maxnreg": maxnreg,
+            **planes, "verify_q8_input": bool(packed_k), "verify_splits": verify_split_outputs(raw, n, row_axis=m),
+            "verify_tokens": active_rows, "verify_groups": -(-m.maximum // 8),
+            "q6_tile_n": tile_n, "q6_warps": warps, "q6_token_quads": token_tiles == 2, **epilogue,
+            "n": n, "k": k, "paired_swiglu": paired, "q6_verify_m8": True, "weight_encoding": "Q6_K",
+            "prefill_recipe": TaskLaunchRecipe(
+                ceil_div(m, 8) * (token_tiles * -(-n // tile_n)), 1, "ordinary",
+            ).to_data(),
+        }
     dense_value = _buffer(raw, "workspaces", "dense_value")
     dense_weight = _buffer(raw, "workspaces", "dense_weight")
+    affine = m.maximum >= 256 and q6_k_affine_projection(n, k, paired)
+    direct_bf16 = False
     for scratch, shape in ((dense_value, (m.maximum, k)), (dense_weight, (weight_rows, k))):
+        if scratch is dense_value and affine and scratch["abi"]["scalar_dtype"] == "uint8":
+            abi = scratch["abi"]
+            shape = _static_shape(abi, "local_capacity_shape")
+            strides = tuple(abi["scalar_storage_strides"])
+            row_bytes = q6_k_affine_row_bytes(k)
+            direct_bf16 = shape == (m.maximum, row_bytes) and strides == (row_bytes, 1)
+            legacy = shape == (q6_k_affine_value_bytes(m.maximum, k),) and strides == (1,)
+            if not (direct_bf16 or legacy) or abi["pool_byte_offset"] % 16:
+                raise CodegenError("SM120 affine Q6_K requires aligned byte scratch for codes and scales.")
+            continue
         if (scratch["abi"]["scalar_dtype"] != "bfloat16"
                 or _static_shape(scratch["abi"], "local_capacity_shape") != shape
                 or tuple(scratch["abi"]["scalar_storage_strides"]) != (k, 1)):
@@ -190,13 +245,15 @@ def _batched_q6_k_call(raw):
     # Unpaired 128-row tiles spill with deeper software pipelining.
     stages = params["stages"] if paired or tile[0] < 128 else 1
     return {
-        "value": _pointer(value), "weight": _pointer(weight), "result": _pointer(result),
+        "value": _pointer(value), "weight": _pointer(weight), "result": _pointer(result) if result else "None",
+        "splits": verify_split_outputs(raw, n, row_axis=m),
         "dense_value": _pointer(dense_value), "dense_weight": _pointer(dense_weight),
         "n": n, "k": k, "active_rows": active_rows, "paired_swiglu": paired, "prefill_stages": stages,
         "q6_k_unpack_tasks": q6_k_unpack_tasks(m.maximum, n, k, paired),
+        "q6_k_unpack_recipe": q6_k_direct_unpack_recipe(m, n, k, paired).to_data() if direct_bf16 else None,
         "unpack_rows": Q6_K_UNPACK_ROWS, "cast_block": Q6_K_CAST_BLOCK,
         "prefill_tile": tile, "weight_encoding": "Q6_K",
-        "q6_k_affine": m.maximum >= 256 and q6_k_affine_projection(n, k, paired),
+        "q6_k_affine": affine, "q6_k_direct_bf16": direct_bf16,
         "q6_k_max_rows": m.maximum,
         "prefill_recipe": prefill_projection_recipe(m, n, tile, paired).to_data(),
     }
@@ -208,9 +265,14 @@ def _hc8_mma_call(raw):
     value, weight, scale = (_buffer(raw, "inputs", name) for name in ("value", "weight", "weight_scale"))
     result = _buffer(raw, "outputs", "result")
     value_dtype = value["abi"]["scalar_dtype"]
-    if value_dtype not in ("float32", "bfloat16"):
-        raise CodegenError("HC8 MMA requires dense FP32 or BF16 activation rows.")
-    rows, k = dense_token_abi(value["abi"], value_dtype)
+    packed_k = raw["parameters"].get("hc8_packed_value_k")
+    allowed = ("uint8",) if packed_k else ("float32", "bfloat16")
+    if value_dtype not in allowed:
+        raise CodegenError("HC8 MMA activation must match its dense or packed representation.")
+    rows, value_width = dense_token_abi(value["abi"], value_dtype)
+    k = packed_k or value_width
+    if packed_k and value_width != k + 16:
+        raise CodegenError("Packed HC8 activation requires four contiguous FP32 scales.")
     abi = result["abi"]
     m_axis, packed_n = _logical_dimensions(abi)
     n = _scalar_logical_axis_extent(abi, -1)
@@ -225,21 +287,57 @@ def _hc8_mma_call(raw):
     unpack_tasks = -(-(n * k) // 1024) + -(-(m * k) // 1024)
     if raw["parameters"]["unpack_tasks"] != unpack_tasks:
         raise CodegenError("HC8 unpack launch must cover both operands.")
-    dense_value = _buffer(raw, "workspaces", "dense_value")
-    dense_weight = _buffer(raw, "workspaces", "dense_weight")
-    for operand, count in ((dense_value, m), (dense_weight, n)):
-        if dense_row_abi(operand["abi"], "bfloat16") != (count, k):
-            raise CodegenError("HC8 MMA requires contiguous BF16 scratch.")
-    tile = hc8_prefill_tile(n, k)
+    if any(buffer["formal"] == "split_partials" for buffer in raw["workspaces"]):
+        partials = _buffer(raw, "workspaces", "split_partials")
+        parts_abi = partials["abi"]
+        if (rows != 8 or not hc8_affine_projection(n, k)
+                or _static_shape(parts_abi, "local_capacity_shape") != (HC8_VERIFY_SPLITS, 8, n)
+                or parts_abi["scalar_dtype"] != "float32"
+                or tuple(parts_abi["scalar_storage_strides"]) != (8 * n, n, 1)):
+            raise CodegenError("HC8 split-K requires contiguous FP32 partials for eight rows.")
+        return {
+            "value": _pointer(value), "weight": _pointer(weight), "scale": _pointer(scale), "result": _pointer(result),
+            "split_partials": _pointer(partials), "hc8_splits": HC8_VERIFY_SPLITS,
+            "prefill_tile": HC8_VERIFY_TILE,
+            "prefill_recipe": TaskLaunchRecipe(-(-(8 * n) // 128), 1, "ordinary").to_data(),
+            "rows": rows, "k": k, "n": n, "tiles_n": -(-n // HC8_VERIFY_TILE[1]),
+        }
     affine = m >= 256 and hc8_affine_projection(n, k)
+    wide_tile = affine and raw["parameters"].get("num_warps") == 8
+    tile = hc8_prefill_tile(n, k, affine=wide_tile)
+    if packed_k and not affine:
+        raise CodegenError("Packed HC8 activation requires the prefill INT8 projection.")
+    packed_weight = None
+    if packed_k and any(item["formal"] == "prefill_weight" for item in raw["inputs"]):
+        binding = _buffer(raw, "inputs", "prefill_weight")
+        if dense_row_abi(binding["abi"], "uint8") != (n, k + 16):
+            raise CodegenError("Packed HC8 weight requires four contiguous FP32 scales.")
+        packed_weight = _pointer(binding)
+    scratch = {}
+    for name, count, required in (
+        ("dense_value", m, not packed_k),
+        ("dense_weight", n, packed_weight is None),
+    ):
+        if required:
+            operand = _buffer(raw, "workspaces", name)
+            if dense_row_abi(operand["abi"], "bfloat16") != (count, k):
+                raise CodegenError("HC8 MMA requires contiguous BF16 scratch.")
+            scratch[name] = _pointer(operand)
+    unpack_tasks = 0
+    if affine and not packed_weight:
+        unpack_tasks = n if packed_k else hc8_unpack_tasks(m, n)
+    # Long-only call frames keep more affine address operands live.
+    int8_stages = 2 if m_axis.minimum >= 256 else 3
     return {
         "value": _pointer(value), "weight": _pointer(weight), "scale": _pointer(scale), "result": _pointer(result),
-        "dense_value": _pointer(dense_value), "dense_weight": _pointer(dense_weight),
+        **scratch,
         "prefill_tile": tile,
         "prefill_recipe": prefill_projection_recipe(m_axis, n, tile).to_data(),
         "hc8_affine": affine,
+        **({"hc8_int8_stages": int8_stages} if wide_tile else {}),
         "hc8_max_rows": m,
-        "hc8_unpack_tasks": hc8_unpack_tasks(m, n) if affine else 0,
+        "hc8_unpack_tasks": unpack_tasks, "hc8_packed_weight": packed_weight,
+        "hc8_packed_value": bool(packed_k),
         "rows": rows, "k": k, "n": n, "tiles_n": -(-n // tile[1]),
         "weight_encoding": None,
     }
@@ -1360,3 +1458,67 @@ def _matmul_glu_call(raw) -> dict[str, object]:
             result,
         )
     return context
+
+
+def expand_sm120_prefill_projection(program, launch):
+    from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
+
+    calls = program["render_calls"]
+    if not any(call.get("prefill_recipe") for call in calls):
+        yield program, launch
+        return
+    if (len(calls) != 1 or len(program["entry_events"]) != 1 or program["device_functions"]
+            or program["pipeline_schedule"] is not None or launch["requires_grid_wide_sync"]
+            or "launch_recipe" not in launch):
+        raise CodegenError("SM120 prefill projection requires an isolated kernel.")
+    call, = calls
+    parent = program["symbol"]
+    if call.get("hc8_splits"):
+        grid = [call["tiles_n"], call["hc8_splits"], 1]
+        geometry = {"symbol": f"{parent}_split", "grid": grid}
+        split = {**launch, **geometry}
+        del split["launch_recipe"]
+        split.pop("task_owner_partition", None)
+        yield ({**program, **geometry, "phased_parent": parent,
+                "render_calls": [{**call, "hc8_split_compute": True}]}, split)
+        recipe = TaskLaunchRecipe.from_data(call["prefill_recipe"])
+        geometry = {"grid": list(recipe.grid_upper_bound)}
+        yield {**program, **geometry}, {**launch, **geometry, "launch_recipe": recipe.to_data()}
+        return
+    if call.get("q6_verify_m8"):
+        if not call.get("verify_q8_input"):
+            grid = [call["k"] // 128, call["verify_groups"], 1]
+            geometry = {"symbol": f"{parent}_prepare", "grid": grid, "num_warps": 4}
+            prepare = {**launch, **geometry}
+            del prepare["launch_recipe"]
+            prepare.pop("task_owner_partition", None)
+            yield ({**program, **geometry, "phased_parent": parent,
+                    "render_calls": [{**call, "verify_prepare": True}]}, prepare)
+        recipe = TaskLaunchRecipe.from_data(call["prefill_recipe"])
+        geometry = {"grid": list(recipe.grid_upper_bound), "num_warps": call["q6_warps"]}
+        if call["q6_maxnreg"] is not None:
+            geometry["maxnreg"] = call["q6_maxnreg"]
+        yield {**program, **geometry}, {**launch, **geometry, "launch_recipe": recipe.to_data()}
+        return
+    for tasks_key, flag_key in (("q6_k_unpack_tasks", "q6_k_unpack"), ("hc8_unpack_tasks", "hc8_unpack")):
+        if tasks := call.get(tasks_key):
+            unpack_recipe = call.get("q6_k_unpack_recipe") if flag_key == "q6_k_unpack" else None
+            grid = TaskLaunchRecipe.from_data(unpack_recipe).grid_upper_bound if unpack_recipe else (tasks, 1, 1)
+            geometry = {"symbol": f"{parent}_unpack", "grid": list(grid), "num_warps": 8}
+            unpack = {**launch, **geometry}
+            del unpack["launch_recipe"]
+            if unpack_recipe:
+                unpack["launch_recipe"] = unpack_recipe
+            unpack.pop("task_owner_partition", None)
+            yield ({**program, **geometry, "phased_parent": parent,
+                    "render_calls": [{**call, flag_key: True}]}, unpack)
+            break
+    recipe = TaskLaunchRecipe.from_data(call["prefill_recipe"])
+    geometry = {"grid": list(recipe.grid_upper_bound)}
+    if call.get("hc8_verify_m8"):
+        geometry["num_warps"] = 8
+    if call.get("q6_k_affine") or (
+        call.get("weight_encoding") == "Q6_K" and tuple(call.get("prefill_tile", ())) == (64, 128, 64)
+    ):
+        geometry["num_warps"] = 8
+    yield {**program, **geometry}, {**launch, **geometry, "launch_recipe": recipe.to_data()}

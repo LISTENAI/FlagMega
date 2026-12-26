@@ -41,6 +41,7 @@ def _select_fp16_codes(bench, directory, source):
     return ir.emit_module(replace_kernel_callables(module, functions), directory / "fp16.py")
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize(("n", "d", "layout"), (
     (128, 256, "tiled_transposed"),
     (128, 256, "tiled_transposed_f16_codes"),
@@ -93,6 +94,7 @@ def test_shared_expert_planar_layout_and_npugraph(tmp_path, bench, n, d, layout)
     assert numerics["max_abs_err"]["candidate"] <= 5e-4
 
 
+@pytest.mark.full_model
 def test_ascend_mixed_attention_is_standalone(tmp_path, bench):
     pytest.importorskip("torch")
     qsa = importlib.import_module("bench_s2_unit1_qsa")
@@ -105,6 +107,7 @@ def test_ascend_mixed_attention_is_standalone(tmp_path, bench):
     assert "sync_block_all" not in source
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize("left_rows,right_rows", ((1, 4), (4, 4)))
 def test_ascend_independent_gemv_tasks_share_launch(tmp_path, bench, left_rows, right_rows):
     from contextlib import ExitStack

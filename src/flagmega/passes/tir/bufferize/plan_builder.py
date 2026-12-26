@@ -232,6 +232,10 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
         self.allocation_records = []
         self.shared_space = spaces.get("shared")
         self.alias_analysis = AliasAnalysis()
+        self.full_value_reads = {value for function in module.functions for value in function.outputs}
+        self.full_value_reads.update(
+            value for node in module.nodes if node.op != "builtin.get_item" for value in node.inputs
+        )
         self.non_consumable_parameters = non_consumable_parameters(module)
         from flagmega.ir.schemas.program_order import program_ancestors
 
@@ -673,12 +677,17 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
                         output_leaf_ids,
                         result_index=field_index,
                     )
+                    if alias is None:
+                        alias = self._dead_parameter_result_alias(
+                            function, node, index, last_use, output_leaf_ids, field_index,
+                        )
                     field_ids = self._plan_value(
                         function,
                         node.id,
                         field_type,
                         index,
-                        self._field_live_end(node.id, field_index, index, last_use, get_item_users),
+                        max(use_ends.get(node.id, index),
+                            self._field_live_end(node.id, field_index, index, last_use, get_item_users)),
                         output_leaf_ids,
                         prefix=f"{node.id}.{field_index}",
                         field=str(field_index),
@@ -701,6 +710,8 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
                 ids.extend(ref_alias)
             else:
                 alias = self._named_inplace_alias(function, node, index, last_use, output_leaf_ids)
+                if alias is None:
+                    alias = self._dead_parameter_result_alias(function, node, index, last_use, output_leaf_ids)
                 ids.extend(
                     self._plan_value(
                         function,
@@ -1085,6 +1096,12 @@ class BufferPlanner(AliasSolver, ArenaAllocator, BufferLiveness):
         return affine_specs
 
     def _allows_affine_pool(self, space: MemorySpace) -> bool:
+        from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
+
+        if is_transactional_verify(self.module.metadata):
+            # Packed verification operands keep their full tile and plane
+            # strides at every active token count.
+            return False
         if space.sharing_scope is MemorySharingScope.CHIP:
             return True
         if space.sharing_scope is not MemorySharingScope.BLOCK:

@@ -17,6 +17,7 @@ from tests.integration.qwen3.helpers import full_checkpoint
 AMD_TARGETS = ("amd-gfx1100", "amd-gfx1201")
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize("target_name", AMD_TARGETS)
 def test_qwen3_bf16_reaches_propose_tir_on_amd(target_name):
     module = import_qwen3_model(full_checkpoint(num_hidden_layers=2))

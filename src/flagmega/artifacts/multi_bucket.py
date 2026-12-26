@@ -8,10 +8,11 @@ from flagmega.abi.package.launch_attestation import DIGEST_FIELD
 from flagmega.errors import ArtifactError
 from flagmega.ir import DimConst, Dimension, DimVar, logical_type, verify_buffer_plan
 from flagmega.ir.bufferization.leaves import buffer_leaves
-from flagmega.ir.schemas.shape_bucket import BINDING_KEY, REFINEMENT_SCHEMA
+from flagmega.ir.schemas.shape_bucket import BINDING_KEY, MAX_CUDA_GRAPH_TOKENS, REFINEMENT_SCHEMA
+from flagmega.ir.schemas.states.speculative_verify import verify_uses_external_head
 from flagmega.ir.tir import WorkspaceLifetime
 from flagmega.ir.types import data_type_to_data
-from flagmega.ir.types.dim_expr import dim_variable_bounds, iter_dim_vars
+from flagmega.ir.types.dim_expr import dim_min, dim_variable_bounds, iter_dim_vars
 
 MULTI_BUCKET_ABI_SECTION = "abi.multi_bucket"
 MULTI_BUCKET_ABI_SCHEMA = "abi.multi-bucket-package/v1"
@@ -40,11 +41,13 @@ def bucket_abi_facts(spec, module, codegen):
         refinement.get("bucket_id") != spec.id or refinement.get("segment") != spec.index
         or refinement.get("ranges") != dict(spec.ranges)
         or refinement.get("fix_var_map") != dict(spec.fix_var_map)
+        or refinement.get("role") != spec.role
     ):
         raise ArtifactError(f"Bucket {spec.id!r} ranges or selected id do not match the final IR.")
     mode = spec.execution_mode or ("cuda_graph" if not symbols else "eager_dynamic")
-    if symbols and mode == "cuda_graph":
-        raise ArtifactError(f"Dynamic bucket {spec.id!r} cannot use static CUDA Graph capture.")
+    if symbols and mode == "cuda_graph" and (
+            symbols != ["tokens"] or bounds["tokens"][1] > MAX_CUDA_GRAPH_TOKENS):
+        raise ArtifactError(f"Dynamic bucket {spec.id!r} exceeds the CUDA Graph token bounds.")
     pools, workspace_bytes = workspace_layout(module, codegen)
     return {
         "id": spec.id,
@@ -53,6 +56,7 @@ def bucket_abi_facts(spec, module, codegen):
         "fix_var_map": dict(spec.fix_var_map),
         "is_static_point": not symbols,
         "execution_mode": mode,
+        **({"role": spec.role} if spec.role is not None else {}),
         "runtime_dim_symbols": symbols,
         "dim_bounds": bounds,
         "workspace_nbytes": workspace_bytes,
@@ -112,7 +116,7 @@ def verify_shared_staging_requests(anchor, module):
     keys = (
         "expert_bank", "host_staging_tables", "host_token_embedding", "host_table_storage",
         "ple_layer_ids", "model_prefix", "nvfp4_extra_resident_experts", "nvfp4_dynamic_slots",
-        "nvfp4_cache_victims",
+        "nvfp4_cache_victims", "dflash_tap_layers", "dflash_head_key", "speculative_state_abi",
     )
     for key in keys:
         if anchor.metadata.get(key) != module.metadata.get(key):
@@ -180,9 +184,22 @@ def verify_external_shape_contract(arguments, spec, module, codegen):
     }
     if set(substitutions) - input_symbols:
         raise ArtifactError(f"Bucket {spec.id!r} has dispatch dimensions without a direct input axis.")
+    if verify_uses_external_head(module.metadata):
+        head_args = [index for index, arg in enumerate(arguments) if arg["role"] == "result"][:2]
+        if len(head_args) != 2:
+            raise ArtifactError("External verification head requires two ordinary head results.")
+        arguments = [arg for index, arg in enumerate(arguments) if index not in head_args]
+    if module.metadata.get("prefill_taps_only") is True:
+        head = max(index for index, arg in enumerate(arguments) if arg["role"] == "result")
+        arguments = [arg for index, arg in enumerate(arguments) if index != head]
     specialized = [
         {**arg, "shape": [Dimension.from_data(axis).substitute(substitutions).to_data() for axis in arg["shape"]]}
         for arg in arguments
     ]
+    if window := module.metadata.get("prefill_tap_window"):
+        results = [arg for arg in specialized if arg["role"] == "result"]
+        taps = results[-1 if module.metadata.get("prefill_taps_only") else -2]
+        rows, *width = taps["shape"]
+        taps["shape"] = [dim_min(Dimension.from_data(rows), window).to_data(), *width]
     if specialized != bucket_external_arguments(module, codegen):
         raise ArtifactError(f"Bucket {spec.id!r} external dimensions differ from the shared entry ABI.")

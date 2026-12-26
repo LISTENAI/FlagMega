@@ -29,12 +29,14 @@ from flagmega.ir.schemas.paged_attention_layout import (
     ordinary_paged_attention_domain as ordinary_paged_attention_domain,
 )
 from flagmega.ir.schemas.paged_attention_layout import ordinary_paged_attention_supported
+from flagmega.ir.schemas.shape_bucket import BINDING_KEY, SPECULATIVE_VERIFY_ROLE
 from flagmega.ir.schemas.states.gdn import is_ragged_gdn_type, is_singleton_ragged_gdn
 from flagmega.ir.schemas.states.paged_attention import is_ragged_paged_type
+from flagmega.ir.types.dim_expr import dim_upper_bound, is_bounded_rows
 
 _STANDALONE_MESHES = {
     "nn.swiglu_block_scaled_matmul": ExecutionMesh.dynamic(),
-    "nn.gated_residual_inject": ExecutionMesh.fixed((1,)),
+
     # Routed kernels choose their own CTA grids and address one shared buffer per tensor.
     **dict.fromkeys(ROUTED_STAGES, ExecutionMesh.dynamic()),
 }
@@ -78,12 +80,13 @@ _HC_PRE_FAMILIES = {
     "nn.hc8_up_collapse": "hc_pre_collapse",
 }
 _PREFILL_TASK_OPS = frozenset({
-    *_HC_PRE_FAMILIES, "nn.hyper_inject", "nn.fp32_router_logits",
-    "nn.ple_short_conv", "nn.ple_grouped_gate", "nn.ple_gate",
+    *_HC_PRE_FAMILIES, "nn.hyper_inject",
+    "nn.ple_short_conv", "nn.ple_gated_short_conv", "nn.ple_grouped_gate", "nn.ple_gate",
 })
 _SYMBOLIC_ROW_TASK_OPS = frozenset({
     "tensors.slice", "tensors.slice_to_shape", "tensors.concat", "tensors.broadcast_to", "nn.staged_routing",
 })
+_FIXED_ROW_TASK_OPS = (_SYMBOLIC_ROW_TASK_OPS - {"nn.staged_routing"}) | ELEMENTWISE_OP_NAMES | {"tensors.pad"}
 _ONE_OWNER = ExecutionMesh.fixed((1,))
 _DYNAMIC = ExecutionMesh.dynamic()
 _HC_DYNAMIC_OPS = frozenset({"nn.hc_pre_norm", "nn.hc_pre_collapse", "nn.hc8_up_collapse"})
@@ -592,7 +595,7 @@ def lower_ordinary_decode(module, *, admit):
 
 def _ple_domains(module):
     """Follow the small PLE branches without crossing into the model backbone."""
-    seeds = {"nn.ple_grouped_gate", "nn.ple_gated_norm", "nn.ple_short_conv"}
+    seeds = {"nn.ple_grouped_gate", "nn.ple_gated_norm", "nn.ple_short_conv", "nn.ple_gated_short_conv"}
     preludes = _QSA_EPILOGUES | {"nn.rms_norm", "tensors.slice"}
     by_id = module.node_map
     found = set()
@@ -632,17 +635,34 @@ def _ragged_task_domain(node, module):
     return False
 
 
-def _prefill_task_domain(node, module):
+def _prefill_task_domain(node, module, *, verify=False):
+    from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T, verify_reduction_rows
+
     if (node_execution_mesh(node) is not None
             or node.metadata.get("kernel_program_kind") not in (None, "ordinary")):
         return False
+    if verify and node.op == "nn.staged_routing":
+        shape = logical_type(module.node_map[node.inputs[0]].type).shape
+        return len(shape) == 2 and is_bounded_rows(shape[0], max_rows=MAX_SMALL_T) and shape[1].is_fixed
+    if verify and node.op in ("math.reduce_sum", "nn.norm_stats", "nn.norm_apply"):
+        return verify_reduction_rows(node, module.node_map[node.inputs[0]].type) is not None
+    if verify and node.op in _FIXED_ROW_TASK_OPS:
+        result = logical_type(node.type)
+        if (isinstance(result, TensorType) and result.shape
+                and is_bounded_rows(result.shape[0], max_rows=MAX_SMALL_T)
+                and all(dim.is_fixed for dim in result.shape[1:])):
+            return prod(dim.maximum for dim in result.shape) * getattr(result.dtype, "lane_count", 1) >= 2048
+    if node.op in ("nn.rms_norm_rope", "nn.fp32_router_logits"):
+        rows = logical_type(module.node_map[node.inputs[0]].type).shape[0]
+        upper = dim_upper_bound(rows)
+        return upper is not None and rows.value != 1 and is_bounded_rows(rows)
     if node.op in _PREFILL_TASK_OPS:
         rows = logical_type(module.node_map[node.inputs[0]].type).shape[0]
-        return rows.minimum is not None and rows.minimum >= 2 and rows.maximum is not None
+        return is_bounded_rows(rows, min_rows=1 if verify else 2)
     if node.op in _SYMBOLIC_ROW_TASK_OPS:
         value = module.node_map[node.inputs[0]] if node.op == "nn.staged_routing" else node
         shape = logical_type(value.type).shape
-        if not shape or shape[0].is_fixed or shape[0].minimum is None or shape[0].minimum < 2:
+        if not shape or shape[0].is_fixed or not is_bounded_rows(shape[0], min_rows=1 if verify else 2):
             return False
         return shape[0].maximum is not None and all(dim.is_fixed for dim in shape[1:])
     return is_batched_hc8_projection(node, module)
@@ -767,6 +787,47 @@ def _topology_free_prefill(module, catalog):
     ))
 
 
+def _annotate_standalone_tasks(module, prefill, batched_q6_k, prefill_tasks, verify_tiles):
+    def standalone(node):
+        if prefill_tasks and _prefill_task_domain(node, module, verify=verify_tiles):
+            return _ordinary(node, dynamic=True)
+        impl = prefill.get(node.op)
+        is_dynamic = (
+            (impl is not None and impl.prefill_task_work(node, module) is not None)
+            or (batched_q6_k and node.op == "math.block_scaled_matmul" and supports_batched_q6_k(
+                logical_type(module.node_map[node.inputs[0]].type), logical_type(node.type), node.attrs))
+            or _ragged_task_domain(node, module)
+        )
+        mesh = _DYNAMIC if is_dynamic else _STANDALONE_MESHES.get(node.op)
+        if node.op == "nn.gated_residual_inject":
+            tokens = logical_type(node.type).shape[0]
+            mesh = _ONE_OWNER if tokens.is_fixed and tokens.fixed_value == 1 else _DYNAMIC
+        if (
+            mesh is None
+            or node_execution_mesh(node) is not None
+            or node.metadata.get("kernel_program_kind") is not None
+        ):
+            return node
+        return with_execution_mesh(replace(node, metadata={**node.metadata, "kernel_program_kind": "ordinary"}), mesh)
+
+    annotated = tuple(map(standalone, module.nodes))
+    return replace(module, nodes=annotated) if annotated != module.nodes else module
+
+
+def _ordinary_hc_nodes(module: IRModule, catalog, cost_model):
+    hc_ops = {op for op, family in _HC_PRE_FAMILIES.items()
+              if any(not impl.facts.get("internal_grid_barriers") and "grid_sync" not in impl.requires
+                     for impl in catalog.find(family))}
+    return {
+        node.id: _ordinary(node, dynamic=node.op in _HC_DYNAMIC_OPS) for node in module.nodes
+        if node.op in hc_ops and cost_model.grid_synchronization_cycles > 0
+        and node.metadata.get("execution_mesh") is None
+        and node.metadata.get("kernel_program_kind") in (None, "ordinary")
+        and (_matrix_extents(module.node_map[node.inputs[0]].type,
+                             known_rows=(1 if is_exact_single_token(module) else None)) or (None,))[0] == 1
+    }
+
+
 def apply_independent_task_domains(module: IRModule, target) -> IRModule:
     if module.metadata.get("kernel_program_kind") not in (None, "ordinary"):
         return module
@@ -800,42 +861,13 @@ def apply_independent_task_domains(module: IRModule, target) -> IRModule:
     owners = max((prod(placement.hierarchy) for placement in placements), default=topology.sm_count)
     sm_waves = min(topology.sm_count, owners)
 
-    hc_ops = {op for op, family in _HC_PRE_FAMILIES.items()
-              if any(not impl.facts.get("internal_grid_barriers") and "grid_sync" not in impl.requires
-                     for impl in catalog.find(family))}
-    ordinary = {
-        node.id: _ordinary(node, dynamic=node.op in _HC_DYNAMIC_OPS) for node in module.nodes
-        if node.op in hc_ops and cost_model.grid_synchronization_cycles > 0
-        and node.metadata.get("execution_mesh") is None
-        and node.metadata.get("kernel_program_kind") in (None, "ordinary")
-        and (_matrix_extents(module.node_map[node.inputs[0]].type,
-                             known_rows=(1 if is_exact_single_token(module) else None)) or (None,))[0] == 1
-    }
+    ordinary = _ordinary_hc_nodes(module, catalog, cost_model)
     batched_q6_k = any(impl.variant == "prefill_mma" for impl in row_impls["math.block_scaled_matmul"])
     prefill_tasks = bool(catalog.find("block_fp8", batched_hc8=True))
 
-    def standalone(node):
-        if prefill_tasks and _prefill_task_domain(node, module):
-            return _ordinary(node, dynamic=True)
-        impl = prefill.get(node.op)
-        is_dynamic = (
-            (impl is not None and impl.prefill_task_work(node, module) is not None)
-            or (batched_q6_k and node.op == "math.block_scaled_matmul" and supports_batched_q6_k(
-                logical_type(module.node_map[node.inputs[0]].type), logical_type(node.type), node.attrs))
-            or _ragged_task_domain(node, module)
-        )
-        mesh = _DYNAMIC if is_dynamic else _STANDALONE_MESHES.get(node.op)
-        if (
-            mesh is None
-            or node_execution_mesh(node) is not None
-            or node.metadata.get("kernel_program_kind") is not None
-        ):
-            return node
-        return with_execution_mesh(replace(node, metadata={**node.metadata, "kernel_program_kind": "ordinary"}), mesh)
-
-    annotated = tuple(map(standalone, module.nodes))
-    if annotated != module.nodes:
-        module = replace(module, nodes=annotated)
+    verify_tiles = (getattr(target, "codegen_architecture", None) == "sm120"
+                    and module.metadata.get(BINDING_KEY, {}).get("role") == SPECULATIVE_VERIFY_ROLE)
+    module = _annotate_standalone_tasks(module, prefill, batched_q6_k, prefill_tasks, verify_tiles)
     fixed_non_persistent_ids = {
         node.id for node in module.nodes
         if (mesh := node_execution_mesh(node)) is not None

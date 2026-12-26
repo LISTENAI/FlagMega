@@ -179,6 +179,7 @@ def test_skip_head_guards_both_logits_and_sampler_on_real_abi(tmp_path, target):
         assert f"if (!(ftt_hexagon_launch_flags & 1)) {ev['symbol']}(" in cpp_source
 
 
+@pytest.mark.full_model
 def test_cli_import_and_compile_in_place_gguf_qwen4(tmp_path):
     pytest.importorskip("gguf")
     pytest.importorskip("torch")

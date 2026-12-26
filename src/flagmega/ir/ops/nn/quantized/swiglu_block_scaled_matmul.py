@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Two packed projections sharing one activation row."""
+"""Two packed projections sharing the same activation rows."""
 
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.model import SBP, DistributedType
@@ -9,6 +9,7 @@ from flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
 from flagmega.ir.ops.math.matmul_cost import projection_cost_factors
 from flagmega.ir.ops.nn.quantized.gated_block_scaled_matmul import project_iq4_xs_q8_1_numpy
 from flagmega.ir.types import DType
+from flagmega.ir.types.dim_expr import is_bounded_rows
 from flagmega.ir.types.distributed_inference import all_broadcast, tensor_of
 from flagmega.ir.types.distributed_type import SBPSplit
 from flagmega.ir.types.type_pattern import has_rank, is_tensor
@@ -68,15 +69,16 @@ class SwigluBlockScaledMatMul(OpDefinition):
         if (
             gate != up
             or activation.dtype != DType.FLOAT32
-            or not all(dim.is_fixed for dim in (rows, n, k))
-            or rows.fixed_value != 1
+            or not all(dim.is_fixed for dim in (n, k))
+            or not is_bounded_rows(rows)
+            or (attrs["weight_encoding"] == "Q4_0" and rows.fixed_value != 1)
             or n.fixed_value < 4
             or n.fixed_value % 4
             or k.fixed_value < attrs["weight_block_k"]
             or k.fixed_value % attrs["weight_block_k"]
         ):
             raise IRSchemaError(
-                "SwiGLU requires one FP32 activation row, K aligned to the weight block and N divisible by four."
+                "SwiGLU requires positive FP32 activation rows, K aligned to the weight block and N divisible by four."
             )
         if isinstance(gate, DistributedType) and not all(map(all_broadcast, types)):
             gate_weight, up_weight = types[1], types[3]

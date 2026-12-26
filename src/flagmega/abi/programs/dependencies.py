@@ -9,6 +9,38 @@ from flagmega.ir.core.graph_walk import function_nodes
 from flagmega.ir.schemas.program_order import program_ancestors
 
 
+def _program_effects(module, plan, programs):
+    resolver = CallAccessResolver(module, plan, _node_accesses)
+    accesses = {}
+    scopes = {}
+    for program in programs:
+        function = module.entry
+        frames = []
+        for call in program.get("call_path", ()):
+            frame = plan.call_map.get(call)
+            if frame is None or frame.caller != function or frame.loop_carries:
+                raise CodegenError("Concurrent programs require straight-line call frames.")
+            frames.append(frame)
+            function = frame.callee
+        if function not in scopes:
+            scopes[function] = (
+                {node.id: node for node in function_nodes(module, module.function_map[function])},
+                dict(plan.function_map[function].values),
+            )
+        nodes, bindings = scopes[function]
+        values = []
+        for identity in program["calls"]:
+            node = nodes.get(identity)
+            if node is None or node.op not in {"tir.call", "tir.kernel"}:
+                raise CodegenError("Concurrent kernel programs require complete straight-line call regions.")
+            effects = resolver.accesses(function, node, bindings)
+            for frame in reversed(frames):
+                effects = resolver.instantiate(frame.caller, module.node_map[frame.call], effects)
+            values.extend(effects)
+        accesses[program["symbol"]] = tuple(values)
+    return accesses
+
+
 def verify_program_dependencies(
     module, programs, runtime_binding, *, with_device_completion=False, with_accesses=False
 ):
@@ -18,19 +50,7 @@ def verify_program_dependencies(
     from flagmega.ir import verify_buffer_plan
 
     plan = verify_buffer_plan(module)
-    function = module.function_map[module.entry]
-    nodes = {node.id: node for node in function_nodes(module, function)}
-    bindings = dict(plan.function_map[function.name].values)
-    resolver = CallAccessResolver(module, plan, _node_accesses)
-    accesses = {}
-    for program in programs:
-        values = []
-        for identity in program["calls"]:
-            node = nodes.get(identity)
-            if node is None or node.op not in {"tir.call", "tir.kernel"}:
-                raise CodegenError("Concurrent kernel programs require complete straight-line call regions.")
-            values.extend(resolver.accesses(function.name, node, bindings))
-        accesses[program["symbol"]] = tuple(values)
+    accesses = _program_effects(module, plan, programs)
 
     def interval(access):
         descriptor = plan.buffer_map[access.buffer]

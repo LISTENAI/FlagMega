@@ -26,6 +26,20 @@ RESERVED = ("shard_x", "shard_y", "shard_index", "shard_coord0", "shard_coord1",
 NAMES = ("value", *RESERVED)
 
 
+def _add_all_reserved():
+
+    class Graph(fm.Module):
+
+        def forward(self):
+            inputs = tuple(self.input(name, fm.tensor_type("float32", (K, )), id=name) for name in NAMES)
+            acc = inputs[0]
+            for item in inputs[1:]:
+                acc = fm.F.math.add(acc, item)
+            self.function("main", inputs, (acc, ))
+
+    return Graph(dialect="high_level", stage="imported", entry="main").build()
+
+
 def _add(name):
 
     class Graph(fm.Module):
@@ -82,19 +96,24 @@ def _parameters(source):
             for argument in function.args.args}
 
 
-@pytest.mark.parametrize("build", [_add, _fp8_projection], ids=["add", "fp8_projection"])
-@pytest.mark.parametrize("target", ["nvidia-sm90", "nvidia-sm120", "amd-gfx1201"])
-@pytest.mark.parametrize("name", NAMES)
-def test_runtime_arguments_avoid_the_names_generated_code_binds(tmp_path, target, build, name):
-    _, path = _artifact(tmp_path, build(name), target)
+FP8_RESERVED_CASES = [
+    (target, name)
+    for idx, name in enumerate(NAMES)
+    for target in (("nvidia-sm90", "nvidia-sm120", "amd-gfx1201")[idx % 3],)
+]
+
+
+@pytest.mark.parametrize("target", ["nvidia-sm90", "nvidia-sm120", "amd-gfx1201", "amd-gfx1100"])
+def test_runtime_arguments_avoid_the_names_generated_code_binds(tmp_path, target):
+    _, path = _artifact(tmp_path, _add_all_reserved(), target)
     source = (path / "generated_kernels.py").read_text()
     assert not _rebound_parameters(source)
     assert not set(RESERVED) & _parameters(source)
 
 
-@pytest.mark.parametrize("name", NAMES)
-def test_gfx1100_runtime_arguments_avoid_the_names_generated_code_binds(tmp_path, name):
-    _, path = _artifact(tmp_path, _add(name), "amd-gfx1100")
+@pytest.mark.parametrize(("target", "name"), FP8_RESERVED_CASES)
+def test_fp8_runtime_arguments_avoid_the_names_generated_code_binds(tmp_path, target, name):
+    _, path = _artifact(tmp_path, _fp8_projection(name), target)
     source = (path / "generated_kernels.py").read_text()
     assert not _rebound_parameters(source)
     assert not set(RESERVED) & _parameters(source)

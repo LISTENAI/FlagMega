@@ -1,12 +1,13 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
-import subprocess
-import sys
 
 import pytest
 
+from flagmega import cli as flagmega_cli
 from flagmega import ir
 from tests.ir.ops.nn.test_ragged_gdn_dynamic import GDN_BATCH, SLOTS, RaggedGdn, gdn_batch, gdn_independent
 from tests.ir.ops.nn.test_ragged_paged_attention_dynamic import (
@@ -18,10 +19,12 @@ from tests.ir.ops.nn.test_ragged_paged_attention_dynamic import (
 
 
 def cli(*args):
-    command = [sys.executable, "-m", "flagmega", *map(str, args), "--json"]
-    output = subprocess.run(command, capture_output=True, text=True)
-    assert output.returncode == 0, (command, output.stdout, output.stderr)
-    return json.loads(output.stdout)
+    argv = [*map(str, args), "--json"]
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = flagmega_cli.main(argv)
+    assert rc == 0, (argv, out.getvalue(), err.getvalue())
+    return json.loads(out.getvalue())
 
 
 @pytest.fixture(scope="module", params=[RaggedAttention, RaggedGdn], ids=["attention", "gdn"])

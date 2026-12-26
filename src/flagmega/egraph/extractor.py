@@ -15,6 +15,7 @@ from flagmega.diagnostics import DumpFlags, DumpScope
 from flagmega.egraph.graph import EClassView, EGraph, ENode, attrs_key_for, runtime_boundary
 from flagmega.errors import IRVerificationError
 from flagmega.ir import IRModule, Node, verify_module
+from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
 
 NodeCost = Callable[[Node, IRModule], float]
 
@@ -312,7 +313,7 @@ def _materialize(graph: EGraph, module: IRModule, picks: Mapping[ENode, bool]) -
         active_originals.remove(node_id)
         return node_id
 
-    _emit_eager_roots(module, emit_original)
+    _emit_eager_roots(module, emit_original, graph, selected)
     functions = tuple(replace(
         function,
         parameters=tuple(emit_original(value) for value in function.parameters),
@@ -356,12 +357,21 @@ def _index_selected_representatives(graph, picks, module):
     return selected, original_order, original_by_class
 
 
-def _emit_eager_roots(module, emit_original):
+def _emit_eager_roots(module, emit_original, graph, selected):
     for function in module.functions:
         for parameter in function.parameters:
             emit_original(parameter)
+    preserve_call_order = not is_transactional_verify(module.metadata)
     for node in module.nodes:
-        if not node.effect.is_pure or runtime_boundary(node):
+        # Keep live calls in source order. Emitting one only from a later
+        # consumer can pull that consumer's independent operands across it.
+        live_call = (
+            preserve_call_order
+            and node.op in {"builtin.call", "tir.call"}
+            and graph.has_node_id(node.id)
+            and graph.class_for_node(node.id) in selected
+        )
+        if not node.effect.is_pure or runtime_boundary(node) or live_call:
             emit_original(node.id)
 
 

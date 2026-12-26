@@ -90,12 +90,18 @@ class NvidiaSm120Target(PyFttTarget):
         is_prefill_bucket = (
             str(sb.get("bucket") or "").startswith("prefill")
             or binding.get("is_static_point") is False
+            or binding.get("role") == "speculative_verify"
         )
         self.symbolic_prefill = (
             module_profile is not None
             and active_options.placements == (Placement((1,), "x", "b"),)
             and policies.get("codegen_backend") in (None, "triton")
             and is_prefill_bucket
+        )
+        from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
+
+        self.transactional_verify = (
+            module_profile is not None and is_transactional_verify(module_profile.module.metadata)
         )
         self.fp32_residual_fusions = (
             (self.ordinary_decode or self.symbolic_prefill) and module_profile is not None
@@ -149,16 +155,14 @@ class NvidiaSm120Target(PyFttTarget):
 
         if self.fp32_residual_fusions:
             registry.add("FormHyperInject", "form-hyper-inject")
-            if not self.symbolic_prefill:
-                registry.add("FormDsaAttention", "form-dsa-attention")
+            registry.add("FormDsaAttention", "form-dsa-attention")
             registry.add("FormHcPre", "form-hc-pre")
-            if not self.symbolic_prefill:
-                registry.add("FuseSharedExpertAndInject", "fuse-shared-expert-and-inject")
+            registry.add("FuseSharedExpertAndInject", "fuse-shared-expert-and-inject")
 
     def form_dsa_attention(self, module):
         from flagmega.passes.graph.attention.form_dsa_attention import form_dsa_attention_blocks
 
-        return form_dsa_attention_blocks(module) if self.fp32_residual_fusions else module
+        return form_dsa_attention_blocks(module, batched_query=True) if self.fp32_residual_fusions else module
 
     def lower_to_tir(self, module):
         if module.metadata.get("sm120_bf16_residual_rounding") and not self.symbolic_prefill:
@@ -166,18 +170,53 @@ class NvidiaSm120Target(PyFttTarget):
 
             module = verify_module(replace(module, nodes=tuple(
                 replace(node, attrs={**node.attrs, "round_output_bf16": True})
-                if node.op in ("nn.hyper_inject", "nn.gated_residual_inject") else node
+                if (node.op == "nn.hyper_inject" or node.op == "nn.gated_residual_inject"
+                    and module.node_map[node.inputs[0]].op != "builtin.none") else node
                 for node in module.nodes)))
         if module.metadata.get("sm120_nvfp4_overlap_gather"):
             from flagmega.passes.graph.moe.plan_expert_gather import schedule_expert_gather
 
             module = schedule_expert_gather(module)
+        if self.symbolic_prefill and not self.transactional_verify:
+            from flagmega.passes.graph.residual.fuse_shared_expert_and_inject import (
+                schedule_routed_experts_before_shared,
+            )
+
+            module = schedule_routed_experts_before_shared(module)
         return super().lower_to_tir(module)
 
     def fuse_shared_expert_and_inject(self, module):
         from flagmega.passes.graph.residual.fuse_shared_expert_and_inject import fuse_shared_expert_and_inject
 
-        return fuse_shared_expert_and_inject(module) if self.fp32_residual_fusions else module
+        if not self.fp32_residual_fusions:
+            return module
+        module = fuse_shared_expert_and_inject(module, grouped_parts=True)
+        if self.transactional_verify and self.codegen_backend == "triton":
+            module = replace(module, metadata={**module.metadata, "compact_shared_expert_overlap": True})
+        if (self.symbolic_prefill and not self.transactional_verify
+                and module.metadata.get("sm120_prefill_bf16_streams")):
+            from flagmega.passes.graph.residual.fuse_shared_expert_and_inject import narrow_shared_expert_output
+            from flagmega.passes.graph.residual.rewrite_prefill_projections import narrow_prefill_mixed
+            from flagmega.passes.graph.residual.rewrite_prefill_streams import (
+                fuse_prefill_expert_norm,
+                narrow_prefill_streams,
+                stripe_prefill_ple_keys,
+            )
+
+            # Keep the shared projection's BF16 boundary before the fusion
+            # removes the standalone residual epilogue that identifies it.
+            module = narrow_shared_expert_output(narrow_prefill_streams(module))
+            token_range = module.metadata.get("shape_bucket_binding", {}).get("ranges", {}).get("tokens")
+            wide_prefill = token_range is not None and token_range[1] >= 16384
+            module = stripe_prefill_ple_keys(fuse_prefill_expert_norm(module, combine_in_norm=wide_prefill))
+            if wide_prefill:
+                module = narrow_prefill_mixed(module)
+        if self.symbolic_prefill and not self.transactional_verify and "dflash_tap_layers" in module.metadata:
+            from flagmega.ir.schemas.states.speculative_verify import DFLASH_TAP_WINDOW
+            from flagmega.passes.graph.residual.rewrite_prefill_streams import bound_prefill_taps
+
+            module = bound_prefill_taps(module, DFLASH_TAP_WINDOW)
+        return module
 
     def register_pre_vectorize_passes(self, registry) -> None:
         super().register_pre_vectorize_passes(registry)
@@ -190,6 +229,10 @@ class NvidiaSm120Target(PyFttTarget):
             registry.add("ConstantCSE", "constant-cse")
 
     def prepare_pre_vectorize(self, module):
+        if self.codegen_backend == "triton":
+            from flagmega.targets.nvidia.sm120.passes.prepare_int8_projection_weights import prepare_int8_weights
+
+            module = prepare_int8_weights(module)
         if (self.codegen_backend == "triton"
                 and any(node.op in {"nn.causal_conv_frame", "nn.row_normalize"} for node in module.nodes)):
             from flagmega.passes.graph.tensor.prepare_image_primitives import prepare_image_primitives
@@ -206,7 +249,7 @@ class NvidiaSm120Target(PyFttTarget):
         from flagmega.targets.nvidia.sm120.passes.fuse_norm_q8 import fuse_sm120_norm_q8
 
         module = super().fuse_target_distributed_ops(module)
-        return fuse_sm120_norm_q8(module) if self.ordinary_decode else module
+        return fuse_sm120_norm_q8(module) if self.ordinary_decode or self.symbolic_prefill else module
 
     def iq4_q8_preparation_policy(self, module):
         from flagmega.targets.nvidia.sm120.passes.insert_iq4_xs_q8_1_preparation import prepare_iq4_q8

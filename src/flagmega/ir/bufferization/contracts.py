@@ -182,7 +182,8 @@ def _nvfp4_epochs(module, plan):
     program_for = {program["calls"][0]: order[program["symbol"]] for program in programs
                    if program["symbol"] in order and len(program["calls"]) == 1}
 
-    stages, producers, grouped = _nvfp4_stages(module, plan, program_for)
+    isolated = {program["calls"][0] for program in programs if len(program["calls"]) == 1}
+    stages, producers, grouped = _nvfp4_stages(module, plan, program_for, isolated)
 
     def require_edge(before, after):
         if program_for[before] >= program_for[after]:
@@ -204,7 +205,7 @@ def _nvfp4_epochs(module, plan):
     return tuple(epochs)
 
 
-def _nvfp4_stages(module, plan, program_for):
+def _nvfp4_stages(module, plan, program_for, isolated):
     from flagmega.ir.tir.kernels.kernel_dispatch import kernel_dispatch_for_call
 
     layout = plan.expert_bank.nvfp4
@@ -219,6 +220,7 @@ def _nvfp4_stages(module, plan, program_for):
     }
     stages, producers = {}, {}
     grouped = False
+    grouped_parts = {}
     for node in function_nodes(module, module.function_map[module.entry]):
         if node.op not in {"tir.call", "tir.kernel", "builtin.call", "control.for"}:
             continue
@@ -232,6 +234,12 @@ def _nvfp4_stages(module, plan, program_for):
         if tag == "nvfp4_grouped":
             _verify_grouped_expert_access(node, dispatch.semantic_attrs, values, accesses, plan, program_for)
             grouped = True
+            if dispatch.semantic_attrs.get("return_parts"):
+                grouped_parts[values[node.id][0]] = (node.id, values[node.inputs[5]][0])
+            continue
+        if accesses and node.id in plan.call_map and node.op != "control.for":
+            _verify_grouped_expert_call(module, plan, resolver, node, isolated)
+            grouped = True
             continue
         if tag not in contracts:
             if accesses:
@@ -239,11 +247,18 @@ def _nvfp4_stages(module, plan, program_for):
             continue
         if node.id not in program_for:
             raise IRVerificationError("ModelOpt routed stages require independent launches.")
-        operands = tuple(values[value][0] for value in node.inputs)
         if fused_combine:
-            # The typed injection consumes the exact same Parts and Scores.
-            # Its other operands may not bind any of the expert bank roots.
-            operands = (operands[4], operands[6])
+            operands = tuple(values[node.inputs[index]][0] for index in (4, 6))
+            parts, scores = operands
+            if parts in grouped_parts:
+                producer, expected_scores = grouped_parts[parts]
+                if (accesses or scores != expected_scores or program_for[producer] >= program_for[node.id]
+                        or plan.buffer_map[parts].physical_access_span.may_alias(
+                            plan.buffer_map[scores].physical_access_span)):
+                    raise IRVerificationError("Grouped NVFP4 combine requires the original, disjoint parts and scores.")
+                continue
+        else:
+            operands = tuple(values[value][0] for value in node.inputs)
         output, = values[node.id]
         named_inputs = contracts[tag]
         expected = {(value, name, "read")
@@ -271,17 +286,54 @@ def _nvfp4_stages(module, plan, program_for):
     return stages, producers, grouped
 
 
-def _verify_grouped_expert_access(node, attrs, values, accesses, plan, program_for):
+def _verify_grouped_expert_access(node, attrs, values, accesses, plan, isolated, *, actuals=None, layer=None):
     layout = plan.expert_bank.nvfp4
     ids = plan.buffer_map[values[node.inputs[4]][0]]
     hidden = plan.buffer_map[values[node.inputs[6]][0]]
     names = ("resident_base", "cold_mapped_base", "layer_desc", "expert_offsets")
-    expected = {(values[value][0], name, "read") for value, name in zip(node.inputs[:4], names, strict=True)}
-    if (accesses != expected or node.id not in program_for
+    buffers = tuple(values[value][0] for value in node.inputs[:4])
+    if actuals is not None:
+        buffers = tuple(actuals.get(buffer, buffer) for buffer in buffers)
+    expected = {(value, name, "read") for value, name in zip(buffers, names, strict=True)}
+    layer = attrs.get("layer_id") if layer is None else layer
+    if (accesses != expected or node.id not in isolated
             or ids.shape[-1] != layout.top_k or hidden.shape[-1] != layout.hidden_dim
             or attrs["intermediate_dim"] != layout.intermediate_dim
-            or not 0 <= attrs["layer_id"] < layout.num_layers):
+            or type(layer) is not int or not 0 <= layer < layout.num_layers):
         raise IRVerificationError("Grouped NVFP4 requires isolated readonly access to its typed expert bank.")
+
+
+def _verify_grouped_expert_call(module, plan, resolver, node, isolated):
+    from flagmega.ir.tir.kernels.kernel_dispatch import kernel_dispatch_for_call
+
+    call = plan.call_map[node.id]
+    fn = module.function_map[call.callee]
+    values = dict(plan.function_map[call.callee].values)
+    actuals = dict(call.arguments)
+    grouped = False
+    for inner in function_nodes(module, fn):
+        if inner.op not in {"tir.kernel", "tir.call", "control.for"}:
+            continue
+        accesses = {(a.buffer, a.storage, a.mode) for a in resolver.instantiate(
+            call.caller, node, resolver.accesses(fn.name, inner, values),
+        ) if a.storage in plan.expert_bank.roots}
+        dispatch = kernel_dispatch_for_call(module, inner)
+        if not accesses:
+            continue
+        if (grouped or dispatch is None or dispatch.semantic_op != "nn.routed_experts_nvfp4_grouped"):
+            raise IRVerificationError("Only one isolated grouped projection may access a callee's expert bank.")
+        layer = None
+        if len(inner.inputs) == 8 and inner.inputs[-1] in fn.parameters:
+            source = module.node_map[node.inputs[fn.parameters.index(inner.inputs[-1])]]
+            while source.op in {"distributed.sharded_view", "tir.buffer_view"} and len(source.inputs) == 1:
+                source = module.node_map[source.inputs[0]]
+            if source.op in {"builtin.scalar_const", "tir.scalar_const"}:
+                layer = source.attrs["value"]
+        _verify_grouped_expert_access(inner, dispatch.semantic_attrs, values, accesses, plan, isolated,
+                                      actuals=actuals, layer=layer)
+        grouped = True
+    if not grouped:
+        raise IRVerificationError("An expert bank call must dispatch an isolated grouped projection.")
 
 
 def _nvfp4_epoch_chains(stages, producer, buffers):

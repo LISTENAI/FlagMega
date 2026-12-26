@@ -1,16 +1,51 @@
 # flagmega-kernel: update_paged_attention_kv_cache/sm120_prefill platform=nvidia architecture=sm120
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% if render_calls | selectattr("transactional_verify", "defined") | selectattr("transactional_verify") | list %}
+from flagmega.runtime.backends.triton.kernels.nvidia.sm120.verify_state import _kv_row, _snapshot_index_tail
+{% endif %}
 {% for call in render_calls if call.family in ("update_paged_attention_kv_cache", "update_paged_attention_kv_cache_pair") and call.variant == "sm120_prefill" %}
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
-{% if call.cache_metadata_phase | default(false) %}
+{% if (call.transactional_verify | default(false)) and call.pooled_ratio %}
+    base = tl.load({{ call.sequence_lengths }})
+{% if call.verify_parallel_rows | default(false) %}
+    row = tl.program_id(0)
+    if row >= {{ call.tokens }}:
+        return
+    dim = tl.arange(0, 128)
+    source = {{ call.slots }} + row * {{ call.slot_strides[0] }} + dim
+    tl.store({{ call.verify_index_raw }} + ({{ call.layer_id }} * {{ call.trace_tokens }} + row) * 128 + dim, tl.load(source))
+    if row == 0:
+        tl.store({{ call.slot_mapping }}, base)
+        tl.store({{ call.query_start_loc }}, 0)
+        tl.store({{ call.query_start_loc }} + 1, {{ call.tokens }})
+        tl.store({{ call.verify_index_base }} + {{ call.layer_id }}, base)
+        page0 = tl.load({{ call.block_table }}).to(tl.int64)
+        tail_row = tl.arange(0, 4)
+        tail = (page0 * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+                + 64 * {{ call.cache_strides[3] }})
+        old = tl.load({{ call.kv_cache }} + tail + tail_row[:, None] * {{ call.cache_strides[3] }} + dim[None, :],
+                      tail_row[:, None] < 3, 0)
+        tl.store({{ call.verify_index_tail }} + ({{ call.layer_id }} * 3 + tail_row[:, None]) * 128 + dim[None, :],
+                 old, tail_row[:, None] < 3)
+{% else %}
+    tl.store({{ call.slot_mapping }}, base)
+    tl.store({{ call.query_start_loc }}, 0)
+    tl.store({{ call.query_start_loc }} + 1, {{ call.tokens }})
+    _snapshot_index_tail({{ call.kv_cache }}, {{ call.block_table }}, {{ call.slots }},
+                         {{ call.verify_index_raw }}, {{ call.verify_index_tail }}, {{ call.verify_index_base }},
+                         {{ call.layer_id }}, base, {{ call.slot_strides[0] }}, {{ call.tokens }}, {{ call.trace_tokens }})
+{% endif %}
+{% elif call.cache_metadata_phase | default(false) %}
     base = tl.load({{ call.sequence_lengths }})
     tl.store({{ call.slot_mapping }}, base)
     tl.store({{ call.query_start_loc }}, 0)
     tl.store({{ call.query_start_loc }} + 1, {{ call.tokens }})
+{% if not (call.transactional_verify | default(false)) %}
     if {{ call.advance_sequence }}:
         tl.store({{ call.sequence_lengths }}, base + {{ call.tokens }})
+{% endif %}
 {% elif call.pooled_ratio and call.cache_tail_phase | default(false) %}
     base = tl.load({{ call.slot_mapping }}).to(tl.int64)
     total = base + {{ call.tokens }}
@@ -40,7 +75,7 @@ def {{ call.symbol }}({{ call.signature }}):
             if pos < base:
                 val = tl.load({{ call.kv_cache }} + tail_base + sub * {{ call.cache_strides[3] }} + d).to(tl.float32)
             else:
-                val = tl.load({{ call.slots }} + (pos - base) * {{ call.slot_strides[0] }} + d * {{ call.slot_dim_stride }}).to(tl.float32)
+                val = tl.load({{ call.slots }} + (pos - base) * {{ call.slot_strides[0] }} + d * {{ call.slot_dim_stride }}).to(tl.bfloat16).to(tl.float32)
             acc += val
         pooled = (acc * {{ 1.0 / call.pooled_ratio }}).to(tl.bfloat16)
         groups_per_page: tl.constexpr = {{ call.block_size // call.pooled_ratio }}
@@ -50,13 +85,39 @@ def {{ call.symbol }}({{ call.signature }}):
         tl.store({{ call.kv_cache }} + dst, pooled)
 {% elif call.kv_quant == "int8_g64" %}
     row = tl.program_id(0)
-    position = tl.load({{ call.slot_mapping }}).to(tl.int64) + row
+    if row >= {{ call.tokens }}:
+        return
+{% if call.verify_fused_metadata | default(false) %}
+    base = tl.load({{ call.sequence_lengths }})
+    if row == 0:
+        tl.store({{ call.slot_mapping }}, base)
+        tl.store({{ call.query_start_loc }}, 0)
+        tl.store({{ call.query_start_loc }} + 1, {{ call.tokens }})
+{% else %}
+    base = tl.load({{ call.slot_mapping }})
+{% endif %}
+    position = base.to(tl.int64) + row
     page = tl.load({{ call.block_table }} + position // {{ call.block_size }}).to(tl.int64)
     tok_in_pg = position % {{ call.block_size }}
     d = tl.arange(0, {{ call.head_dim }})
     sc_idx = tl.arange(0, {{ call.head_dim // 64 }})
     kind_base = page * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
     for h in tl.static_range({{ call.num_kv_heads }}):
+{% if call.transactional_verify | default(false) %}
+{% if call.paired and not call.shared_kv %}
+        for k_idx in tl.static_range(2):
+            src = {{ call.slots }} + row * {{ call.slot_strides[0] }} + h * {{ call.slot_strides[1] }} + k_idx * 256
+            plane = {{ call.kv_cache }} + kind_base + k_idx * {{ call.cache_strides[2] }}
+            _kv_row(src - h * 256, plane, tok_in_pg, h)
+{% else %}
+        src = {{ call.slots }} + row * {{ call.slot_strides[0] }} + h * {{ call.slot_strides[1] }} - h * 256
+        plane = {{ call.kv_cache }} + kind_base + {{ call.cache_index }} * {{ call.cache_strides[2] }}
+        _kv_row(src, plane, tok_in_pg, h)
+{% if call.shared_kv %}
+        _kv_row(src, plane + {{ call.cache_strides[2] }}, tok_in_pg, h)
+{% endif %}
+{% endif %}
+{% else %}
 {% if call.paired and not call.shared_kv %}
         for k_idx in tl.static_range(2):
             src = {{ call.slots }} + row * {{ call.slot_strides[0] }} + h * {{ call.slot_strides[1] }} + (k_idx * {{ call.head_dim }} + d) * {{ call.slot_dim_stride }}
@@ -89,6 +150,7 @@ def {{ call.symbol }}({{ call.signature }}):
         tl.store({{ call.kv_cache }} + plane1 + tok_in_pg * {{ call.cache_strides[3] }} + h * {{ call.head_dim }} + d, q)
         sc_ptr1 = ({{ call.kv_cache }} + plane1 + {{ call.scales_row_offset }}).to(tl.pointer_type(tl.float16))
         tl.store(sc_ptr1 + (tok_in_pg * {{ call.num_kv_heads }} + h) * {{ call.head_dim // 64 }} + sc_idx, scale)
+{% endif %}
 {% endif %}
 {% endif %}
 {% else %}

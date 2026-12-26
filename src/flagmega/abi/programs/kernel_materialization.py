@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import replace
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir.core.memory_effect import MemoryAccessMode, MemoryEffect, implementation_memory_effect
@@ -99,6 +100,9 @@ def _native_formal_alignment(node, name):
     if op == "math.q6_k_q8_1_prepare":
         return 16 if name == "result" else 4
     parameters = node.attrs.get("parameters", node.attrs.get("semantic_parameters", {}))
+    if ("verify_q8_output" in parameters and name == f'result_{parameters["verify_q8_output"]}'
+            or name == "value" and parameters.get("verify_q8_input_k")):
+        return 16
     if parameters.get("q8_1_epilogue") and (op, name) in {
         ("nn.hc_pre_collapse", "result_1"), ("nn.gdn_recurrent_core", "result_0"),
     }:
@@ -119,8 +123,8 @@ def _native_formal_alignment(node, name):
         stage = ROUTED_STAGES[op]
         if name == "result":
             return stage.result_alignment
-        return next(spec[2] for parameter, spec in zip(stage.input_parameters, stage.operands, strict=True)
-                    if parameter.name == name)
+        return next((spec[2] for parameter, spec in zip(stage.input_parameters[:len(stage.operands)],
+                                                       stage.operands, strict=True) if parameter.name == name), None)
     if op not in OPS:
         return None
     params = node.attrs.get("parameters", {})
@@ -185,6 +189,9 @@ def _kernel_definition(
     result_effects = definition.result_memory_effects or tuple(
         _result_memory_effect(value_type) for _, value_type in result_fields
     )
+    implementation_params = node.attrs.get("parameters", node.attrs.get("semantic_parameters", {}))
+    if implementation_params.get("verify_output_splits") and result_effects == (MemoryEffect.CHIP_WRITE,):
+        result_effects *= len(result_fields)
     if len(result_effects) != len(result_fields):
         raise IRVerificationError(
             f"Op {definition.op_name!r} declares {len(result_effects)} result "
@@ -227,7 +234,11 @@ def _kernel_definition(
     if definition.op_name == "nn.qsa_indexer":
         state_type = module.node_map[definition.state.read(node.inputs)].type
         tokens = logical_type(node.type).shape[0].maximum
-        workspaces += definition.rank_workspace(state_type, node.attrs["semantic_attrs"], tokens)
+        rank = definition.rank_workspace(state_type, node.attrs["semantic_attrs"], tokens)
+        if module.metadata.get("sm120_prefill_expert_norm_fused") and tokens > 1:
+            # QSA runs after the previous layer's routed parts have been reduced.
+            rank = tuple(replace(workspace, memory_space="workspace") for workspace in rank)
+        workspaces += rank
     common_dispatch = {
         "semantic_op": str(node.attrs["semantic_op"]),
         "arguments": parameter_names,
@@ -252,6 +263,12 @@ def _kernel_definition(
         "effect_kind": node.effect.kind.value,
         "effect_resource": node.effect.resource,
     }
+    if (definition.op_name == "nn.gdn_convolution" and kernel_parameters.get("variant") == "sm120_prefill"
+            and kernel_parameters.get("conv_inplace")):
+        # This launch gives one CTA exclusive ownership of each channel tile.
+        common_dispatch["inplace_alias_candidates"] += (
+            InplaceAliasCandidate(output=result_names[0], input=parameter_names[0]),
+        )
     if "semantic_candidate" in node.attrs:
         dispatch = KernelDispatch(
             **common_dispatch,
@@ -328,7 +345,7 @@ def _kernel_definition(
             ReturnBinding(ValueRef(name, value_type), name)
             for name, value_type in result_fields
         )),
-        attrs={},
+        attrs={"tuple_result": True} if isinstance(node.type, TupleType) and len(result_fields) == 1 else {},
     )
     return function, identity
 

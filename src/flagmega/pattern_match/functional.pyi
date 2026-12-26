@@ -587,7 +587,7 @@ class _math:
         value: PatternInput = ...,
         weight: PatternInput = ...,
         weight_scale: PatternInput = ...,
-        *,
+        *prefill_weight: PatternInput,
         weight_block_n: Any = ...,
         weight_block_k: Any = ...,
         weight_encoding: Any = ...,
@@ -680,6 +680,15 @@ class _math:
         call_name: str | None = ...,
         condition: Condition = ...,
     ) -> Pattern: ...
+    @staticmethod
+    def is_pack_int8_projection_weight(
+        weight: PatternInput = ...,
+        scale: PatternInput = ...,
+        *,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
     @staticmethod
     def is_packed_block_scaled_matmul(
         value: PatternInput = ...,
@@ -1300,6 +1309,7 @@ class _nn:
         inject_post_scale: Any = ...,
         gate_reduction: Any = ...,
         round_output_bf16: Any = ...,
+        preweighted_parts: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -1374,14 +1384,38 @@ class _nn:
         condition: Condition = ...,
     ) -> CallPattern: ...
     @staticmethod
+    def is_hc8_pre_mix(
+        streams: PatternInput = ...,
+        residual: PatternInput = ...,
+        injection: PatternInput = ...,
+        norm_weight: PatternInput = ...,
+        down_weight: PatternInput = ...,
+        down_scale: PatternInput = ...,
+        up_weight: PatternInput = ...,
+        up_scale: PatternInput = ...,
+        *,
+        epsilon: Any = ...,
+        weight_bias: Any = ...,
+        stream_scale: Any = ...,
+        capture_tap: Any = ...,
+        round_residual_product: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
     def is_hc8_up_collapse(
         norm_x: PatternInput = ...,
         head: PatternInput = ...,
         up_weight: PatternInput = ...,
         up_scale: PatternInput = ...,
-        *,
+        *reconstruction: PatternInput,
         hc_count: Any = ...,
         stream_scale: Any = ...,
+        capture_tap: Any = ...,
+        tap_window: Any = ...,
+        output_dtype: Any = ...,
+        weight_bias: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -1429,6 +1463,9 @@ class _nn:
         epsilon: Any = ...,
         weight_bias: Any = ...,
         output_dtype: Any = ...,
+        round_residual_product: Any = ...,
+        round_output_bf16: Any = ...,
+        emit_inv_rms: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,
@@ -2029,6 +2066,22 @@ class _nn:
         condition: Condition = ...,
     ) -> CallPattern: ...
     @staticmethod
+    def is_ple_gated_short_conv(
+        value: PatternInput = ...,
+        history: PatternInput = ...,
+        weight: PatternInput = ...,
+        gate: PatternInput = ...,
+        conv_scale: PatternInput = ...,
+        residual: PatternInput = ...,
+        *,
+        dilation: Any = ...,
+        epsilon: Any = ...,
+        output_dtype: Any = ...,
+        target_name: str | None = ...,
+        call_name: str | None = ...,
+        condition: Condition = ...,
+    ) -> CallPattern: ...
+    @staticmethod
     def is_ple_grouped_gate(
         key: PatternInput = ...,
         query: PatternInput = ...,
@@ -2598,10 +2651,13 @@ class _nn:
         ids: PatternInput = ...,
         scores: PatternInput = ...,
         hidden: PatternInput = ...,
-        *,
+        *layer_index: PatternInput,
         layer_id: Any = ...,
         intermediate_dim: Any = ...,
         preactivated: Any = ...,
+        return_parts: Any = ...,
+        preweighted_parts: Any = ...,
+        fixed_point: Any = ...,
         target_name: str | None = ...,
         call_name: str | None = ...,
         condition: Condition = ...,

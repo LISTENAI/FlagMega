@@ -139,7 +139,8 @@ class DirectCudaDriver:
                     "NVIDIA CUDA driver library (libcuda.so.1) is unavailable for direct cubin launch."
                 ) from error
         self._lib = library
-        self._loaded_modules: dict[tuple[int, str, str, int, bool], tuple[int, int, int, int, int]] = {}
+        self._loaded_modules: dict[tuple[int, str], int] = {}
+        self._loaded_entries: dict[tuple[int, str, str, int, bool], tuple[int, int, int, int, int]] = {}
         self._bind_symbols()
 
     def _bind_symbols(self) -> None:
@@ -217,7 +218,7 @@ class DirectCudaDriver:
         if status != 0:
             raise RuntimeContractError(f"Direct CUDA {op} failed: {self._error_text(int(status))}.")
 
-    def ensure_context(self, device_index: int) -> None:
+    def ensure_context(self, device_index: int) -> int:
         ctx = ctypes.c_void_p()
         self._check(self._cuCtxGetCurrent(ctypes.byref(ctx)), "cuCtxGetCurrent")
         if not ctx.value:
@@ -226,20 +227,37 @@ class DirectCudaDriver:
                 "cuDevicePrimaryCtxRetain",
             )
             self._check(self._cuCtxSetCurrent(ctx), "cuCtxSetCurrent")
+        return int(ctx.value)
 
     def load_binary(
         self,
         cubin_bytes: bytes,
         entry_name: str,
         *,
+        cubin_sha256: str,
         shared: int,
         device_index: int,
         non_portable_cluster: bool = False,
     ) -> tuple[int, int, int, int, int]:
-        self.ensure_context(device_index)
-        mod = ctypes.c_void_p()
-        buf = ctypes.create_string_buffer(cubin_bytes, len(cubin_bytes))
-        self._check(self._cuModuleLoadData(ctypes.byref(mod), ctypes.cast(buf, ctypes.c_void_p)), "cuModuleLoadData")
+        context = self.ensure_context(device_index)
+        module_key = (context, cubin_sha256)
+        entry_key = (*module_key, entry_name, shared, non_portable_cluster)
+        with _DRIVER_LOCK:
+            if entry_key not in self._loaded_entries:
+                module = self._loaded_modules.get(module_key)
+                if module is None:
+                    mod = ctypes.c_void_p()
+                    buf = ctypes.create_string_buffer(cubin_bytes, len(cubin_bytes))
+                    self._check(self._cuModuleLoadData(ctypes.byref(mod), ctypes.cast(buf, ctypes.c_void_p)),
+                                "cuModuleLoadData")
+                    module = self._loaded_modules[module_key] = int(mod.value)
+                self._loaded_entries[entry_key] = self._load_function(
+                    module, entry_name, shared, device_index, non_portable_cluster,
+                )
+            return self._loaded_entries[entry_key]
+
+    def _load_function(self, module, entry_name, shared, device_index, non_portable_cluster):
+        mod = ctypes.c_void_p(module)
         func = ctypes.c_void_p()
         self._check(
             self._cuModuleGetFunction(ctypes.byref(func), mod, entry_name.encode("utf-8")),
@@ -473,20 +491,14 @@ class DirectCudaCompiledKernel:
         cluster = tuple(int(v) for v in getattr(self.metadata, "cluster_dims", (1, 1, 1)))
         cluster_size = cluster[0] * cluster[1] * cluster[2] if len(cluster) == 3 else 1
         num_ctas = int(getattr(self.metadata, "num_ctas", 1) or 1)
-        shared = int(getattr(self.metadata, "shared", 0))
-        non_portable_cluster = num_ctas == 16 or cluster_size == 16
-        cache_key = (self._device_index, self._cubin_sha256, self.name, shared, non_portable_cluster)
-        with _DRIVER_LOCK:
-            cached = driver._loaded_modules.get(cache_key)
-            if cached is None:
-                cached = driver.load_binary(
-                    self._cubin_bytes,
-                    self.name,
-                    shared=shared,
-                    device_index=self._device_index,
-                    non_portable_cluster=non_portable_cluster,
-                )
-                driver._loaded_modules[cache_key] = cached
+        cached = driver.load_binary(
+            self._cubin_bytes,
+            self.name,
+            cubin_sha256=self._cubin_sha256,
+            shared=int(getattr(self.metadata, "shared", 0)),
+            device_index=self._device_index,
+            non_portable_cluster=(num_ctas == 16 or cluster_size == 16),
+        )
         self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = cached
         self._loaded = True
 

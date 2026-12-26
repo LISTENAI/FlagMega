@@ -206,17 +206,42 @@ def precompile_artifact_cubins(
             trust_verified=trust_verified,
         )
         try:
-            # Exercise decode and every prefill bucket so all kernel specializations are captured.
+            # Exercise decode, small-T widths (odd > 1 to avoid tt.equal_to=1 / divisibility locks),
+            # and every prefill bucket so all graph + helper kernel specializations are captured.
             backend.append(0)
-            runtime = getattr(backend, "runtime", None)
+            runtime = getattr(backend, "runtime", None) or getattr(backend, "model", None)
+            if getattr(runtime, "has_dflash2_verify", False):
+                backend.reset()
+                for small_probe in (3, 5):
+                    if small_probe <= backend.capacity:
+                        backend.reset()
+                        backend.prefill((0,) * small_probe)
+                        backend.reset()
             prefill_ids = getattr(runtime, "_prefill_bucket_ids", None)
             descriptors = getattr(runtime, "_descriptors", None)
             if prefill_ids and isinstance(descriptors, Mapping):
+                verify_limit = int(os.environ.get("FLAGMEGA_VERIFY_PREFILL_MAX_TOKENS", "64"))
                 for bucket_id in prefill_ids:
-                    lo = int(descriptors[bucket_id]["ranges"]["tokens"][0])
-                    if lo <= backend.capacity:
+                    lo, hi = (int(v) for v in descriptors[bucket_id]["ranges"]["tokens"])
+                    probe = min(hi, max(lo, verify_limit + 1))
+                    if probe <= backend.capacity:
                         backend.reset()
-                        backend.prefill((0,) * lo)
+                        backend.prefill((0,) * probe)
+                # Also probe once with CPU cold share disabled so prefill CLOCK warmup helper
+                # kernels are captured when the artifact supports GPU-only large-prompt warmup.
+                last_lo, last_hi = (int(v) for v in descriptors[prefill_ids[-1]]["ranges"]["tokens"])
+                clock_probe = min(last_hi, max(last_lo, 2049))
+                if clock_probe <= backend.capacity:
+                    prev_share = os.environ.get("FLAGMEGA_PREFILL_CPU_COLD_SHARE")
+                    os.environ["FLAGMEGA_PREFILL_CPU_COLD_SHARE"] = "0"
+                    try:
+                        backend.reset()
+                        backend.prefill((0,) * clock_probe)
+                    finally:
+                        if prev_share is None:
+                            os.environ.pop("FLAGMEGA_PREFILL_CPU_COLD_SHARE", None)
+                        else:
+                            os.environ["FLAGMEGA_PREFILL_CPU_COLD_SHARE"] = prev_share
             elif backend.capacity >= 2:
                 backend.reset()
                 backend.prefill((0, 0))

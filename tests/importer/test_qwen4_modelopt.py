@@ -277,6 +277,7 @@ def test_modelopt_routes_and_plans_in_one_program(modelopt_checkpoint, monkeypat
     assert not any(launch["entry_symbol"].endswith("_cache_plan") for launch in package["kernels"])
 
 
+@pytest.mark.full_model
 @pytest.mark.parametrize("pack_dense", [False, True])
 def test_modelopt_compiles_verified_artifact(modelopt_checkpoint, tmp_path, monkeypatch, capsys, pack_dense):
     from flagmega import cli

@@ -208,11 +208,12 @@ def test_artifact_backend_load_forwards_trust_verified(monkeypatch):
     assert calls[1]["trust_verified"] is True
 
 
-def test_q8_host_lookup_prefetches_missing_rows_and_preserves_exact_values(tmp_path):
+def test_q8_host_lookup_prefetches_missing_rows_and_preserves_exact_values(tmp_path, monkeypatch):
     import struct
     import torch
     from flagmega.runtime.memory.host_staging import ArtifactHostLookupTable
 
+    monkeypatch.setenv("FLAGMEGA_PLE_RAM", "0")
     # Create a >1 MiB Q8_0 table file so MADV_WILLNEED prefetch activates.
     row_bytes = 34 * 2  # 64 elements per row (2 Q8_0 blocks)
     num_rows = 20000
@@ -504,3 +505,21 @@ def test_tail_borrow_controller_workspace_borrow_and_coalesced_runs():
     assert offsets[0, 1, 0].item() == -1
     assert offsets[0, 2, 0].item() == -1
     assert offsets[1, 0, 0].item() == 7 * slot_bytes
+
+
+def test_expert_bank_unmaps_after_workspace_restore_stops():
+    from flagmega.runtime.programs.call_graph_runtime import BaseCallGraphRuntime
+
+    released = []
+    runtime = object.__new__(BaseCallGraphRuntime)
+    runtime._clear_step_graphs = lambda: None
+    runtime._release_backend = lambda: None
+    runtime._expert_bank = object()
+    runtime._device = None
+    runtime._bank_capture = None
+    runtime._tail_borrow = SimpleNamespace(close=lambda: released.append("restore worker"))
+    runtime._bank_mapping = SimpleNamespace(close=lambda: released.append("pinned weights"))
+    runtime._device_dptr = runtime._device_window = None
+    runtime._tensor_descriptors = {}
+    runtime._release_resources()
+    assert released == ["restore worker", "pinned weights"]

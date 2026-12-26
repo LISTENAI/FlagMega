@@ -170,6 +170,9 @@ mkdocs serve   # or: mkdocs build --strict
 
 ## Pull requests
 
+Apply the [PR review guide](docs/guides/reviewing-changes.md) before opening or updating a
+pull request. Use the PR template to record the checks and evidence that apply to your change.
+
 - Keep the change scoped. A refactor plus a behavior change is two PRs.
 - Describe the problem, the change, and the evidence.
 - Include the exact test commands and their output summary.

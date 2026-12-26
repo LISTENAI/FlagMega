@@ -5,7 +5,17 @@
 from dataclasses import replace
 from math import prod
 
-from flagmega.abi.programs.routed_experts import GROUPED_FAMILY, grouped_workspace_shapes
+from flagmega.abi.programs.prefill_projection import (
+    HC8_VERIFY_SPLITS,
+    hc8_verify_split_k,
+    q6_k_affine_projection,
+    q6_k_affine_row_bytes,
+)
+from flagmega.abi.programs.routed_experts import (
+    GROUPED_FAMILY,
+    compact_grouped_workspace_shapes,
+    grouped_workspace_shapes,
+)
 from flagmega.ir import (
     Candidate,
     DistributedType,
@@ -17,7 +27,12 @@ from flagmega.ir import (
     local_tensor_type,
     tensor_type,
 )
+from flagmega.ir.bufferization.memory_pool import NVFP4ExpertLayout
 from flagmega.ir.ops.nn.sampling.greedy_sample import GreedySample
+from flagmega.ir.schemas.shape_bucket import BINDING_KEY, SPECULATIVE_VERIFY_ROLE
+from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T
+from flagmega.ir.types.data_type import VectorType
+from flagmega.ir.types.dim_expr import is_bounded_rows
 from flagmega.ir.types.distributed_inference import tensor_of
 
 
@@ -62,11 +77,7 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
         })
 
     if family == GROUPED_FAMILY:
-        _, _, _, offsets, ids, _, hidden = (tensor_of(module.node_map[value].type) for value in node.inputs)
-        shapes = grouped_workspace_shapes(ids.shape[0], ids.shape[1].fixed_value,
-                                          offsets.shape[1].fixed_value, hidden.shape[1].fixed_value,
-                                          node.attrs["intermediate_dim"])
-        for name, (dtype, shape) in shapes.items():
+        for name, (dtype, shape) in _grouped_shapes(module, node).items():
             workspace(name, dtype, shape)
 
     _reserve_attention_workspaces(family, variant, module, node, topology, candidate, workspace)
@@ -82,7 +93,7 @@ def _requirements(node, candidate, module, mesh_hierarchy, topology):
 
     _reserve_wgmma_workspaces(family, variant, module, node, workspace)
 
-    _reserve_block_scaled_workspaces(family, variant, node, module, workspace)
+    _reserve_block_scaled_workspaces(family, variant, node, module, workspace, candidate)
     _reserve_recurrent_workspaces(family, node, module, workspace, variant, candidate)
 
     if family == "dense_matmul" and candidate.parameters.get("epilogue") == "cast_logits_argmax":
@@ -266,6 +277,11 @@ def _reserve_attention_workspaces(family, variant, module, node, topology, candi
             workspace("union_blocks", DType.INT32, (n_tiles, 2048))
             workspace("union_masks", DType.UINT8, (n_tiles, 2048))
             workspace("union_counts", DType.INT32, (n_tiles,))
+            if not query.shape[0].is_fixed and (splits := candidate.parameters.get("verify_kv_splits")):
+                heads = query.shape[-2].fixed_value
+                lanes = query.dtype.lane_count if isinstance(query.dtype, VectorType) else 1
+                width = query.shape[-1].fixed_value * lanes
+                workspace("verify_kv_partials", DType.FLOAT32, (query.shape[0], splits, heads, width + 2))
 
 
 def _reserve_wgmma_workspaces(family, variant, module, node, workspace):
@@ -323,12 +339,60 @@ def _reserve_wgmma_workspaces(family, variant, module, node, workspace):
         workspace("activation_scales", DType.FLOAT32, geometry.scale_shape)
 
 
-def _reserve_block_scaled_workspaces(family, variant, node, module, workspace):
-    if family == "block_fp8" and variant in ("prefill_mma", "hc8_mma"):
+def _grouped_shapes(module, node):
+    offsets, ids, hidden = (tensor_of(module.node_map[node.inputs[index]].type) for index in (3, 4, 6))
+    tokens, top_k = ids.shape[0], ids.shape[1].fixed_value
+    layers, experts = (dim.fixed_value for dim in offsets.shape[:2])
+    width, intermediate = hidden.shape[1].fixed_value, node.attrs["intermediate_dim"]
+    binding = module.metadata.get(BINDING_KEY, {})
+    if (binding.get("role") == SPECULATIVE_VERIFY_ROLE and is_bounded_rows(tokens, max_rows=MAX_SMALL_T)
+            and (top_k, experts, width, intermediate) == (8, 256, 2048, 512)):
+        layout = NVFP4ExpertLayout(layers, experts, top_k, width, intermediate, 0)
+        shapes = compact_grouped_workspace_shapes(layout.slot_bytes, tokens.maximum)
+    else:
+        shapes = grouped_workspace_shapes(tokens, top_k, experts, width, intermediate)
+    if node.attrs.get("return_parts") or node.attrs.get("fixed_point"):
+        del shapes["parts"]
+    return shapes
+
+
+def _reserve_block_scaled_workspaces(family, variant, node, module, workspace, candidate):
+    if family == "hc_pre_collapse" and (rows := candidate.parameters.get("hc8_pre_mix_rows")):
+        capacity = tensor_of(module.node_map[node.inputs[0]].type).shape[0].maximum
+        groups = -(-capacity // 8)
+        workspace("mix_norm", DType.FLOAT32, (capacity, 8192))
+        workspace("mix_codes", DType.INT32, (groups * 64, 256))
+        workspace("mix_scales", DType.FLOAT32, (groups * 256, 8))
+        workspace("mix_partials", DType.FLOAT32, (groups * 32, 260))
+        workspace("mix_head", DType.FLOAT32, (capacity, 256))
+        if rows == 256:
+            workspace("mix_gates", DType.FLOAT32, (capacity, 4))
+    if family == "hc_pre_collapse" and candidate.parameters.get("hc8_verify_m8"):
+        workspace("head_q8_codes", DType.INT32, (8, 64))
+        workspace("head_q8_scales", DType.FLOAT32, (8, 8))
+    if family == "block_fp8" and candidate.parameters.get("verify_m8"):
+        k = tensor_of(module.node_map[node.inputs[0]].type).shape[1].fixed_value
+        rows = tensor_of(module.node_map[node.inputs[0]].type).shape[0].maximum
+        capacity = -(-rows // 8) * 8
+        workspace("q8_words", DType.INT32, (capacity, k // 4))
+        workspace("q8_scales", DType.FLOAT32, (capacity, k // 32))
+        workspace("q8_bias", DType.INT32, (capacity, k // 4))
+    elif family == "block_fp8" and variant in ("prefill_mma", "hc8_mma"):
         activation = tensor_of(module.node_map[node.inputs[0]].type)
         packed = tensor_of(module.node_map[node.inputs[1]].type)
-        workspace("dense_value", DType.BFLOAT16, (activation.shape[0], activation.shape[1]))
-        workspace("dense_weight", DType.BFLOAT16, (packed.shape[0], activation.shape[1]))
+        rows, k = activation.shape
+        width = packed.shape[0].fixed_value
+        if variant == "hc8_mma" and hc8_verify_split_k(module.metadata, rows, width, k.fixed_value):
+            workspace("split_partials", DType.FLOAT32, (HC8_VERIFY_SPLITS, 8, width))
+        else:
+            paired = node.attrs.get("paired_swiglu", False)
+            if (variant == "prefill_mma" and node.attrs.get("weight_encoding") == "Q6_K"
+                    and rows.maximum >= 256
+                    and q6_k_affine_projection(width // (2 if paired else 1), k.fixed_value, paired)):
+                workspace("dense_value", DType.UINT8, (rows, q6_k_affine_row_bytes(k.fixed_value)), 16)
+            else:
+                workspace("dense_value", DType.BFLOAT16, (rows, k))
+            workspace("dense_weight", DType.BFLOAT16, (packed.shape[0], k))
 
     if family == "block_fp8" and node.attrs.get("int8_plane_screen"):
         n = tensor_of(node.type).shape[-1].fixed_value
@@ -357,9 +421,14 @@ def _reserve_recurrent_workspaces(family, node, module, workspace, variant, cand
 
     if family == "gdn_recurrent" and variant == "sm120_chunked_wy":
         shape = tensor_of(node.type.fields[0]).shape
-        workspace("core_scratch", DType.FLOAT32, (shape[0], shape[1].fixed_value), 128)
-        chunks = ceil_div(shape[0], 32)
-        workspace("wy_scratch", DType.FLOAT16, (chunks, 32, 32, 336), 128)
+        rows = candidate.parameters.get("wy_subchunk_tokens", shape[0])
+        workspace("core_scratch", DType.FLOAT32, (rows, shape[1].fixed_value), 128)
+        chunks = ceil_div(rows, 32)
+        if candidate.parameters.get("wy_shared_qk"):
+            workspace("wy_scratch", DType.FLOAT16, (chunks, 32, 32, 80), 128)
+            workspace("wy_qk", DType.FLOAT16, (chunks, 16, 32, 256), 128)
+        else:
+            workspace("wy_scratch", DType.FLOAT16, (chunks, 32, 32, 336), 128)
     elif family == "gdn_recurrent" and variant in {"whole_head_sm90_phased_v4", "whole_head_sm90_phased_v5"}:
         from flagmega.codegen.triton.catalogs.recurrent.gdn import sm90_head_geometry, sm90_phased_scratch_for
 

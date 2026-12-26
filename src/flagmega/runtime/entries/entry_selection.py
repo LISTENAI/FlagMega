@@ -8,6 +8,7 @@ from flagmega.errors import ArtifactError
 from flagmega.ir import DType, RefType, TensorType, TupleType, logical_type, tensor_type
 from flagmega.ir.schemas.states.gdn import GDN_UPDATES_REF, is_ragged_gdn_type
 from flagmega.ir.schemas.states.paged_attention import is_ragged_paged_type
+from flagmega.ir.schemas.states.speculative_verify import GDN_TRACE_LAYOUT, split_verify_trace
 from flagmega.runtime.entries.composite_entry import CompositeModelEntry, _is_composite_model_entry
 from flagmega.runtime.entries.paged_entries import (
     PagedAttentionLayerEntry,
@@ -46,26 +47,38 @@ def _is_host_staged_decode_entry(ir_module) -> bool:
         params = params[:-2]
     ple_end = len(params) - embedding
     table_count, extra = divmod(ple_end - 4, 2)
+    history_end = 5 + table_count
+    aux_count = 2 if "dflash_tap_layers" in ir_module.metadata else 0
     if table_count < 0 or not (table_count or embedding) or extra:
         return False
-    extra = len(outputs) - 5 - table_count - slots - (table_count if slots else 0) - (tokens > 1)
-    if extra not in ((0, 1) if tokens > 1 else (0,)):
+    if tokens > 1:
+        extra_outputs = len(outputs) - history_end - slots - (table_count if slots else 0) - 1
+        if extra_outputs not in (0, 1):
+            return False
+        outputs = outputs[:history_end]
+    elif len(outputs) != history_end + aux_count:
         return False
-    outputs = outputs[:5 + table_count]
     gdn, paged, index = params[1:4]
+    plain_gdn = split_verify_trace(gdn, GDN_TRACE_LAYOUT)[0] if isinstance(gdn, RefType) else gdn
     logits = logical_type(outputs[0])
     token = tensor_type(DType.INT32, (tokens,))
+    ids = logical_type(params[0])
+    host_staging_prefill = (
+        tokens == 1 and aux_count == 2 and isinstance(ids, TensorType) and ids.dtype == DType.INT32
+        and ids.rank == 1 and ids.shape[0].minimum is not None and ids.shape[0].minimum >= 2
+        and not ids.shape[0].is_fixed
+    )
     return (
-        logical_type(params[0]) == token and logical_type(outputs[1]) == tensor_type(DType.INT32, (rows,))
+        (ids == token or host_staging_prefill) and logical_type(outputs[1]) == tensor_type(DType.INT32, (rows,))
         and isinstance(logits, TensorType) and logits.rank == 2
         and logits.shape[0].is_fixed and logits.shape[0].fixed_value == rows
-        and isinstance(gdn, RefType)
-        and {name for name, field in gdn.fields if isinstance(field, TensorType)} == {"convolution", "recurrent"}
-        and len(gdn.fields) == 2
+        and isinstance(plain_gdn, RefType)
+        and {name for name, field in plain_gdn.fields if isinstance(field, TensorType)} == {"convolution", "recurrent"}
+        and len(plain_gdn.fields) == 2
         and all(isinstance(cache, RefType) and cache.name == "paged_attention_kv_cache" for cache in (paged, index))
         and outputs[2:5] == params[1:4]
         and all(isinstance(logical_type(value), TensorType) for value in (*params[4:], *outputs[5:]))
-        and tuple(map(logical_type, params[5:ple_end:2])) == tuple(map(logical_type, outputs[5:]))
+        and tuple(map(logical_type, params[5:ple_end:2])) == tuple(map(logical_type, outputs[5:history_end]))
     )
 
 

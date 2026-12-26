@@ -153,7 +153,14 @@ class _Graph(Module):
     def weight_at(self, key, shape, *, group=None):
         importer = self.importer
         info = importer.info(key, shape)
-        return self.weight(key, info.storage_type, key=key, source=info.source, id='w_' + key.replace('.', '_'),
+        # GGUF stores negative ssm_a, so alias it to linear_attn.A_log for log(-a)
+        # conversion before the GDN kernel restores the negative decay via -exp.
+        parts = key.split('.')
+        weight_key = (f'model.language_model.layers.{parts[1]}.linear_attn.A_log'
+                      if len(parts) == 3 and parts[0] == 'blk' and parts[2] == 'ssm_a' and parts[1].isdigit()
+                      else key)
+        return self.weight(key, info.storage_type, key=weight_key, source=info.source,
+                           id='w_' + key.replace('.', '_'),
                            metadata={} if group is None else {'rdata_group': group})
 
     def project(self, value, weights, infos, key, *, name, output_dtype=None):

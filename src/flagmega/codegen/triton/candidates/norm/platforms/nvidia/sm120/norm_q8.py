@@ -10,33 +10,29 @@ from flagmega.codegen.triton.candidates.norm.add_norm_stats import AddNormStatsC
 from flagmega.codegen.triton.candidates.norm.normalization import NormApplyCandidateProvider, NormStatsCandidateProvider
 from flagmega.codegen.triton.implementation import TritonImplementation
 from flagmega.dialects.hardware.nvidia.sm120.ops.norm_q8_symbols import native_norm_entry as native_norm_entry
-from flagmega.dialects.quantized.iq4_xs_q8_1.ops.add_rms_norm_q8_prepare import (
-    SCALES,
+from flagmega.dialects.quantized.iq4_xs_q8_1.ops.norm_q8_types import (
     activation_geometry,
     complete_operands,
+    scale_matches_width,
     stats_type,
 )
 from flagmega.ir.core.model import TupleType
 from flagmega.ir.fusion.op_fusion import has_ops
+from flagmega.ir.types.dim_expr import DimConst, is_bounded_rows
 from flagmega.ir.types.distributed_inference import tensor_of
 
 SM120_TUNED_WIDTH = 5120
-WIDTH = SM120_TUNED_WIDTH
-SUPPORTED_ROWS = range(1, 7)
-
-
-def activation_rows(ir_type):
+def _activation_geometry(ir_type):
     geometry = activation_geometry(ir_type)
-    if geometry is None or geometry[1] != SM120_TUNED_WIDTH or geometry[0] not in SUPPORTED_ROWS:
+    if geometry is None or geometry[1] % 256 or not is_bounded_rows(DimConst(geometry[0]), max_rows=16):
         return None
-    return geometry[0]
+    return geometry
 
 
 def _implementation(family, variant):
-    dimensions = {"hidden_size": SM120_TUNED_WIDTH} if variant == "sm120_fast" else {}
     return TritonImplementation(
-        f"tir.{family}.{variant}", family, variant, dimensions,
-        {"architecture": "sm120", **dimensions},
+        f"tir.{family}.{variant}", family, variant, {},
+        {"architecture": "sm120"},
         facts={"required_codegen_backend": "triton", "program_kind": "ordinary",
                "internal_grid_barriers": 0, "source_memory_scope": "chip", "result_memory_scope": "chip"},
     )
@@ -98,19 +94,18 @@ class Sm120NormQ8CandidateProvider(AddNormStatsCandidateProvider):
     def propose(self, node, context):
         implementation = FUSED_OPS.get(node.op)
         source = context.module.node_map[node.inputs[0]].type
-        rows = activation_rows(source)
-        contract = None
+        geometry = _activation_geometry(source)
         if implementation is not None:
-            geometry = activation_geometry(source)
-            if geometry is None or geometry[1] % 256:
+            if geometry is None:
                 return None
             rows, width = geometry
             return _native_proposal(context, implementation, rows, hidden_size=width)
         if _fast_stats_supported(node, context.module):
             implementation = ADD_NORM_STATS_FAST
             contract = vectorization_contract(replace(node, op="math.add", type=node.type.fields[0], attrs={}))
-        if implementation is not None:
-            proposal = _native_proposal(context, implementation, rows, contract=contract)
+        if implementation is not None and geometry is not None:
+            rows, width = geometry
+            proposal = _native_proposal(context, implementation, rows, contract=contract, hidden_size=width)
             if proposal is not None:
                 return proposal
         return super().propose(node, context) if node.op not in FUSED_OPS else None
@@ -123,8 +118,8 @@ def _native_proposal(context, implementation, rows, *, contract=None, **semantic
     if configured is None:
         return None
     geometry = norm_geometry(implementation.family, rows)
-    width = semantic.get("hidden_size", SM120_TUNED_WIDTH)
-    if implementation.variant == "sm120_fused" and (width != SM120_TUNED_WIDTH or rows not in SUPPORTED_ROWS):
+    width = semantic["hidden_size"]
+    if implementation.variant == "sm120_fused" and (width != SM120_TUNED_WIDTH or rows > 6):
         geometry["num_warps"] = 16 if width % 512 == 0 else 8
     geometry.update({key: configured.parameters[key] for key in geometry.keys() & configured.parameters.keys()})
     if contract is not None:
@@ -148,9 +143,9 @@ def _fast_stats_supported(node, module):
         return False
     value, stats = node.type.fields
     source, addend = (module.node_map[key].type for key in node.inputs)
-    rows = activation_rows(value)
-    return (source == addend == value and rows is not None
-            and tensor_of(stats) == stats_type(rows) and complete_operands(source, addend, stats))
+    geometry = _activation_geometry(value)
+    return (source == addend == value and geometry is not None
+            and tensor_of(stats) == stats_type(geometry[0]) and complete_operands(source, addend, stats))
 
 
 class Sm120NormStatsCandidateProvider(NormStatsCandidateProvider):
@@ -160,18 +155,19 @@ class Sm120NormStatsCandidateProvider(NormStatsCandidateProvider):
         while (producer_root.op in {"tensors.bitcast", "tensors.pack", "tensors.unpack"}
                and not has_ops(producer_root.attrs) and not producer_root.attrs.get("padding")):
             operand = context.module.node_map[producer_root.inputs[0]]
-            if activation_rows(operand.type) is None or activation_rows(operand.type) != activation_rows(producer.type):
+            if _activation_geometry(operand.type) != _activation_geometry(producer.type):
                 break
             producer_root = operand
         if producer_root.op in {"nn.embedding", "math.iq4_xs_q8_1_matmul"}:
             return super().propose(node, context)
         source = producer.type
-        rows = activation_rows(source)
+        geometry = _activation_geometry(source)
         attrs = node.attrs
-        if (rows is not None and _rms_suffix(attrs) and attrs.get("reduction_group_size", 1) == 1
+        if (geometry is not None and _rms_suffix(attrs) and attrs.get("reduction_group_size", 1) == 1
                 and attrs.get("reduction_order", "unspecified") == "unspecified"
-                and tensor_of(node.type) == stats_type(rows) and complete_operands(source, node.type)):
-            proposal = _native_proposal(context, NORM_STATS_FAST, rows, axis=1, use_mean=False)
+                and tensor_of(node.type) == stats_type(geometry[0]) and complete_operands(source, node.type)):
+            rows, width = geometry
+            proposal = _native_proposal(context, NORM_STATS_FAST, rows, hidden_size=width, axis=1, use_mean=False)
             if proposal is not None:
                 return proposal
         return super().propose(node, context)
@@ -180,16 +176,18 @@ class Sm120NormStatsCandidateProvider(NormStatsCandidateProvider):
 class Sm120NormApplyCandidateProvider(NormApplyCandidateProvider):
     def propose(self, node, context):
         source, stats, scale, bias = (context.module.node_map[key].type for key in node.inputs)
-        rows = activation_rows(source)
+        geometry = _activation_geometry(source)
         attrs = node.attrs
-        if (rows is not None and _rms_suffix(attrs) and attrs.get("math_mode", "fast") == "fast"
+        if (geometry is not None and _rms_suffix(attrs) and attrs.get("math_mode", "fast") == "fast"
                 and not attrs.get("round_before_scale") and source == node.type
                 and attrs.get("input_dtype") in (None, "bfloat16")
                 and attrs.get("output_dtype") in (None, "bfloat16")
-                and tensor_of(stats) == stats_type(rows) and tensor_of(scale) in SCALES
+                and tensor_of(stats) == stats_type(geometry[0]) and scale_matches_width(scale, geometry[1])
                 and tensor_of(bias) == tensor_of(scale)
                 and complete_operands(source, stats, scale, bias, node.type)):
-            proposal = _native_proposal(context, NORM_APPLY_FAST, rows, contract=vectorization_contract(node),
+            rows, width = geometry
+            proposal = _native_proposal(context, NORM_APPLY_FAST, rows, hidden_size=width,
+                                        contract=vectorization_contract(node),
                                         axis=1, use_mean=False, bias_mode="tensor")
             if proposal is not None:
                 return proposal

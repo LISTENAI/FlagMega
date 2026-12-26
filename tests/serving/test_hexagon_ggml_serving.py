@@ -163,6 +163,10 @@ def test_export_verify_and_dry_run_publish_hexagon_ggml(tmp_path):
                 ],
             }).encode("utf-8")
 
+        def record_download(self, repo_id: str, *, revision: str) -> None:
+            assert repo_id == "FlagRelease/Qwen4-35B-A3B-FlagMega"
+            assert revision == "main"
+
         def read_bytes(self, repo_id: str, path: str, *, revision: str) -> bytes:
             assert path == "flagmega-hub.json"
             return self._index

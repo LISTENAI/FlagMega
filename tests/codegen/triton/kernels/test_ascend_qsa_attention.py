@@ -45,6 +45,7 @@ def artifact(tmp_path_factory):
     return bench.build_artifact(tmp_path_factory.mktemp("ascend-qsa"))
 
 
+@pytest.mark.full_model
 def test_ascend_qsa_artifact_uses_strides_and_phases(artifact):
     manifest = json.loads((artifact / "artifact.json").read_text())
     codegen = manifest["codegen"]
@@ -58,6 +59,7 @@ def test_ascend_qsa_artifact_uses_strides_and_phases(artifact):
     assert next(grid for name, grid in grids.items() if name.endswith("_gqa_split_kv_0")) == 32
 
 
+@pytest.mark.full_model
 def test_ascend_qsa_uses_cube_partial_and_scalar_cache_pages(artifact):
     manifest = json.loads((artifact / "artifact.json").read_text())
     kernels = manifest["codegen"]["kernels"]

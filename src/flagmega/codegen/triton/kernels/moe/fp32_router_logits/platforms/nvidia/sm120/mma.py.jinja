@@ -1,37 +1,105 @@
 {# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
 # flagmega-kernel: fp32_router_logits/mma platform=nvidia architecture=sm120
+{% if handles_pdl | default(false) %}
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120 import pdl as _flagmega_router_pdl
+{% endif %}
 {% for call in render_calls if call.family == "fp32_router_logits" and call.variant == "mma" %}
-{% set bm = call.parameters.tile_m %}
-{% set bn = call.parameters.tile_n %}
+{% set bm = call.mma_tile_m %}
+{% set bn = call.mma_tile_n %}
 {% set bk = call.parameters.tile_k %}
+{% set prefill_stages = call.mma_prefill_stages | default(call.parameters.mma_prefill_stages | default(0)) %}
 @triton.jit
 def {{ call.symbol }}({{ call.signature }}):
     task = tl.program_id(0)
-{% if call.n < 16 %}
+{% if call.n == 1 and prefill_stages %}
+    m = task * {{ bm }} + tl.arange(0, {{ bm }})
+    lanes = tl.arange(0, {{ call.vector_k }})
+    acc = tl.zeros(({{ bm }}, {{ call.vector_k }}), tl.float32)
+    for block in range(tl.cdiv({{ call.k }}, {{ call.vector_k }})):
+        k = block * {{ call.vector_k }} + lanes
+        a = tl.load({{ call.activation }} + m[:, None] * {{ call.k }} + k[None, :],
+                    (m[:, None] < {{ call.rows }}) & (k[None, :] < {{ call.k }}), 0.).to(tl.float32)
+        w = tl.load({{ call.weights }} + k, k < {{ call.k }}, 0.).to(tl.float32)
+        acc = tl.fma(a, w[None, :], acc)
+    tl.store({{ call.result }} + m, tl.sum(acc, 1), m < {{ call.rows }})
+{% elif call.n < 16 %}
     m = task // {{ call.n }}
     n = task % {{ call.n }}
     lanes_k = tl.arange(0, {{ call.vector_k }})
     acc = tl.zeros(({{ call.vector_k }},), tl.float32)
+{% if handles_pdl | default(false) %}
+    _flagmega_router_pdl.prefetch_immutable({{ call.weights }} + n * {{ call.k }})
+    _flagmega_router_pdl.wait()
+{% endif %}
     for block in range(tl.cdiv({{ call.k }}, {{ call.vector_k }})):
         k = block * {{ call.vector_k }} + lanes_k
         a = tl.load({{ call.activation }} + m * {{ call.k }} + k,
-                    (m < {{ call.rows }}) & (k < {{ call.k }}), 0.)
+                    (m < {{ call.rows }}) & (k < {{ call.k }}), 0.){{ ".to(tl.float32)" if call.bf16_prefill | default(false) else "" }}
         w = tl.load({{ call.weights }} + n * {{ call.k }} + k, k < {{ call.k }}, 0.).to(tl.float32)
         acc = tl.fma(a, w, acc)
-    tl.store({{ call.result }} + task, tl.sum(acc, 0), m < {{ call.rows }})
+    reduced = tl.sum(acc, 0)
+{% if handles_pdl | default(false) %}
+    _flagmega_router_pdl.launch_dependents()
+{% endif %}
+    tl.store({{ call.result }} + task, reduced, m < {{ call.rows }})
 {% else %}
-    m = (task // {{ call.tiles_n }}) * {{ bm }} + tl.arange(0, {{ bm }})
-    n = (task % {{ call.tiles_n }}) * {{ bn }} + tl.arange(0, {{ bn }})
+{% macro body(bm, panel_n, panels, staged, suffix='') %}
+    m{{ suffix }} = (task // {{ call.tiles_n }}) * {{ bm }} + tl.arange(0, {{ bm }})
+{% if bn < 16 %}
+    col = tl.arange(0, {{ panel_n }})
+    n = (task % {{ call.tiles_n }}) * {{ bn }} + col
+{% else %}
+    n = (task % {{ call.tiles_n }}) * {{ bn }}{% if panels > 1 %} + panel * {{ panel_n }}{% endif %} + tl.arange(0, {{ panel_n }})
+{% endif %}
     lanes_k = tl.arange(0, {{ bk }})
-    acc = tl.zeros(({{ bm }}, {{ bn }}), tl.float32)
-    for block in range(tl.cdiv({{ call.k }}, {{ bk }})):
+    acc{{ suffix }} = tl.zeros(({{ bm }}, {{ panel_n }}), tl.float32)
+{% if handles_pdl | default(false) %}
+    _flagmega_router_pdl.prefetch_immutable({{ call.weights }} + n * {{ call.k }}, (n < {{ call.n }}){% if bn < 16 %} & (col < {{ bn }}){% endif %})
+    _flagmega_router_pdl.wait()
+{% endif %}
+    for block in {% if staged %}tl.range(tl.cdiv({{ call.k }}, {{ bk }}), num_stages={{ call.parameters.mma_prefill_stages | default(3) }}){% elif call.parameters.mma_verify_pipeline | default(false) %}tl.range(tl.cdiv({{ call.k }}, {{ bk }}), num_stages=3, loop_unroll_factor={{ call.parameters.mma_verify_unroll | default(2) }}){% else %}range(tl.cdiv({{ call.k }}, {{ bk }})){% endif %}:
         k = block * {{ bk }} + lanes_k
-        a = tl.load({{ call.activation }} + m[:, None] * {{ call.k }} + k[None, :],
-                    (m[:, None] < {{ call.rows }}) & (k[None, :] < {{ call.k }}), 0.).to(tl.bfloat16)
+        a{{ suffix }} = tl.load({{ call.activation }} + m{{ suffix }}[:, None] * {{ call.k }} + k[None, :],
+                    (m{{ suffix }}[:, None] < {{ call.rows }}){% if bm != 128 or call.k % bk %} & (k[None, :] < {{ call.k }}){% endif %}, 0.)
+        hi{{ suffix }} = a{{ suffix }}.to(tl.bfloat16)
         w = tl.load({{ call.weights }} + n[None, :] * {{ call.k }} + k[:, None],
-                    (k[:, None] < {{ call.k }}) & (n[None, :] < {{ call.n }}), 0.)
-        acc = tl.dot(a, w, acc, out_dtype=tl.float32)
-    tl.store({{ call.result }} + m[:, None] * {{ call.n }} + n[None, :], acc,
-             (m[:, None] < {{ call.rows }}) & (n[None, :] < {{ call.n }}))
+                    {% if bm != 128 or call.k % bk or call.n % bn %}(k[:, None] < {{ call.k }}) & (n[None, :] < {{ call.n }}){% if bn < 16 %} & (col[None, :] < {{ bn }}){% endif %}, 0.{% else %}None{% endif %})
+        acc{{ suffix }} = tl.dot(hi{{ suffix }}, w, acc{{ suffix }}, out_dtype=tl.float32)
+{% if not call.bf16_prefill | default(false) and (call.rows == 8 or call.parameters.mma_verify_fp32 | default(false)) %}
+        lo{{ suffix }} = (a{{ suffix }} - hi{{ suffix }}.to(tl.float32)).to(tl.bfloat16)
+        acc{{ suffix }} = tl.dot(lo{{ suffix }}, w, acc{{ suffix }}, out_dtype=tl.float32)
+{% endif %}
+{% if handles_pdl | default(false) %}
+    _flagmega_router_pdl.launch_dependents()
+{% endif %}
+{% if call.verify_splits %}
+{% for pointer, start, end in call.verify_splits %}
+    tl.store({{ pointer }} + m{{ suffix }}[:, None] * {{ end - start }} + n[None, :] - {{ start }}, acc{{ suffix }},
+             (m{{ suffix }}[:, None] < {{ call.rows }}) & (n[None, :] >= {{ start }}) & (n[None, :] < {{ end }}){% if bn < 16 %} & (col[None, :] < {{ bn }}){% endif %})
+{% endfor %}
+{% else %}
+    tl.store({{ call.result }} + m{{ suffix }}[:, None] * {{ call.n }} + n[None, :], acc{{ suffix }},
+             (m{{ suffix }}[:, None] < {{ call.rows }}) & (n[None, :] < {{ call.n }}){% if bn < 16 %} & (col[None, :] < {{ bn }}){% endif %})
+{% endif %}
+{% endmacro %}
+{% set panel_n = bn // 4 if bm == 128 else [16, bn] | max %}
+{% if call.mma_prefill_panel_n is defined or (prefill_stages and bm == 128 and call.n >= 1024) %}
+    # Keep the PLE pipeline's live operands within a 32-column panel.
+    for panel in range(2):
+{{ body(bm, call.mma_prefill_panel_n | default(bn // 2), 2, true) | indent(4, true) }}
+{% elif prefill_stages %}
+{{ body(bm, bn, 1, true) }}
+{% elif bm == 128 %}
+    # Bound the live operands of the three-stage pipeline to one panel.
+    for panel in range(4):
+{{ body(bm, panel_n, 4, true) | indent(4, true) }}
+{% elif call.parameters.mma_large_rows | default(0) %}
+    if {{ call.rows }} >= {{ call.parameters.mma_large_rows }}:
+{{ body(64, panel_n, 1, true, '_large') | indent(4, true) }}
+    else:
+{{ body(bm, panel_n, 1, false) | indent(4, true) }}
+{% else %}
+{{ body(bm, panel_n, 1, false) }}
+{% endif %}
 {% endif %}
 {% endfor %}

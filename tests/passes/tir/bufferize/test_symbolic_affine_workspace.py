@@ -155,6 +155,38 @@ def test_allocate_affine_pool_proves_2d_dominance_and_sequential_frame_reuse():
                     assert l_end <= r_start or r_end <= l_start, f"Overlap {by_id[lhs.id]} vs {by_id[rhs.id]} at T={t_val}"
 
 
+def test_affine_pool_reuses_fixed_storage_for_disjoint_dynamic_lifetime():
+    options = replace(BufferizationOptions.generic(), optimization_level="fast")
+    space = options.memory_space_map["workspace"]
+    lifetimes = (
+        BufferLifetime("fixed", 4096, 256, 0, 2),
+        BufferLifetime("overlapping", 32 * 256, 256, 2, 3),
+        BufferLifetime("disjoint", 32 * 512, 256, 4, 5),
+    )
+    specs = {
+        "overlapping": AffineSizeSpec("tokens", 2, 32, 0, 256),
+        "disjoint": AffineSizeSpec("tokens", 2, 32, 0, 512),
+    }
+    outcome = allocate_affine_pool(lifetimes, specs, space, AllocationSession(options))
+    assert outcome is not None
+    pool, placements, result = outcome
+    assert placements["fixed"].start_base == placements["disjoint"].start_base == 0
+    assert placements["overlapping"].start_base >= 4096
+    assert result.pool_bytes == 32 * 512
+    assert AffinePoolSize.from_data(pool.to_data()) == pool
+    base, slope = pool.fixed_bytes, pool.linear_bytes
+    for tokens in range(2, 33):
+        ends = {name: p.start_at(tokens) + p.size_at(tokens) for name, p in placements.items()}
+        assert pool.nbytes_for(tokens) >= max(ends.values())
+        assert ends["fixed"] <= placements["overlapping"].start_at(tokens)
+        assert pool.nbytes_for(tokens) <= base + slope * tokens <= result.pool_bytes
+
+    disjoint_only = allocate_affine_pool(lifetimes[::2], specs, space, AllocationSession(options))
+    assert disjoint_only is not None
+    for tokens in range(2, 33):
+        assert disjoint_only[0].nbytes_for(tokens) == max(4096, 512 * tokens)
+
+
 def test_verify_buffer_plan_checks_and_roundtrips_affine_workspace():
     tok = DimVar("tokens", 2, 64)
     x_ty = tensor_type(DType.FLOAT32, (tok, 64))
@@ -339,6 +371,7 @@ def test_dynamic_prefill_borrow_plan_scales_workspace_cold_and_staging():
             "token_embedding": {"host_shape": [100, 2048], "width": 2048},
         },
     }
+    rt._small_t_bucket_id = "decode"
     rt._runtimes = {"decode": _FakeDecode()}
     ws_fixed = 55 * 1024 * 1024
     ws_linear = 100 * 1024

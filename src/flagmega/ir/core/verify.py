@@ -183,10 +183,11 @@ def _verify_calls(module, node_map):
             continue
         callee_name = str(node.attrs["callee"])
         callee = module.function_map.get(callee_name)
+        prim_function = module.kernel_callable_map.get(callee_name)
         if callee is not None:
             parameter_types = tuple(node_map[value].type for value in callee.parameters)
             output_types = tuple(node_map[value].type for value in callee.outputs)
-        elif (prim_function := module.kernel_callable_map.get(callee_name)) is not None:
+        elif prim_function is not None:
             parameter_types = prim_function.runtime_parameter_types
             return_type = prim_function.runtime_return_type
             output_types = return_type.fields if isinstance(return_type, TupleType) else (return_type,)
@@ -238,6 +239,8 @@ def _verify_calls(module, node_map):
                 node_id=node.id,
             )
         expected_type = output_types[0] if len(output_types) == 1 else TupleType(output_types)
+        if prim_function is not None:
+            expected_type = prim_function.runtime_return_type
         if not output_types or node.type != expected_type:
             raise IRVerificationError(
                 f"Call {node.id!r} result type does not match @{callee_name}.",

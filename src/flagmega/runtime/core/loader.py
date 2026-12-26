@@ -175,6 +175,36 @@ def load(path: str | Path, *, device: str | None = None, shared_rdata=None, diag
     )
 
 
+def _load_cpp_bundle(artifact, manifest, module, package, packages, resolve_hal, *, device, trust_verified):
+    if "host_staging" not in manifest:
+        raise ArtifactError("C++ multi-program serve bundles currently require host-staged decode/prefill entries.")
+    from flagmega.runtime.programs.cpp_bundle_runtime import HostStagedCppBundleRuntime
+
+    shared_host = {"host_staging": manifest["host_staging"]}
+    children = tuple(
+        (
+            program.tokens,
+            _create_runtime(
+                artifact,
+                {**program.manifest, **shared_host},
+                program.module,
+                None,
+                packages,
+                resolve_hal,
+                trust_verified=trust_verified,
+            ),
+        )
+        for program in package.programs
+    )
+    leading_nbytes = int(manifest["shared_leading_rdata"]["nbytes"])
+    result = HostStagedCppBundleRuntime(
+        artifact, manifest, module, children, leading_nbytes=leading_nbytes,
+    )
+    if trust_verified:
+        result._trust_verified = True
+    return result.load(device) if device is not None else result
+
+
 def load_with_registry(path, packages, resolve_hal, *, device=None, shared_rdata=None,
                        diagnostic_resources=None, frozen_native=None, expert_bank_pins=None,
                        trust_verified: bool = False, worker_count=None):
@@ -196,33 +226,10 @@ def load_with_registry(path, packages, resolve_hal, *, device=None, shared_rdata
     if isinstance(package, VerifiedCppProgramBundle):
         if any(value is not None for value in (shared_rdata, diagnostic_resources, frozen_native)):
             raise ArtifactError("C++ serve bundles own their shared pools and program contracts.")
-        if "host_staging" not in manifest:
-            raise ArtifactError("C++ multi-program serve bundles currently require host-staged decode/prefill entries.")
-        from flagmega.runtime.programs.cpp_bundle_runtime import HostStagedCppBundleRuntime
-
-        shared_host = {"host_staging": manifest["host_staging"]} if "host_staging" in manifest else {}
-        children = tuple(
-            (
-                program.tokens,
-                _create_runtime(
-                    artifact,
-                    {**program.manifest, **shared_host},
-                    program.module,
-                    None,
-                    packages,
-                    resolve_hal,
-                    trust_verified=trust_verified,
-                ),
-            )
-            for program in package.programs
+        return _load_cpp_bundle(
+            artifact, manifest, module, package, packages, resolve_hal,
+            device=device, trust_verified=trust_verified,
         )
-        leading_nbytes = int(manifest["shared_leading_rdata"]["nbytes"])
-        result = HostStagedCppBundleRuntime(
-            artifact, manifest, module, children, leading_nbytes=leading_nbytes,
-        )
-        if trust_verified:
-            result._trust_verified = True
-        return result.load(device) if device is not None else result
     if isinstance(package, VerifiedMultiBucketPackage):
         if any(value is not None for value in (shared_rdata, diagnostic_resources, frozen_native)):
             raise ArtifactError("Multi-bucket artifacts own their shared pools and program contracts.")
@@ -232,16 +239,20 @@ def load_with_registry(path, packages, resolve_hal, *, device=None, shared_rdata
         )
 
         shared = {"rdata": manifest["shared_readonly"]}
-        shared.update({key: manifest[key] for key in ("host_staging", "expert_bank") if key in manifest})
+        for key in ("host_staging", "expert_bank", "host_kernels"):
+            if key in manifest:
+                shared[key] = manifest[key]
         host_staged = "host_staging" in shared
 
         from flagmega.runtime.backends.triton.precompiled_cubins import artifact_semantic_hash_of
 
         root_hash = artifact_semantic_hash_of(manifest)
+        host_adapter_id = next((bucket.spec.id for bucket in package.buckets
+                                if bucket.spec.ranges.get("tokens") == (1, 1)), manifest["anchor_bucket_id"])
         children = tuple(
             (bucket.spec, _create_runtime(
                 artifact, {**bucket.manifest, **shared}, bucket.module, bucket.package, packages, resolve_hal,
-                multi_bucket=not (host_staged and bucket.spec.id == "decode"),
+                multi_bucket=not (host_staged and bucket.spec.id == host_adapter_id),
                 trust_verified=trust_verified,
                 root_semantic_hash=root_hash,
             ))

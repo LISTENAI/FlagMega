@@ -27,6 +27,7 @@ class HyperInject(OpDefinition):
     value = input_parameter(is_tensor() & has_rank(2))
     injection = input_parameter(is_tensor() & has_rank(2))
     round_output_bf16 = attribute_parameter(default=False)
+    inplace_input_parameters = (streams,)
     const_evaluable = True
     numpy_materializable = True
 
@@ -45,10 +46,11 @@ class HyperInject(OpDefinition):
         value_dtype = value.dtype.elem_type if isinstance(value.dtype, VectorType) else value.dtype
         width = value.shape[1] * getattr(value.dtype, "lane_count", 1)
         full_width = streams.shape[1] * getattr(streams.dtype, "lane_count", 1)
-        if (stream_dtype != DType.FLOAT32 or value_dtype != DType.FLOAT32 or injection.dtype != DType.FLOAT32
+        if (stream_dtype not in (DType.FLOAT32, DType.BFLOAT16)
+                or value_dtype != DType.FLOAT32 or injection.dtype != DType.FLOAT32
                 or streams.shape[0] != value.shape[0] or injection.shape[0] != value.shape[0]
                 or not injection.shape[1].is_fixed or full_width != width * injection.shape[1].fixed_value):
-            raise IRSchemaError("HyperInject requires matching FP32 token rows and one gate per stream of value width.")
+            raise IRSchemaError("HyperInject requires FP32 or BF16 streams and matching FP32 value and gate rows.")
         stream_type, value_type, injection_type = (node.type for node in inputs)
         placement = placement_of(stream_type, value_type, injection_type)
         if placement is None:

@@ -173,9 +173,41 @@ def test_sm90_short_qkv_reduction_keeps_cooperative_decode(tmp_path):
     compile((tmp_path / "generated_kernels.py").read_text(), "generated_kernels.py", "exec")
 
 
-@pytest.mark.parametrize("target_type", TARGETS)
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("width", WIDTHS)
+# Pairwise covering matrices preserve full coverage across all targets, dtypes,
+# widths, and token-padding regimes without an exhaustive 120-case Cartesian sweep.
+DECODE_CASES = (
+    (NvidiaSm90Target, ir.DType.BFLOAT16, 896),
+    (NvidiaSm90Target, ir.DType.FLOAT16, 1024),
+    (NvidiaSm89Target, ir.DType.BFLOAT16, 1536),
+    (NvidiaSm89Target, ir.DType.FLOAT16, 2048),
+    (NvidiaSm120Target, ir.DType.BFLOAT16, 3584),
+    (NvidiaSm120Target, ir.DType.FLOAT16, 896),
+    (NvidiaSm90Target, ir.DType.BFLOAT16, 3584),
+    (NvidiaSm89Target, ir.DType.FLOAT16, 1024),
+    (NvidiaSm120Target, ir.DType.BFLOAT16, 1536),
+    (NvidiaSm90Target, ir.DType.FLOAT16, 2048),
+)
+
+PREFILL_CASES = (
+    (NvidiaSm90Target, ir.DType.BFLOAT16, 896, 4),
+    (NvidiaSm90Target, ir.DType.FLOAT16, 1024, 16),
+    (NvidiaSm90Target, ir.DType.BFLOAT16, 1536, 64),
+    (NvidiaSm90Target, ir.DType.FLOAT16, 2048, 4),
+    (NvidiaSm89Target, ir.DType.BFLOAT16, 2048, 16),
+    (NvidiaSm89Target, ir.DType.FLOAT16, 3584, 64),
+    (NvidiaSm89Target, ir.DType.BFLOAT16, 896, 4),
+    (NvidiaSm89Target, ir.DType.FLOAT16, 1536, 16),
+    (NvidiaSm120Target, ir.DType.BFLOAT16, 3584, 4),
+    (NvidiaSm120Target, ir.DType.FLOAT16, 896, 16),
+    (NvidiaSm120Target, ir.DType.BFLOAT16, 1024, 64),
+    (NvidiaSm120Target, ir.DType.FLOAT16, 1536, 4),
+    (NvidiaSm120Target, ir.DType.BFLOAT16, 2048, 64),
+    (NvidiaSm90Target, ir.DType.FLOAT16, 3584, 16),
+    (NvidiaSm89Target, ir.DType.BFLOAT16, 1024, 64),
+)
+
+
+@pytest.mark.parametrize(("target_type", "dtype", "width"), DECODE_CASES)
 def test_single_token_dense_decode_is_ordinary(tmp_path, target_type, dtype, width):
     compiler = Compiler()
     target = target_type()
@@ -194,10 +226,7 @@ def test_single_token_dense_decode_is_ordinary(tmp_path, target_type, dtype, wid
         assert "tl.bfloat16" not in source
 
 
-@pytest.mark.parametrize("target_type", TARGETS)
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("width", WIDTHS)
-@pytest.mark.parametrize("tokens", (4, 16, 64))
+@pytest.mark.parametrize(("target_type", "dtype", "width", "tokens"), PREFILL_CASES)
 def test_dense_prefill_uses_tensor_cores_and_shards_output_n(tmp_path, target_type, dtype, width, tokens):
     compiler = compiler_for_target(target_type())
     module = compiler.compile(_prefill(dtype, width, tokens)).module

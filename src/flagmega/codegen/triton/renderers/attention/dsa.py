@@ -40,8 +40,8 @@ def _head_window_pointer(binding, window):
     if window is None:
         return pointer, strides
     start, _ = window
-    if len(strides) == 4 and strides[-2] != strides[-1] * (
-            _static_shape(binding["abi"], "logical_shape")[-1] * int(binding["abi"].get("scalar_lane_count", 1))):
+    inner = binding["abi"]["local_capacity_shape"][-1] * int(binding["abi"].get("scalar_lane_count", 1))
+    if len(strides) == 4 and strides[-2] != strides[-1] * inner:
         raise CodegenError("An interleaved head window requires contiguous inner projection axes.")
     return f"({pointer} + {start * strides[-1]})", (*strides[:2], strides[-1])
 
@@ -111,7 +111,8 @@ def _dsa_paged_attention_call(raw) -> dict[str, object]:
     topk = _buffer(raw, "inputs", "topk")
     state = tuple(_buffer(raw, "inputs", "state", index) for index in range(5))
     layer_id = _buffer(raw, "inputs", "layer_id")
-    result = _buffer(raw, "outputs", "result")
+    q8_index = raw["parameters"].get("verify_q8_output")
+    result = _buffer(raw, "outputs", "result" if q8_index is None else "result_0")
     attrs = raw.get("semantic_attrs", {})
     query_shape = _static_shape(query["abi"], "logical_shape")
     cache_shape = _static_shape(state[0]["abi"], "logical_shape")
@@ -316,24 +317,76 @@ def _gqa_split_kv_fields(
 
 
 def _sm120_paged_flash_call(raw, query, topk, state, layer_id, result, attrs, kv_quant, block_size, scales_offset):
+    from flagmega.codegen.triton.renderers.common import _logical_dimensions, verify_q8_planes
+    from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T
+
     gate = _buffer(raw, "inputs", "gate")
     gate_pointer, gate_strides = _head_window_pointer(gate, attrs.get("gate_window"))
     has_union = any(item["formal"] == "union_blocks" for item in raw.get("workspaces", ()))
+    m_axis = _logical_dimensions(query["abi"])[0]
     union_fields = {}
+    dense_query_tile = raw["parameters"].get("dense_query_tile", 0)
+    if dense_query_tile and (dense_query_tile != 8 or not has_union or m_axis.maximum < 256):
+        raise CodegenError("Invalid SM120 dense paged flash schedule.")
     if has_union:
-        from flagmega.codegen.triton.renderers.common import _logical_dimensions
         from flagmega.ir import ceil_div
         from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
 
-        m_axis = _logical_dimensions(query["abi"])[0]
         union_fields = {
             "has_union_sparse": True,
+            "verify_query_prefix": bool(raw["parameters"].get("verify_query_rows") and not m_axis.is_fixed),
             "union_blocks": _pointer(_buffer(raw, "workspaces", "union_blocks")),
             "union_masks": _pointer(_buffer(raw, "workspaces", "union_masks")),
             "union_counts": _pointer(_buffer(raw, "workspaces", "union_counts")),
             "union_recipe": TaskLaunchRecipe(ceil_div(m_axis, 4), 1, "ordinary").to_data(),
+            "union_sort": _static_shape(state[0]["abi"], "local_capacity_shape")[0] * block_size > 12 * 4096 * 4,
+            "union_slots_per_query": _static_shape(topk["abi"], "logical_shape")[-1] // 4,
         }
+        if union_fields["verify_query_prefix"] and (splits := raw["parameters"].get("verify_kv_splits")):
+            _, heads, width = _logical_dimensions(query["abi"])
+            dim = width.fixed_value * query["abi"].get("scalar_lane_count", 1)
+            if splits != 8 or (heads.fixed_value, dim) != (16, 256):
+                raise CodegenError("Invalid SM120 split-KV verify geometry.")
+            union_fields["verify_kv_partials"] = _pointer(_buffer(raw, "workspaces", "verify_kv_partials"))
+            union_fields["verify_kv_recipe"] = TaskLaunchRecipe(m_axis * (2 * splits), 1, "ordinary").to_data()
+        if dense_query_tile:
+            dense_tasks = ceil_div(m_axis, dense_query_tile) * 2
+            union_fields["dense_recipe"] = TaskLaunchRecipe(dense_tasks, 1, "ordinary").to_data()
+        if start := raw["parameters"].get("prefill_query_start"):
+            if not dense_query_tile or kv_quant != "int8_g64" or union_fields["union_slots_per_query"] != 512:
+                raise CodegenError("Per-query prefill requires grouped INT8 paged flash with a dense prefix.")
+            union_fields["prefill_query_start"] = start
+            union_fields["prefill_query_recipe"] = TaskLaunchRecipe(m_axis * 2, 1, "ordinary").to_data()
+            if pair_start := raw["parameters"].get("prefill_pair_start"):
+                if not 0 < pair_start < start:
+                    raise CodegenError("SM120 paired-query prefill must precede per-query prefill.")
+                pair_tiles = ceil_div(m_axis, 2)
+                union_fields["prefill_pair_start"] = pair_start
+                union_fields["prefill_pair_overflow_fallback"] = raw["parameters"].get(
+                    "prefill_pair_overflow_fallback", False,
+                )
+                union_fields["prefill_pair_union_recipe"] = TaskLaunchRecipe(pair_tiles, 1, "ordinary").to_data()
+                union_fields["prefill_pair_core_recipe"] = TaskLaunchRecipe(pair_tiles * 2, 1, "ordinary").to_data()
+                if quad_cap := raw["parameters"].get("prefill_quad_cap"):
+                    if quad_cap not in (960, 1024) or not union_fields["prefill_pair_overflow_fallback"]:
+                        raise CodegenError("SM120 four-query prefill requires the capped pair fallback.")
+                    union_fields["prefill_quad_cap"] = quad_cap
+                    union_fields["prefill_quad_start"] = pair_start if quad_cap == 1024 else start
+                    union_fields["prefill_quad_core_recipe"] = TaskLaunchRecipe(
+                        ceil_div(m_axis, 4) * 2, 1, "ordinary",
+                    ).to_data()
+    q8 = {}
+    if (q8_index := raw["parameters"].get("verify_q8_output")) is not None:
+        rows, heads, width = _logical_dimensions(result["abi"])
+        dim = width.fixed_value * result["abi"].get("scalar_lane_count", 1)
+        if (rows.maximum is None or rows.maximum > MAX_SMALL_T or dim % 32 or dense_query_tile
+                or result["abi"]["scalar_dtype"] != "float32"):
+            raise CodegenError("Paged flash Q8_1 output requires bounded FP32 rows with complete groups per head.")
+        q8 = verify_q8_planes(_buffer(raw, "outputs", f"result_{q8_index}"), heads.fixed_value * dim)
+        q8["q8_head_width"] = dim
+        q8["q8_width"] = heads.fixed_value * dim if rows.maximum > 8 else 0
     return {
+        **q8,
         "query": _pointer(query), "result": _pointer(result), "topk": _pointer(topk),
         "cache": _pointer(state[0]), "position": _pointer(state[3]), "table": _pointer(state[4]),
         "layer": _scalar_expression(layer_id), "gate": gate_pointer, "gate_strides": gate_strides,
@@ -345,6 +398,7 @@ def _sm120_paged_flash_call(raw, query, topk, state, layer_id, result, attrs, kv
         "kv_quant": kv_quant, "block_size": block_size, "scales_offset": scales_offset,
         "tokens": emit_active_extent(query["abi"], 0), "scale": repr(float(attrs["scale"])),
         "scale_log2": repr(float(attrs["scale"]) * 1.4426950408889634),
+        "dense_query_tile": dense_query_tile,
         **union_fields,
     }
 

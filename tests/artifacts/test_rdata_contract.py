@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -20,9 +21,15 @@ from flagmega.importer import Qwen3LayerImporter, TensorByteRange
 from tests.integration.qwen3.helpers import checkpoint
 
 
-def _write_rdata_artifact(tmp_path):
+@lru_cache(maxsize=1)
+def _compiled_qwen3_layer():
     source = checkpoint()
     module = Compiler().compile(Qwen3LayerImporter(source, block_size=4, num_blocks=2).import_module()).module
+    return source, module
+
+
+def _write_rdata_artifact(tmp_path):
+    source, module = _compiled_qwen3_layer()
     root = write_artifact(module, tmp_path / "artifact", target="nvidia-sm90", checkpoint=source)
     return root, module
 
@@ -88,8 +95,7 @@ def test_rdata_packing_streams_recipes_with_an_uncached_weight_resolver(tmp_path
 
 
 def test_rdata_packing_streams_byte_preserving_recipe_from_checkpoint_storage(tmp_path, ):
-    source = checkpoint()
-    module = Compiler().compile(Qwen3LayerImporter(source, block_size=4, num_blocks=2).import_module()).module
+    source, module = _compiled_qwen3_layer()
     source_key = "model.embed_tokens.weight"
     tensor = source.load_tensor(source_key)
     raw = tensor.view(torch.uint8).numpy().tobytes()
@@ -138,8 +144,7 @@ def test_rdata_packing_streams_byte_preserving_recipe_from_checkpoint_storage(tm
 
 
 def test_canonical_rdata_plan_hashes_once_while_writing(tmp_path, monkeypatch):
-    source = checkpoint()
-    module = Compiler().compile(Qwen3LayerImporter(source, block_size=4, num_blocks=2).import_module()).module
+    source, module = _compiled_qwen3_layer()
 
     def reject_second_image_scan(_path):
         raise AssertionError("canonical rdata packing must hash during its write pass")
@@ -152,8 +157,7 @@ def test_canonical_rdata_plan_hashes_once_while_writing(tmp_path, monkeypatch):
 
 
 def test_stable_checkpoint_rdata_cache_packs_once_and_clones_independent_images(tmp_path, monkeypatch):
-    source = checkpoint()
-    module = Compiler().compile(Qwen3LayerImporter(source, block_size=4, num_blocks=2).import_module()).module
+    source, module = _compiled_qwen3_layer()
 
     class StableCheckpoint:
 
@@ -210,8 +214,7 @@ def test_stable_checkpoint_rdata_cache_packs_once_and_clones_independent_images(
 
 
 def test_rdata_cache_key_changes_with_checkpoint_identity(tmp_path):
-    source = checkpoint()
-    module = Compiler().compile(Qwen3LayerImporter(source, block_size=4, num_blocks=2).import_module()).module
+    source, module = _compiled_qwen3_layer()
 
     class IdentifiedCheckpoint:
 
@@ -240,8 +243,7 @@ def test_tensor_storage_buffer_is_a_zero_copy_byte_view():
 
 
 def test_failed_rdata_pack_removes_its_temporary_sparse_image(tmp_path, monkeypatch):
-    source = checkpoint()
-    module = Compiler().compile(Qwen3LayerImporter(source, block_size=4, num_blocks=2).import_module()).module
+    source, module = _compiled_qwen3_layer()
 
     def fail_materialization(*_args, **_kwargs):
         raise RuntimeError("injected recipe failure")

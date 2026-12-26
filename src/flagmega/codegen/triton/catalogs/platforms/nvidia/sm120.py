@@ -12,7 +12,11 @@ def sm120_catalog(base, capability):
         SM120_GQA_DECODE_IMPLEMENTATION,
         SM120_GQA_DECODE_MULTIROW_IMPLEMENTATION,
     )
-    from flagmega.codegen.triton.candidates.moe.fp32_router_logits import SM120_IMPLEMENTATION, SM120_MMA
+    from flagmega.codegen.triton.candidates.moe.fp32_router_logits import (
+        SM120_IMPLEMENTATION,
+        SM120_MMA,
+        SM120_WARP_FMA,
+    )
     from flagmega.codegen.triton.candidates.norm.platforms.nvidia.sm120.norm_q8 import IMPLEMENTATIONS as NORM_Q8
     from flagmega.codegen.triton.candidates.quantized.platforms.nvidia.sm120.iq4_xs_q8_1 import (
         implementations as iq4_q8,
@@ -61,7 +65,7 @@ def sm120_catalog(base, capability):
         {"weight_storage": "nvfp4"}, facts={"required_codegen_backend": "triton"},
     )
     bounded += (int8_projection, int8_reuse, nvfp4_projection,
-                SM120_HC8_MMA, SM120_MMA, prefill_inject, *SM120_PLE_PREFILL)
+                SM120_HC8_MMA, SM120_MMA, SM120_WARP_FMA, prefill_inject, *SM120_PLE_PREFILL)
     flash_attention = TritonImplementation(
         "tir.sequence_attention.sm120_flash", "sequence_attention", "sm120_flash",
         {"num_warps": 4, "block_m": 64, "num_stages": 1,

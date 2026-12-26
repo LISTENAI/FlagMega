@@ -94,9 +94,9 @@ class NormGraph(ir.Module):
 
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("dual", [False, True])
-@pytest.mark.parametrize("rows", range(1, 7))
-def test_fusion_keeps_residual_and_live_norm_output(packed, dual, rows):
-    original = NormGraph(packed=packed, dual=dual, rows=rows).build()
+@pytest.mark.parametrize(("rows", "width"), [*((row, D) for row in range(1, 7)), (8, 2048)])
+def test_fusion_keeps_residual_and_live_norm_output(packed, dual, rows, width):
+    original = NormGraph(packed=packed, dual=dual, rows=rows, width=width).build()
     module = fuse_sm120_norm_q8(original)
     assert module.node_map["post_q8.norm_q8"].op == "nn.add_rms_norm_q8_prepare"
     assert "post_add" not in module.node_map
@@ -123,7 +123,7 @@ def test_multirow_residual_fusion_from_ftt_and_absorbed_packs(residual_kind):
     ir.verify_module(module)
 
 
-@pytest.mark.parametrize("kwargs", [{"bias": 1.0}, {"bias": -0.0}, {"width": 1024}])
+@pytest.mark.parametrize("kwargs", [{"bias": 1.0}, {"bias": -0.0}, {"width": 224}])
 def test_fusion_excludes_unsupported_bias_and_widths(kwargs):
     original = NormGraph(**kwargs).build()
     assert fuse_sm120_norm_q8(original) is original
@@ -138,8 +138,8 @@ def test_fusion_retires_frozen_zero_bias():
     assert not fused.constant_recipes
 
 
-def test_stats_provider_keeps_other_widths_on_existing_candidates():
-    module = NormGraph(width=1024).build()
+def test_stats_provider_keeps_unaligned_widths_on_existing_candidates():
+    module = NormGraph(width=224).build()
     context = TritonCandidateContext(module, None, {}, {}, {}, frozenset(), False,
                                      NvidiaSm120Machine().triton_implementation_model())
     node = module.node_map["layer_add"]

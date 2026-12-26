@@ -7,7 +7,7 @@
     value = tl.load({{ call.value }} + ({{ call.value_offset }}), active, 0.0)
     gate = tl.load({{ call.injection }} + token * {{ call.gates }} + global_lane // {{ call.width }},
                    active, 0.0)
-    stream = tl.load({{ call.streams }} + ({{ call.stream_offset }}), active, 0.0)
+    stream = tl.load({{ call.streams }} + ({{ call.stream_offset }}), active, 0.0).to(tl.float32)
 {% if call.batched_grid and platform | default("") == "nvidia" %}
     summed = libdevice.add_rn(stream, libdevice.mul_rn(value, gate))
 {% elif platform | default("") == "nvidia" %}

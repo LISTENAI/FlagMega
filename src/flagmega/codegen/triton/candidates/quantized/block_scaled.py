@@ -7,6 +7,7 @@ from math import prod
 
 from flagmega.abi.formats.q4_0.planar_layout import is_planar_q4_weight_candidate, planar_q4_0_weight_layout
 from flagmega.abi.platforms.ascend.geometry import ascend_planar_q4_parameters
+from flagmega.abi.programs.prefill_projection import hc8_affine_projection
 from flagmega.codegen.block_scaled_precision import block_scaled_precision_supports_target
 from flagmega.codegen.triton.candidates.core import (
     TritonCandidateContext,
@@ -23,7 +24,9 @@ from flagmega.ir.formats.quantized import supports_batched_q6_k
 from flagmega.ir.ops.math.block_scaled_matmul import is_batched_hc8_projection
 from flagmega.ir.schemas.execution_mesh import ExecutionMesh, ExecutionMeshKind, effective_execution_mesh
 from flagmega.ir.schemas.launch_recipe import TaskLaunchRecipe
-from flagmega.ir.types.dim_expr import ceil_div
+from flagmega.ir.schemas.shape_bucket import BINDING_KEY, SPECULATIVE_VERIFY_ROLE
+from flagmega.ir.schemas.states.speculative_verify import MAX_SMALL_T
+from flagmega.ir.types.dim_expr import ceil_div, is_bounded_rows
 from flagmega.ir.types.distributed_inference import all_broadcast, tensor_of
 
 
@@ -78,6 +81,7 @@ class BlockFp8CandidateProvider:
                     return _proposal((context.configure_implementation(
                         implementation, semantic_parameters={
                             "task_mapping": recipe.to_data(), "unpack_tasks": unpack_tasks,
+                            **({"num_warps": 8} if rows.maximum >= 256 and hc8_affine_projection(width, k) else {}),
                         },
                     ),))
         nvfp4 = node.attrs.get("weight_encoding") == "NVFP4"
@@ -206,8 +210,11 @@ def _batched_q6_k_candidate(node, context):
     k = value.shape[1].fixed_value
     weight_rows = n * (2 if paired else 1)
     unpack_tasks = -(-weight_rows // 8) * (k // 256) + -(-(value.shape[0].maximum * k) // 1024)
+    binding = context.module.metadata.get(BINDING_KEY, {})
+    verify_m8 = binding.get("role") == SPECULATIVE_VERIFY_ROLE and is_bounded_rows(value.shape[0], max_rows=MAX_SMALL_T)
     return context.configure_implementation(
-        impl, semantic_parameters={"task_mapping": recipe.to_data(), "unpack_tasks": unpack_tasks},
+        impl, semantic_parameters={"task_mapping": recipe.to_data(), "unpack_tasks": unpack_tasks,
+                                   **({"verify_m8": True} if verify_m8 else {})},
     )
 
 

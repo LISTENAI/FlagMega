@@ -37,7 +37,8 @@ from pathlib import Path
 
 import numpy as np
 
-SHARE_MAP_HEADER = "FMSHARE 1"
+from flagmega.abi.native.ggml import SHARE_MAP_HEADER
+
 HEAD_BYTES = 64
 COMPARE_CHUNK = 64 << 20
 EXPERT_SUFFIXES = ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")

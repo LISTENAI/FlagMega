@@ -51,6 +51,22 @@ capture and replay. `run()` submits kernels directly with freshly allocated outp
 | Variable | Value | Effect |
 | --- | --- | --- |
 | `FLAGMEGA_DISABLE_ASYNC_COLD_STAGE` | `1` | Uses direct mapped-host reads for grouped prefill. Set before runtime preparation to compare against copy-stream staging. |
+| `FLAGMEGA_PREFILL_LOOKAHEAD_THRESHOLD` | positive integer | Starts dense expert copy-ahead at this prefill length. Defaults to 8,192 tokens. |
+| `FLAGMEGA_PREFILL_ADMIT_MAX_TOKENS` | integer | Defaults to 512. Allows sparse prefill admission below this length. |
+| `FLAGMEGA_PREFILL_FINAL_CLOCK_ADMIT` | `0` or `1` | Defaults to `1` on SM120. Admits frequently routed experts from the final staged chunk of longer prompts into CLOCK when prefill CPU offload is disabled. |
+| `FLAGMEGA_DISABLE_PREFILL_EXPERT_ADMIT` | `1` | Disables copying staged prompt experts into the dynamic resident cache. |
+| `FLAGMEGA_PREFILL_CPU_COLD_SHARE` | 0 to 1 | Offloads this fraction of active cold experts to the CPU on supported sparse prefill paths. Gives priority to experts with the fewest routes and caps CPU work at 32 routes per expert. Defaults to 0.55 from 256 tokens and 0 below 256 tokens. |
+| `FLAGMEGA_SMALL_T_CPU_COLD` | `0` or `1` | Defaults to `0` (GPU cold-expert transfer). Set `1` to use native CPU assist for compatible compact SM120 NVFP4 execution with up to 128 dynamic slots. |
+| `FLAGMEGA_SMALL_T_CPU_PROMOTE_PER_LAYER` | `0`–`64` | Defaults to `2`. Caps the cold experts admitted to CLOCK per layer and compact verification launch. The gather stream copies the most-routed candidates into eligible resident slots. Set `0` to disable decode admissions and finish any pending prefill workspace restoration before compact verification. |
+| `FLAGMEGA_PREFILL_COPY_AHEAD` | `1` | Prefetches up to 16 cold experts in the next layer based on its previous prefill routing counts and the available staging slots. Set before runtime preparation. |
+| `FLAGMEGA_PLE_RAM` | `1` | Populates the mapped Q8_0 embedding and lookup tables on open. Locks the pages when the OS permits it and otherwise warms the page cache. |
+| `FLAGMEGA_DFLASH2_ADAPTIVE_WINDOW` | `1` | Chooses a DFlash2 verification width from one to eight rows on artifacts with unified `small_t`. Set to `0` to verify eight rows per round. |
+| `FLAGMEGA_DFLASH2_PDL` | `1` | Enables programmatic dependent launch for SM120 drafter projections. Set to `0` to disable it. |
+| `FLAGMEGA_DFLASH2_DEFER_COMMIT` | `1` | Submits the target state commit after the next draft is enqueued on CUDA. Set to `0` to submit it before the draft for timing comparisons. |
+
+At startup, `flagmega serve` checks any declared NVFP4 host kernel. If the
+source cannot be built or loaded, it reports the native failure once and uses
+GPU cold-expert transfer.
 
 ## SpacemiT K3 C++/FTT runtime
 
@@ -133,11 +149,13 @@ the following optional settings select SM120 Triton schedules.
 | `FLAGMEGA_QWEN4_INT8_REUSE_ROWS` | Selects INT8 GEMV tiles that reuse FP32 activations across four rows per warp. |
 | `FLAGMEGA_QWEN4_PREACTIVATE_NVFP4` | Applies routed SwiGLU in the gate/up kernel and reads activated FP32 rows in the down kernel. |
 | `FLAGMEGA_QWEN4_OVERLAP_GATHER` | Overlaps mapped expert copies on a second CUDA stream with the shared expert and resident routed projections. |
-| `FLAGMEGA_QWEN4_DYNAMIC_EXPERT_SLOTS` | Sets the maximum number of evictable NVFP4 slots per layer during overlapped decode. A value of `0` pins the entire resident bank and lets the routing kernel plan copies into the staging pool. |
+| `FLAGMEGA_QWEN4_DYNAMIC_EXPERT_SLOTS` | Sets the maximum number of evictable NVFP4 slots per layer during overlapped decode. DFlash2 verification supports up to 128 slots per layer. A value of `0` pins the entire resident bank and lets the routing kernel plan copies into the staging pool. |
+| `FLAGMEGA_QWEN4_WEIGHT_BUDGET_MIB` | Sets the Qwen4 NVFP4 weight budget at import time. When the packed expert bank is kept at a fixed size, the artifact records additional resident expert IDs from the ranked profile. The runtime promotes those experts when they fit alongside its reserved headroom, including when prefill workspace borrows from the resident bank. |
 | `FLAGMEGA_QWEN4_SCREEN_INT8_HEAD` | Stores the signed INT8 codes as contiguous 4/2/2-bit planes with the original FP16 block scales. The first pass publishes midpoint logits and bounds. Refinement recomputes every possible greedy winner with all eight bits. |
 | `FLAGMEGA_QWEN4_SM120_DECODE_TUNING` | With INT8 head screening enabled, starts with the high four bits, sets a cutoff using exact seed logits, and loads the middle and low planes for progressively smaller candidate lists. Enables the SM120 routed and HC schedules and fuses routed accumulation into residual injection. The example exposes this setting as `--sm120-decode-tuning`. |
 | `FLAGMEGA_QWEN4_QSA_BF16_NORMS` | Rounds the QSA RMS normalization inputs and intermediate RoPE outputs to BF16 inside the fused kernels. |
 | `FLAGMEGA_QWEN4_BF16_RESIDUALS` | Rounds HC residual updates to BF16 at their original boundary while using FP32 for stream storage. |
+| `FLAGMEGA_QWEN4_PREFILL_BF16_STREAMS` | Opts the Qwen4 SM120 packed INT8 profile into BF16 residual storage in prefill buckets. HC injection and RMSNorm compute in FP32, with an additional BF16 rounding boundary on the prefill residual updates. |
 
 The C++ renderer reads its `FLAGMEGA_CPP_*` tuning knobs through `CppCodegenConfig` at
 render time. The package records that configuration in `codegen.cpp_codegen_config`,

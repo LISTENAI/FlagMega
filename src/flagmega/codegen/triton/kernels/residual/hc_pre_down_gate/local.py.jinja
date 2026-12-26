@@ -1,12 +1,25 @@
 # flagmega-kernel: hc_pre_down_gate/local platform=generic
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% macro gate_row(call) %}
+{% if call.packed_output is defined %}
+head_col = tl.arange(0, {{ call.up_rank }})
+head_value = tl.load({{ call.down }} + token * {{ call.rank }} + head_col) * {{ call.down_scale }}
+silu = head_value * (1.0 / (1.0 + tl.exp(-head_value)))
+tl.store({{ call.result }} + token * {{ call.up_rank }} + head_col, silu)
+groups = silu.reshape({{ call.up_rank // 32 }}, 32)
+scale = tl.maximum(tl.max(tl.abs(groups), 1) / 127.0, 1e-12)
+codes = libdevice.rint(groups / scale[:, None]).to(tl.int8)
+packed_row = {{ call.packed_output }} + token * {{ call.up_rank + call.up_rank // 8 }}
+tl.store(packed_row.to(tl.pointer_type(tl.int8)) + head_col, codes.reshape({{ call.up_rank }}))
+tl.store((packed_row + {{ call.up_rank }}).to(tl.pointer_type(tl.float32)) + tl.arange(0, {{ call.up_rank // 32 }}), scale)
+{% else %}
 for start in tl.range(0, {{ call.up_rank }}, {{ call.tile }}):
     col = start + lane
     x = tl.load({{ call.down }} + token * {{ call.rank }} + col, col < {{ call.up_rank }}, 0.)
     x *= {{ call.down_scale }}
     silu = x * (1.0 / (1.0 + tl.exp(-x)))
     tl.store({{ call.result }} + token * {{ call.up_rank }} + col, silu, col < {{ call.up_rank }})
+{% endif %}
 {% if call.inject is defined %}
 for start in tl.range(0, {{ call.rank - call.up_rank }}, {{ call.tile }}):
     col = start + lane

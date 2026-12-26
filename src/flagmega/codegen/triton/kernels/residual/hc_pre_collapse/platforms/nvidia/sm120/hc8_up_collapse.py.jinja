@@ -1,8 +1,60 @@
 # flagmega-kernel: hc_pre_collapse/sm120_hc8_up_collapse platform=nvidia architecture=sm120
 {% import "entrypoints/_common.py.jinja" as entry with context %}
+{% macro load_norm(call, nx, columns, stream) %}
+{{ nx }} = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + {{ columns }}[None, :],
+                   m_ok[:, None] & n_ok[None, :], 0.0).to(tl.float32)
+{% if call.inv_rms is defined %}
+inverse = tl.load({{ call.inv_rms }} + m * {{ call.hc_count }} + {{ stream }}, m_ok, 0.0)
+{% if call.norm_weight_stride %}
+affine = tl.load({{ call.norm_weight }} + m[:, None] * {{ call.norm_weight_stride }} + {{ columns }}[None, :],
+                 m_ok[:, None] & n_ok[None, :], 0.0).to(tl.float32)
+{% else %}
+affine = tl.load({{ call.norm_weight }} + {{ columns }}, n_ok, 0.0).to(tl.float32)[None, :]
+{% endif %}
+{{ nx }} = (({{ nx }} * inverse[:, None]) * (affine + {{ call.weight_bias }})).to(tl.bfloat16).to(tl.float32)
+{% endif %}
+{% endmacro %}
+{% if render_calls | selectattr("hc8_verify_m8", "defined") | list %}
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.verify_dense_m8 import (
+    hc8_up_collapse_m8, hc8_up_tc_m8,
+)
+{% endif %}
+{% if render_calls | selectattr("hc8_pre_mix_rows", "defined") | list %}
+from flagmega.codegen.triton.microkernels.quantized.platforms.nvidia.sm120.verify_dense_m8 import (
+    hc8_inject_norm_q8_m8, hc8_down_inject_m8, hc8_up_collapse_m8, hc8_up_tc_m8,
+)
+{% endif %}
 {% for call in render_calls if call.family == "hc_pre_collapse" and call.variant == "sm120_hc8_up_collapse" %}
+{% set collapse = "hc8_up_tc_m8" if call.hc8_up_tc | default(false) else "hc8_up_collapse_m8" %}
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
+{% if call.hc8_mix_phase | default("") == "_hc8_norm" %}
+    hc8_inject_norm_q8_m8({{ call.streams }}, {{ call.residual | default("None") }},
+                         {{ call.injection | default("None") }}, {{ call.affine }}, {{ call.updated | default("None") }},
+                         {{ call.mix_norm }}, {{ call.mix_codes }}, {{ call.mix_scales }},
+                         EPSILON={{ call.epsilon }}, WEIGHT_BIAS={{ call.weight_bias }}{% if call.round_residual_product | default(false) %},
+                         ROUND_RESIDUAL_PRODUCT=True{% endif %}, tokens={{ call.tokens }})
+{% if call.hc8_pre_mix_rows == 256 %}
+    # The collapse kernel reads a 260-column row even when no gates are exported.
+    tl.store({{ call.mix_partials }} + ((tl.program_id(1) // 8 * 4 + tl.arange(0, 4)) * 8 + tl.program_id(1) % 8) * 260 + 256 + tl.program_id(0), 0.0)
+{% endif %}
+{% elif call.hc8_mix_phase | default("") == "_hc8_down" %}
+    hc8_down_inject_m8({{ call.mix_codes }}, {{ call.mix_scales }}, {{ call.down_weight }},
+                       {{ call.down_scale }}, {{ call.mix_partials }}{% if call.hc8_packed_schedule %}, DIRECT_LOADS=True{% endif %},
+                       GROUPS={{ call.hc8_groups }}, tokens={{ call.tokens }}{% if call.hc8_flat_grid %}, ROW_TILES={{ call.hc8_pre_mix_rows // 4 }}{% endif %}{% if handles_pdl | default(false) %}, PDL=True{% endif %})
+{% elif call.hc8_mix_phase | default("") == "collapse" %}
+    {{ collapse }}({{ call.mix_partials }}, {{ call.up_weight }}, {{ call.up_scale }},
+                       {{ call.mix_norm }}, {{ call.mix_head }}, {{ call.gates }},
+                       {{ call.mixed }}, {{ call.tap | default("None") }}, 0,
+                       NUM_TAPS=1, STREAM_SCALE={{ call.stream_scale }}, TILE_N={{ call.tile_n }}{% if not call.hc8_up_tc %}, ROWS={{ call.hc8_token_tile }}{% endif %},
+                       q8_codes={{ call.q8_words | default("None") }}, q8_scales={{ call.q8_scales | default("None") }}{% if call.hc8_packed_schedule and not call.hc8_up_tc %}, HALF_WARP=True{% endif %}, tokens={{ call.tokens }}, GROUPS={{ call.hc8_groups }}{% if handles_pdl | default(false) %}, PDL=True{% endif %})
+{% elif call.hc8_verify_m8 | default(false) %}
+    {{ collapse }}(None, {{ call.weight }}, {{ call.scale }}, {{ call.norm }}, {{ call.head }},
+                       None, {{ call.result }}, {{ call.tap | default("None") }}, 0,
+                       NUM_TAPS=1, STREAM_SCALE={{ call.stream_scale }}, TILE_N={{ call.tile_n }}{% if not call.hc8_up_tc %}, ROWS={{ call.hc8_token_tile }}{% endif %},
+                       q8_codes={{ call.q8_words | default("None") }}, q8_scales={{ call.q8_scales | default("None") }},
+                       tokens={{ call.tokens }}, GROUPS={{ call.hc8_groups }}{% if handles_pdl | default(false) %}, PDL=True{% endif %})
+{% else %}
     pid = tl.program_id(0)
     tiles_n: tl.constexpr = {{ call.tiles_n }}
     pid_m = pid // tiles_n
@@ -21,6 +73,42 @@ def {{ call.symbol }}({{ call.signature }}):
     w1 = {{ call.width }} + n
     w2 = {{ 2 * call.width }} + n
     w3 = {{ 3 * call.width }} + n
+{% if call.hc8_wide_prefill | default(false) %}
+    for g in tl.range(0, {{ call.rank // 32 }}, {{ call.block_k // 32 }}, num_stages={{ 1 if call.packed_head else 2 }}):
+        groups = g + tl.arange(0, 2)
+        k = k32[:, None] + groups[None, :] * 32
+{% if call.packed_head %}
+        head_row = {{ call.head }} + m * {{ call.rank + call.rank // 8 }}
+        hi0, hi1 = tl.split(tl.load(
+            head_row[:, None, None].to(tl.pointer_type(tl.int8)) + k[None, :, :], m_ok[:, None, None], 0,
+        ))
+        hs0, hs1 = tl.split(tl.load(
+            (head_row[:, None] + {{ call.rank }}).to(tl.pointer_type(tl.float32)) + groups[None, :], m_ok[:, None], 0.0,
+        ))
+{% else %}
+        h0, h1 = tl.split(tl.load(
+            {{ call.head }} + m[:, None, None] * {{ call.rank }} + k[None, :, :],
+            m_ok[:, None, None], 0.0,
+        ).to(tl.float32))
+{% for group in range(2) %}
+        hs{{ group }} = tl.maximum(tl.max(tl.abs(h{{ group }}), 1) / 127.0, 1e-12)
+        hi{{ group }} = libdevice.rint(h{{ group }} / hs{{ group }}[:, None]).to(tl.int8)
+{% endfor %}
+{% endif %}
+{% for stream in range(4) %}
+        c{{ stream }}0, c{{ stream }}1 = tl.split(tl.load(
+            {{ call.weight }} + w{{ stream }}[:, None, None] * {{ call.rank }} + k[None, :, :],
+            n_ok[:, None, None], 0,
+        ).to(tl.int8, bitcast=True))
+        s{{ stream }}0, s{{ stream }}1 = tl.split(tl.load(
+            {{ call.scale }} + w{{ stream }}[:, None] * {{ call.rank // 32 }} + groups[None, :],
+            n_ok[:, None], 0.0,
+        ).to(tl.float32))
+{% for group in range(2) %}
+        l{{ stream }} += tl.dot(hi{{ group }}, tl.trans(c{{ stream }}{{ group }}), out_dtype=tl.int32).to(tl.float32) * (hs{{ group }}[:, None] * s{{ stream }}{{ group }}[None, :])
+{% endfor %}
+{% endfor %}
+{% else %}
     for g in range({{ call.rank // 32 }}):
         hf = tl.load({{ call.head }} + m[:, None] * {{ call.rank }} + (g * 32 + k32[None, :]),
                      mask=m_ok[:, None], other=0.0).to(tl.float32)
@@ -46,14 +134,10 @@ def {{ call.symbol }}({{ call.signature }}):
         s3 = tl.load({{ call.scale }} + w3 * {{ call.rank // 32 }} + g,
                      mask=n_ok, other=0.0).to(tl.float32)
         l3 += tl.dot(hi, tl.trans(c3), out_dtype=tl.int32).to(tl.float32) * (hsc[:, None] * s3[None, :])
-    nx0 = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w0[None, :],
-                  mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
-    nx1 = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w1[None, :],
-                  mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
-    nx2 = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w2[None, :],
-                  mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
-    nx3 = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w3[None, :],
-                  mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
+{% endif %}
+{% for stream in range(4) %}
+{{ load_norm(call, "nx" ~ stream, "w" ~ stream, stream) | indent(4, true) }}
+{% endfor %}
     accum = nx0 * tl.sigmoid(l0) + nx1 * tl.sigmoid(l1) + nx2 * tl.sigmoid(l2) + nx3 * tl.sigmoid(l3)
 {% else %}
     accum = tl.zeros(({{ call.tile_m }}, {{ call.tile_n }}), tl.float32)
@@ -70,10 +154,21 @@ def {{ call.symbol }}({{ call.signature }}):
             wsc = tl.load({{ call.scale }} + w_row * {{ call.rank // 32 }} + g,
                           mask=n_ok, other=0.0).to(tl.float32)
             logit += tl.dot(hi, tl.trans(c), out_dtype=tl.int32).to(tl.float32) * (hsc[:, None] * wsc[None, :])
-        nx = tl.load({{ call.norm }} + m[:, None] * {{ call.packed }} + w_row[None, :],
-                     mask=m_ok[:, None] & n_ok[None, :], other=0.0).to(tl.float32)
+{{ load_norm(call, "nx", "w_row", "s") | indent(8, true) }}
         accum += nx * tl.sigmoid(logit)
 {% endif %}
-    tl.store({{ call.result }} + m[:, None] * {{ call.width }} + n[None, :],
-             accum * {{ call.stream_scale }}, mask=m_ok[:, None] & n_ok[None, :])
+    offset = m[:, None] * {{ call.width }} + n[None, :]
+    mixed = accum * {{ call.stream_scale }}
+    active = m_ok[:, None] & n_ok[None, :]
+    tl.store({{ call.result }} + offset, mixed{% if call.output_dtype | default("float32") == "bfloat16" %}.to(tl.bfloat16){% endif %}, mask=active)
+{% if call.tap is defined %}
+{% if call.tap_window is defined %}
+    tap_start = tl.maximum(0, {{ call.tokens }} - {{ call.tap_window }})
+    tap_offset = (m[:, None] - tap_start) * {{ call.width }} + n[None, :]
+    tl.store({{ call.tap }} + tap_offset, mixed.to(tl.bfloat16), mask=active & (m[:, None] >= tap_start))
+{% else %}
+    tl.store({{ call.tap }} + offset, mixed.to(tl.bfloat16), mask=active)
+{% endif %}
+{% endif %}
+{% endif %}
 {% endfor %}

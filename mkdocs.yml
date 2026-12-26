@@ -69,6 +69,7 @@ nav:
       - ListenAI typed source roots: vendors/listenai-typed-pool-design.md
   - Architecture & Atlas:
       - design/index.md
+      - Reviewing changes: guides/reviewing-changes.md
       - System layering and taxonomy: design/00-architecture.md
       - Core IR, fusion, and dialects: design/01-ir-and-dialects.md
       - Staged pipeline, rewrites, and selection: design/02-pipeline-and-selection.md

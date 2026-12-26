@@ -10,6 +10,7 @@ from enum import Enum
 from flagmega.errors import IRSchemaError
 from flagmega.ir.core.model import RefType, TensorType, tensor_type
 from flagmega.ir.schemas.states.ragged import batch_axis, field_shape, slot_metadata
+from flagmega.ir.schemas.states.speculative_verify import GDN_TRACE_LAYOUT, split_verify_trace
 from flagmega.ir.types import DType, VectorType
 from flagmega.ir.types.dim_expr import Dimension
 
@@ -250,6 +251,7 @@ def gdn_state_config_from_type(value_type, *, hidden_size: int | None = None) ->
     if convolution.rank != 3 + ragged or recurrent.rank != 4 + ragged:
         raise IRSchemaError("GDN state pools have incompatible ranks.")
     layers = convolution.shape[0].fixed_value
+    value_type, _ = split_verify_trace(value_type, GDN_TRACE_LAYOUT, sliced=layers == 1)
     conv_channels, history = (axis.fixed_value for axis in convolution.shape[-2:])
     heads, value_dim, key_dim = (axis.fixed_value for axis in recurrent.shape[-3:])
     channels = conv_channels * _product(convolution.dtype.lanes)

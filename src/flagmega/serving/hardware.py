@@ -58,6 +58,7 @@ _KNOWN_HARDWARE: Mapping[str, tuple[str, str, str, tuple[str, ...]]] = {
         "v81",
         ("x2-elite", "x2e", "x2e88100", "snapdragon-x2-elite"),
     ),
+    "armv9-cix-p1": ("cix", "cpu-aarch64", "armv9", ("cix-p1",)),
     "spacemit-k3": ("spacemit", "spacemit-k3", "k3", ("k3", "spacemit-k3-pico-itx")),
 }
 
@@ -476,7 +477,45 @@ def _detect_spacemit_k3(
     )
 
 
+def _detect_cix_p1(
+    *,
+    machine=None,
+    board_path=Path("/sys/class/dmi/id/board_name"),
+    proc_root=Path("/proc"),
+):
+    if (platform.machine() if machine is None else machine) != "aarch64":
+        return None
+    try:
+        if board_path.read_text(encoding="utf-8", errors="ignore").strip() != "CIX Phecda Board":
+            return None
+        cpuinfo = (proc_root / "cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    parts = {
+        line.split(":", 1)[1].strip().lower()
+        for line in cpuinfo.splitlines()
+        if ":" in line and line.split(":", 1)[0].strip() == "CPU part"
+    }
+    if not {"0xd80", "0xd81"}.issubset(parts):
+        return None
+    return HardwareProfile(
+        vendor="cix",
+        target="cpu-aarch64",
+        hardware="armv9-cix-p1",
+        arch="armv9",
+        device="cpu",
+        device_name="CIX P1",
+        sm_count=os.cpu_count() or None,
+        vram_bytes=_host_ram_bytes(proc_root=proc_root),
+        compute_capability=None,
+        detected=True,
+    )
+
+
 def _detect_cpu_or_k3(device: str) -> HardwareProfile:
+    cix = _detect_cix_p1()
+    if cix is not None:
+        return cix
     k3 = _detect_spacemit_k3()
     if k3 is not None:
         return k3

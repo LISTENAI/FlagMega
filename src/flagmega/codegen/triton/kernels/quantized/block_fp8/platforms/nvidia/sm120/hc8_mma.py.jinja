@@ -20,6 +20,7 @@ def {{ call.symbol }}({{ call.signature }}):
             q = libdevice.rint(deq / sc).to(tl.int8)
             tl.store(w_i8 + pid * {{ call.k }} + s * 2048 + col, q)
             tl.store(w_sc + pid * 4 + s, sc)
+{% if not call.hc8_packed_value | default(false) %}
     else:
         row = pid - {{ call.n }}
         if row < {{ call.rows }}:
@@ -32,6 +33,7 @@ def {{ call.symbol }}({{ call.signature }}):
                 q = libdevice.rint(v / sc).to(tl.int8)
                 tl.store(x_i8 + row * {{ call.k }} + s * 2048 + col, q)
                 tl.store(x_sc + row * 4 + s, sc)
+{% endif %}
 {% elif call.hc8_affine | default(false) %}
     task = tl.program_id(0)
     group_m: tl.constexpr = 4
@@ -43,22 +45,52 @@ def {{ call.symbol }}({{ call.signature }}):
     m_ok = m < {{ call.rows }}
     n_ok = n < {{ call.n }}
     lanes_k = tl.arange(0, {{ bk }})
+{% if call.hc8_packed_value | default(false) %}
+    x_i8 = {{ call.value }}.to(tl.pointer_type(tl.int8))
+    x_sc = (x_i8 + {{ call.k }}).to(tl.pointer_type(tl.float32))
+    x_stride: tl.constexpr = {{ call.k + 16 }}
+    x_scale_stride: tl.constexpr = x_stride // 4
+{% else %}
     x_i8 = {{ call.dense_value }}.to(tl.pointer_type(tl.int8))
     x_sc = ({{ call.dense_value }}.to(tl.pointer_type(tl.uint8)) + tl.cast({{ call.rows }}, tl.int64) * {{ call.k }}).to(tl.pointer_type(tl.float32))
+    x_stride: tl.constexpr = {{ call.k }}
+    x_scale_stride: tl.constexpr = 4
+{% endif %}
+{% if call.hc8_packed_weight %}
+    w_i8 = {{ call.hc8_packed_weight }}.to(tl.pointer_type(tl.int8))
+    w_sc = (w_i8 + {{ call.k }}).to(tl.pointer_type(tl.float32))
+    w_stride: tl.constexpr = {{ call.k + 16 }}
+    w_scale_stride: tl.constexpr = w_stride // 4
+{% else %}
     w_i8 = {{ call.dense_weight }}.to(tl.pointer_type(tl.int8))
     w_sc = ({{ call.dense_weight }}.to(tl.pointer_type(tl.uint8)) + {{ call.n * call.k }}).to(tl.pointer_type(tl.float32))
+    w_stride: tl.constexpr = {{ call.k }}
+    w_scale_stride: tl.constexpr = 4
+{% endif %}
     acc_f = tl.zeros(({{ bm }}, {{ bn }}), tl.float32)
     for s in range(4):
         acc_i = tl.zeros(({{ bm }}, {{ bn }}), tl.int32)
-        for blk in tl.range({{ 2048 // bk }}, num_stages=2):
+        for blk in tl.range({{ 2048 // bk }}, num_stages={{ call.hc8_int8_stages | default(2) }}):
             k = s * 2048 + blk * {{ bk }} + lanes_k
-            a = tl.load(x_i8 + m[:, None] * {{ call.k }} + k[None, :], m_ok[:, None], 0)
-            b = tl.load(w_i8 + n[:, None] * {{ call.k }} + k[None, :], n_ok[:, None], 0)
+            a = tl.load(x_i8 + m[:, None] * x_stride + k[None, :], m_ok[:, None], 0)
+            b = tl.load(w_i8 + n[:, None] * w_stride + k[None, :], n_ok[:, None], 0)
             acc_i = tl.dot(a, tl.trans(b), acc_i, out_dtype=tl.int32)
-        asc = tl.load(x_sc + m * 4 + s, m_ok, 0.0)
-        wsc = tl.load(w_sc + n * 4 + s, n_ok, 0.0)
+        asc = tl.load(x_sc + m * x_scale_stride + s, m_ok, 0.0)
+        wsc = tl.load(w_sc + n * w_scale_stride + s, n_ok, 0.0)
         acc_f += acc_i.to(tl.float32) * (asc[:, None] * wsc[None, :])
     tl.store({{ call.result }} + m[:, None] * {{ call.n }} + n[None, :], acc_f, m_ok[:, None] & n_ok[None, :])
+{% elif call.hc8_splits | default(0) and not call.hc8_split_compute | default(false) %}
+    col = tl.program_id(0) * 128 + tl.arange(0, 128)
+    acc = tl.load({{ call.split_partials }} + col, col < {{ call.rows * call.n }}, 0.)
+    for split in tl.static_range(1, {{ call.hc8_splits }}):
+        acc += tl.load({{ call.split_partials }} + split * {{ call.rows * call.n }} + col,
+                       col < {{ call.rows * call.n }}, 0.)
+    tl.store({{ call.result }} + col, acc, col < {{ call.rows * call.n }})
+{% else %}
+{% if call.hc8_split_compute | default(false) %}
+    split = tl.program_id(1)
+    m = tl.arange(0, {{ bm }})
+    n = tl.program_id(0) * {{ bn }} + tl.arange(0, {{ bn }})
 {% else %}
     task = tl.program_id(0)
     group_m: tl.constexpr = 4
@@ -67,9 +99,15 @@ def {{ call.symbol }}({{ call.signature }}):
     group_task = task % (group_m * {{ call.tiles_n }})
     m = (first_m + group_task % group_rows) * {{ bm }} + tl.arange(0, {{ bm }})
     n = (group_task // group_rows) * {{ bn }} + tl.arange(0, {{ bn }})
+{% endif %}
     lanes_k = tl.arange(0, {{ bk }})
     acc = tl.zeros(({{ bm }}, {{ bn }}), tl.float32)
+{% if call.hc8_split_compute | default(false) %}
+    blocks: tl.constexpr = {{ call.k // (bk * call.hc8_splits) }}
+    for block in tl.range(split * blocks, (split + 1) * blocks, num_stages=2):
+{% else %}
     for block in tl.range(tl.cdiv({{ call.k }}, {{ bk }}), num_stages={{ 3 if bk == 128 else 2 }}):
+{% endif %}
         k = block * {{ bk }} + lanes_k
         a = tl.load({{ call.value }} + m[:, None] * {{ call.k }} + k[None, :],
                     (m[:, None] < {{ call.rows }}){% if call.k % bk != 0 %} & (k[None, :] < {{ call.k }}){% endif %}, 0.).to(tl.bfloat16)
@@ -80,7 +118,12 @@ def {{ call.symbol }}({{ call.signature }}):
                          (n[:, None] < {{ call.n }}){% if call.k % bk != 0 %} & (groups[None, :] < {{ call.k // 32 }}){% endif %}, 0.).to(tl.bfloat16)
         w = (codes.reshape({{ bn }}, {{ bk // 32 }}, 32).to(tl.bfloat16) * scales[:, :, None]).reshape({{ bn }}, {{ bk }})
         acc = tl.dot(a, tl.trans(w), acc, out_dtype=tl.float32)
-    tl.store({{ call.result }} + m[:, None] * {{ call.n }} + n[None, :], acc,
+{% if call.hc8_split_compute | default(false) %}
+    dst = {{ call.split_partials }} + split * {{ call.rows * call.n }}
+{% else %}
+    dst = {{ call.result }}
+{% endif %}
+    tl.store(dst + m[:, None] * {{ call.n }} + n[None, :], acc,
              (m[:, None] < {{ call.rows }}) & (n[None, :] < {{ call.n }}))
 {% endif %}
 {% endfor %}

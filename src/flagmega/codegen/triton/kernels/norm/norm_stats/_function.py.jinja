@@ -13,6 +13,10 @@ def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% if call.corex_norm_stats_tiles | default(false) %}
     norm_outer_index = tl.program_id(0)
+{% elif call.parameters.verify_row_tasks | default(false) %}
+    norm_first = tl.program_id(0)
+    norm_last = tl.minimum(norm_first + 1, {{ call.active_outer | default(call.outer_capacity) }})
+    for norm_outer_index in tl.range(norm_first, norm_last):
 {% else %}
     for norm_outer_index in tl.range(0, {{ call.active_outer | default(call.outer_capacity) }}):
 {% endif %}

@@ -22,6 +22,18 @@ def evaluate_add(cls, node, arguments, context):
     return cls.lhs.read(arguments) + cls.rhs.read(arguments)
 
 
+def evaluate_pack_int8_projection_weight(cls, node, arguments, context):
+    codes, scales = arguments
+    torch = context.torch
+    dequantized = (
+        codes.reshape(-1, 4, 64, 32).view(torch.int8).float() * scales.reshape(-1, 4, 64, 1).float()
+    ).reshape(-1, 4, 2048)
+    amax = dequantized.abs().amax(dim=-1)
+    scales = torch.where(amax > 0, amax / 127, 1.0)
+    quantized = (dequantized / scales[:, :, None]).round().to(torch.int8)
+    return torch.cat((quantized.reshape(-1, 8192).view(torch.uint8), scales.view(torch.uint8)), dim=1)
+
+
 def evaluate_block_scaled_mat_mul(cls, node, arguments, context):
     profile = node.attrs.get("native_compute_profile", "f32")
     if profile != "f32":
@@ -268,6 +280,7 @@ def evaluate_signed_root_sigmoid(cls, node, arguments, context):
 HANDLERS = {
     "math.add": evaluate_add,
     "math.block_scaled_matmul": evaluate_block_scaled_mat_mul,
+    "math.pack_int8_projection_weight": evaluate_pack_int8_projection_weight,
     "math.div": evaluate_div,
     "math.exp": evaluate_exp,
     "math.matmul": evaluate_mat_mul,

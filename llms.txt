@@ -29,6 +29,7 @@ Pinned FlagTree revision: see `ci/flagtree-ref.txt`
 
 ## Design Review and Code Atlas
 
+- [PR review guide](https://github.com/flagos-ai/FlagMega/blob/main/docs/guides/reviewing-changes.md): preflight for reviews and submissions, including facility reuse, artifact validation, example layout, and performance evidence.
 - [Documentation site](https://flagos-ai.github.io/FlagMega/): canonical English site.
 - [Design Review Hub](https://flagos-ai.github.io/FlagMega/design/): architecture boundaries, subsystem reviews, and measured figures.
 - [Design source](https://github.com/flagos-ai/FlagMega/tree/main/docs/design): hand-written review pages.

@@ -3,8 +3,6 @@
 """Check structural shape contracts and the derived kernel geometry."""
 
 import re
-import subprocess
-import sys
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -62,10 +60,17 @@ def render(module, tmp_path, target="nvidia-sm120"):
 
 
 def compile_sm120_artifact(module, tmp_path):
+    from contextlib import redirect_stderr, redirect_stdout
+    import io
+
+    from flagmega import cli as flagmega_cli
+
     def cli(*args):
-        command = [sys.executable, "-m", "flagmega", *map(str, args), "--json"]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, (command, result.stdout, result.stderr)
+        argv = [*map(str, args), "--json"]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = flagmega_cli.main(argv)
+        assert rc == 0, (argv, out.getvalue(), err.getvalue())
 
     checkpoint = fm.emit_module(module, tmp_path / "imported.py")
     artifact = tmp_path / "artifact"

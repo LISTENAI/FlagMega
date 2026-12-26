@@ -253,6 +253,11 @@ flagmega artifact verify PATH [--json]
 Loads the manifest and final IR, checks the artifact/schema version, and verifies recorded
 sections. It does not re-run codegen.
 
+For a CIX P1 bundle with `arm-ggml.json`, set `FLAGMEGA_ARM_MANIFEST_SHA256` to the trusted
+manifest digest and `FLAGMEGA_ARM_GGUF` to the absolute path of the original GGUF.
+Verification checks the C++ serve descriptor, all five program libraries, the shared image,
+the provider templates, and the external GGUF.
+
 ## artifact precompile-cubins
 
 ```sh
@@ -280,7 +285,10 @@ Exports a minimal serve-only binary artifact containing only runtime-required fi
   `artifact.json`, a flat dense `assets/rdata.bin` with all source tensors baked in, and any
   required packed expert banks and host staging tables. Triton uses the 2-file `assets/cubins/`
   bundle, and C++ uses its compiled shared libraries. Compilation-only files (`programs/*.py`, `buckets/*/ir/final.py`, `final.script`, `*_abi.json`, `assets/sources/`) are
-  stripped and every remaining binary file is SHA-256 verified.
+  stripped and every remaining binary file is SHA-256 verified. Packages with cold NVFP4 experts
+  also include `assets/host_kernels/cpu_nvfp4_experts.c`. With a local C compiler and Triton, the
+  runtime can compile the optional CPU assist on the serving host; the GPU cold-expert cubins
+  remain available in the same package.
   Host-staged C++ builds can bundle fixed-token programs with repeated `--prefill-artifact DIR`.
   The bundle shares `assets/rdata_leading.bin` and stores each program's `rdata_tail.bin`
   and shared library separately. Passing an existing C++ bundle as `PATH` extends it with

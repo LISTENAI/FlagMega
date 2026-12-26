@@ -4,7 +4,7 @@
 
 from math import ceil
 
-from flagmega.codegen.triton.renderers.common import dense_row_abi
+from flagmega.codegen.triton.renderers.common import dense_row_abi, dense_token_abi
 from flagmega.errors import CodegenError
 
 
@@ -14,8 +14,10 @@ def swiglu_block_scaled_matmul_call(raw):
 
     activation = _buffer(raw, "inputs", "activation")
     result = _buffer(raw, "outputs", "result")
-    _, k = dense_row_abi(activation["abi"], "float32")
-    _, n = dense_row_abi(result["abi"], "float32")
+    rows, k = dense_token_abi(activation["abi"], "float32")
+    result_rows, n = dense_token_abi(result["abi"], "float32")
+    if rows != result_rows:
+        raise CodegenError("SwiGLU requires matching activation and result rows.")
     weights = tuple(_buffer(raw, "inputs", f"{kind}_weight") for kind in ("gate", "up"))
     params = raw["parameters"]
     pointers = tuple(map(_pointer, (activation, *weights, result)))
@@ -68,7 +70,8 @@ def swiglu_block_scaled_matmul_call(raw):
     gate, up = (_iq4_projection_alignment(activation["abi"], weight["abi"]) for weight in weights)
     tile = params["tile_n"]
     return {
-        "pointers": pointers, "k": k, "tile": tile, "warps": params["compute_num_warps"],
+        "pointers": pointers, "k": k, "n": n, "batched": rows != 1,
+        "tile": tile, "warps": params["compute_num_warps"],
         "gate_alignment": gate["iq4_weight_alignment"], "up_alignment": up["iq4_weight_alignment"],
         "wide_source": gate["iq4_wide_source"], "exact_div": params["iq4_exact_div"],
         "task_partition": {"tasks_per_owner": n // tile, "disjoint_writes": True,

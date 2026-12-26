@@ -200,6 +200,9 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
 
     @classmethod
     def input_memory_effect(cls, parameter, value_type):
+        if parameter is cls.state and "gdn_trace_k" in dict(value_type.fields):
+            return MemoryEffect.for_fields(recurrent=MemoryEffect.READ_WRITE, gdn_trace_k=MemoryEffect.WRITE,
+                                           gdn_trace_delta=MemoryEffect.WRITE, gdn_trace_decay=MemoryEffect.WRITE)
         if parameter is cls.state and is_ragged_gdn_type(value_type):
             return MemoryEffect.for_fields(
                 recurrent=MemoryEffect.READ_WRITE, query_start_loc=MemoryEffect.READ, state_slots=MemoryEffect.READ,

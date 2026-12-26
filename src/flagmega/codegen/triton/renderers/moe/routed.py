@@ -23,6 +23,7 @@ from flagmega.ir.core.model import tensor_type
 from flagmega.ir.ops.nn.moe.routed_experts import (
     PACKET_PROFILE,
 )
+from flagmega.ir.types import DType
 
 SCHEMA = "flagmega.routed-expert-program/v1"
 JIT_MODULE = "flagmega.runtime.backends.triton.kernels.portable.routed_experts"
@@ -84,8 +85,13 @@ def _validate(raw):
         raise CodegenError(f"{family} requires its versioned SM120 candidate.")
     inputs = [(parameter.name, dtype, alignment) for parameter, (dtype, _, alignment) in
               zip(stage.input_parameters, stage.operands, strict=True)]
-    types = _validate_group(raw["inputs"], inputs)
-    result, = _validate_group(raw["outputs"], [("result", stage.result_dtype, stage.result_alignment)])
+    symbolic = family == "routed_experts_combine"
+    if symbolic and raw["inputs"][0]["buffers"][0]["abi"]["scalar_dtype"] == "bfloat16":
+        name, _, alignment = inputs[0]
+        inputs[0] = name, DType.BFLOAT16, alignment
+    types = _validate_group(raw["inputs"], inputs, symbolic=symbolic)
+    result, = _validate_group(raw["outputs"], [("result", stage.result_dtype, stage.result_alignment)],
+                              symbolic=symbolic)
     try:
         attrs = stage.normalize_attrs(raw["semantic_attrs"])
         inferred = stage.infer_type(tuple(SimpleNamespace(type=value) for value in types), attrs)
@@ -97,7 +103,9 @@ def _validate(raw):
         raise CodegenError(f"{family} has no private workspaces.")
 
 
-def _validate_group(bindings, specs):
+def _validate_group(bindings, specs, *, symbolic=False):
+    from flagmega.codegen.triton.renderers.common import _logical_dimensions, dense_token_abi
+
     if tuple(arg["formal"] for arg in bindings) != tuple(name for name, _, _ in specs):
         raise CodegenError("Routed experts require the ordered native formals.")
     result = []
@@ -107,9 +115,11 @@ def _validate_group(bindings, specs):
         binding, = arg["buffers"]
         abi = binding["abi"]
         shape = tuple(abi["local_capacity_shape"])
+        if symbolic:
+            dense_token_abi(abi, dtype.value)
         if (not shape or any(type(dim) is not int or dim <= 0 for dim in shape)
-                or tuple(abi["logical_shape"]) != shape
-                or tuple(str(d) for d in abi["active_shape_expressions"]) != tuple(map(str, shape))
+                or not symbolic and (tuple(abi["logical_shape"]) != shape
+                    or tuple(str(d) for d in abi["active_shape_expressions"]) != tuple(map(str, shape)))
                 or abi["scalar_dtype"] != dtype.value or abi["scalar_itemsize"] != dtype.itemsize
                 or abi.get("scalar_lane_count") != 1 or abi.get("scalar_lane_shape")
                 or tuple(abi["scalar_storage_strides"]) != tuple(prod(shape[i + 1:]) for i in range(len(shape)))
@@ -119,7 +129,7 @@ def _validate_group(bindings, specs):
                 or abi.get("alignment_bytes", 0) < alignment or abi["alignment_bytes"] % alignment
                 or abi.get("pool_byte_offset", 0) % alignment):
             raise CodegenError(f"Invalid routed expert physical ABI for {name}.")
-        result.append(tensor_type(dtype, shape))
+        result.append(tensor_type(dtype, _logical_dimensions(abi) if symbolic else shape))
     return tuple(result)
 
 

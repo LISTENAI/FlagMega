@@ -133,12 +133,15 @@ class TritonImplementation:
         """Return independent work for a supported single-sequence prefill ABI."""
         if self.contract.get("prefill_op") != node.op:
             return None
+        from flagmega.ir.schemas.states.speculative_verify import is_transactional_verify
+        from flagmega.ir.types.dim_expr import is_bounded_rows
         from flagmega.ir.types.distributed_inference import tensor_of
 
         gdn = self.family in ("gdn_convolution", "gdn_recurrent")
         first = module.node_map[node.inputs[int(self.family == "gdn_recurrent")]].type
         tokens = tensor_of(first).shape[0]
-        if tokens.minimum is None or tokens.minimum < 2 or tokens.maximum is None or tokens.maximum > 8192:
+        minimum = 1 if is_transactional_verify(module.metadata) else 2
+        if not is_bounded_rows(tokens, min_rows=minimum, max_rows=65536):
             return None
         if gdn:
             from flagmega.codegen.triton.candidates.recurrent.gdn import gdn_prefill_work
@@ -853,7 +856,7 @@ _TASK_LAUNCH_PLANNERS = {
         _plan_greedy_sample,
     ),
     "residual_inject": (
-        lambda self, request: self.family == "gated_residual_inject",
+        lambda self, request: self.family == "gated_residual_inject" and "inject_ctas" in request.params,
         lambda self, request: ((request.params["inject_ctas"], request.params["compute_num_warps"]), "inject"),
     ),
     "rms_norm_rope": (
