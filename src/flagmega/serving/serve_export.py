@@ -230,10 +230,16 @@ def export_serve_artifact(
     model_family: str | None = None,
     parameter_size: str | None = None,
     hardlink_gguf: bool = True,
+    dflash2_checkpoint: Path | None = None,
+    dflash2_vocab: Path | None = None,
 ) -> ServeExportResult:
     """Export a compiled artifact or unpacked Hexagon runtime bundle into a minimal serve-only artifact."""
     src = Path(source_dir).expanduser().resolve()
+    if dflash2_vocab is not None and dflash2_checkpoint is None:
+        raise ArtifactError("--dflash2-vocab requires --dflash2-checkpoint.")
     if is_unpacked_hexagon_runtime_bundle(src):
+        if dflash2_checkpoint is not None:
+            raise ArtifactError("DFlash2 export requires a compiled Triton artifact.")
         if prefill_artifacts:
             raise ArtifactError("--prefill-artifact requires a compiled C++ artifact or C++ serve bundle.")
         profile = resolve_hardware(hardware=hardware or "qualcomm-x2-elite-extreme")
@@ -291,6 +297,8 @@ def export_serve_artifact(
         extra_cpp_programs.append((f"s{tokens}", p_src, p_manifest, p_module, p_facts))
 
     if manifest.get("schema") == SERVE_ARTIFACT_SCHEMA:
+        if dflash2_checkpoint is not None:
+            raise ArtifactError("Export DFlash2 from the compiled artifact that identifies the target checkpoint.")
         return extend_cpp_serve_bundle(
             src,
             output_dir,
@@ -331,6 +339,8 @@ def export_serve_artifact(
         bucket_runtime_facts=bucket_facts,
         artifact_semantic_hash=root_hash,
         extra_cpp_programs=tuple(extra_cpp_programs),
+        dflash2_checkpoint=dflash2_checkpoint,
+        dflash2_vocab=dflash2_vocab,
         verify=verify,
         trust_verified=True,
     )

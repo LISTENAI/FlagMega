@@ -21,6 +21,7 @@ from flagmega.io.file_integrity import write_json_atomic
 from flagmega.runtime.hal.nvidia.direct_cubin import (
     DirectCudaCompiledKernel,
     DirectCudaDriver,
+    direct_integer_parameter_fits,
     supports_direct_param_types,
 )
 
@@ -229,6 +230,12 @@ def _extract_direct_abi(
 
 
 def _direct_preconditions_met(entry: Mapping[str, Any], arguments: Sequence[object]) -> bool:
+    # A dispatch key groups Python integers across compiler specializations.
+    # Skip a narrow cubin before ctypes can truncate its scalar arguments.
+    for index, ty in entry.get("params", ()):
+        index = int(index)
+        if index >= len(arguments) or not direct_integer_parameter_fits(ty, arguments[index]):
+            return False
     for idx_str, alignment in entry.get("pointer_alignments", {}).items():
         idx = int(idx_str)
         align = int(alignment)

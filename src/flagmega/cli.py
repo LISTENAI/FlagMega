@@ -258,6 +258,14 @@ def _parser() -> argparse.ArgumentParser:
     artifact_export_serve.add_argument("--output", required=True, help="Output directory for minimal serve artifact")
     artifact_export_serve.add_argument("--device", default="cuda:0", help="Target accelerator device (default: cuda:0)")
     artifact_export_serve.add_argument(
+        "--dflash2-checkpoint", type=Path,
+        help="Package a local DFlash2 drafter with a compatible speculative verification artifact",
+    )
+    artifact_export_serve.add_argument(
+        "--dflash2-vocab", type=Path,
+        help="Draft vocabulary file (defaults to draft_vocab.txt in the drafter directory)",
+    )
+    artifact_export_serve.add_argument(
         "--prefill-artifact", action="append", default=[],
         help="Optional fixed-token C++ prefill chunk artifact directory with shared leading weights (repeatable)",
     )
@@ -981,6 +989,8 @@ def _handle_artifact_export_serve(args: argparse.Namespace) -> dict[str, Any]:
         ("gguf_sha256", "gguf_sha256"),
         ("model_family", "model_family"),
         ("parameter_size", "parameter_size"),
+        ("dflash2_checkpoint", "dflash2_checkpoint"),
+        ("dflash2_vocab", "dflash2_vocab"),
     ):
         value = getattr(args, attr, None)
         if value is not None:

@@ -275,6 +275,7 @@ or running cold JIT compilation.
 ```sh
 flagmega artifact export-serve PATH --output DIR [--prefill-artifact DIR ...] \
   [--precompile-cubins] [--device cuda:0] [--fast-load] \
+  [--dflash2-checkpoint DIR] [--dflash2-vocab FILE] \
   [--hardware SKU] [--quantization DTYPE] [--gguf FILE] [--gguf-sha256 HEX] \
   [--model-family NAME] [--parameter-size SIZE] [--hardlink-gguf | --no-hardlink-gguf] [--json]
 ```
@@ -293,6 +294,11 @@ Exports a minimal serve-only binary artifact containing only runtime-required fi
   The bundle shares `assets/rdata_leading.bin` and stores each program's `rdata_tail.bin`
   and shared library separately. Passing an existing C++ bundle as `PATH` extends it with
   additional prefill buckets.
+  For an SM120 Triton artifact with a speculative verification bucket, `--dflash2-checkpoint`
+  packages the local drafter and the target checkpoint's BF16 LM head. The draft vocabulary
+  defaults to `draft_vocab.txt` in the drafter directory and can be specified with
+  `--dflash2-vocab`. The output declares the provider and verifies its assets with the
+  rest of the package.
 - For an unpacked Hexagon `ggml-flagos` runtime bundle (`release.json` without `artifact.json`), emits
   `flagmega.hexagon-ggml-serve/v1` with `artifact.json` and `assets/` layout. Derives and validates KV
   context length, `kv_layout=llama`, target, and `block_count` across all compiled
@@ -649,6 +655,7 @@ flagmega serve [MODEL] [--name ALIAS] [--checkpoint DIR]
   [--hardware SKU | auto] [--device DEV | auto]
   [--hub auto|huggingface|modelscope|local] [--revision REV] [--token TOKEN]
   [--models-dir DIR] [-c CTX] [--cuda-graph | --no-cuda-graph]
+  [--speculative-decoding | --no-speculative-decoding]
   [--fast-load] [--warmups N] [--keep-alive DURATION] [--max-loaded-models N]
   [--preload | --no-preload] [--auto-pull]
   [--pull-only | --list-models | --remove-model NAME | --show-hardware] [--json]
@@ -665,6 +672,10 @@ contains `artifact.json`) and tokenizer files, verifies the artifact sections an
 and caches it under `--models-dir` (default `~/.cache/flagmega/models`). Bare architecture
 names such as `nvidia-sm120` are rejected because FlagMega artifacts are specialized per
 card model.
+
+Speculative decoding is enabled for eligible greedy requests when the verified
+artifact declares a provider and CUDA graphs are enabled. Bundled DFlash2
+requires `temperature=0`. Use `--no-speculative-decoding` for standard greedy decoding.
 
 Supported HTTP endpoints include Ollama's `/`, `/api/version`, `/api/tags`, `/api/ps`,
 `/api/show`, `/api/pull`, `/api/delete`, `/api/generate`, and `/api/chat`, plus

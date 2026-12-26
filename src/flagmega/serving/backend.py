@@ -156,6 +156,7 @@ class ArtifactBackend:
         import torch
         self.model = model
         self.device = torch.device(model.device)
+        self._validate_sampling(sampling)
         self.sampling = sampling
         self.graph = None
         self.length = 0
@@ -164,6 +165,7 @@ class ArtifactBackend:
         self.load_ms = 0.0
         self._ragged = None
         self._host_staged = False
+        self.speculative_session = None
         self._use_cuda_graph = bool(cuda_graph)
         self.input_ids = None
         self._alt_token = None
@@ -288,11 +290,17 @@ class ArtifactBackend:
     def set_sampling(self, sampling: SamplingConfig):
         """Update per-request sampling settings without reloading the artifact."""
         self._require_open()
-        if not isinstance(sampling, SamplingConfig):
-            raise ValueError("sampling must be a SamplingConfig")
+        self._validate_sampling(sampling)
         self.sampling = sampling
         if self.generator is not None:
             self.generator.manual_seed(sampling.seed)
+
+    def _validate_sampling(self, sampling):
+        if not isinstance(sampling, SamplingConfig):
+            raise ValueError("sampling must be a SamplingConfig")
+        descriptor = getattr(self.model, "manifest", {}).get("speculative_decoding")
+        if sampling.temperature != 0 and descriptor is not None and descriptor.get("method") == "dflash2":
+            raise ValueError("This DFlash2 serving bundle requires temperature=0.")
 
     def _initialize_ragged(self, cuda_graph, warmups):
         started = time.perf_counter()
@@ -416,12 +424,20 @@ class ArtifactBackend:
         return self._ragged is None or not self._ragged.recurrent
 
     @property
+    def prefix_checkpoint_interval(self):
+        return getattr(self.model, "prefix_checkpoint_interval", 0) if self._host_staged else 0
+
+    @property
+    def prefill_checkpoint_block_sizes(self):
+        return getattr(self.model, "prefill_checkpoint_block_sizes", ()) if self._host_staged else ()
+
+    @property
     def buckets_used(self):
         return {} if self._ragged is None else self._ragged.buckets_used
 
     @classmethod
     def load(cls, artifact, *, device="cuda:0", frozen_native=None, trust_verified=False,
-             worker_count=None, prefill_artifact=None, **kwargs):
+             worker_count=None, prefill_artifact=None, speculative_decoding=False, **kwargs):
         from flagmega.runtime import load
 
         if torch is not None:
@@ -455,6 +471,8 @@ class ArtifactBackend:
                 result = cls(model, prefill_model=prefill_model, **kwargs)
             else:
                 result = cls(model, **kwargs)
+            if speculative_decoding and result._use_cuda_graph:
+                result._load_speculative_session(warmup=kwargs.get("warmups", 3) > 0)
         except BaseException:
             if prefill_model is not None:
                 prefill_model.close()
@@ -462,6 +480,27 @@ class ArtifactBackend:
             raise
         result.load_ms = elapsed
         return result
+
+    def _load_speculative_session(self, *, warmup):
+        descriptor = getattr(self.model, "manifest", {}).get("speculative_decoding")
+        if descriptor is None:
+            return
+        from flagmega.artifacts.manifest import resolve_artifact_path
+        from flagmega.errors import ArtifactError
+        from flagmega.runtime.programs.dflash2_speculative import DFlash2SpeculativeSession
+
+        if not self._host_staged or descriptor.get("method") != DFlash2SpeculativeSession.method:
+            raise ArtifactError("Unsupported speculative decoding provider for this serving backend.")
+        root = Path(self.model.artifact).resolve()
+        self.speculative_session = DFlash2SpeculativeSession.load(
+            self.model,
+            resolve_artifact_path(root, descriptor["weights"]).parent,
+            draft_vocab_path=resolve_artifact_path(root, descriptor["vocab"]),
+            target_head_path=resolve_artifact_path(root, descriptor["target_head"]),
+            max_context=self.capacity,
+        )
+        if warmup:
+            self.speculative_session.warmup(self.state)
 
     def _greedy_token(self):
         if self.sampling.temperature == 0:
@@ -643,10 +682,35 @@ class ArtifactBackend:
         self.length = length
         self._has_logits = False
 
+    def snapshot_prefix(self, *, speculative):
+        target = self.model.snapshot_prefix(self.state)
+        draft = self.speculative_session.drafter.snapshot_prefix() if speculative else None
+        return target, draft
+
+    def restore_prefix(self, snapshot, tokens, *, speculative):
+        target, draft = snapshot
+        if target.length != len(tokens) or speculative != (draft is not None):
+            raise ValueError("Prefix checkpoint disagrees with the cached tokens or generation mode.")
+        self.model.restore_prefix(self.state, target)
+        if draft is not None:
+            self.speculative_session.drafter.restore_prefix(draft)
+        self.retain_speculative_prefix(tokens)
+
+    def retain_speculative_prefix(self, tokens):
+        if self.state.length != len(tokens):
+            raise ValueError("Committed backend state does not match the retained prefix.")
+        self._history[:] = tokens
+        self.length = self.state.length
+        self._token_value_on_device = None
+        self._has_logits = False
+
     def reset(self):
         self._require_open()
         if self._host_staged:
-            self.model.reset_state(self.state, preserve_graphs=self._use_cuda_graph)
+            if self.speculative_session is None:
+                self.model.reset_state(self.state, preserve_graphs=self._use_cuda_graph)
+            else:
+                self.speculative_session.reset(self.state, preserve_graphs=self._use_cuda_graph)
             self._history.clear()
             self._token_value_on_device = None
             self.length = 0
@@ -748,6 +812,7 @@ class ArtifactBackend:
     def close(self):
         if not self.closed:
             self.synchronize()
+            self.speculative_session = None
             self.graph = None
             if self.prefill_model is not None:
                 self.prefill_model.close()

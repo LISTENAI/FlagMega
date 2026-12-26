@@ -44,6 +44,12 @@ _SUPPORTED_SCALAR_CTYPES: dict[str, type[ctypes._SimpleCData]] = {
     "fp32": ctypes.c_float,
     "fp64": ctypes.c_double,
 }
+_INTEGER_PARAMETER_RANGES = {
+    "i1": (0, 1),
+    "u1": (0, 1),
+    **{f"i{bits}": (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) for bits in (8, 16, 32, 64)},
+    **{f"u{bits}": (0, (1 << bits) - 1) for bits in (8, 16, 32, 64)},
+}
 
 
 class _CULaunchAttributeValue(ctypes.Union):
@@ -86,6 +92,11 @@ def supports_direct_param_types(params: Sequence[tuple[int, str]]) -> bool:
     return True
 
 
+def direct_integer_parameter_fits(ty: str, value: object) -> bool:
+    bounds = _INTEGER_PARAMETER_RANGES.get(ty)
+    return bounds is None or isinstance(value, int) and bounds[0] <= value <= bounds[1]
+
+
 def _extract_device_ptr(value: object) -> int:
     if value is None:
         return 0
@@ -108,7 +119,10 @@ def _encode_scalar(ty: str, value: object) -> Any:
         return struct.unpack("<I", struct.pack("<f", float(value)))[0] >> 16
     if ty in ("fp32", "fp64"):
         return float(value)
-    return int(value)
+    integer = int(value)
+    if not direct_integer_parameter_fits(ty, integer):
+        raise RuntimeContractError(f"Direct CUDA launch argument {integer} is outside the range of {ty}.")
+    return integer
 
 
 def _make_slot(ty: str, value: object) -> ctypes._SimpleCData:

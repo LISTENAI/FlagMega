@@ -3,6 +3,7 @@
 """DFlash2 SM120 runtime and kernel parity."""
 
 import runpy
+from contextlib import nullcontext
 from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from flagmega.runtime.programs import dflash2_drafter
 from flagmega.runtime.programs.dflash2_drafter import CAPACITY, HIDDEN, DFlash2DrafterRuntime, DFlash2VocabMap
 
 
@@ -66,6 +68,52 @@ def test_resident_anchor_admission_avoids_cuda_stream_access():
     drafter.note_token(1)
     drafter.note_token(5)
     assert vocab.ids == [0, 1, 5, -1, -1]
+
+
+def test_restore_prefix_restores_selector_buffers_without_requantizing(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
+    monkeypatch.setattr(dflash2_drafter, "BASE_ROWS", 16)
+    monkeypatch.setattr(dflash2_drafter, "CONTEXT_ROWS", 16)
+    monkeypatch.setattr(dflash2_drafter, "HEAD_ROWS", 32)
+    monkeypatch.setattr(dflash2_drafter, "HIDDEN", 256)
+
+    drafter = DFlash2DrafterRuntime.__new__(DFlash2DrafterRuntime)
+    drafter._lock = RLock()
+    drafter.device = torch.device("cpu")
+    drafter._done = SimpleNamespace(synchronize=lambda: None, wait=lambda: None, record=lambda: None)
+    drafter.vocab = DFlash2VocabMap(range(16), vocab_size=40, context_slots=16)
+    drafter.vocab.note_prompt([21, 20])
+    drafter.min_pos, drafter._end = 3, 9
+    drafter.head_codes = torch.full((32, 256), 7, dtype=torch.int8)
+    drafter.head_scale = torch.full((32,), 2.5)
+    drafter.pred = torch.ones((32, 4))
+    drafter.succ = torch.full((32, 4), 2.0)
+    drafter.tokens = torch.tensor(drafter.vocab.ids, dtype=torch.int32)
+    drafter.col_of = torch.full((40,), -1, dtype=torch.int32)
+    drafter.col_of[[21, 20]] = torch.tensor([16, 17], dtype=torch.int32)
+    drafter.keys = torch.full((8, 2), 3.0)
+    drafter.values = torch.full((8, 2), 4.0)
+    drafter._bounds = torch.tensor([3, 9])
+
+    def fail_if_requantized(_changes):
+        pytest.fail("restoring a checkpoint must reuse the saved selector rows")
+
+    monkeypatch.setattr(drafter, "_publish_context", fail_if_requantized)
+    buffers = (
+        drafter.head_codes[16:], drafter.head_scale[16:], drafter.pred[16:], drafter.succ[16:],
+        drafter.tokens[16:], drafter.col_of, drafter.keys, drafter.values, drafter._bounds,
+    )
+    expected = [buffer.clone() for buffer in buffers]
+    saved = drafter.snapshot_prefix()
+    for buffer in buffers:
+        buffer.zero_()
+    drafter.vocab.note_prompt([22, 23])
+    drafter.restore_prefix(saved)
+
+    assert (drafter.min_pos, drafter._end) == (3, 9)
+    assert drafter.vocab.note_token(22) == (18, -1, 22)
+    for actual, reference in zip(buffers, expected, strict=True):
+        assert torch.equal(actual, reference)
 
 
 @pytest.mark.parametrize("n, k, dtype, tile, warps, stages, registers", [

@@ -886,6 +886,27 @@ def test_generation_truncates_last_round_and_committed_prefix(gen_len):
         assert ("verify", [42, *range(12, 19)], 9) in calls
 
 
+@pytest.mark.parametrize("stop", [11, 13, 42])
+def test_speculative_stream_stops_at_token_and_commits_only_delivered_prefix(stop):
+    calls = []
+    target = FakeTarget(2, calls)
+    session = DFlash2SpeculativeSession(target, FakeDrafter(calls, target.ev_taps_ready))
+    state = SimpleNamespace(length=0)
+    emitted = []
+
+    def emit(token):
+        emitted.append(token)
+        return token == stop
+
+    result = session.generate([5], state, gen_len=12, on_token=emit)
+    expected = [11, 12, 13, 42]
+    expected = expected[:expected.index(stop) + 1]
+    assert result["token_ids"] == emitted == expected
+    assert state.length == len(expected)
+    commits = [call for call in calls if call[0] == "commit"]
+    assert commits == ([("commit", len(expected) - 1, expected[1:], 1)] if stop != 11 else [])
+
+
 def test_prefill_commits_only_window_tail():
     calls = []
     target = FakeTarget(7, calls)

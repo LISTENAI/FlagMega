@@ -108,7 +108,7 @@ The figures below preserve the per-operator latency breakdown and swimlane trace
 
 ### 4.1 Direct Serving from Precompiled Hugging Face Artifact (`flagmega serve`)
 
-No Triton installation or JIT compilation is required on the serving host:
+The server launches the target model's precompiled cubins directly:
 
 ```bash
 flagmega serve FlagRelease/Qwen4-35B-A3B-FlagMega \
@@ -116,6 +116,9 @@ flagmega serve FlagRelease/Qwen4-35B-A3B-FlagMega \
   --device cuda:0 \
   --fast-load
 ```
+
+A bundle exported with DFlash2 assets requires `temperature=0` and uses speculative
+decoding for eligible requests. The drafter requires FlagTree/Triton on the serving host.
 
 ### 4.2 Compiling & Verifying Locally
 
@@ -126,6 +129,7 @@ export CUDA_VISIBLE_DEVICES=0
 WORK_DIR="examples/04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4"
 CHECKPOINT="/path/to/RadixArk-Qwen4-35B-A3B-NVFP4"
 DRAFTER="/path/to/RadixArk-Qwen4-35B-A3B-Dflash2"
+DRAFT_VOCAB="$DRAFTER/draft_vocab.txt"
 EXPERT_PROFILE="/path/to/qwen4exp-40x256.prof"
 OUT_ROOT="/path/to/scratch-volume"
 
@@ -158,17 +162,20 @@ FLAGMEGA_SMALL_T_CPU_COLD=0 \
 FLAGMEGA_EXPERT_PROFILE="$EXPERT_PROFILE" \
   python3 "$WORK_DIR/dflash2/benchmark_dflash2.py" \
   "$OUT_ROOT/qwen4-sm120-256k" \
-  --drafter "$DRAFTER" \
+  --dflash2-checkpoint "$DRAFTER" \
+  --draft-vocab "$DRAFT_VOCAB" \
   --prompts "$WORK_DIR/dflash2/prompts_dflash2.json" \
   --strict-first-to-last \
   --device cuda:0 \
   --runs 2 \
   --output "$OUT_ROOT/dflash2-strict.json"
 
-# 3. Export minimal serve-only artifact (with direct-launch cubins)
+# 3. Export a serve-only artifact with direct-launch cubins and DFlash2 assets
 python3 -m flagmega artifact export-serve \
   "$OUT_ROOT/qwen4-sm120-256k" \
   --precompile-cubins \
+  --dflash2-checkpoint "$DRAFTER" \
+  --dflash2-vocab "$DRAFT_VOCAB" \
   --device cuda:0 \
   --output "$OUT_ROOT/qwen4-sm120-256k-serve" \
   --json

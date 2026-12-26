@@ -27,9 +27,12 @@ class GenerationMetrics:
     decode_step_ms: tuple[float, ...]
     total_ms: float
     tokenization_ms: float = 0.0
+    speculative: dict[str, int | str] | None = None
 
     def to_dict(self):
         result = asdict(self)
+        if self.speculative is None:
+            result.pop("speculative")
         result["prompt_token_count"] = result.pop("prompt_tokens")
         decode_ms = sum(self.decode_step_ms)
         result.update(

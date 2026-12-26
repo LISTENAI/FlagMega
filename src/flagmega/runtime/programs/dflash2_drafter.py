@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from dataclasses import dataclass
 from math import gcd
 from pathlib import Path
 from threading import RLock
@@ -28,6 +29,18 @@ CONTEXT_ROWS = 1024
 HEAD_ROWS = 25088
 VOCAB_SIZE = 248320
 MASK_ID = 248077
+
+
+@dataclass(frozen=True)
+class DFlash2DraftPrefix:
+    keys: torch.Tensor
+    values: torch.Tensor
+    bounds: torch.Tensor
+    selector: tuple[torch.Tensor, ...]
+    minimum: int
+    end: int | None
+    vocabulary: tuple[int, ...]
+    next_slot: int
 
 
 class DFlash2VocabMap:
@@ -535,6 +548,39 @@ class DFlash2DrafterRuntime:
             self.vocab.reset()
             self.min_pos = 0
             self._end = None
+            self._done.record()
+
+    @torch.inference_mode()
+    def snapshot_prefix(self):
+        with self._lock, torch.cuda.device(self.device):
+            self._done.synchronize()
+            return DFlash2DraftPrefix(
+                self.keys.to("cpu", copy=True), self.values.to("cpu", copy=True), self._bounds.to("cpu", copy=True),
+                tuple(buffer.to("cpu", copy=True) for buffer in self._prefix_selector_buffers()),
+                self.min_pos, self._end, tuple(self.vocab._ring), self.vocab._next,
+            )
+
+    def _prefix_selector_buffers(self):
+        dynamic = slice(BASE_ROWS, BASE_ROWS + CONTEXT_ROWS)
+        # The packed codes use complete 16-row tiles; the dynamic region is tile-aligned.
+        return (
+            self.head_codes[dynamic], self.head_scale[dynamic], self.pred[dynamic], self.succ[dynamic],
+            self.tokens[dynamic], self.col_of,
+        )
+
+    @torch.inference_mode()
+    def restore_prefix(self, prefix):
+        with self._lock, torch.cuda.device(self.device):
+            self._done.wait()
+            self.keys.copy_(prefix.keys)
+            self.values.copy_(prefix.values)
+            self._bounds.copy_(prefix.bounds)
+            for buffer, saved in zip(self._prefix_selector_buffers(), prefix.selector, strict=True):
+                buffer.copy_(saved)
+            self.min_pos, self._end = prefix.minimum, prefix.end
+            self.vocab._ring[:] = prefix.vocabulary
+            self.vocab._next = prefix.next_slot
+            self.vocab._context = {token for token in prefix.vocabulary if token >= 0}
             self._done.record()
 
     def _mma(self, x, weight, out, *, scales=None, tile=(16, 32, 32), wide=False, packed=False):

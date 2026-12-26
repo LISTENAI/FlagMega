@@ -20,6 +20,7 @@ from flagmega.runtime.backends.triton.precompiled_cubins import (
     CUBIN_MANIFEST_NAME,
     PRECOMPILED_CUBIN_SCHEMA,
     PrecompiledCubinBundle,
+    _direct_preconditions_met,
     canonical_function_offset_sha256,
     compute_direct_key,
 )
@@ -245,6 +246,21 @@ def _write_direct_bundle(
 def test_cuda_launch_struct_abi_sizes():
     assert ctypes.sizeof(_CULaunchAttribute) == 72
     assert ctypes.sizeof(_CULaunchConfig) == 56
+
+
+@pytest.mark.parametrize(("parameter", "first", "last"), [
+    ("i32", -(1 << 31), (1 << 31) - 1),
+    ("u32", 0, (1 << 32) - 1),
+    ("i64", -(1 << 63), (1 << 63) - 1),
+    ("u64", 0, (1 << 64) - 1),
+])
+def test_direct_cubin_specialization_requires_representable_integer_arguments(parameter, first, last):
+    entry = {"params": [[0, "*i8"], [1, parameter]]}
+    pointer = _FakeTensor(0x10000)
+    for value in (first, last):
+        assert _direct_preconditions_met(entry, (pointer, value))
+    for value in (first - 1, last + 1):
+        assert not _direct_preconditions_met(entry, (pointer, value))
 
 
 @pytest.mark.parametrize("target, threads", [(None, 128), ({"backend": "corex", "arch": 71, "warp_size": 64}, 256)])

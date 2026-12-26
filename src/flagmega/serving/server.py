@@ -38,6 +38,7 @@ from flagmega.serving.protocol import (
     anthropic_message_response,
     anthropic_stop_reason,
     anthropic_to_chat_messages,
+    anthropic_usage,
 )
 from flagmega.serving.store import ModelStore
 
@@ -573,6 +574,7 @@ class _OllamaRequestHandler(BaseHTTPRequestHandler):
                     done_reason=result.done_reason,
                     input_tokens=metrics.prompt_tokens,
                     output_tokens=metrics.output_tokens,
+                    cached_tokens=metrics.cached_tokens,
                 ),
             )
             return
@@ -671,7 +673,7 @@ class _AnthropicStreamWriter:
         self._active_kind: str | None = None
         self._emitted_blocks = 0
 
-    def _ensure_started(self, *, model: str | None = None, input_tokens: int = 0) -> None:
+    def _ensure_started(self, *, model: str | None = None, input_tokens: int = 0, cached_tokens: int = 0) -> None:
         if self.started:
             return
         self._handler._start_stream("text/event-stream")
@@ -686,7 +688,7 @@ class _AnthropicStreamWriter:
                 "content": [],
                 "stop_reason": None,
                 "stop_sequence": None,
-                "usage": {"input_tokens": int(input_tokens), "output_tokens": 0},
+                "usage": anthropic_usage(input_tokens, 0, cached_tokens),
             },
         })
 
@@ -731,7 +733,9 @@ class _AnthropicStreamWriter:
 
     def finish(self, output: CompletionOutput) -> None:
         metrics = output.result.metrics
-        self._ensure_started(model=output.model, input_tokens=metrics.prompt_tokens)
+        self._ensure_started(
+            model=output.model, input_tokens=metrics.prompt_tokens, cached_tokens=metrics.cached_tokens,
+        )
         self._close_active_block()
         for call in output.tool_calls:
             self._block_index += 1
@@ -775,10 +779,7 @@ class _AnthropicStreamWriter:
                 "stop_reason": anthropic_stop_reason(output.done_reason, bool(output.tool_calls)),
                 "stop_sequence": None,
             },
-            "usage": {
-                "input_tokens": int(metrics.prompt_tokens),
-                "output_tokens": int(metrics.output_tokens),
-            },
+            "usage": anthropic_usage(metrics.prompt_tokens, metrics.output_tokens, metrics.cached_tokens),
         })
         self._handler._write_sse_event("message_stop", {"type": "message_stop"})
 
@@ -960,6 +961,10 @@ def add_serve_subparser(subparsers: Any) -> argparse.ArgumentParser:
     serve.add_argument("-c", "--ctx-size", type=int, help="Optional context length limit")
     serve.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=True)
     serve.add_argument(
+        "--speculative-decoding", action=argparse.BooleanOptionalAction, default=True,
+        help="Use the speculative provider declared by the artifact for eligible requests (default: enabled)",
+    )
+    serve.add_argument(
         "--fast-load", action="store_true",
         help="Skip redundant integrity re-hashing for already-verified local artifacts at load time",
     )
@@ -1048,6 +1053,7 @@ def run_serve_command(
             default_hub=args.hub,
             hub_token=args.token,
             checkpoint_override=args.checkpoint,
+            speculative_decoding=args.speculative_decoding,
         )
         manager = manager_factory(model_store, config) if manager_factory else ModelManager(model_store, config)
         progress_fn = None if args.json_output else _cli_progress

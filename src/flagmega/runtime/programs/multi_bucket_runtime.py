@@ -656,6 +656,35 @@ class HostStagedMultiBucketRuntime(MultiBucketCallGraphRuntime):
         table, _ = self._decode._staged_rows[-1]
         return self._decode._native_expert_source(), table.native_draft_row_table
 
+    @property
+    def prefix_checkpoint_interval(self):
+        """Bound replay while using the same prefill partition on cold and cached requests."""
+        required = getattr(self._decode, "required_prefill_chunk_size", None)
+        return required if required is not None else min(512, self.max_prefill_tokens)
+
+    @property
+    def prefill_checkpoint_block_sizes(self):
+        required = getattr(self._decode, "required_prefill_chunk_size", None)
+        if required is not None:
+            return (required,)
+        short_prefill = self._descriptors[self._prefill_bucket_ids[0]]["ranges"]["tokens"][1]
+        return (
+            self.max_prefill_tokens, self.max_prefill_tokens // 2,
+            min(2048, short_prefill), self.prefix_checkpoint_interval,
+        )
+
+    def snapshot_prefix(self, state):
+        with self._host_submission():
+            self._require_committed(state)
+            self._flush_verify_gdn(state)
+            return self._decode.snapshot_prefix(state)
+
+    def restore_prefix(self, state, prefix):
+        with self._host_submission():
+            self._require_committed(state)
+            self._flush_verify_gdn(state)
+            self._decode.restore_prefix(state, prefix)
+
     def reset_state(self, state, *, preserve_graphs=False):
         with self._host_submission():
             transaction = getattr(state, "verify_buffers", None)

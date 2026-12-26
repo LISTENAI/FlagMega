@@ -7,6 +7,7 @@ import pytest
 
 from flagmega.serving import backend as serving
 from flagmega.serving.backend import ArtifactBackend, _bind_pcie_local_cpu_affinity, _parse_cpulist
+from flagmega.serving.sampling import SamplingConfig
 
 
 def test_eager_abi_warmup_reset_append_sample_rewind_and_close(torch_model):
@@ -46,6 +47,21 @@ def test_capacity_and_token_bounds_are_checked_before_execution(torch_model):
     with pytest.raises(ValueError, match="capacity"):
         backend.append(1)
     assert backend.state.sequence_length == backend.capacity
+
+
+def test_dflash2_bundle_rejects_sampling_without_changing_the_greedy_configuration(torch_model):
+    sampling = SamplingConfig(temperature=0.7)
+    baseline = ArtifactBackend(torch_model, cuda_graph=False, sampling=sampling)
+    assert baseline.sampling is sampling
+
+    torch_model.manifest["speculative_decoding"] = {"method": "dflash2"}
+    with pytest.raises(ValueError, match="requires temperature=0"):
+        ArtifactBackend(torch_model, cuda_graph=False, sampling=sampling)
+
+    backend = ArtifactBackend(torch_model, cuda_graph=False)
+    with pytest.raises(ValueError, match="requires temperature=0"):
+        backend.set_sampling(sampling)
+    assert backend.sampling.temperature == 0
 
 
 def test_layer_hidden_output_is_not_treated_as_vocabulary_logits(torch_model):

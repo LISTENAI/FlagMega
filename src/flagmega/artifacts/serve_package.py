@@ -27,6 +27,7 @@ from typing import Any
 from flagmega.artifacts.manifest import hash_file, resolve_artifact_path
 from flagmega.artifacts.rdata import read_rdata_index, verify_rdata
 from flagmega.artifacts.source_layout import SOURCE_LAYOUT_DIGEST, SOURCE_LAYOUT_SCHEMA, component_layouts
+from flagmega.artifacts.speculative import add_dflash2_assets, speculative_files
 from flagmega.errors import ArtifactError
 from flagmega.ir import (
     AnyType,
@@ -840,6 +841,22 @@ def _replace_directory_atomically(stage_dir: Path, dst_root: Path) -> None:
         backup_dir.unlink(missing_ok=True)
 
 
+def _dflash2_export_sources(checkpoint, vocab, dst_root, source_manifest, anchor_module, package):
+    if checkpoint is None:
+        return None
+    if (source_manifest.get("target") != "nvidia-sm120" or source_manifest.get("codegen_backend") != "triton"
+            or package is None or not any(bucket.manifest.get("role") == "speculative_verify"
+                                         for bucket in package.buckets)):
+        raise ArtifactError("DFlash2 export requires a compiled nvidia-sm120 speculative verification artifact.")
+    checkpoint = checkpoint.resolve()
+    vocab = (vocab or checkpoint / "draft_vocab.txt").resolve()
+    sources = [checkpoint, vocab]
+    if target_checkpoint := anchor_module.metadata.get("checkpoint_path"):
+        sources.append(Path(target_checkpoint))
+    _assert_disjoint_paths(dst_root, sources)
+    return checkpoint, vocab
+
+
 def write_serve_artifact(
     source_dir: str | Path,
     output_dir: str | Path,
@@ -850,6 +867,8 @@ def write_serve_artifact(
     bucket_runtime_facts: Mapping[str, Mapping[str, Any]],
     artifact_semantic_hash: str,
     extra_cpp_programs: Sequence[tuple[str, Path, Mapping[str, Any], Any, Mapping[str, Any]]] = (),
+    dflash2_checkpoint: Path | None = None,
+    dflash2_vocab: Path | None = None,
     verify: bool = True,
     trust_verified: bool = False,
 ) -> ServeExportResult:
@@ -859,6 +878,9 @@ def write_serve_artifact(
     _assert_disjoint_paths(dst_root, [src_root, *(Path(p[1]) for p in extra_cpp_programs)])
 
     backend = str(source_manifest.get("codegen_backend") or "triton")
+    dflash2 = _dflash2_export_sources(
+        dflash2_checkpoint, dflash2_vocab, dst_root, source_manifest, anchor_module, multi_bucket_package,
+    )
     is_cpp_bundle = backend == "cpp" and bool(extra_cpp_programs)
     if extra_cpp_programs and backend != "cpp":
         raise ArtifactError("Multi-program serve bundles are only supported for the C++ backend.")
@@ -989,6 +1011,9 @@ def write_serve_artifact(
             out_manifest["codegen"] = stripped
             out_manifest["serve_ir"] = serve_ir
             out_manifest["serve_plan"] = serve_plan
+
+        if dflash2 is not None:
+            add_dflash2_assets(stage_dir, out_manifest, anchor_module.metadata, *dflash2)
 
         # Write compact JSON atomically (no indentation bloat).
         manifest_path = stage_dir / "artifact.json"
@@ -1888,7 +1913,7 @@ def verify_serve_artifact(
             verify_payloads=verify_payloads,
             trust_verified=trust_verified,
             always_hash=always_hash,
-            required_files=required_files,
+            required_files=(*required_files, *speculative_files(manifest)),
         )
 
         if backend == "cpp":

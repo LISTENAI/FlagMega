@@ -217,6 +217,7 @@ class ServeConfig:
     default_hub: str = "auto"
     hub_token: str | None = None
     checkpoint_override: Path | None = None
+    speculative_decoding: bool = True
 
 
 @dataclass(frozen=True)
@@ -242,9 +243,12 @@ class CompletionOutput:
             "total_duration": round(metrics.total_ms * 1_000_000),
             "load_duration": self.load_duration_ns,
             "prompt_eval_count": metrics.prompt_tokens,
+            "prefill_token_count": metrics.prefill_tokens,
+            "cached_prompt_tokens": metrics.cached_tokens,
             "prompt_eval_duration": round(metrics.prefill_ms * 1_000_000),
             "eval_count": metrics.output_tokens,
             "eval_duration": round(eval_ms * 1_000_000),
+            **({"speculative": metrics.speculative} if metrics.speculative is not None else {}),
         }
 
 
@@ -273,6 +277,7 @@ def _default_backend_loader(record: InstalledModel, config: ServeConfig) -> Any:
         "device": device,
         "cuda_graph": use_graph,
         "warmups": config.warmups,
+        "speculative_decoding": config.speculative_decoding,
     }
     if config.fast_load:
         options["trust_verified"] = True
@@ -380,6 +385,10 @@ class ModelManager:
                 info["flagmega.context_length"] = loaded.engine.capacity
                 info["flagmega.vocab_size"] = loaded.backend.vocab_size
                 info["flagmega.num_layers"] = getattr(loaded.backend, "num_layers", None)
+                spec = getattr(loaded.backend, "speculative_session", None)
+                if spec is not None:
+                    info["flagmega.speculative_decoding"] = spec.method
+                    info["flagmega.speculative_requests"] = loaded.engine.speculative_requests
         return {
             "modelfile": f"FROM {record.source or record.artifact_dir}\n",
             "parameters": "",

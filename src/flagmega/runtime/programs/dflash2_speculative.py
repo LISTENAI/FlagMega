@@ -30,19 +30,35 @@ def longest_greedy_prefix(draft, verified):
     return len(draft)
 
 
+def _emit_verified_tokens(tokens, on_token):
+    if on_token is not None:
+        for end, token in enumerate(tokens, start=1):
+            if on_token(token):
+                return tokens[:end], True
+    return tokens, False
+
+
 class DFlash2SpeculativeSession:
     """Couple one target state to one drafter ring and reusable output buffers."""
 
+    method = "dflash2"
+
     @classmethod
-    def load(cls, target_runtime, checkpoint, *, draft_vocab_path=None, max_context=4096):
-        """Load the drafter using the target checkpoint's BF16 head and staged embeddings."""
+    def load(cls, target_runtime, checkpoint, *, draft_vocab_path=None, target_head_path=None, max_context=4096):
+        """Load the drafter using the target model's BF16 head and staged embeddings."""
         if not target_runtime.has_dflash2_verify:
             raise RuntimeContractError("The target artifact has no speculative verification bucket.")
         metadata = target_runtime.ir_module.metadata
         if tuple(metadata["dflash_tap_layers"]) != tuple(layer + 1 for layer in TAP_LAYERS):
             raise RuntimeContractError("The target tap layers differ from the drafter checkpoint.")
-        storage = SafetensorsStorage(metadata["checkpoint_path"])
-        head = storage.load_tensor(metadata["dflash_head_key"])
+        if target_head_path is None:
+            storage = SafetensorsStorage(metadata["checkpoint_path"])
+            head = storage.load_tensor(metadata["dflash_head_key"])
+        else:
+            from safetensors import safe_open
+
+            with safe_open(str(target_head_path), framework="pt", device="cpu") as storage:
+                head = storage.get_tensor(metadata["dflash_head_key"])
         native = getattr(target_runtime, "native_draft_submission", None)
         drafter = DFlash2DrafterRuntime.load(
             checkpoint, None, head, draft_vocab_path=draft_vocab_path, device=target_runtime.device,
@@ -85,17 +101,36 @@ class DFlash2SpeculativeSession:
             self._verified_ready = torch.cuda.Event()
         self.target_commit_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
 
-    def reset(self, state):
-        self.target.reset_state(state, preserve_graphs=True)
+    def reset(self, state, *, preserve_graphs=True):
+        self.target.reset_state(state, preserve_graphs=preserve_graphs)
         self.drafter.reset()
         if self.policy is not None:
             self.policy.on_new_request()
+
+    def supports_length(self, prompt_length, output_length):
+        final_length = prompt_length + output_length - 1
+        lookahead = LEGACY_VERIFY_TOKENS - 1 if output_length > 1 and not self.adaptive_window else 0
+        return final_length <= self.max_context and final_length + lookahead <= self.target.context_capacity
+
+    def warmup(self, state):
+        """Prepare verification widths without carrying the warmup state into a request."""
+        width = LEGACY_VERIFY_TOKENS
+        steps = _WARMUP_LAUNCHES_PER_WIDTH * sum(range(1, width + 1))
+        if not self.supports_length(2, steps + 1):
+            return
+        try:
+            self.generate((0, 0), state, gen_len=steps + 1, warmup_windows=True)
+        finally:
+            self.reset(state)
 
     def _prefill(self, prompt_tokens, state, *, require_logits=False):
         prompt = torch.as_tensor(prompt_tokens, device="cpu")
         if prompt.ndim != 1 or not prompt.numel() or state.length + prompt.numel() > self.max_context:
             raise ValueError("Expected a nonempty one-dimensional prompt within max_context.")
         count = min(prompt.numel(), WINDOW)
+        if state.length and prompt.numel() > WINDOW:
+            # Only the new window's tail is available, so it starts after the old draft cache.
+            self.drafter.reset()
         taps = self._prompt_taps[:count]
         self.target.prefill_into(
             self.logits, self.first_token, prompt, state, dflash_taps_out=taps, require_logits=require_logits,
@@ -148,12 +183,17 @@ class DFlash2SpeculativeSession:
 
     @torch.inference_mode()
     def generate(self, prompt_tokens, state, *, gen_len=128, check_logits=None, after_prefill=None,
-                 warmup_windows=False) -> dict:
+                 warmup_windows=False, on_token=None) -> dict:
+        """Generate verified tokens. An on_token callback may return true to stop."""
         submission = getattr(self.target, "_host_submission", None)
         with nullcontext() if submission is None else submission():
-            return self._generate(prompt_tokens, state, gen_len, check_logits, after_prefill, warmup_windows)
+            if self.policy is not None:
+                self.policy.on_new_request()
+            return self._generate(
+                prompt_tokens, state, gen_len, check_logits, after_prefill, warmup_windows, on_token,
+            )
 
-    def _generate(self, prompt_tokens, state, gen_len, check_logits, after_prefill, warmup_windows):
+    def _generate(self, prompt_tokens, state, gen_len, check_logits, after_prefill, warmup_windows, on_token):
         if type(gen_len) is not int or gen_len < 1:
             raise ValueError("gen_len must be a positive integer.")
         final_length = state.length + len(prompt_tokens) + gen_len - 1
@@ -166,10 +206,10 @@ class DFlash2SpeculativeSession:
         anchor, first = self._prefill(prompt_tokens, state, require_logits=check_logits is not None)
         if check_logits is not None:
             check_logits(self.logits)
+        tokens, stopped = _emit_verified_tokens([anchor], on_token)
         if after_prefill is not None:
             after_prefill()
         decode_start = perf_counter_ns() if after_prefill is not None else first
-        tokens = [anchor]
         policy = self.policy
         rounds = accepted_tokens = drafted_tokens = 0
         windows = [0] * LEGACY_VERIFY_TOKENS
@@ -181,7 +221,7 @@ class DFlash2SpeculativeSession:
                         and os.environ.get("FLAGMEGA_DFLASH2_DEFER_COMMIT", "1") == "1")
         pending = None
         observation = None
-        while len(tokens) < gen_len:
+        while not stopped and len(tokens) < gen_len:
             remaining = gen_len - len(tokens)
             width = LEGACY_VERIFY_TOKENS
             warming = False
@@ -214,17 +254,19 @@ class DFlash2SpeculativeSession:
             visible_at = perf_counter_ns()
             accepted = longest_greedy_prefix(draft, verified)
             new_tokens = [*draft[:accepted], int(verified[accepted])][:remaining]
-            pending = new_tokens if defer_commit and len(new_tokens) < remaining else None
+            new_tokens, stopped = _emit_verified_tokens(new_tokens, on_token)
+            continuing = not stopped and len(new_tokens) < remaining
+            pending = new_tokens if defer_commit and continuing else None
             if pending is None:
                 self.target.commit_verify(len(new_tokens), new_tokens, state, stream=self.target_commit_stream)
             tokens.extend(new_tokens)
             position += len(new_tokens)
             anchor = new_tokens[-1]
-            if len(tokens) < gen_len:
+            if continuing:
                 self._stage_anchor(anchor)
             if note_anchor is None:
                 self.drafter.note_prompt(new_tokens)
-            elif len(tokens) == gen_len:
+            elif not continuing:
                 # Accepted proposals already occupy vocabulary rows. The next draft
                 # admits its own anchor, so only the final anchor needs a separate call.
                 note_anchor(anchor)
@@ -242,7 +284,7 @@ class DFlash2SpeculativeSession:
                     else:
                         observation = sample
             last = visible_at
-            accepted_tokens += accepted
+            accepted_tokens += min(accepted, len(new_tokens)) if stopped else accepted
             drafted_tokens += len(draft)
             windows[width - 1] += 1
             rounds += 1

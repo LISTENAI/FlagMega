@@ -152,6 +152,23 @@ def test_verify_serve_artifact_accepts_valid_and_rejects_tampered(tmp_path):
         verify_serve_artifact(art, verify_payloads=True)
 
 
+def test_verify_serve_artifact_rejects_speculation_without_verified_assets(tmp_path):
+    art = _create_minimal_serve_artifact(tmp_path / "serve-art")
+    manifest_path = art / "artifact.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["speculative_decoding"] = {
+        "method": "dflash2",
+        "config": "assets/speculative/config.json",
+        "weights": "assets/speculative/model.safetensors",
+        "vocab": "assets/speculative/draft_vocab.txt",
+        "target_head": "assets/speculative/target_head.safetensors",
+    }
+    manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ArtifactError, match="speculative.*files"):
+        verify_serve_artifact(art, trust_verified=True)
+
+
 @pytest.fixture
 def exported_nvfp4_host_source(tmp_path, monkeypatch):
     source = _create_minimal_serve_artifact(tmp_path / "source")

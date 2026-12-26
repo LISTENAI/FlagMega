@@ -840,6 +840,17 @@ class ExternalHostTokenEmbedding:
         self._source.close()
 
 
+@dataclass(frozen=True)
+class HostStagedPrefix:
+    """Non-paged state for one retained prefix of the live KV allocation."""
+
+    length: int
+    convolution: Any
+    recurrent: Any
+    history: tuple[Any, ...]
+    context: tuple[int, ...]
+
+
 @dataclass
 class HostStagedDecodeState:
     gdn: GatedDeltaNetState
@@ -1232,6 +1243,33 @@ class HostStagedDecodeEntry:
                 state.vmm_index.grow_to(need_index, borrow_pages=borrow_fn)
             self._synchronize_device(torch)
         state.kv_mapped_tokens = self._compute_kv_mapped_tokens(state)
+
+    def snapshot_prefix(self, state):
+        return HostStagedPrefix(
+            state.length,
+            state.gdn.convolution.to("cpu", copy=True),
+            state.gdn.recurrent.to("cpu", copy=True),
+            tuple(history.to("cpu", copy=True) for history in state.history),
+            tuple(state.context),
+        )
+
+    def restore_prefix(self, state, prefix):
+        """Restore recurrent state while retaining the valid rows of the live KV caches."""
+        if not 0 < prefix.length <= state.length:
+            raise RuntimeContractError("Prefix checkpoint is outside the live KV sequence.")
+        state.gdn.convolution.copy_(prefix.convolution)
+        state.gdn.recurrent.copy_(prefix.recurrent)
+        if state.gdn_updates is not None:
+            state.gdn_updates.keep(0)
+        for history, saved in zip(state.history, prefix.history, strict=True):
+            history.copy_(saved)
+        state.context[:] = prefix.context
+        state.length = prefix.length
+        for cache in (state.paged, state.index):
+            cache.seq_lens.fill_(prefix.length)
+            cache.slot_mapping.fill_(prefix.length - 1)
+        state.staged_token = None
+        state.staged_token_value = None
 
     def reset_state(self, state, *, preserve_graphs=False):
         """Restore the initial decode state using the existing fixed-VA device buffers."""

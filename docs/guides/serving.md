@@ -65,6 +65,34 @@ to the model being served. Context overflows return structured HTTP 400 errors (
 silently truncating conversation history), allowing clients like Claude Code to trigger
 their own compaction cleanly.
 
+### Speculative decoding
+
+An SM120 bundle exported with [`--dflash2-checkpoint`](../reference/cli.md#artifact-export-serve)
+includes the drafter, its vocabulary, and the target model's BF16 LM head.
+`flagmega serve` requires `temperature=0` for these bundles and uses the bundled
+provider for requests that fit its verification window. This works with streaming
+and tool calls. Draft kernels use FlagTree/Triton on the serving host.
+Use `--no-speculative-decoding` to serve the bundle with standard greedy decoding.
+The loaded model reports
+`flagmega.speculative_decoding` and `flagmega.speculative_requests` in `/api/show`.
+Ollama responses report the method and drafted and accepted token counts when speculation runs.
+
+### Reusing a conversation prefix
+
+The host-staged multi-bucket runtime uses the backend's required chunk size when
+specified. Dynamic backends use complete blocks at the artifact's maximum
+prefill size, then use half-size blocks and short chunks of up to 2,048 and 512
+tokens to fit the remainder. The server keeps the most recent checkpoint at
+each block size. A matching prefix retains its KV pages and restores its
+recurrent and draft state. When a longer request completes a block that was
+previously split into smaller chunks, prefill resumes from the block's start.
+Cold and cached requests use the same boundaries. A prefix mismatch or decoding
+mode change starts a clean prefill.
+
+Ollama responses report `cached_prompt_tokens` and `prefill_token_count`. Anthropic
+usage reports reused tokens as `cache_read_input_tokens` and newly evaluated tokens as
+`input_tokens`.
+
 ### Hub repository layout (branch-per-variant)
 
 A Hugging Face or ModelScope repository publishes precompiled FlagMega artifacts using a
@@ -250,8 +278,9 @@ With these intervals, the chat CLI consumes a prompt in chunks of up to 64 token
 runtime dispatches each actual chunk length to its matching bucket. A 20-token prompt
 uses `[17, 64]` with one selected logit row, and each subsequent decode step uses the
 `[1, 1]` CUDA Graph bucket on CUDA. An attention-only model reuses the exact cached
-prefix of the next turn and prefills its remaining suffix. Hybrid models replay the
-prompt to rebuild recurrent state. Use `--bucket decode` when compiling a single-token
+prefix of the next turn and prefills its remaining suffix. Host-staged multi-bucket
+models can also reuse a matching prompt checkpoint. A hybrid
+model with no matching state replays the prompt. Use `--bucket decode` when compiling a single-token
 artifact.
 
 ## Flags
