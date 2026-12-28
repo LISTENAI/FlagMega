@@ -27,7 +27,9 @@ def pool_function_arguments_for_module(module) -> bool:
     template_target = module.metadata.get("codegen_template_target")
     if not isinstance(template_target, Mapping):
         return True
-    return pool_function_arguments_for_platform(template_target.get("platform"))
+    return pool_function_arguments_for_platform(
+        template_target.get("platform"), template_target.get("architecture"),
+    )
 
 
 __all__ = ["pool_function_arguments_for_module"]

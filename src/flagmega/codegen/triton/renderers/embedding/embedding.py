@@ -123,7 +123,7 @@ def _embedding_call(raw) -> dict[str, object]:
     if native_output_type is None:
         native_output_type = (
             result_abi.get("scalar_dtype", "bfloat16")
-            if raw.get("platform") == "listenai"
+            if raw["parameters"].get("output_dtype_source") == "result_abi"
             else "bfloat16"
         )
     indices_offset_expr = _owner_local_operand_offset(indices["abi"], (global_token,))

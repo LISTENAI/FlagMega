@@ -10,7 +10,11 @@ from flagmega.codegen.triton.implementation import TritonImplementation
 
 def listenai_triton_implementation_model(capability):
     model = portable_triton_implementation_model()
-    implementations = tuple(item for item in model.implementations if capability.supports(item.requires))
+    implementations = tuple(
+        _listenai_implementation(item)
+        for item in model.implementations
+        if capability.supports(item.requires)
+    )
     implementations += (
         TritonImplementation(
             "tir.paged_attention_partial.decode_t1",
@@ -75,3 +79,20 @@ def listenai_triton_implementation_model(capability):
         implementations=implementations,
         preferences={family: candidates for family, candidates in preferences.items() if candidates},
     )
+
+
+def _listenai_implementation(implementation):
+    """Attach Nebula implementation-specific rendering and candidate contracts."""
+    parameters = dict(implementation.parameters)
+    contract = dict(implementation.contract)
+    if implementation.family == "norm_apply":
+        parameters["simplify_scalar_offsets"] = True
+    if implementation.family == "dense_matmul" and implementation.variant == "gemv":
+        parameters["scalar_access_mode"] = "scalar"
+    if implementation.family == "embedding":
+        parameters["output_dtype_source"] = "result_abi"
+    if implementation.id == "tir.add_norm_stats.persistent_rms":
+        contract["supports_scalar_fused_fallback"] = True
+    if parameters == implementation.parameters and contract == implementation.contract:
+        return implementation
+    return replace(implementation, parameters=parameters, contract=contract)

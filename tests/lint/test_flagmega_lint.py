@@ -127,6 +127,28 @@ def test_vendor_runtime_reads_its_own_abi_platform_facts(tmp_path, path):
 
 
 @pytest.mark.parametrize(
+    ("path", "imported_vendor", "should_report"),
+    [
+        ("runtime/hal/listenai/ascend/x.py", "ascend", True),
+        ("runtime/hal/listenai/ascend/x.py", "listenai", False),
+        ("runtime/backends/triton/kernels/nvidia/sm120/x.py", "nvidia", False),
+        ("runtime/backends/triton/kernels/nvidia/sm120/x.py", "ascend", True),
+        ("runtime/programs/nvidia_helper.py", "nvidia", True),
+    ],
+)
+def test_runtime_abi_ownership_uses_the_vendor_ownership_prefix(
+    tmp_path, path, imported_vendor, should_report,
+):
+    file = tmp_path / "src" / "flagmega" / path
+    file.parent.mkdir(parents=True)
+    file.write_text(f"from flagmega.abi.platforms.{imported_vendor}.geometry import rules\n")
+    result = evaluate_lint_gate(tmp_path, rules=("arch/runtime-isolation",))
+    messages = [finding["message"] for finding in result["findings"]]
+    reported = any("another vendor's ABI platform package" in message for message in messages)
+    assert reported is should_report, messages
+
+
+@pytest.mark.parametrize(
     "path",
     [
         "runtime/nvidia/shared_helper.py",
@@ -155,6 +177,18 @@ def test_abi_platform_dispatcher_is_not_itself_a_vendor_import(tmp_path):
     file.write_text("from flagmega.abi.platforms import pool_function_arguments_for_platform\n")
     result = evaluate_lint_gate(tmp_path, rules=("arch/runtime-isolation",))
     assert result["ok"], result["findings"]
+
+
+def test_missing_platform_submodule_import_from_dispatcher_is_reported(tmp_path):
+    dispatcher = tmp_path / "src" / "flagmega/abi/platforms/__init__.py"
+    dispatcher.parent.mkdir(parents=True)
+    dispatcher.write_text('__all__ = ["pool_function_arguments_for_platform"]\n')
+    file = tmp_path / "src" / "flagmega/runtime/probe.py"
+    file.parent.mkdir(parents=True)
+    file.write_text("from flagmega.abi.platforms import future_vendor\n")
+    result = evaluate_lint_gate(tmp_path, rules=("arch/runtime-isolation",))
+    messages = [finding["message"] for finding in result["findings"]]
+    assert any("future_vendor" in message for message in messages), messages
 
 
 def test_foreign_vendor_abi_import_is_reported_exactly_once(tmp_path):

@@ -3,16 +3,24 @@
 
 """Ascend ABI conventions.
 
-Ascend Triton entry points take one pointer formal per physical buffer rather
-than a pooled base plus displacement. C220 cannot recover the base address of a
-dynamically rebased byte pool for a wide view, so the pooled convention is not
-expressible there. This is a C220 property: a future Ascend architecture able to
-recover that base must not inherit this constant.
-
-The convention is declared here, once per platform, so another Ascend model
-inherits it without restating it.
+Ascend C220 Triton entry points use one pointer formal per physical buffer
+rather than a pooled base plus displacement. The architecture policy keeps
+future Ascend architectures on the pooled convention unless they opt into the
+same restriction.
 """
 
 POOL_FUNCTION_ARGUMENTS = False
 
-__all__ = ["POOL_FUNCTION_ARGUMENTS"]
+
+def pool_function_arguments_for_architecture(architecture: object) -> bool:
+    """C220 cannot recover the rebased byte-pool base used by wide views.
+
+    A missing or empty architecture is not evidence that pooling works, so it
+    keeps the platform default rather than being read as a non-C220 variant.
+    """
+    if not isinstance(architecture, str) or not architecture:
+        return POOL_FUNCTION_ARGUMENTS
+    return architecture != "c220"
+
+
+__all__ = ["POOL_FUNCTION_ARGUMENTS", "pool_function_arguments_for_architecture"]

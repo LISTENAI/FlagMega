@@ -36,7 +36,7 @@ def _render_listenai_norm_apply(*, use_mean):
         "writer_active": "True",
         "round_before_scale": False,
         "active_fully_covers_capacity": True,
-        "listenai_single_writer": True,
+        "result_single_writer": True,
         "normalization_reciprocal": "0.0009765625",
     }
     context = {

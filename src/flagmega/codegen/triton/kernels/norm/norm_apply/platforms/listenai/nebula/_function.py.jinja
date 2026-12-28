@@ -85,7 +85,7 @@ def {{ call.symbol }}({{ call.signature }}):
         tl.store(
             {{ call.result }} + ({{ call.result_offset }}),
             norm_apply_output.to({{ call.input_type }}).to({{ call.output_type }}),
-{% if call.active_fully_covers_capacity and call.listenai_single_writer %}
+{% if call.active_fully_covers_capacity and call.result_single_writer %}
             # The single-owner ListenAI output has no competing writer.
 {% else %}
             mask=norm_apply_mask & ({{ call.writer_active }}),

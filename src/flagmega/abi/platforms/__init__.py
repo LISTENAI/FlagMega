@@ -21,10 +21,22 @@ def _load_platform(platform: object):
         return None
 
 
-def pool_function_arguments_for_platform(platform: object) -> bool:
-    """Return a legacy platform convention, defaulting to pooled arguments."""
+def pool_function_arguments_for_platform(platform: object, architecture: object = None) -> bool:
+    """Return a platform calling convention, optionally specialized by architecture.
+
+    Platform packages may expose ``pool_function_arguments_for_architecture``
+    for architecture-specific exceptions. Existing callers that provide only a
+    platform keep the package's platform-level default. Unknown platforms and
+    packages without a declaration use pooled arguments.
+    """
     package = _load_platform(platform)
-    return True if package is None else bool(getattr(package, "POOL_FUNCTION_ARGUMENTS", True))
+    if package is None:
+        return True
+    if architecture is not None:
+        policy = getattr(package, "pool_function_arguments_for_architecture", None)
+        if callable(policy):
+            return bool(policy(architecture))
+    return bool(getattr(package, "POOL_FUNCTION_ARGUMENTS", True))
 
 
 def collect_source_roots(

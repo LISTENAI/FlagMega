@@ -154,8 +154,10 @@ loading with compiler imports blocked.
 
 `arch/runtime-isolation` also rejects a generic runtime module importing a specific
 vendor's `abi.platforms.<vendor>` package. Those packages hold one vendor's concrete ABI
-facts (dtype layouts, pool views, launch geometry); only runtime code owned by that vendor
-— a module whose path carries the vendor name — may import them, and lazy imports inside a
+facts (dtype layouts, pool views, launch geometry). A runtime module may import that package
+only when the vendor is the immediate path segment after a recognized ownership prefix, such
+as `runtime/hal/<vendor>` or a vendor-specific runtime kernel directory. A deeper directory
+whose name happens to match a vendor does not grant ownership, and lazy imports inside a
 function count too. Importing the `abi.platforms` dispatcher package itself names no vendor
 and stays allowed.
 

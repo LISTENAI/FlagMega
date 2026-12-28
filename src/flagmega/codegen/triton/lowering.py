@@ -62,11 +62,11 @@ def codegen_template_target_metadata(target) -> dict[str, object]:
     """Build the target-owned template namespace written into TIR metadata.
 
     The calling convention is a platform fact, not a per-model one, so it is not
-    serialized here: readers derive it from ``platform`` through
-    ``abi.platforms``. Keeping it out of the metadata means a target that does
-    not need a non-default convention keeps byte-identical IR, cache keys and
-    artifact identity, and a new model on an existing platform inherits the
-    convention without restating it.
+    serialized here: readers derive it from the template target's ``platform``
+    and ``architecture`` through ``abi.platforms``. Keeping it out of metadata
+    means a target that does not need a non-default convention keeps byte-identical
+    IR, cache keys and artifact identity, and a new model on an existing platform
+    inherits the convention without restating it.
     """
     return {
         "platform": target.codegen_platform,

@@ -285,4 +285,7 @@ def test_listenai_materialized_combine_keeps_scalar_candidate_without_fused_vect
 
     assert len(point.candidates) == 1
     assert point.candidates[0].id == "tir.add_norm_stats.persistent_rms"
-    assert point.candidates[0].facts["listenai_scalar_fused_fallback"] is True
+    assert point.candidates[0].facts["scalar_fused_fallback"] is True
+
+    other = NvidiaSm90Target().propose_tir(_ScalarFusedCombine().build())
+    assert not any(value.id == "tir.combined" for value in other.selection_points)

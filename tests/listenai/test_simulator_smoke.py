@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import torch
 
-_HARNESS = Path(__file__).parents[2] / "examples" / "listenai" / "simulator_smoke.py"
+_HARNESS = Path(__file__).with_name("simulator_smoke.py")
 
 
 def _load_harness():
@@ -135,7 +135,6 @@ def _compile(work_dir: Path, target: str = "listenai-nebula") -> dict:
     return json.loads((work_dir / "artifact" / "artifact.json").read_text())
 
 
-@pytest.mark.full_model
 def test_layer_norm_checkpoint_compiles_with_a_typed_workspace_root(tmp_path):
     """The checked-in checkpoint must carry a typed root, not just claim one."""
     harness = _HARNESS_MODULE
@@ -149,10 +148,11 @@ def test_layer_norm_checkpoint_compiles_with_a_typed_workspace_root(tmp_path):
     metadata_target = manifest["metadata"]["codegen_template_target"]
     assert set(metadata_target) == {"platform", "architecture"}
     from flagmega.abi.platforms import pool_function_arguments_for_platform
-    assert pool_function_arguments_for_platform(metadata_target["platform"]) is False
+    assert pool_function_arguments_for_platform(
+        metadata_target["platform"], metadata_target["architecture"],
+    ) is False
 
 
-@pytest.mark.full_model
 def test_add_checkpoint_compiles_without_typed_roots(tmp_path):
     harness = _HARNESS_MODULE
     harness.prepare(tmp_path, "add")

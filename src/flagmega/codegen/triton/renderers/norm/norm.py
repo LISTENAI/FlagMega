@@ -1031,8 +1031,9 @@ def _norm_apply_context(
         logical_coordinates,
         use_mean,
     )
+    simplify_scalar_offsets = raw["parameters"].get("simplify_scalar_offsets") is True
     def norm_offset(expression):
-        if raw.get("platform") == "listenai" and lane_count == 1:
+        if simplify_scalar_offsets and lane_count == 1:
             return simplify_affine_index(
                 expression,
                 bounded_vars={flat: scalar_capacity},
@@ -1109,7 +1110,7 @@ def _norm_apply_context(
         "accurate_math": attrs.get("math_mode", "fast") == "accurate",
         "active": active,
         "active_fully_covers_capacity": active_fully_covers_capacity,
-        "listenai_single_writer": int(result_abi.get("owner_count", 1)) == 1,
+        "result_single_writer": int(result_abi.get("owner_count", 1)) == 1,
         "writer_active": _canonical_writer_active(result_abi),
         "source_offset": source_offset,
         "stats_sum_offset": stats_offsets[0] if use_mean else None,

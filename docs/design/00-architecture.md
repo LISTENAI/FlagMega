@@ -117,9 +117,12 @@ platform's ABI, not of a model. It therefore lives once, in
 `flagmega.abi.platforms.<platform>` as `POOL_FUNCTION_ARGUMENTS`; a pooled
 platform omits that declaration and takes the default.
 
-Readers derive the convention from the template target's `platform` through
-`flagmega.abi.platforms`. It is deliberately **not** serialized into
-`codegen_template_target` metadata: that metadata is folded into
+Readers derive the convention from the template target's `platform` and
+`architecture` through `flagmega.abi.platforms`. A platform package may also provide an
+architecture-specific policy when its ABI convention differs by architecture.
+For example, Ascend C220 uses per-buffer arguments while other Ascend
+architectures keep the pooled default. The convention is deliberately **not**
+serialized into `codegen_template_target` metadata: that metadata is folded into
 `IRModule.semantic_hash`, so writing it would change IR content identity for an
 already-shipped platform and force every new model on that platform to restate
 the same value.
@@ -127,9 +130,9 @@ the same value.
 `flagmega.abi.describe_execution_package` still accepts an explicit
 `pool_function_arguments` override for backends that set the convention
 themselves (the C++ backend does). Passing `None` — the default — resolves it
-from the platform alone; a convention key left in older metadata is ignored, so
-stale per-model metadata cannot contradict the platform. The execution package
-descriptor schema stays at v1.
+from the template target's platform and architecture; a convention key left in
+older metadata is ignored, so stale per-model metadata cannot contradict the
+platform policy. The execution package descriptor schema stays at v1.
 
 ## Code-enforced guardrails
 

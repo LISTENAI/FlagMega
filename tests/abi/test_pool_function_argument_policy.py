@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Platform-owned function-pool convention for Triton entry code.
 
-The convention is derived from the template target's ``platform`` alone. These
-tests pin that resolution, the two-key invariant on ``codegen_template_target``,
-and the fact that the generic ABI path never eagerly imports a vendor package.
+The convention is derived from the template target's ``platform`` and, where a
+platform needs it, ``architecture``. These tests pin that resolution, the
+two-key invariant on ``codegen_template_target``, and the fact that the generic
+ABI path never eagerly imports a vendor package.
 """
 
 from __future__ import annotations
@@ -34,13 +35,33 @@ def test_platform_decides_the_convention():
     assert pool_function_arguments_for_module(
         _module(template_target={"platform": "ascend"})) is False
     assert pool_function_arguments_for_module(
+        _module(template_target={"platform": "ascend", "architecture": "c220"})) is False
+    assert pool_function_arguments_for_module(
+        _module(template_target={"platform": "ascend", "architecture": "future-chip"})) is True
+    assert pool_function_arguments_for_module(
         _module(template_target={"platform": "nvidia"})) is True
 
 
 def test_platform_packages_declare_the_non_default_convention():
     assert pool_function_arguments_for_platform("listenai") is False
     assert pool_function_arguments_for_platform("ascend") is False
+    assert pool_function_arguments_for_platform("ascend", "c220") is False
+    assert pool_function_arguments_for_platform("ascend", "future-chip") is True
     assert pool_function_arguments_for_platform("nvidia") is True
+
+
+@pytest.mark.parametrize("architecture", [None, "", 0, False, [], object()])
+def test_a_missing_architecture_keeps_the_platform_default(architecture):
+    """Absent architecture data is not evidence that pooling works.
+
+    An architecture policy that only knows 'c220' must not read a missing or
+    empty value as a different, pooling-capable chip: that would silently flip
+    Ascend back to the pooled ABI for any checkpoint whose metadata lost the
+    key.
+    """
+    assert pool_function_arguments_for_platform("ascend", architecture) is False
+    module = _module(template_target={"platform": "ascend", "architecture": architecture})
+    assert pool_function_arguments_for_module(module) is False
 
 
 def test_unknown_or_missing_target_keeps_the_pooled_default():
@@ -78,10 +99,12 @@ def test_template_metadata_never_serializes_the_convention(target_name):
     target = get_target(target_name)
     metadata = codegen_template_target_metadata(target)
     assert set(metadata) == {"platform", "architecture"}
-    # Readers still resolve the right convention from the platform alone.
+    # Readers resolve the convention from the platform and architecture.
     resolved = pool_function_arguments_for_module(
         _module(template_target=dict(metadata)))
-    assert resolved is pool_function_arguments_for_platform(target.codegen_platform)
+    assert resolved is pool_function_arguments_for_platform(
+        target.codegen_platform, target.codegen_architecture,
+    )
 
 
 def test_a_model_declaring_the_convention_no_longer_affects_metadata():

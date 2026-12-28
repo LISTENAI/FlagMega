@@ -216,8 +216,8 @@ def _dense_matmul_core(raw) -> dict[str, object]:
         global_n="dense_global_n[:, None]",
         global_k="dense_global_k[None, :]",
     )
-    listenai_scalar_access = None
-    if raw.get("platform") == "listenai" and variant == "gemv":
+    scalar_access = None
+    if raw["parameters"].get("scalar_access_mode") == "scalar" and variant == "gemv":
         scalar_source = _scalar_last_axis_domain(
             source_abi, "dense_local_k_scalar", owner="DenseMatMul lhs", row_coordinate=row_coordinate,
         )
@@ -233,7 +233,7 @@ def _dense_matmul_core(raw) -> dict[str, object]:
             global_n="dense_global_n_scalar",
             global_k="dense_global_k_scalar",
         )
-        listenai_scalar_access = {
+        scalar_access = {
             "source_offset_scalar": scalar_source["offset"],
             "weight_offset_scalar": scalar_weight_offset,
             "result_offset_scalar": scalar_result["offset"],
@@ -290,7 +290,7 @@ def _dense_matmul_core(raw) -> dict[str, object]:
     )
 
     result = {
-        **(listenai_scalar_access or {}),
+        **(scalar_access or {}),
         **producer_post_program(
             raw, "dense_accumulator" if variant == "packed_tensor_descriptor_smem_pipeline_gemv" else "dense_result"
         ),

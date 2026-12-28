@@ -69,6 +69,7 @@ class AddNormStatsCandidateProvider:
             placement.hierarchy[axis] for axis in partial_axes
         )
         fused_requirements = {}
+        scalar_fused_fallback = False
         residual_add = node.metadata.get("residual_add")
         norm_consumer = node.metadata.get("norm_consumer")
         if isinstance(residual_add, str) and isinstance(norm_consumer, str):
@@ -80,8 +81,7 @@ class AddNormStatsCandidateProvider:
                 },
             )
             if fused_requirements is None:
-                if getattr(context.target, "codegen_platform", None) != "listenai":
-                    return None
+                scalar_fused_fallback = True
                 fused_requirements = {}
         value_contract = vectorization_contract(Node(
             node.id,
@@ -110,6 +110,10 @@ class AddNormStatsCandidateProvider:
             implementation
             for implementation in implementations
             if (context.cooperative_grid or "cooperative_grid" not in implementation.requires)
+            and (
+                not scalar_fused_fallback
+                or implementation.contract.get("supports_scalar_fused_fallback") is True
+            )
             and (family != "add_norm_stats"
                  or (implementation.contract.get("outer_rows") == "multiple") == multiple_rows)
         )
@@ -148,11 +152,8 @@ class AddNormStatsCandidateProvider:
                     "explicit_norm_stats_result": True,
                     "placement_owner_count": owner_count,
                     **(
-                        {"listenai_scalar_fused_fallback": True}
-                        if isinstance(residual_add, str)
-                        and isinstance(norm_consumer, str)
-                        and not fused_requirements
-                        and getattr(context.target, "codegen_platform", None) == "listenai"
+                        {"scalar_fused_fallback": True}
+                        if scalar_fused_fallback
                         else {}
                     ),
                 },

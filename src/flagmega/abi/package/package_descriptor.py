@@ -105,8 +105,9 @@ def describe_execution_package(
     """Project verified TIR and its launch plan into a portable ABI.
 
     ``pool_function_arguments`` explicitly overrides the convention. When it is
-    ``None``, the value is derived from the template target's platform through
-    ``flagmega.abi.platforms``; metadata is not consulted.
+    ``None``, the value is derived from the template target's ``platform`` and
+    ``architecture`` fields through ``flagmega.abi.platforms``. A per-model
+    calling-convention override in metadata is not consulted.
     """
     try:
         verify_module(module)

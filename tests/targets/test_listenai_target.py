@@ -61,6 +61,19 @@ def test_listenai_catalog_has_single_core_partial_norm_reduction():
     )
 
 
+def test_listenai_catalog_owns_renderer_parameters_and_scalar_fallback_contract():
+    model = get_target("listenai-nebula").triton_implementation_model
+
+    assert model.implementation("tir.norm_apply.local").parameters["simplify_scalar_offsets"] is True
+    assert model.implementation("tir.dense_matmul.scalar_gemv").parameters["scalar_access_mode"] == "scalar"
+    assert model.implementation("tir.dense_matmul.gemv").parameters["scalar_access_mode"] == "scalar"
+    assert model.implementation("tir.embedding.decode").parameters["output_dtype_source"] == "result_abi"
+    assert (
+        model.implementation("tir.add_norm_stats.persistent_rms").contract["supports_scalar_fused_fallback"]
+        is True
+    )
+
+
 def test_listenai_workspace_is_visible_across_sequential_native_programs():
     target = get_target("listenai-nebula")
     options = target.machine.bufferization_options()
