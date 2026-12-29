@@ -74,6 +74,7 @@ from flagmega.codegen.triton.layout.platforms.amd.uniform_parameters import (
     skipped_symbols,
 )
 from flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry, module_template_target
+from flagmega.contracts.target import resolve_target_implementation_catalog
 from flagmega.ir import IRModule
 
 
@@ -101,6 +102,7 @@ def describe_tir_package(
     descriptor = project_source_package(
         module, abi, services=services, resolve_templates=resolve_templates,
         descriptor_schema=TIR_PACKAGE_DESCRIPTOR_SCHEMA, pool_function_arguments=pool_function_arguments,
+        implementation_parameter_defaults=_implementation_parameter_defaults(module),
         template_target=(platform, architecture), specialize_readonly_layout=specialize_readonly_layout,
         triton_trace=triton_trace, readonly_layout_policy=readonly_layout_policy,
     )
@@ -111,6 +113,31 @@ def describe_tir_package(
 
         descriptor["sequence_launch_plan"] = SequenceLaunchPlan.derive(descriptor).to_data()
     return descriptor
+
+
+def _implementation_parameter_defaults(module: IRModule) -> dict[str, dict[str, object]]:
+    """Resolve current catalog defaults for calls in an editable TIR checkpoint.
+
+    Older checkpoints can lack implementation parameters added after they were
+    written. The selected implementation identity and target name are already
+    stored in TIR, so current catalog defaults can fill those gaps during
+    source projection while parameters explicitly stored in the checkpoint
+    retain precedence. A missing implementation ID is a compatibility no-op.
+    Custom catalogs cannot be recovered from a target name alone. Unknown
+    targets return no defaults, while target construction failures propagate.
+    """
+    target_name = module.metadata.get("target")
+    if not isinstance(target_name, str) or not target_name:
+        return {}
+    model = resolve_target_implementation_catalog(target_name)
+    if model is None:
+        # Synthetic and externally registered TIR may not name a target with a
+        # Triton catalog. Such packages keep parameters provided by their calls.
+        return {}
+    return {
+        implementation.id: dict(implementation.parameters)
+        for implementation in model.implementations
+    }
 
 
 def prepare_tir_package(

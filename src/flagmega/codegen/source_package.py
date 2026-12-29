@@ -89,6 +89,7 @@ def project_source_package(
     descriptor_schema: str,
     pool_function_arguments: bool,
     template_target: tuple[str, str] | None = None,
+    implementation_parameter_defaults: Mapping[str, Mapping[str, object]] | None = None,
     specialize_readonly_layout: bool = False,
     triton_trace=None,
     readonly_layout_policy=None,
@@ -105,7 +106,14 @@ def project_source_package(
     runtime_root_binding = deepcopy(bindings[module.entry])
     source_root_views = _annotate_platform_source_bindings(services, platform, bindings)
     encoded_calls, nvidia_readonly_plan = _project_kernel_calls(
-        module, abi, services, bindings, function_names, platform, readonly_layout_policy
+        module,
+        abi,
+        services,
+        bindings,
+        function_names,
+        platform,
+        readonly_layout_policy,
+        implementation_parameter_defaults,
     )
 
     trace_plan = None
@@ -604,12 +612,27 @@ def _thread_device_context(bindings, encoded_calls, needs_device_dptr):
                 call["signature"] = ", ".join(call["arguments"])
 
 
-def _project_kernel_calls(module, abi, services, bindings, function_names, platform, readonly_layout_policy):
+def _project_kernel_calls(
+    module,
+    abi,
+    services,
+    bindings,
+    function_names,
+    platform,
+    readonly_layout_policy,
+    implementation_parameter_defaults,
+):
     owned_origins = abi["owned_pool_origins"]
     prepare_kernel_calls = services.prepare_kernel_calls
+    kernel_calls = {
+        name: _with_implementation_parameter_defaults(
+            bindings[name]["call_abi"]["kernel_calls"], implementation_parameter_defaults
+        )
+        for name in function_names
+    }
     encoded_calls = {
         name: prepare_kernel_calls(
-            bindings[name]["call_abi"]["kernel_calls"],
+            kernel_calls[name],
             function_name=name,
             owned_pool_origins=owned_origins.get(name),
             platform=platform,
@@ -624,7 +647,7 @@ def _project_kernel_calls(module, abi, services, bindings, function_names, platf
         )
         encoded_calls = {
             name: prepare_kernel_calls(
-                bindings[name]["call_abi"]["kernel_calls"],
+                kernel_calls[name],
                 function_name=name,
                 readonly_device_views=nvidia_readonly_plan.views,
                 platform=platform,
@@ -638,6 +661,23 @@ def _project_kernel_calls(module, abi, services, bindings, function_names, platf
             if call["family"] == "greedy_sample" and call["variant"] == "distributed_argmax":
                 _attach_greedy_sample_workspace_slots(call)
     return encoded_calls, nvidia_readonly_plan
+
+
+def _with_implementation_parameter_defaults(kernel_calls, defaults_by_implementation):
+    """Fill parameters absent from an older checkpoint before call encoding."""
+    if not defaults_by_implementation:
+        return kernel_calls
+    result = []
+    for call in kernel_calls:
+        defaults = defaults_by_implementation.get(call.get("implementation"))
+        if not defaults:
+            result.append(call)
+            continue
+        result.append({
+            **call,
+            "parameters": {**defaults, **call.get("parameters", {})},
+        })
+    return tuple(result)
 
 
 def _host_tensor_descriptor_specs(

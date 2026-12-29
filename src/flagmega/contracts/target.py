@@ -224,3 +224,21 @@ class Target(Protocol):
     ) -> IRModule: ...
 
     def verify(self, module: IRModule) -> None: ...
+
+
+_target_implementation_catalog_loader: Callable[[str], ImplementationCatalog | None] | None = None
+
+
+def register_target_implementation_catalog_loader(
+    loader: Callable[[str], ImplementationCatalog | None],
+) -> None:
+    """Register the host-owned lookup used to restore catalog defaults on resume."""
+    global _target_implementation_catalog_loader
+    _target_implementation_catalog_loader = loader
+
+
+def resolve_target_implementation_catalog(target_name: str) -> ImplementationCatalog | None:
+    """Resolve a target's current implementation catalog through the host seam."""
+    if _target_implementation_catalog_loader is None:
+        return None
+    return _target_implementation_catalog_loader(target_name)

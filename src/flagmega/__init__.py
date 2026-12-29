@@ -22,6 +22,24 @@ from flagmega.contracts.codegen import register_codegen_loaders as _register_cod
 _register_codegen_loaders(source_package=_load_source_package_services, backend_registry=_load_codegen_backend_registry)
 
 
+def _load_target_implementation_catalog(target_name):
+    from flagmega.targets import get_target, target_names
+
+    # Bootstrap failures belong to the target configuration and must remain
+    # visible to callers. The public registry listing distinguishes an
+    # unknown name without catching errors from target construction or lookup.
+    if target_name not in target_names():
+        return None
+    return get_target(target_name).implementation_catalog("triton")
+
+
+from flagmega.contracts.target import (
+    register_target_implementation_catalog_loader as _register_target_implementation_catalog_loader,
+)
+
+_register_target_implementation_catalog_loader(_load_target_implementation_catalog)
+
+
 def _load_capability_snapshot(architecture):
     from flagmega.hosting.compiler_host import builtin_capability_snapshot
 
